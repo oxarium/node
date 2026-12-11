@@ -234,6 +234,22 @@ OXARIUM_NODE_CA_PIN=sha256:<pin> NODE1_TOKEN=oxj_… NODE2_TOKEN=oxj_… NODE3_T
 
 `OXARIUM_NODE_SERVER` and `OXARIUM_BACKEND_NETWORK` override the URL and network name.
 
+`dev/integration.sh` does all of that against the real backend and runs the
+iteration-2 scenarios with assertions and timings: first-run setup with TOTP
+(or sign-in with the operator it saved in `dev/.integration/`, git-ignored),
+join tokens from the admin API (reused token and wrong CA pin rejected, the
+token not sent), mesh = desired-state peers, a digest-pinned system workload
+spread over two nodes and reached over WireGuard, `instance.restart` exactly
+once, certificate renewal, node failure (agent frozen: `suspect` → `down` →
+rescheduled; on return the stale instance is stopped), cordon/uncordon, drain
+(make-before-break, `drained: true`) and removal (fenced, exit code 3, peers
+drop it). It removes its workload, nodes and tokens again at the end.
+
+```sh
+dev/integration.sh                    # backend stack must be up
+RESET_BACKEND=1 dev/integration.sh    # recreate it with an empty database first
+```
+
 ## Tests
 
 - `cargo test --workspace`: unit tests (validation of hostile input, CIDR
@@ -245,6 +261,8 @@ OXARIUM_NODE_CA_PIN=sha256:<pin> NODE1_TOKEN=oxj_… NODE2_TOKEN=oxj_… NODE3_T
   generations with long-poll wake-up, report intake, revocation) with
   in-memory runtime/network drivers.
 - `dev/e2e.sh`: the eight scenarios on real containerd/WireGuard/nftables.
+- `dev/integration.sh`: the same dev nodes against the real control plane
+  (`../backend`), see "Dev cluster".
 
 ## Driver and crate choices
 
@@ -294,9 +312,13 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
   be the pinned CA.
 - Problem documents need the `code` field (`node_revoked`,
   `client_certificate_required`, `certificate_expired`, `join_token_invalid`).
-  An **expired client certificate** is usually rejected during the TLS
-  handshake (no HTTP status): the agent then cannot renew and keeps running
-  its cached state — rejoin is required, as the contract implies.
+  An **expired client certificate**: the Oxarium backend accepts it during
+  the TLS handshake (still checked against the fleet CA), answers other calls
+  with `401 certificate_expired` and lets `POST /certificate` renew it for
+  7 days after expiry; the agent renews on that 401. A server that rejects
+  expired certificates during the handshake instead (no HTTP status) leaves
+  the agent unable to renew: it keeps running its cached state and needs a
+  rejoin.
 - `GET /desired` must answer `200` immediately when `generation > since`
   (the agent always starts with `since=0`), `204` without body on timeout.
 - Operations: the agent reports a final result for every listed id, also
