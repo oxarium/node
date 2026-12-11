@@ -1,0 +1,101 @@
+[workspace]
+members = [".", "fakecp"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[package]
+name = "paas-node"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Node agent: converges a server to the control plane's desired state"
+
+[lib]
+path = "src/lib.rs"
+# The generated containerd API code carries the protos' comments, whose
+# indented examples rustdoc would compile as doctests. The crate has no doc
+# examples of its own.
+doctest = false
+
+[[bin]]
+name = "paas-node"
+path = "src/main.rs"
+
+[dependencies]
+# Async runtime: current-thread scheduler (small RSS, no worker pool).
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "sync", "fs", "signal", "process", "io-util"] }
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+
+# HTTP client to the control plane: HTTP/1.1 over rustls (TLS 1.3 only, ring).
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "client-legacy", "http1"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "ring"] }
+http = "1.6.0"
+http-body-util = "0.1.5"
+bytes = "1.12.2"
+tower-service = "0.3.3"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "ring"] }
+
+# PKI: local P-256 key + CSR, certificate parsing (validity, SPKI pin).
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring", "crypto"] }
+x509-parser = { version = "0.18.1", default-features = false }
+
+# containerd gRPC (generated code is checked in under src/runtime/containerd/api).
+tonic = { version = "0.14.10", default-features = false, features = ["codegen"] }
+tonic-prost = { version = "0.14.10", default-features = false }
+prost = { version = "0.14.6", default-features = false, features = ["std", "derive"] }
+prost-types = { version = "0.14.6", default-features = false, features = ["std"] }
+
+# Linux networking: rtnetlink (links, addresses, routes) + generic netlink (WireGuard).
+rtnetlink = { version = "0.24.0", default-features = false, features = ["tokio_socket"] }
+netlink-packet-core = "0.9.0"
+netlink-packet-route = "0.34.0"
+genetlink = { version = "0.3.1", default-features = false, features = ["tokio_socket"] }
+netlink-packet-generic = "0.5.0"
+netlink-packet-wireguard = "0.5.1"
+nix = { version = "0.31.4", default-features = false, features = ["mount", "sched", "fs", "feature", "signal"] }
+
+# Serialisation, config, observability.
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+toml = { version = "0.9.8", default-features = false, features = ["parse", "serde", "std"] }
+time = { version = "0.3.55", default-features = false, features = ["std", "formatting", "parsing", "serde"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "std", "ansi"] }
+
+# Crypto helpers.
+sha2 = { version = "0.11.3", default-features = false }
+data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4.4", default-features = false }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+paas-fakecp = { path = "fakecp", version = "0.2.0" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "test-util"] }
+tempfile = "3.24.0"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false
+panic = "abort"
+
+[lints]
+workspace = true

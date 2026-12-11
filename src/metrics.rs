@@ -1,0 +1,188 @@
+//! Usage numbers for the report and capacity for the join, read from
+//! `/proc`, `statvfs` and cgroup v2 files. No subprocesses, no allocation
+//! beyond small strings.
+
+use std::path::Path;
+use std::time::Instant;
+
+use crate::protocol::types::{Capacity, Usage};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CpuTimes {
+    busy: u64,
+    total: u64,
+}
+
+/// Parses the aggregate `cpu` line of `/proc/stat` (jiffies).
+fn parse_cpu_line(stat: &str) -> Option<CpuTimes> {
+    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
+    let fields: Vec<u64> = line.split_whitespace().skip(1).filter_map(|f| f.parse().ok()).collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    // user nice system idle iowait irq softirq steal (guest is included in user)
+    let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+    let total: u64 = fields.iter().take(8).sum();
+    Some(CpuTimes { busy: total.saturating_sub(idle), total })
+}
+
+fn parse_meminfo(text: &str) -> (u64, u64) {
+    let mut total = 0;
+    let mut available = 0;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(key), Some(value)) = (it.next(), it.next()) else { continue };
+        let kib: u64 = value.parse().unwrap_or(0);
+        match key {
+            "MemTotal:" => total = kib * 1024,
+            "MemAvailable:" => available = kib * 1024,
+            _ => {}
+        }
+    }
+    (total, available)
+}
+
+fn read_small(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.by_ref().take(256 * 1024).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+pub fn cpu_count() -> u64 {
+    std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1)
+}
+
+/// Filesystem (used, available) bytes for `path` (falls back to `/`).
+pub fn disk_usage(path: &Path) -> (u64, u64) {
+    let stat = nix::sys::statvfs::statvfs(path).or_else(|_| nix::sys::statvfs::statvfs("/"));
+    match stat {
+        Ok(s) => {
+            let frsize = s.fragment_size();
+            let total = s.blocks().saturating_mul(frsize);
+            let free = s.blocks_free().saturating_mul(frsize);
+            let avail = s.blocks_available().saturating_mul(frsize);
+            (total.saturating_sub(free), avail)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+pub fn capacity(disk_path: &Path) -> Capacity {
+    let (memory, _) = read_small(Path::new("/proc/meminfo")).map(|t| parse_meminfo(&t)).unwrap_or((0, 0));
+    let (used, avail) = disk_usage(disk_path);
+    Capacity { cpu_millis: cpu_count() * 1000, memory_bytes: memory, disk_bytes: used + avail }
+}
+
+/// Samples node usage; CPU is the busy share since the previous sample.
+pub struct UsageSampler {
+    last: Option<(CpuTimes, Instant)>,
+    disk_path: std::path::PathBuf,
+}
+
+impl UsageSampler {
+    pub fn new(disk_path: impl Into<std::path::PathBuf>) -> Self {
+        let mut s = Self { last: None, disk_path: disk_path.into() };
+        s.last = s.read_cpu().map(|c| (c, Instant::now()));
+        s
+    }
+
+    fn read_cpu(&self) -> Option<CpuTimes> {
+        read_small(Path::new("/proc/stat")).and_then(|t| parse_cpu_line(&t))
+    }
+
+    pub fn sample(&mut self) -> Usage {
+        let now = self.read_cpu();
+        let cpu_millis_used = match (self.last, now) {
+            (Some((prev, _)), Some(cur)) if cur.total > prev.total => {
+                let busy = cur.busy.saturating_sub(prev.busy) as f64;
+                let total = (cur.total - prev.total) as f64;
+                (busy / total * cpu_count() as f64 * 1000.0).round() as u64
+            }
+            _ => 0,
+        };
+        if let Some(cur) = now {
+            self.last = Some((cur, Instant::now()));
+        }
+        let (mem_total, mem_available) =
+            read_small(Path::new("/proc/meminfo")).map(|t| parse_meminfo(&t)).unwrap_or((0, 0));
+        let (disk_used, disk_available) = disk_usage(&self.disk_path);
+        let load1 = read_small(Path::new("/proc/loadavg"))
+            .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .unwrap_or(0.0);
+        Usage {
+            cpu_millis_used,
+            memory_bytes_used: mem_total.saturating_sub(mem_available),
+            memory_bytes_available: mem_available,
+            disk_bytes_used: disk_used,
+            disk_bytes_available: disk_available,
+            load1,
+        }
+    }
+}
+
+/// Per-instance usage from its cgroup v2 directory (shown by `paas-node
+/// status`; the contract's report has no per-instance usage fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CgroupUsage {
+    pub memory_bytes: u64,
+    pub cpu_usage_usec: u64,
+    pub pids: u64,
+}
+
+pub fn cgroup_usage(cgroup_dir: &Path) -> Option<CgroupUsage> {
+    let memory_bytes = read_small(&cgroup_dir.join("memory.current"))?.trim().parse().ok()?;
+    let cpu_usage_usec = read_small(&cgroup_dir.join("cpu.stat"))
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("usage_usec ").and_then(|v| v.trim().parse().ok())))
+        .unwrap_or(0);
+    let pids = read_small(&cgroup_dir.join("pids.current")).and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    Some(CgroupUsage { memory_bytes, cpu_usage_usec, pids })
+}
+
+/// Start time of a process (from `/proc/<pid>/stat` and the boot time).
+pub fn process_start_time(pid: u32) -> Option<time::OffsetDateTime> {
+    let stat = read_small(Path::new(&format!("/proc/{pid}/stat")))?;
+    // The command name may contain spaces and parentheses: fields restart
+    // after the last ')'. starttime is field 22 overall, i.e. index 19 here.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let start_ticks: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    let btime: i64 = read_small(Path::new("/proc/stat"))?
+        .lines()
+        .find_map(|l| l.strip_prefix("btime ").and_then(|v| v.trim().parse().ok()))?;
+    let ticks_per_second = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK).ok().flatten().unwrap_or(100);
+    if ticks_per_second <= 0 {
+        return None;
+    }
+    let ticks_per_second = ticks_per_second as u64;
+    let secs = start_ticks / ticks_per_second;
+    let nanos = (start_ticks % ticks_per_second) * 1_000_000_000 / ticks_per_second;
+    let start = time::OffsetDateTime::from_unix_timestamp(btime).ok()? + time::Duration::new(secs as i64, nanos as i32);
+    // Round to whole seconds: the boot time has 1 s resolution anyway, and
+    // the report should be stable across samples.
+    start.replace_nanosecond(0).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_parsers() {
+        let stat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4\nbtime 1700000000\n";
+        assert_eq!(parse_cpu_line(stat), Some(CpuTimes { busy: 150, total: 1000 }));
+        let mem = "MemTotal:       8000000 kB\nMemFree:  1 kB\nMemAvailable:   6000000 kB\n";
+        assert_eq!(parse_meminfo(mem), (8_192_000_000, 6_144_000_000));
+    }
+
+    #[test]
+    fn live_samples_are_sane() {
+        let mut s = UsageSampler::new("/");
+        let u = s.sample();
+        assert!(u.memory_bytes_available > 0);
+        assert!(u.cpu_millis_used <= cpu_count() * 1000 + 1);
+        let started = process_start_time(std::process::id());
+        let now = time::OffsetDateTime::now_utc();
+        assert!(started.is_some_and(|t| t <= now + time::Duration::seconds(1) && t > now - time::Duration::days(1)));
+    }
+}

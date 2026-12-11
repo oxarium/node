@@ -1,0 +1,793 @@
+//! containerd runtime driver (containerd 2.x gRPC API).
+//!
+//! * Pulls through the Transfer service (fetch + unpack into the snapshotter
+//!   in one call).
+//! * Resolves the image's platform manifest and config from the content
+//!   store, prepares a writable snapshot on the layer chain id and creates
+//!   the container with an OCI spec built by [`spec`].
+//! * Tasks use the runc shim (`io.containerd.runc.v2`) or, for `gvisor`,
+//!   the runsc shim (`io.containerd.runsc.v1`) when it is installed.
+//! * Stdout/stderr go to log files written by the shim itself (`file://`
+//!   for runc, a pre-created file for runsc), so the agent holds no pipes and
+//!   can restart without touching workloads.
+//! * Everything lives in a dedicated namespace (default `paas`) and carries
+//!   `paas.managed=true`; nothing else is ever listed or modified.
+
+mod api;
+mod channel;
+pub mod image;
+mod rootfs;
+pub mod spec;
+
+use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use prost::Message;
+use prost_types::Any;
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
+use tonic::Code;
+
+use self::api::containerd::services::containers::v1 as containers;
+use self::api::containerd::services::content::v1 as content;
+use self::api::containerd::services::events::v1 as events;
+use self::api::containerd::services::images::v1 as images;
+use self::api::containerd::services::leases::v1 as leases;
+use self::api::containerd::services::snapshots::v1 as snapshots;
+use self::api::containerd::services::tasks::v1 as tasks;
+use self::api::containerd::services::transfer::v1 as transfer;
+use self::api::containerd::services::version::v1 as version;
+use self::api::containerd::types::Platform;
+use self::api::containerd::types::transfer::{ImageStore, OciRegistry, UnpackConfiguration};
+use self::api::containerd::v1::types::Status as ProcStatus;
+use self::channel::UdsChannel;
+use self::image::{ImageConfig, ImageUser, Resolved};
+use super::{
+    CreateRequest, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE, LABEL_MANAGED, LABEL_SANDBOX, LABEL_SPEC_HASH,
+    ObservedWorkload, RuntimeDriver, RuntimeError, TaskState, TaskStatus, WorkloadKey,
+};
+use crate::validate::{ImageRef, Sandbox};
+
+const SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
+const RUNC_SHIM: &str = "io.containerd.runc.v2";
+const RUNSC_SHIM: &str = "io.containerd.runsc.v1";
+const RUNSC_SHIM_BINARY: &str = "containerd-shim-runsc-v1";
+const MAX_BLOB: usize = 4 * 1024 * 1024;
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+const PULL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+pub struct ContainerdConfig {
+    pub socket: PathBuf,
+    pub namespace: String,
+    pub snapshotter: String,
+    pub log_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub shim_search_path: Vec<PathBuf>,
+    pub cgroup_root: PathBuf,
+}
+
+pub struct Containerd {
+    channel: UdsChannel,
+    config: ContainerdConfig,
+}
+
+fn status(e: tonic::Status) -> RuntimeError {
+    let message = e.message().chars().take(500).collect::<String>();
+    match e.code() {
+        Code::NotFound => RuntimeError::NotFound(message),
+        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled => RuntimeError::Unavailable(message),
+        Code::Unknown if message.contains("transport") || message.contains("connect") => {
+            RuntimeError::Unavailable(message)
+        }
+        code => RuntimeError::Other(format!("containerd: {code:?}: {message}")),
+    }
+}
+
+fn timestamp(ts: Option<&prost_types::Timestamp>) -> Option<OffsetDateTime> {
+    let ts = ts?;
+    if ts.seconds <= 0 {
+        return None;
+    }
+    OffsetDateTime::from_unix_timestamp(ts.seconds).ok()
+}
+
+async fn with_timeout<T>(
+    duration: Duration,
+    fut: impl std::future::Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, RuntimeError> {
+    match tokio::time::timeout(duration, fut).await {
+        Ok(result) => result.map_err(status),
+        Err(_) => Err(RuntimeError::Unavailable("containerd call timed out".to_owned())),
+    }
+}
+
+fn request<T>(message: T, lease: Option<&str>) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    if let Some(lease) = lease
+        && let Ok(value) = lease.parse()
+    {
+        request.metadata_mut().insert("containerd-lease", value);
+    }
+    request
+}
+
+impl Containerd {
+    pub fn new(config: ContainerdConfig) -> Result<Self, RuntimeError> {
+        let channel = UdsChannel::new(config.socket.clone(), &config.namespace)
+            .map_err(|e| RuntimeError::Other(format!("containerd channel: {e}")))?;
+        Ok(Self { channel, config })
+    }
+
+    fn containers(&self) -> containers::containers_client::ContainersClient<UdsChannel> {
+        containers::containers_client::ContainersClient::new(self.channel.clone())
+            .max_decoding_message_size(MAX_MESSAGE)
+    }
+    fn tasks(&self) -> tasks::tasks_client::TasksClient<UdsChannel> {
+        tasks::tasks_client::TasksClient::new(self.channel.clone()).max_decoding_message_size(MAX_MESSAGE)
+    }
+    fn images(&self) -> images::images_client::ImagesClient<UdsChannel> {
+        images::images_client::ImagesClient::new(self.channel.clone()).max_decoding_message_size(MAX_MESSAGE)
+    }
+    fn snapshots(&self) -> snapshots::snapshots_client::SnapshotsClient<UdsChannel> {
+        snapshots::snapshots_client::SnapshotsClient::new(self.channel.clone())
+    }
+    fn content(&self) -> content::content_client::ContentClient<UdsChannel> {
+        content::content_client::ContentClient::new(self.channel.clone())
+    }
+    fn leases(&self) -> leases::leases_client::LeasesClient<UdsChannel> {
+        leases::leases_client::LeasesClient::new(self.channel.clone())
+    }
+
+    /// containerd's version (also a connectivity check at startup).
+    pub async fn version(&self) -> Result<String, RuntimeError> {
+        let mut client = version::version_client::VersionClient::new(self.channel.clone());
+        let response = with_timeout(Duration::from_secs(5), client.version(())).await?;
+        Ok(response.into_inner().version)
+    }
+
+    fn platform() -> Platform {
+        Platform {
+            os: "linux".to_owned(),
+            architecture: image::host_architecture().to_owned(),
+            variant: if image::host_architecture() == "arm64" { "v8".to_owned() } else { String::new() },
+            os_version: String::new(),
+        }
+    }
+
+    async fn read_blob(&self, digest: &str, size_hint: i64) -> Result<Vec<u8>, RuntimeError> {
+        if !image::valid_digest(digest) {
+            return Err(RuntimeError::Image(format!("invalid digest {digest:?}")));
+        }
+        if size_hint > MAX_BLOB as i64 {
+            return Err(RuntimeError::Image(format!("blob {digest} is larger than {MAX_BLOB} bytes")));
+        }
+        let mut stream = with_timeout(
+            CALL_TIMEOUT,
+            self.content().read(content::ReadContentRequest { digest: digest.to_owned(), offset: 0, size: 0 }),
+        )
+        .await?
+        .into_inner();
+        let mut bytes = Vec::new();
+        let read = async {
+            while let Some(chunk) = stream.message().await? {
+                bytes.extend_from_slice(&chunk.data);
+                if bytes.len() > MAX_BLOB {
+                    return Err(tonic::Status::resource_exhausted("blob too large"));
+                }
+            }
+            Ok(())
+        };
+        with_timeout(CALL_TIMEOUT, read).await?;
+        let actual = format!("sha256:{}", data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)));
+        if actual != digest {
+            return Err(RuntimeError::Image(format!("content digest mismatch for {digest}")));
+        }
+        Ok(bytes)
+    }
+
+    /// Image record → platform manifest → config.
+    async fn resolve(&self, name: &str) -> Result<ImageConfig, RuntimeError> {
+        let record = with_timeout(CALL_TIMEOUT, self.images().get(images::GetImageRequest { name: name.to_owned() }))
+            .await?
+            .into_inner()
+            .image
+            .ok_or_else(|| RuntimeError::NotFound(name.to_owned()))?;
+        let target = record.target.ok_or_else(|| RuntimeError::Image(format!("{name} has no target")))?;
+        let mut descriptor = image::Descriptor {
+            media_type: target.media_type,
+            digest: target.digest,
+            size: target.size,
+            platform: None,
+        };
+        // index → manifest → config: at most a few hops.
+        for _ in 0..4 {
+            let blob = self.read_blob(&descriptor.digest, descriptor.size).await?;
+            match image::resolve_blob(&descriptor.media_type, &blob, image::host_architecture())
+                .map_err(RuntimeError::Image)?
+            {
+                Resolved::Manifest(next) => descriptor = next,
+                Resolved::Config(config) => {
+                    let bytes = self.read_blob(&config.digest, config.size).await?;
+                    return ImageConfig::parse(&bytes).map_err(RuntimeError::Image);
+                }
+            }
+        }
+        Err(RuntimeError::Image(format!("{name}: image index nesting is too deep")))
+    }
+
+    async fn snapshot_exists(&self, key: &str) -> Result<bool, RuntimeError> {
+        let result = with_timeout(
+            CALL_TIMEOUT,
+            self.snapshots().stat(snapshots::StatSnapshotRequest {
+                snapshotter: self.config.snapshotter.clone(),
+                key: key.to_owned(),
+            }),
+        )
+        .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(RuntimeError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn create_lease(&self, id: &str) -> Result<(), RuntimeError> {
+        let expire = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let expire = expire.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
+        let labels = HashMap::from([("containerd.io/gc.expire".to_owned(), expire)]);
+        match with_timeout(CALL_TIMEOUT, self.leases().create(leases::CreateRequest { id: id.to_owned(), labels }))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn delete_lease(&self, id: &str) {
+        let _ =
+            with_timeout(CALL_TIMEOUT, self.leases().delete(leases::DeleteRequest { id: id.to_owned(), sync: false }))
+                .await;
+    }
+
+    async fn resolve_user(
+        &self,
+        config: &image::ProcessConfig,
+        chain_id: &str,
+        lease: &str,
+        id: &str,
+    ) -> Result<spec::ProcessIdentity, RuntimeError> {
+        match image::parse_user(config.user.as_deref()) {
+            ImageUser::Ids { uid, gid } => {
+                Ok(spec::ProcessIdentity { uid, gid: gid.unwrap_or(if uid == 0 { 0 } else { uid }) })
+            }
+            ImageUser::Named { user, group } => {
+                let view_key = format!("paas-view-{id}");
+                let mounts = with_timeout(
+                    CALL_TIMEOUT,
+                    self.snapshots().view(request(
+                        snapshots::ViewSnapshotRequest {
+                            snapshotter: self.config.snapshotter.clone(),
+                            key: view_key.clone(),
+                            parent: chain_id.to_owned(),
+                            labels: HashMap::new(),
+                        },
+                        Some(lease),
+                    )),
+                )
+                .await?
+                .into_inner()
+                .mounts;
+                let target = self.config.run_dir.join("views").join(id);
+                let read = tokio::task::spawn_blocking(move || rootfs::read_user_db(&mounts, &target))
+                    .await
+                    .map_err(|e| RuntimeError::Other(e.to_string()))?;
+                let _ = with_timeout(
+                    CALL_TIMEOUT,
+                    self.snapshots().remove(snapshots::RemoveSnapshotRequest {
+                        snapshotter: self.config.snapshotter.clone(),
+                        key: view_key,
+                    }),
+                )
+                .await;
+                let (passwd, groups) =
+                    read.map_err(|e| RuntimeError::Other(format!("cannot read the image's user database: {e}")))?;
+                let (uid, default_gid) =
+                    passwd.as_deref().and_then(|p| image::lookup_passwd(p, &user)).ok_or_else(|| {
+                        RuntimeError::Invalid(format!("unknown_user: {user:?} is not in the image's /etc/passwd"))
+                    })?;
+                let gid = match group {
+                    None => default_gid,
+                    Some(g) => match g.parse::<u32>() {
+                        Ok(gid) => gid,
+                        Err(_) => groups
+                            .as_deref()
+                            .and_then(|db| image::lookup_group(db, &g))
+                            .ok_or_else(|| RuntimeError::Invalid(format!("unknown_group: {g:?}")))?,
+                    },
+                };
+                Ok(spec::ProcessIdentity { uid, gid })
+            }
+        }
+    }
+
+    fn log_path(&self, container_id: &str) -> PathBuf {
+        self.config.log_dir.join(format!("{container_id}.log"))
+    }
+
+    async fn runtime_name(&self, container_id: &str) -> Result<Option<String>, RuntimeError> {
+        let container = with_timeout(
+            CALL_TIMEOUT,
+            self.containers().get(containers::GetContainerRequest { id: container_id.to_owned() }),
+        )
+        .await?
+        .into_inner()
+        .container;
+        Ok(container.and_then(|c| c.runtime).map(|r| r.name))
+    }
+
+    fn shim_available(&self, binary: &str) -> bool {
+        self.config.shim_search_path.iter().any(|dir| dir.join(binary).is_file())
+    }
+
+    async fn task(&self, container_id: &str) -> Result<Option<TaskState>, RuntimeError> {
+        match with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().get(tasks::GetRequest { container_id: container_id.to_owned(), exec_id: String::new() }),
+        )
+        .await
+        {
+            Ok(response) => Ok(response.into_inner().process.map(|p| task_state(&p))),
+            Err(RuntimeError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn kill(&self, container_id: &str, signal: u32) -> Result<(), RuntimeError> {
+        match with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().kill(tasks::KillRequest {
+                container_id: container_id.to_owned(),
+                exec_id: String::new(),
+                signal,
+                all: true,
+            }),
+        )
+        .await
+        {
+            Ok(_) | Err(RuntimeError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn wait_exit(&self, container_id: &str, timeout: Duration) -> bool {
+        let mut client = self.tasks();
+        let wait = client.wait(tasks::WaitRequest { container_id: container_id.to_owned(), exec_id: String::new() });
+        tokio::time::timeout(timeout, wait).await.is_ok()
+    }
+
+    async fn delete_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+        match with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().delete(tasks::DeleteTaskRequest { container_id: container_id.to_owned() }),
+        )
+        .await
+        {
+            Ok(_) | Err(RuntimeError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn task_state(p: &self::api::containerd::v1::types::Process) -> TaskState {
+    let status = match ProcStatus::try_from(p.status).unwrap_or(ProcStatus::Unknown) {
+        ProcStatus::Created => TaskStatus::Created,
+        ProcStatus::Running => TaskStatus::Running,
+        ProcStatus::Paused | ProcStatus::Pausing => TaskStatus::Paused,
+        ProcStatus::Stopped => TaskStatus::Stopped { exit_code: p.exit_status },
+        ProcStatus::Unknown => TaskStatus::Unknown,
+    };
+    TaskState { pid: p.pid, status, exited_at: timestamp(p.exited_at.as_ref()) }
+}
+
+/// Decodes the ownership labels; `None` for anything not created by us.
+fn observed(c: &containers::Container) -> Option<ObservedWorkload> {
+    if c.labels.get(LABEL_MANAGED).map(String::as_str) != Some("true") {
+        return None;
+    }
+    let instance_id = crate::validate::parse_uuid(c.labels.get(LABEL_INSTANCE)?).ok()?;
+    let generation: u64 = c.labels.get(LABEL_GENERATION)?.parse().ok()?;
+    let key = WorkloadKey::new(instance_id, generation);
+    if key.container_id() != c.id {
+        return None;
+    }
+    let sandbox = match c.labels.get(LABEL_SANDBOX).map(String::as_str) {
+        Some("gvisor") => Sandbox::Gvisor,
+        _ => Sandbox::Runc,
+    };
+    Some(ObservedWorkload {
+        key,
+        container_id: c.id.clone(),
+        image: c.image.clone(),
+        sandbox,
+        address: c.labels.get(LABEL_ADDRESS).and_then(|a| a.parse::<Ipv4Addr>().ok()),
+        spec_hash: c.labels.get(LABEL_SPEC_HASH).cloned().unwrap_or_default(),
+        task: None,
+    })
+}
+
+impl RuntimeDriver for Containerd {
+    fn sandbox_available(&self, sandbox: Sandbox) -> bool {
+        match sandbox {
+            Sandbox::Runc => true,
+            Sandbox::Gvisor => self.shim_available(RUNSC_SHIM_BINARY),
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
+        let listed =
+            with_timeout(CALL_TIMEOUT, self.containers().list(containers::ListContainersRequest { filters: vec![] }))
+                .await?
+                .into_inner()
+                .containers;
+        let processes =
+            with_timeout(CALL_TIMEOUT, self.tasks().list(tasks::ListTasksRequest { filter: String::new() }))
+                .await?
+                .into_inner()
+                .tasks;
+        let by_id: HashMap<&str, &self::api::containerd::v1::types::Process> =
+            processes.iter().map(|p| (p.id.as_str(), p)).collect();
+        Ok(listed
+            .iter()
+            .filter_map(|c| {
+                let mut w = observed(c)?;
+                w.task = by_id.get(c.id.as_str()).map(|p| task_state(p));
+                Some(w)
+            })
+            .collect())
+    }
+
+    async fn image_ready(&self, image: &ImageRef) -> Result<bool, RuntimeError> {
+        match self.resolve(image.as_str()).await {
+            Ok(config) => match config.chain_id() {
+                Ok(chain) => self.snapshot_exists(&chain).await,
+                Err(_) => Ok(false),
+            },
+            Err(RuntimeError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn pull(&self, image: &ImageRef) -> Result<(), RuntimeError> {
+        let source = OciRegistry { reference: image.as_str().to_owned(), resolver: None };
+        let destination = ImageStore {
+            name: image.as_str().to_owned(),
+            labels: HashMap::from([(LABEL_MANAGED.to_owned(), "true".to_owned())]),
+            platforms: vec![Self::platform()],
+            unpacks: vec![UnpackConfiguration {
+                platform: Some(Self::platform()),
+                snapshotter: self.config.snapshotter.clone(),
+            }],
+            ..Default::default()
+        };
+        let any = |type_url: &str, bytes: Vec<u8>| Any { type_url: type_url.to_owned(), value: bytes };
+        let request = transfer::TransferRequest {
+            source: Some(any("containerd.types.transfer.OCIRegistry", source.encode_to_vec())),
+            destination: Some(any("containerd.types.transfer.ImageStore", destination.encode_to_vec())),
+            options: Some(transfer::TransferOptions::default()),
+        };
+        let mut client = transfer::transfer_client::TransferClient::new(self.channel.clone());
+        match with_timeout(PULL_TIMEOUT, client.transfer(request)).await {
+            Ok(_) => Ok(()),
+            Err(RuntimeError::Unavailable(m)) => Err(RuntimeError::Unavailable(m)),
+            Err(e) => Err(RuntimeError::Image(format!("pull {image}: {e}"))),
+        }
+    }
+
+    async fn create(&self, req: &CreateRequest) -> Result<(), RuntimeError> {
+        let id = req.key.container_id();
+        let config = self.resolve(req.spec.image.as_str()).await?;
+        let chain_id = config.chain_id().map_err(RuntimeError::Image)?;
+        let process = config.process();
+        let lease = format!("paas-create-{id}");
+        self.create_lease(&lease).await?;
+        let result = async {
+            let user = self.resolve_user(&process, &chain_id, &lease, &id).await?;
+            let cgroups_path = format!("/paas/{id}");
+            let spec = spec::build(req, &process, &user, &cgroups_path)?;
+            let spec_bytes = serde_json::to_vec(&spec).map_err(|e| RuntimeError::Other(e.to_string()))?;
+
+            match with_timeout(
+                CALL_TIMEOUT,
+                self.snapshots().prepare(request(
+                    snapshots::PrepareSnapshotRequest {
+                        snapshotter: self.config.snapshotter.clone(),
+                        key: id.clone(),
+                        parent: chain_id.clone(),
+                        labels: HashMap::new(),
+                    },
+                    Some(&lease),
+                )),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => {}
+                Err(RuntimeError::NotFound(m)) => return Err(RuntimeError::Image(format!("layers not unpacked: {m}"))),
+                Err(e) => return Err(e),
+            }
+
+            let labels = HashMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_INSTANCE.to_owned(), req.key.instance_id.clone()),
+                (LABEL_GENERATION.to_owned(), req.key.generation.to_string()),
+                (LABEL_ADDRESS.to_owned(), req.address.to_string()),
+                (LABEL_SPEC_HASH.to_owned(), req.spec_hash.clone()),
+                (LABEL_SANDBOX.to_owned(), req.spec.sandbox.as_str().to_owned()),
+            ]);
+            let runtime_name = match req.spec.sandbox {
+                Sandbox::Runc => RUNC_SHIM,
+                Sandbox::Gvisor => RUNSC_SHIM,
+            };
+            let container = containers::Container {
+                id: id.clone(),
+                labels,
+                image: req.spec.image.as_str().to_owned(),
+                runtime: Some(containers::container::Runtime { name: runtime_name.to_owned(), options: None }),
+                spec: Some(Any { type_url: SPEC_TYPE_URL.to_owned(), value: spec_bytes }),
+                snapshotter: self.config.snapshotter.clone(),
+                snapshot_key: id.clone(),
+                ..Default::default()
+            };
+            match with_timeout(
+                CALL_TIMEOUT,
+                self.containers()
+                    .create(request(containers::CreateContainerRequest { container: Some(container) }, Some(&lease))),
+            )
+            .await
+            {
+                Ok(_) => Ok(()),
+                Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        .await;
+        self.delete_lease(&lease).await;
+        result
+    }
+
+    async fn start(&self, container_id: &str) -> Result<u32, RuntimeError> {
+        if let Some(task) = self.task(container_id).await? {
+            if matches!(task.status, TaskStatus::Running | TaskStatus::Paused) {
+                return Ok(task.pid);
+            }
+            self.delete_task(container_id).await?;
+        }
+        let mounts = with_timeout(
+            CALL_TIMEOUT,
+            self.snapshots().mounts(snapshots::MountsRequest {
+                snapshotter: self.config.snapshotter.clone(),
+                key: container_id.to_owned(),
+            }),
+        )
+        .await?
+        .into_inner()
+        .mounts;
+        let gvisor = self.runtime_name(container_id).await?.as_deref() == Some(RUNSC_SHIM);
+        let log = self.log_path(container_id);
+        rotate_log(&log);
+        let log_uri = if gvisor {
+            // The runsc shim has no `file://` scheme: it appends to an
+            // existing regular file (or writes to a FIFO) at a plain path.
+            create_log(&log)?;
+            remove_stale_filestore(&mounts, container_id);
+            log.display().to_string()
+        } else {
+            format!("file://{}", log.display())
+        };
+        let created = with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().create(tasks::CreateTaskRequest {
+                container_id: container_id.to_owned(),
+                rootfs: mounts,
+                stdin: String::new(),
+                stdout: log_uri.clone(),
+                stderr: log_uri,
+                terminal: false,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let pid = created.into_inner().pid;
+        if let Err(e) = with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().start(tasks::StartRequest { container_id: container_id.to_owned(), exec_id: String::new() }),
+        )
+        .await
+        {
+            let _ = self.kill(container_id, 9).await;
+            let _ = self.delete_task(container_id).await;
+            return Err(e);
+        }
+        Ok(pid)
+    }
+
+    async fn stop(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        let Some(task) = self.task(container_id).await? else { return Ok(()) };
+        if matches!(task.status, TaskStatus::Running | TaskStatus::Paused | TaskStatus::Created) {
+            self.kill(container_id, 15).await?;
+            if !self.wait_exit(container_id, timeout).await {
+                tracing::info!(container = container_id, "graceful stop timed out; sending SIGKILL");
+                self.kill(container_id, 9).await?;
+                if !self.wait_exit(container_id, Duration::from_secs(10)).await {
+                    return Err(RuntimeError::Other(format!("{container_id} did not exit after SIGKILL")));
+                }
+            }
+        }
+        self.delete_task(container_id).await
+    }
+
+    async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        self.stop(container_id, timeout).await?;
+        match with_timeout(
+            CALL_TIMEOUT,
+            self.containers().delete(containers::DeleteContainerRequest { id: container_id.to_owned() }),
+        )
+        .await
+        {
+            Ok(_) | Err(RuntimeError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        match with_timeout(
+            CALL_TIMEOUT,
+            self.snapshots().remove(snapshots::RemoveSnapshotRequest {
+                snapshotter: self.config.snapshotter.clone(),
+                key: container_id.to_owned(),
+            }),
+        )
+        .await
+        {
+            Ok(_) | Err(RuntimeError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let log = self.log_path(container_id);
+        let _ = std::fs::remove_file(previous_log(&log));
+        let _ = std::fs::remove_file(log);
+        Ok(())
+    }
+
+    async fn gc_images(&self, keep: &HashSet<String>) -> Result<usize, RuntimeError> {
+        let listed = with_timeout(CALL_TIMEOUT, self.images().list(images::ListImagesRequest { filters: vec![] }))
+            .await?
+            .into_inner()
+            .images;
+        let mut removed = 0;
+        for image in listed {
+            if image.labels.get(LABEL_MANAGED).map(String::as_str) != Some("true") || keep.contains(&image.name) {
+                continue;
+            }
+            match with_timeout(
+                CALL_TIMEOUT,
+                self.images().delete(images::DeleteImageRequest {
+                    name: image.name.clone(),
+                    sync: false,
+                    target: None,
+                }),
+            )
+            .await
+            {
+                Ok(_) => {
+                    removed += 1;
+                    tracing::info!(image = %image.name, "removed unused image");
+                }
+                Err(e) => tracing::warn!(image = %image.name, error = %e, "cannot remove unused image"),
+            }
+        }
+        Ok(removed)
+    }
+
+    fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {
+        Some(self.config.cgroup_root.join("paas").join(container_id))
+    }
+
+    fn watch_exits(&self) -> Option<mpsc::Receiver<()>> {
+        let (tx, rx) = mpsc::channel(1);
+        let channel = self.channel.clone();
+        let namespace = self.config.namespace.clone();
+        tokio::spawn(async move {
+            let mut backoff = crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+            loop {
+                let mut client = events::events_client::EventsClient::new(channel.clone());
+                let filters = vec![
+                    format!("topic==\"/tasks/exit\",namespace==\"{namespace}\""),
+                    format!("topic==\"/tasks/oom\",namespace==\"{namespace}\""),
+                ];
+                match client.subscribe(events::SubscribeRequest { filters }).await {
+                    Ok(response) => {
+                        backoff.reset();
+                        let mut stream = response.into_inner();
+                        loop {
+                            match stream.message().await {
+                                Ok(Some(_envelope)) => {
+                                    // Coalesce: one pending wake-up is enough.
+                                    let _ = tx.try_send(());
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "containerd event stream ended");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => tracing::debug!(error = %e, "cannot subscribe to containerd events"),
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(backoff.next_delay()).await;
+            }
+        });
+        Some(rx)
+    }
+}
+
+fn create_log(path: &Path) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .map(drop)
+        .map_err(|e| RuntimeError::Other(format!("cannot create {}: {e}", path.display())))
+}
+
+/// With its default `overlay2=root:self`, runsc keeps the sandbox's root
+/// overlay in a filestore file inside the rootfs mount source (the snapshot's
+/// writable layer) and refuses to start if one already exists. A runsc that
+/// died during create (or a killed sandbox) leaves it behind, which would make
+/// every later start of the same container fail. The name is fixed and
+/// derived from the container id; only a regular file of that name in the
+/// overlay upper dir is removed (a symlink planted by the workload is
+/// removed as a link, never followed).
+fn remove_stale_filestore(mounts: &[api::containerd::types::Mount], container_id: &str) {
+    let name = format!(".gvisor.filestore.{container_id}");
+    for mount in mounts {
+        for option in &mount.options {
+            let Some(upper) = option.strip_prefix("upperdir=") else { continue };
+            let path = Path::new(upper).join(&name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => tracing::info!(container = container_id, "removed a stale gVisor filestore file"),
+                        Err(e) => {
+                            tracing::warn!(container = container_id, error = %e, "cannot remove a stale gVisor filestore file")
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Keeps the previous log (one generation) so a crash loop leaves evidence
+/// but disk use stays bounded.
+fn rotate_log(path: &Path) {
+    if path.exists() {
+        let _ = std::fs::rename(path, previous_log(path));
+    }
+}
+
+fn previous_log(path: &Path) -> PathBuf {
+    let mut previous = path.as_os_str().to_owned();
+    previous.push(".1");
+    PathBuf::from(previous)
+}

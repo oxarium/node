@@ -1,0 +1,142 @@
+//! `paas-node` binary: see [`paas_node::cli::USAGE`].
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use paas_node::agent::daemon::{self, Exit};
+use paas_node::agent::{AgentError, exit_code, join, status};
+use paas_node::cli::{self, Command};
+use paas_node::config::{Config, Overrides};
+use paas_node::state::StateDir;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let env_token = std::env::var("PAAS_NODE_JOIN_TOKEN").ok();
+    let command = match cli::parse(&args, env_token) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{}", cli::USAGE);
+            return ExitCode::from(exit_code::USAGE);
+        }
+    };
+    match command {
+        Command::Help => {
+            print!("{}", cli::USAGE);
+            ExitCode::SUCCESS
+        }
+        Command::Version => {
+            println!("paas-node {} ({}-{})", paas_node::AGENT_VERSION, std::env::consts::OS, std::env::consts::ARCH);
+            ExitCode::SUCCESS
+        }
+        Command::Status { json, overrides } => status_command(&overrides, json),
+        Command::Join { server, token, ca_pin, overrides } => {
+            let config = match load_config(&overrides) {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            let result = block_on(join::join(&config, join::JoinArgs { server, token, ca_pin }));
+            match result {
+                Ok(Ok(node)) => {
+                    println!(
+                        "joined: node {} (pool {}), overlay {}, instance subnet {}\nstart the agent: systemctl enable --now paas-node",
+                        node.node_id, node.pool, node.overlay_address, node.instance_subnet
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(Err(e)) => fail(&e),
+                Err(code) => code,
+            }
+        }
+        Command::Run { overrides } => {
+            let config = match load_config(&overrides) {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            if let Err(e) = paas_node::telemetry::init(config.log_format, &config.log_level) {
+                eprintln!("error: {e}");
+                return ExitCode::from(exit_code::USAGE);
+            }
+            match block_on(daemon::run(config)) {
+                Ok(Ok(Exit::Shutdown)) => ExitCode::SUCCESS,
+                Ok(Ok(Exit::Fenced)) => ExitCode::from(exit_code::FENCED),
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "agent failed");
+                    ExitCode::from(e.exit_code())
+                }
+                Err(code) => code,
+            }
+        }
+    }
+}
+
+fn fail(e: &AgentError) -> ExitCode {
+    eprintln!("error: {e}");
+    ExitCode::from(e.exit_code())
+}
+
+fn load_config(overrides: &Overrides) -> Result<Config, ExitCode> {
+    Config::load(overrides).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(exit_code::USAGE)
+    })
+}
+
+/// One current-thread runtime: the agent is I/O bound and small; blocking
+/// work (netns, files) goes to a few short-lived helper threads.
+fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, ExitCode> {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(5))
+        .build()
+    {
+        Ok(rt) => Ok(rt.block_on(future)),
+        Err(e) => {
+            eprintln!("error: cannot start the async runtime: {e}");
+            Err(ExitCode::from(exit_code::FAILURE))
+        }
+    }
+}
+
+fn status_command(overrides: &Overrides, json: bool) -> ExitCode {
+    let config = match load_config(overrides) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let state = match StateDir::open(&config.state_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot open {}: {e}", config.state_dir.display());
+            return ExitCode::from(exit_code::FAILURE);
+        }
+    };
+    match status::read(&state) {
+        Ok(Some(s)) => {
+            let alive = status::process_alive(s.pid);
+            if json {
+                match serde_json::to_string_pretty(&s) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(exit_code::FAILURE);
+                    }
+                }
+            } else {
+                print!("{}", status::render(&s, alive));
+            }
+            if alive && s.phase == "running" { ExitCode::SUCCESS } else { ExitCode::from(exit_code::FAILURE) }
+        }
+        Ok(None) => {
+            if state.is_joined() {
+                println!("joined, but the agent has not written a status yet (is `paas-node run` running?)");
+            } else {
+                println!("not joined (run `paas-node join`)");
+            }
+            ExitCode::from(exit_code::FAILURE)
+        }
+        Err(e) => {
+            eprintln!("error: cannot read status: {e}");
+            ExitCode::from(exit_code::FAILURE)
+        }
+    }
+}

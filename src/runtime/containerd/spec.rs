@@ -1,0 +1,324 @@
+//! OCI runtime spec for an instance container.
+//!
+//! Hardened defaults: containerd's default capability set minus `NET_RAW`,
+//! `noNewPrivileges`, the usual masked/read-only `/proc` and `/sys` paths,
+//! a seccomp profile that denies kernel-surface syscalls (module loading,
+//! mounts, namespaces, bpf, perf, keyrings, io_uring, user namespaces), no
+//! swap, cgroup limits from `resources`, a pids limit, and the network
+//! namespace prepared by the network driver.
+
+use serde_json::{Value, json};
+
+use super::image::ProcessConfig;
+use crate::runtime::{CreateRequest, RuntimeError};
+
+const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const CPU_PERIOD_US: u64 = 100_000;
+
+const CAPABILITIES: &[&str] = &[
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_FSETID",
+    "CAP_FOWNER",
+    "CAP_MKNOD",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETFCAP",
+    "CAP_SETPCAP",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_SYS_CHROOT",
+    "CAP_KILL",
+    "CAP_AUDIT_WRITE",
+];
+
+const MASKED_PATHS: &[&str] = &[
+    "/proc/acpi",
+    "/proc/asound",
+    "/proc/interrupts",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+];
+
+const READONLY_PATHS: &[&str] = &["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"];
+
+/// Syscalls denied with EPERM. Unknown names on an architecture are
+/// ignored by runc/libseccomp.
+const DENIED_SYSCALLS: &[&str] = &[
+    "acct",
+    "add_key",
+    "bpf",
+    "clock_adjtime",
+    "clock_settime",
+    "create_module",
+    "delete_module",
+    "finit_module",
+    "fsconfig",
+    "fsmount",
+    "fsopen",
+    "fspick",
+    "get_kernel_syms",
+    "init_module",
+    "io_uring_enter",
+    "io_uring_register",
+    "io_uring_setup",
+    "ioperm",
+    "iopl",
+    "kexec_file_load",
+    "kexec_load",
+    "keyctl",
+    "lookup_dcookie",
+    "mount",
+    "mount_setattr",
+    "move_mount",
+    "name_to_handle_at",
+    "nfsservctl",
+    "open_by_handle_at",
+    "open_tree",
+    "perf_event_open",
+    "pivot_root",
+    "query_module",
+    "quotactl",
+    "quotactl_fd",
+    "reboot",
+    "request_key",
+    "setns",
+    "settimeofday",
+    "stime",
+    "swapoff",
+    "swapon",
+    "_sysctl",
+    "sysfs",
+    "umount",
+    "umount2",
+    "unshare",
+    "uselib",
+    "userfaultfd",
+    "ustat",
+    "vm86",
+    "vm86old",
+];
+
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+const ENOSYS: u32 = 38;
+const EPERM: u32 = 1;
+
+fn seccomp_architectures() -> Vec<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => vec!["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"],
+        "aarch64" => vec!["SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM"],
+        _ => vec![],
+    }
+}
+
+pub fn seccomp_profile() -> Value {
+    json!({
+        "defaultAction": "SCMP_ACT_ALLOW",
+        "architectures": seccomp_architectures(),
+        "syscalls": [
+            { "names": DENIED_SYSCALLS, "action": "SCMP_ACT_ERRNO", "errnoRet": EPERM },
+            // clone3 cannot be filtered on its flags: make libc fall back to clone.
+            { "names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": ENOSYS },
+            // No new user namespaces (a large kernel attack surface).
+            { "names": ["clone"], "action": "SCMP_ACT_ERRNO", "errnoRet": EPERM,
+              "args": [ { "index": 0, "value": CLONE_NEWUSER, "valueTwo": CLONE_NEWUSER, "op": "SCMP_CMP_MASKED_EQ" } ] }
+        ]
+    })
+}
+
+/// argv following Kubernetes semantics: `command` replaces the image
+/// ENTRYPOINT (and drops CMD unless `args` is given), `args` replaces CMD.
+pub fn argv(image: &ProcessConfig, command: Option<&[String]>, args: Option<&[String]>) -> Vec<String> {
+    let entrypoint: Vec<String> = match command {
+        Some(c) => c.to_vec(),
+        None => image.entrypoint.clone().unwrap_or_default(),
+    };
+    let rest: Vec<String> = match (command, args) {
+        (_, Some(a)) => a.to_vec(),
+        (Some(_), None) => vec![],
+        (None, None) => image.cmd.clone().unwrap_or_default(),
+    };
+    entrypoint.into_iter().chain(rest).collect()
+}
+
+/// Image env, then spec env (spec wins), with a default PATH.
+pub fn environment(image: &ProcessConfig, overrides: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let mut env: Vec<String> = image.env.clone().unwrap_or_default();
+    env.retain(|e| e.split_once('=').is_some_and(|(k, _)| !overrides.contains_key(k)) && !e.contains('\0'));
+    if !env.iter().any(|e| e.starts_with("PATH=")) && !overrides.contains_key("PATH") {
+        env.insert(0, DEFAULT_PATH.to_owned());
+    }
+    env.extend(overrides.iter().map(|(k, v)| format!("{k}={v}")));
+    env
+}
+
+pub struct ProcessIdentity {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub fn build(
+    request: &CreateRequest,
+    image: &ProcessConfig,
+    user: &ProcessIdentity,
+    cgroups_path: &str,
+) -> Result<Value, RuntimeError> {
+    let spec = &request.spec;
+    let args = argv(image, spec.command.as_deref(), spec.args.as_deref());
+    if args.is_empty() || args[0].is_empty() {
+        return Err(RuntimeError::Invalid("no_command: the image has no entrypoint or cmd and none was given".into()));
+    }
+    let cwd =
+        image.working_dir.clone().filter(|w| w.starts_with('/') && !w.contains('\0')).unwrap_or_else(|| "/".into());
+    let memory = spec.resources.memory_bytes;
+    let quota = u64::from(spec.resources.cpu_millis) * CPU_PERIOD_US / 1000;
+    let etc = |name: &str| request.etc_dir.join(name).to_string_lossy().into_owned();
+    let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
+
+    Ok(json!({
+        "ociVersion": "1.1.0",
+        "process": {
+            "terminal": false,
+            "user": { "uid": user.uid, "gid": user.gid, "additionalGids": [user.gid] },
+            "args": args,
+            "env": environment(image, &spec.env),
+            "cwd": cwd,
+            "capabilities": {
+                "bounding": CAPABILITIES,
+                "effective": CAPABILITIES,
+                "permitted": CAPABILITIES
+            },
+            "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
+            "noNewPrivileges": true,
+            "oomScoreAdj": 500
+        },
+        "root": { "path": "rootfs", "readonly": false },
+        "hostname": request.hostname,
+        "mounts": [
+            { "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] },
+            { "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] },
+            { "destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"] },
+            { "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"] },
+            { "destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue", "options": ["nosuid", "noexec", "nodev"] },
+            { "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] },
+            { "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"] },
+            { "destination": "/etc/resolv.conf", "type": "bind", "source": etc("resolv.conf"), "options": ro_bind },
+            { "destination": "/etc/hosts", "type": "bind", "source": etc("hosts"), "options": ro_bind },
+            { "destination": "/etc/hostname", "type": "bind", "source": etc("hostname"), "options": ro_bind }
+        ],
+        "linux": {
+            "resources": {
+                "devices": [ { "allow": false, "access": "rwm" } ],
+                "memory": { "limit": memory, "swap": memory },
+                "cpu": { "quota": quota, "period": CPU_PERIOD_US },
+                "pids": { "limit": request.pids_limit }
+            },
+            "cgroupsPath": cgroups_path,
+            "namespaces": [
+                { "type": "pid" },
+                { "type": "ipc" },
+                { "type": "uts" },
+                { "type": "mount" },
+                { "type": "cgroup" },
+                { "type": "network", "path": request.netns_path.to_string_lossy() }
+            ],
+            "sysctl": {
+                "net.ipv4.ping_group_range": "0 2147483647",
+                "net.ipv4.ip_unprivileged_port_start": "0"
+            },
+            "maskedPaths": MASKED_PATHS,
+            "readonlyPaths": READONLY_PATHS,
+            "seccomp": seccomp_profile()
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::runtime::WorkloadKey;
+    use crate::validate::{ContainerSpec, Resources, Sandbox};
+
+    fn image() -> ProcessConfig {
+        ProcessConfig {
+            entrypoint: Some(vec!["/whoami".into()]),
+            cmd: Some(vec!["--default".into()]),
+            env: Some(vec!["A=image".into(), "B=image".into()]),
+            ..Default::default()
+        }
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn argv_semantics() {
+        let img = image();
+        assert_eq!(argv(&img, None, None), s(&["/whoami", "--default"]));
+        assert_eq!(argv(&img, None, Some(&s(&["--port", "8080"]))), s(&["/whoami", "--port", "8080"]));
+        assert_eq!(argv(&img, Some(&s(&["/bin/sh"])), None), s(&["/bin/sh"]));
+        assert_eq!(argv(&img, Some(&s(&["/bin/sh"])), Some(&s(&["-c", "x"]))), s(&["/bin/sh", "-c", "x"]));
+    }
+
+    #[test]
+    fn env_overrides_and_default_path() {
+        let mut o = BTreeMap::new();
+        o.insert("B".to_owned(), "spec".to_owned());
+        let env = environment(&image(), &o);
+        assert_eq!(env, s(&[DEFAULT_PATH, "A=image", "B=spec"]));
+    }
+
+    #[test]
+    fn spec_has_limits_netns_and_hardening() {
+        let request = CreateRequest {
+            key: WorkloadKey::new("0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee", 3),
+            spec: ContainerSpec {
+                image: "alpine".parse().unwrap_or_else(|e| panic!("{e}")),
+                command: None,
+                args: None,
+                env: BTreeMap::new(),
+                resources: Resources { cpu_millis: 250, memory_bytes: 64 << 20 },
+                ports: vec![],
+                sandbox: Sandbox::Runc,
+                health: None,
+            },
+            spec_hash: String::new(),
+            address: Ipv4Addr::new(10, 96, 7, 2),
+            netns_path: PathBuf::from("/run/paas-node/netns/x"),
+            hostname: "h".into(),
+            etc_dir: PathBuf::from("/run/paas-node/instances/x"),
+            pids_limit: 4096,
+        };
+        let spec =
+            build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/paas/x").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.pointer("/linux/resources/memory/limit"), Some(&json!(64u64 << 20)));
+        assert_eq!(spec.pointer("/linux/resources/cpu/quota"), Some(&json!(25_000)));
+        assert_eq!(spec.pointer("/linux/resources/pids/limit"), Some(&json!(4096)));
+        assert_eq!(spec.pointer("/linux/namespaces/5/path"), Some(&json!("/run/paas-node/netns/x")));
+        assert_eq!(spec.pointer("/process/noNewPrivileges"), Some(&json!(true)));
+        let caps =
+            spec.pointer("/process/capabilities/bounding").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        assert!(!caps.contains(&json!("CAP_NET_RAW")) && !caps.contains(&json!("CAP_SYS_ADMIN")));
+        let denied =
+            spec.pointer("/linux/seccomp/syscalls/0/names").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for name in ["mount", "unshare", "bpf", "init_module", "io_uring_setup", "keyctl"] {
+            assert!(denied.contains(&json!(name)), "{name}");
+        }
+        let empty = ProcessConfig::default();
+        assert!(matches!(
+            build(&request, &empty, &ProcessIdentity { uid: 0, gid: 0 }, "/paas/x"),
+            Err(RuntimeError::Invalid(_))
+        ));
+    }
+}

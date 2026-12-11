@@ -1,0 +1,116 @@
+//! Reads `/etc/passwd` and `/etc/group` from an image (to resolve a named
+//! `USER`) by mounting a read-only snapshot view on a private directory.
+//!
+//! The image is untrusted: files are read with a size cap (a huge passwd
+//! file must not exhaust the agent, cf. CVE-2026-135844 in runc's user
+//! lookup) and symlinks are never followed out of the view.
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+
+use nix::mount::{MntFlags, MsFlags};
+
+use super::api::containerd::types::Mount;
+
+const MAX_FILE: u64 = 1024 * 1024;
+
+fn mount_view(mounts: &[Mount], target: &Path) -> io::Result<()> {
+    let [m] = mounts else {
+        return Err(io::Error::other(format!("expected one mount for the view, got {}", mounts.len())));
+    };
+    let mut data: Vec<&str> = Vec::new();
+    let mut bind = false;
+    for opt in &m.options {
+        match opt.as_str() {
+            "ro" | "rw" | "nosuid" | "nodev" | "noexec" => {}
+            "bind" | "rbind" => bind = true,
+            other => data.push(other),
+        }
+    }
+    let ro = MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
+    match m.r#type.as_str() {
+        "bind" => {
+            nix::mount::mount(
+                Some(Path::new(&m.source)),
+                target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            )
+            .map_err(io::Error::from)?;
+            nix::mount::mount(
+                None::<&str>,
+                target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | ro,
+                None::<&str>,
+            )
+            .map_err(|e| {
+                let _ = nix::mount::umount2(target, MntFlags::MNT_DETACH);
+                io::Error::from(e)
+            })
+        }
+        "overlay" if !bind => {
+            let options = data.join(",");
+            nix::mount::mount(Some("overlay"), target, Some("overlay"), ro, Some(options.as_str()))
+                .map_err(io::Error::from)
+        }
+        other => Err(io::Error::other(format!("unsupported view mount type {other:?}"))),
+    }
+}
+
+/// Reads a regular file below `root` without following symlinks in any
+/// component.
+fn read_confined(root: &Path, relative: &[&str]) -> io::Result<Option<String>> {
+    let mut path = root.to_path_buf();
+    for component in relative {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::other(format!("{} is a symlink", relative.join("/"))));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    let file = fs::File::open(&path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    file.take(MAX_FILE).read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+/// Mounts the view on `target`, reads passwd and group, unmounts.
+pub fn read_user_db(mounts: &[Mount], target: &Path) -> io::Result<(Option<String>, Option<String>)> {
+    fs::create_dir_all(target)?;
+    mount_view(mounts, target)?;
+    let result = (|| {
+        let passwd = read_confined(target, &["etc", "passwd"])?;
+        let group = read_confined(target, &["etc", "group"])?;
+        Ok((passwd, group))
+    })();
+    let _ = nix::mount::umount2(target, MntFlags::MNT_DETACH);
+    let _ = fs::remove_dir(target);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confined_reads_refuse_symlinks() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let root = tmp.path();
+        fs::create_dir(root.join("etc")).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(root.join("etc/group"), "staff:x:50:\n").unwrap_or_else(|e| panic!("{e}"));
+        std::os::unix::fs::symlink("/etc/passwd", root.join("etc/passwd")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(read_confined(root, &["etc", "passwd"]).is_err());
+        assert_eq!(read_confined(root, &["etc", "group"]).ok().flatten().as_deref(), Some("staff:x:50:\n"));
+        assert_eq!(read_confined(root, &["etc", "shadow"]).ok().flatten(), None);
+    }
+}

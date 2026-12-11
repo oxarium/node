@@ -1,0 +1,15 @@
+[package]
+name = "paas-node-protogen"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Regenerates the checked-in containerd gRPC bindings (no protoc needed)"
+
+# Standalone: not part of the node workspace, so its build-time dependencies
+# never enter the agent's dependency graph, `cargo deny` or `cargo audit`.
+[workspace]
+
+[dependencies]
+protox = "0.10.0"
+tonic-prost-build = { version = "0.14.10", default-features = false }
+prost-build = "0.14"

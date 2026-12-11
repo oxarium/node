@@ -1,0 +1,36 @@
+//! `paas-node`: the node agent of the fleet.
+//!
+//! The agent dials out to the control plane (mTLS), long-polls the desired
+//! state of its node, converges the host to it through drivers (runtime,
+//! network, storage) and reports what it observes. See
+//! `contract/fleet-protocol.md` for the protocol and `README.md` for the
+//! architecture.
+//!
+//! Module map:
+//! - [`protocol`]: wire types and the HTTP client of the control plane.
+//! - [`validate`]: turns untrusted desired-state documents into typed specs.
+//! - [`identity`], [`tls`]: keys, CSRs, certificates, the CA pin verifier.
+//! - [`state`]: the on-disk state directory (atomic writes, file modes).
+//! - [`agent`]: the daemon (join, long-poll, report, renewal, fencing).
+//! - [`reconciler`]: the level-triggered convergence loop.
+//! - [`runtime`], [`network`], [`storage`]: driver traits and implementations.
+//! - [`metrics`]: usage numbers from `/proc` and cgroups.
+
+pub mod agent;
+pub mod backoff;
+pub mod cli;
+pub mod config;
+pub mod identity;
+pub mod metrics;
+pub mod network;
+pub mod protocol;
+pub mod reconciler;
+pub mod runtime;
+pub mod state;
+pub mod storage;
+pub mod telemetry;
+pub mod tls;
+pub mod validate;
+
+/// Agent version reported to the control plane.
+pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");

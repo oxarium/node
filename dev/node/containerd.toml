@@ -1,0 +1,11 @@
+# containerd for a paas-node dev server: no CRI (the agent talks to the
+# native API in its own namespace), overlayfs snapshotter.
+version = 3
+root = "/var/lib/containerd"
+state = "/run/containerd"
+disabled_plugins = ["io.containerd.grpc.v1.cri"]
+
+[grpc]
+  address = "/run/containerd/containerd.sock"
+  uid = 0
+  gid = 0

@@ -1,0 +1,260 @@
+//! Test doubles: an in-memory runtime and network driver with the same
+//! observable behaviour as the real drivers (ownership, task lifecycle,
+//! exit notifications).
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use paas_node::network::{MeshStatus, NetError, NetworkDriver};
+use paas_node::runtime::{
+    CreateRequest, ObservedWorkload, RuntimeDriver, RuntimeError, TaskState, TaskStatus, WorkloadKey,
+};
+use paas_node::validate::{ImageRef, NetworkConfig, Sandbox};
+use tokio::sync::mpsc;
+
+#[derive(Clone, Debug)]
+pub struct FakeContainer {
+    pub key: WorkloadKey,
+    pub image: String,
+    pub sandbox: Sandbox,
+    pub address: Ipv4Addr,
+    pub spec_hash: String,
+    pub task: Option<TaskState>,
+    pub starts: u32,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    containers: BTreeMap<String, FakeContainer>,
+    images: HashSet<String>,
+    next_pid: u32,
+    pulls: u32,
+    exit_tx: Option<mpsc::Sender<()>>,
+}
+
+#[derive(Default)]
+pub struct FakeRuntime {
+    state: Mutex<RuntimeState>,
+    pub gvisor: bool,
+}
+
+impl FakeRuntime {
+    fn with<T>(&self, f: impl FnOnce(&mut RuntimeState) -> T) -> T {
+        match self.state.lock() {
+            Ok(mut s) => f(&mut s),
+            Err(p) => f(&mut p.into_inner()),
+        }
+    }
+
+    pub fn containers(&self) -> Vec<FakeContainer> {
+        self.with(|s| s.containers.values().cloned().collect())
+    }
+
+    pub fn running(&self) -> Vec<FakeContainer> {
+        self.containers()
+            .into_iter()
+            .filter(|c| matches!(c.task, Some(TaskState { status: TaskStatus::Running, .. })))
+            .collect()
+    }
+
+    pub fn pulls(&self) -> u32 {
+        self.with(|s| s.pulls)
+    }
+
+    /// Simulates the task's process exiting.
+    pub fn crash(&self, container_id: &str, exit_code: u32) {
+        let tx = self.with(|s| {
+            if let Some(c) = s.containers.get_mut(container_id)
+                && let Some(task) = c.task.as_mut()
+            {
+                task.status = TaskStatus::Stopped { exit_code };
+            }
+            s.exit_tx.clone()
+        });
+        if let Some(tx) = tx {
+            let _ = tx.try_send(());
+        }
+    }
+}
+
+impl RuntimeDriver for FakeRuntime {
+    fn sandbox_available(&self, sandbox: Sandbox) -> bool {
+        sandbox == Sandbox::Runc || self.gvisor
+    }
+
+    async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
+        Ok(self.with(|s| {
+            s.containers
+                .iter()
+                .map(|(id, c)| ObservedWorkload {
+                    key: c.key.clone(),
+                    container_id: id.clone(),
+                    image: c.image.clone(),
+                    sandbox: c.sandbox,
+                    address: Some(c.address),
+                    spec_hash: c.spec_hash.clone(),
+                    task: c.task.clone(),
+                })
+                .collect()
+        }))
+    }
+
+    async fn image_ready(&self, image: &ImageRef) -> Result<bool, RuntimeError> {
+        Ok(self.with(|s| s.images.contains(image.as_str())))
+    }
+
+    async fn pull(&self, image: &ImageRef) -> Result<(), RuntimeError> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.with(|s| {
+            s.pulls += 1;
+            s.images.insert(image.as_str().to_owned());
+        });
+        Ok(())
+    }
+
+    async fn create(&self, r: &CreateRequest) -> Result<(), RuntimeError> {
+        self.with(|s| {
+            s.containers.entry(r.key.container_id()).or_insert_with(|| FakeContainer {
+                key: r.key.clone(),
+                image: r.spec.image.as_str().to_owned(),
+                sandbox: r.spec.sandbox,
+                address: r.address,
+                spec_hash: r.spec_hash.clone(),
+                task: None,
+                starts: 0,
+            });
+        });
+        Ok(())
+    }
+
+    async fn start(&self, container_id: &str) -> Result<u32, RuntimeError> {
+        self.with(|s| {
+            s.next_pid += 1;
+            let pid = 100_000 + s.next_pid;
+            let c = s.containers.get_mut(container_id).ok_or_else(|| RuntimeError::NotFound(container_id.into()))?;
+            if let Some(TaskState { status: TaskStatus::Running, pid, .. }) = c.task {
+                return Ok(pid);
+            }
+            c.task = Some(TaskState { pid, status: TaskStatus::Running, exited_at: None });
+            c.starts += 1;
+            Ok(pid)
+        })
+    }
+
+    async fn stop(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
+        self.with(|s| {
+            if let Some(c) = s.containers.get_mut(container_id) {
+                c.task = None;
+            }
+        });
+        Ok(())
+    }
+
+    async fn remove(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
+        self.with(|s| s.containers.remove(container_id));
+        Ok(())
+    }
+
+    async fn gc_images(&self, keep: &HashSet<String>) -> Result<usize, RuntimeError> {
+        Ok(self.with(|s| {
+            let before = s.images.len();
+            s.images.retain(|i| keep.contains(i));
+            before - s.images.len()
+        }))
+    }
+
+    fn cgroup_dir(&self, _container_id: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn watch_exits(&self) -> Option<mpsc::Receiver<()>> {
+        let (tx, rx) = mpsc::channel(1);
+        self.with(|s| s.exit_tx = Some(tx));
+        Some(rx)
+    }
+}
+
+#[derive(Default)]
+pub struct FakeNetwork {
+    pub applied: Mutex<Option<NetworkConfig>>,
+    pub attached: Mutex<HashMap<String, Ipv4Addr>>,
+    pub torn_down: Mutex<bool>,
+}
+
+impl FakeNetwork {
+    pub fn applied(&self) -> Option<NetworkConfig> {
+        self.applied.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn attached(&self) -> HashMap<String, Ipv4Addr> {
+        self.attached.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn torn_down(&self) -> bool {
+        self.torn_down.lock().map(|g| *g).unwrap_or(false)
+    }
+}
+
+impl NetworkDriver for FakeNetwork {
+    async fn apply(&self, config: &NetworkConfig) -> Result<(), NetError> {
+        if let Ok(mut g) = self.applied.lock() {
+            *g = Some(config.clone());
+        }
+        Ok(())
+    }
+
+    fn netns_path(&self, container_id: &str) -> PathBuf {
+        PathBuf::from("/run/fake/netns").join(container_id)
+    }
+
+    async fn attach(&self, container_id: &str, address: Ipv4Addr) -> Result<(), NetError> {
+        if let Ok(mut g) = self.attached.lock() {
+            g.insert(container_id.to_owned(), address);
+        }
+        Ok(())
+    }
+
+    async fn detach(&self, container_id: &str, _address: Option<Ipv4Addr>) -> Result<(), NetError> {
+        if let Ok(mut g) = self.attached.lock() {
+            g.remove(container_id);
+        }
+        Ok(())
+    }
+
+    async fn status(&self) -> MeshStatus {
+        MeshStatus { public_key: "fake".into(), peers_up: 0 }
+    }
+
+    async fn teardown(&self) -> Result<(), NetError> {
+        if let Ok(mut g) = self.torn_down.lock() {
+            *g = true;
+        }
+        Ok(())
+    }
+}
+
+/// Agent logs on stderr when `TEST_LOG=1`.
+pub fn init_logs() {
+    if std::env::var("TEST_LOG").is_ok_and(|v| v == "1") {
+        let _ = paas_node::telemetry::init(paas_node::telemetry::LogFormat::Pretty, "info");
+    }
+}
+
+/// Polls `check` every 50 ms until it returns `Some` or `timeout` passes.
+pub async fn eventually<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(v) = check() {
+            return v;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("timed out waiting for: {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

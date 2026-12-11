@@ -1,0 +1,176 @@
+//! Linux network driver: WireGuard mesh + CNI bridge + nftables.
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use tokio::sync::Mutex;
+
+use super::cni::{self, Cni};
+use super::firewall::{Firewall, Policy};
+use super::wireguard::Netlink;
+use super::{BRIDGE_INTERFACE, MeshStatus, NetError, NetworkDriver, WIREGUARD_INTERFACE, netns};
+use crate::identity::WireguardKey;
+use crate::validate::NetworkConfig;
+
+pub struct HostNetwork {
+    netlink: Netlink,
+    cni: Cni,
+    firewall: Firewall,
+    netns_dir: PathBuf,
+    key: WireguardKey,
+    applied: Mutex<Applied>,
+}
+
+#[derive(Default)]
+struct Applied {
+    config: Option<NetworkConfig>,
+    policy: Option<Policy>,
+}
+
+impl HostNetwork {
+    pub fn new(run_dir: &Path, cni_bin_dir: &Path, nft: &Path, key: WireguardKey) -> Result<Self, NetError> {
+        let cni = Cni::new(cni_bin_dir);
+        for plugin in ["bridge", "static"] {
+            if !cni.plugin_available(plugin) {
+                return Err(NetError(format!("CNI plugin {plugin} not found in {}", cni_bin_dir.display())));
+            }
+        }
+        Ok(Self {
+            netlink: Netlink::open()?,
+            cni,
+            firewall: Firewall::new(nft),
+            netns_dir: run_dir.join("netns"),
+            key,
+            applied: Mutex::new(Applied::default()),
+        })
+    }
+
+    fn marker(&self, container_id: &str) -> PathBuf {
+        self.netns_dir.join(format!(".{container_id}.attached"))
+    }
+
+    async fn subnet_config(&self, address: Ipv4Addr) -> Result<serde_json::Value, NetError> {
+        let applied = self.applied.lock().await;
+        let config =
+            applied.config.as_ref().ok_or_else(|| NetError("the node network is not configured yet".into()))?;
+        let gateway =
+            config.bridge_gateway().ok_or_else(|| NetError("instance subnet has no gateway address".into()))?;
+        Ok(cni::bridge_config(&config.instance_subnet, gateway, address))
+    }
+}
+
+fn enable_forwarding() -> Result<(), NetError> {
+    let path = Path::new("/proc/sys/net/ipv4/ip_forward");
+    if std::fs::read_to_string(path).map(|v| v.trim() == "1").unwrap_or(false) {
+        return Ok(());
+    }
+    std::fs::write(path, b"1").map_err(|e| NetError(format!("cannot enable IPv4 forwarding: {e}")))
+}
+
+impl NetworkDriver for HostNetwork {
+    async fn apply(&self, config: &NetworkConfig) -> Result<(), NetError> {
+        // Firewall first: no instance is attached before the default-deny
+        // policy is in place. Then the bridge configuration (local
+        // instances can run even if the mesh is broken), then the mesh.
+        let policy = Policy {
+            overlay_cidr: config.overlay_cidr,
+            instance_cidr: config.instance_cidr,
+            instance_subnet: config.instance_subnet,
+        };
+        {
+            let mut applied = self.applied.lock().await;
+            if applied.policy.as_ref() != Some(&policy) {
+                self.firewall.apply(&policy).await?;
+                tracing::info!(subnet = %policy.instance_subnet, "firewall policy applied");
+                applied.policy = Some(policy);
+            }
+            applied.config = Some(config.clone());
+        }
+        enable_forwarding()?;
+        let index = self.netlink.ensure_wireguard_link(WIREGUARD_INTERFACE).await?;
+        let changed = self
+            .netlink
+            .configure(WIREGUARD_INTERFACE, self.key.private_bytes(), config.listen_port, &config.peers)
+            .await?;
+        if changed {
+            tracing::info!(peers = config.peers.len(), "WireGuard configuration updated");
+        }
+        self.netlink.ensure_address(index, config.overlay_address, config.overlay_cidr.prefix()).await?;
+        self.netlink.ensure_route(index, &config.instance_cidr).await?;
+        Ok(())
+    }
+
+    fn netns_path(&self, container_id: &str) -> PathBuf {
+        netns::pin_path(&self.netns_dir, container_id)
+    }
+
+    async fn attach(&self, container_id: &str, address: Ipv4Addr) -> Result<(), NetError> {
+        let path = self.netns_path(container_id);
+        let marker = self.marker(container_id);
+        if netns::is_pinned(&path) && marker.exists() {
+            return Ok(());
+        }
+        let config = self.subnet_config(address).await?;
+        let pin = path.clone();
+        tokio::task::spawn_blocking(move || netns::create(&pin))
+            .await
+            .map_err(|e| NetError(e.to_string()))?
+            .map_err(|e| NetError(format!("cannot create the network namespace: {e}")))?;
+        match self.cni.exec(cni::Command::Add, container_id, Some(&path), &config).await {
+            Ok(_) => {
+                std::fs::write(&marker, address.to_string())?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.cni.exec(cni::Command::Del, container_id, Some(&path), &config).await;
+                let pin = path.clone();
+                let _ = tokio::task::spawn_blocking(move || netns::delete(&pin)).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn detach(&self, container_id: &str, address: Option<Ipv4Addr>) -> Result<(), NetError> {
+        let path = self.netns_path(container_id);
+        let pinned = netns::is_pinned(&path);
+        if let Some(address) = address
+            && let Ok(config) = self.subnet_config(address).await
+            && let Err(e) =
+                self.cni.exec(cni::Command::Del, container_id, pinned.then_some(path.as_path()), &config).await
+        {
+            tracing::warn!(container = container_id, error = %e, "CNI DEL failed; removing the namespace anyway");
+        }
+        let pin = path.clone();
+        tokio::task::spawn_blocking(move || netns::delete(&pin))
+            .await
+            .map_err(|e| NetError(e.to_string()))?
+            .map_err(|e| NetError(format!("cannot delete the network namespace: {e}")))?;
+        match std::fs::remove_file(self.marker(container_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn status(&self) -> MeshStatus {
+        MeshStatus { public_key: self.key.public_base64(), peers_up: self.netlink.peers_up(WIREGUARD_INTERFACE).await }
+    }
+
+    async fn teardown(&self) -> Result<(), NetError> {
+        let mut first_error = None;
+        for name in [WIREGUARD_INTERFACE, BRIDGE_INTERFACE] {
+            if let Err(e) = self.netlink.delete_link(name).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        if let Err(e) = self.firewall.remove().await {
+            first_error.get_or_insert(e);
+        }
+        let mut applied = self.applied.lock().await;
+        *applied = Applied::default();
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}

@@ -1,0 +1,630 @@
+//! `paas-node run`: the long-running agent.
+//!
+//! Tasks (one current-thread tokio runtime):
+//! * **poller**: long-polls `GET /agent/v1/desired` (first with `since=0`
+//!   after every start), validates the document, caches it on disk and
+//!   hands it to the reconciler;
+//! * **reconciler**: converges the node (see [`crate::reconciler`]); it
+//!   keeps working from the cached state while the control plane is down;
+//! * **reporter**: `POST /agent/v1/report` every `report_interval_seconds`
+//!   and, debounced to one per second, whenever the status changes;
+//! * **renewer**: renews the node certificate at 2/3 of its lifetime, or
+//!   when the control plane answers `401`;
+//! * **status writer**: keeps `status.json` current for `paas-node status`.
+//!
+//! `403 node_revoked` from any call fences the node: every managed
+//! instance is stopped and removed, the mesh is torn down, credentials and
+//! cached state are wiped and the process exits with code 3. SIGTERM and
+//! SIGINT stop only the agent; workloads keep running.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use time::OffsetDateTime;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::AgentError;
+use super::status::{self, LocalStatus};
+use crate::backoff::Backoff;
+use crate::config::Config;
+use crate::identity::{self, NodeKey, WireguardKey};
+use crate::metrics::UsageSampler;
+use crate::network::NetworkDriver;
+use crate::network::host::HostNetwork;
+use crate::protocol::client::LONG_POLL_WAIT_S;
+use crate::protocol::types::{Report, WireguardReport};
+use crate::protocol::{ApiError, ControlPlane, ServerUrl};
+use crate::reconciler::{self, NodeStatus, Reconciler, Settings};
+use crate::runtime::RuntimeDriver;
+use crate::runtime::containerd::{Containerd, ContainerdConfig};
+use crate::state::{NodeRecord, StateDir};
+use crate::validate::{self, DesiredState};
+
+const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
+const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_DESIRED_BYTES: u64 = 1024 * 1024;
+
+/// How the daemon ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// SIGTERM / SIGINT (workloads untouched).
+    Shutdown,
+    /// `node_revoked`: instances removed, credentials wiped.
+    Fenced,
+}
+
+#[derive(Default)]
+struct Connection {
+    connected: bool,
+    last_report_at: Option<OffsetDateTime>,
+    last_error: Option<String>,
+    desired_generation: u64,
+    peers_up: u32,
+    certificate_not_after: Option<OffsetDateTime>,
+}
+
+/// State shared by the daemon's tasks.
+struct Shared {
+    client: RwLock<Arc<ControlPlane>>,
+    renew_now: Notify,
+    fence: Notify,
+    connection: Mutex<Connection>,
+    changed: Notify,
+}
+
+impl Shared {
+    fn client(&self) -> Arc<ControlPlane> {
+        match self.client.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn set_client(&self, client: ControlPlane) {
+        match self.client.write() {
+            Ok(mut guard) => *guard = Arc::new(client),
+            Err(poisoned) => *poisoned.into_inner() = Arc::new(client),
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Connection)) {
+        match self.connection.lock() {
+            Ok(mut c) => f(&mut c),
+            Err(poisoned) => f(&mut poisoned.into_inner()),
+        }
+        self.changed.notify_one();
+    }
+
+    /// Common handling of control-plane errors. Returns `true` when the
+    /// node must fence itself.
+    fn api_error(&self, what: &str, e: &ApiError) -> bool {
+        if e.is_revoked() {
+            self.fence.notify_one();
+            return true;
+        }
+        if e.needs_renewal() {
+            self.renew_now.notify_one();
+        }
+        tracing::warn!(call = what, error = %e, "control plane call failed; retrying with backoff");
+        let message = format!("{what}: {e}");
+        self.update(|c| {
+            c.connected = false;
+            c.last_error = Some(message);
+        });
+        false
+    }
+}
+
+fn reconciler_settings(config: &Config) -> Settings {
+    Settings {
+        run_dir: config.run_dir.clone(),
+        log_dir: config.log_dir.clone(),
+        stop_timeout: config.stop_timeout,
+        pids_limit: config.pids_limit,
+        instance_dns: config.instance_dns.clone(),
+        max_log_bytes: config.max_log_bytes,
+        resync_interval: config.resync_interval,
+    }
+}
+
+fn state_err(what: &str) -> impl Fn(std::io::Error) -> AgentError + '_ {
+    move |e| AgentError::State(format!("{what}: {e}"))
+}
+
+/// Resolves on SIGTERM or SIGINT.
+pub async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+        (Ok(mut term), Ok(mut int)) => {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+        }
+        _ => std::future::pending::<()>().await,
+    }
+}
+
+fn prepare_dirs(config: &Config) -> Result<(), AgentError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    for dir in [&config.run_dir, &config.log_dir] {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| AgentError::State(format!("cannot create {}: {e}", dir.display())))?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Production entry point: containerd + host networking.
+pub async fn run(config: Config) -> Result<Exit, AgentError> {
+    let state = StateDir::open(&config.state_dir).map_err(state_err("state dir"))?;
+    if !state.is_joined() {
+        return Err(AgentError::Usage(format!(
+            "this node has not joined a fleet ({} is missing); run `paas-node join` first",
+            state.node_path().display()
+        )));
+    }
+    prepare_dirs(&config)?;
+    let wg_text = state.read_limited(&state.wireguard_key_path(), 4096).map_err(state_err("WireGuard key"))?;
+    let wg = WireguardKey::from_base64(String::from_utf8_lossy(&wg_text).trim())
+        .map_err(|e| AgentError::State(e.to_string()))?;
+    let wg_public = wg.public_bytes();
+
+    let runtime = Containerd::new(ContainerdConfig {
+        socket: config.containerd_socket.clone(),
+        namespace: config.containerd_namespace.clone(),
+        snapshotter: config.snapshotter.clone(),
+        log_dir: config.log_dir.clone(),
+        run_dir: config.run_dir.clone(),
+        shim_search_path: config.shim_search_path.clone(),
+        cgroup_root: "/sys/fs/cgroup".into(),
+    })
+    .map_err(|e| AgentError::Runtime(e.to_string()))?;
+
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+    loop {
+        tokio::select! {
+            version = runtime.version() => match version {
+                Ok(v) => {
+                    tracing::info!(containerd = %v, socket = %config.containerd_socket.display(), "container runtime connected");
+                    break;
+                }
+                Err(e) => tracing::warn!(error = %e, "waiting for containerd"),
+            },
+            () = &mut shutdown => return Ok(Exit::Shutdown),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(backoff.next_delay()) => {}
+            () = &mut shutdown => return Ok(Exit::Shutdown),
+        }
+    }
+
+    let network = HostNetwork::new(&config.run_dir, &config.cni_bin_dir, &config.nft_binary, wg)
+        .map_err(|e| AgentError::Runtime(format!("network driver: {e}")))?;
+    run_with(config, state, Arc::new(runtime), Arc::new(network), wg_public, shutdown).await
+}
+
+/// The daemon with injected drivers (used by `run` and by tests).
+pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
+    config: Config,
+    state: StateDir,
+    runtime: Arc<R>,
+    network: Arc<N>,
+    wg_public: [u8; 32],
+    shutdown: impl Future<Output = ()>,
+) -> Result<Exit, AgentError> {
+    let node = state.read_node().map_err(state_err("node.json"))?;
+    let key_pem = state.read_limited(&state.key_path(), 64 * 1024).map_err(state_err("node key"))?;
+    let key = NodeKey::from_pem(String::from_utf8_lossy(&key_pem).into_owned())
+        .map_err(|e| AgentError::State(e.to_string()))?;
+    let read_pem = |path: std::path::PathBuf, what: &str| -> Result<String, AgentError> {
+        state
+            .read_limited(&path, 256 * 1024)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map_err(|e| AgentError::State(format!("{what}: {e}")))
+    };
+    let cert_pem = read_pem(state.cert_path(), "node certificate")?;
+    let ca_pem = read_pem(state.ca_path(), "fleet CA")?;
+    let server = ServerUrl::parse(&node.server_url).map_err(|e| AgentError::State(e.to_string()))?;
+    let tls = crate::tls::mtls_config(&ca_pem, &cert_pem, key.pem()).map_err(|e| AgentError::State(e.to_string()))?;
+    let (_, cert) = identity::parse_cert_pem(&cert_pem).map_err(|e| AgentError::State(e.to_string()))?;
+    if cert.is_expired(OffsetDateTime::now_utc()) {
+        tracing::error!(
+            not_after = %cert.not_after,
+            "the node certificate has expired; the control plane will refuse it — rejoin this node. Cached desired state is still enforced"
+        );
+    }
+
+    let shared = Arc::new(Shared {
+        client: RwLock::new(Arc::new(ControlPlane::new(server.clone(), tls))),
+        renew_now: Notify::new(),
+        fence: Notify::new(),
+        connection: Mutex::new(Connection { certificate_not_after: Some(cert.not_after), ..Default::default() }),
+        changed: Notify::new(),
+    });
+
+    // Cached desired state: converge immediately, even offline.
+    let cached = load_cached_desired(&state, wg_public);
+    if let Some(d) = &cached {
+        tracing::info!(generation = d.generation, instances = d.instances.len(), "using cached desired state");
+    }
+    let (desired_tx, desired_rx) = watch::channel(cached);
+    let (status_tx, status_rx) = watch::channel(NodeStatus::default());
+    let settings = reconciler_settings(&config);
+    let reconciler =
+        Reconciler::new(runtime.clone(), network.clone(), settings.clone(), state.clone(), desired_rx, status_tx)
+            .map_err(state_err("operation log"))?;
+
+    let base = LocalStatus {
+        agent_version: crate::AGENT_VERSION.to_owned(),
+        pid: std::process::id(),
+        phase: "running".to_owned(),
+        node_id: node.node_id.clone(),
+        pool: node.pool.clone(),
+        server_url: node.server_url.clone(),
+        overlay_address: node.overlay_address.clone(),
+        instance_subnet: node.instance_subnet.clone(),
+        started_at: Some(OffsetDateTime::now_utc()),
+        wireguard_public_key: data_encoding::BASE64.encode(&wg_public),
+        ..Default::default()
+    };
+    tracing::info!(node = %node.node_id, server = %node.server_url, version = crate::AGENT_VERSION, "agent started");
+
+    let tasks: Vec<JoinHandle<()>> = vec![
+        tokio::spawn(reconciler.run()),
+        tokio::spawn(poll_loop(shared.clone(), state.clone(), desired_tx, wg_public)),
+        tokio::spawn(report_loop(shared.clone(), status_rx.clone(), network.clone(), config.disk_path.clone())),
+        tokio::spawn(renew_loop(shared.clone(), state.clone(), key, server, ca_pem, cert_pem, node)),
+        tokio::spawn(status_loop(shared.clone(), state.clone(), status_rx, base.clone())),
+    ];
+
+    tokio::pin!(shutdown);
+    let fenced = tokio::select! {
+        () = &mut shutdown => false,
+        () = shared.fence.notified() => true,
+    };
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+
+    if !fenced {
+        tracing::info!("agent stopping; workloads keep running");
+        let mut stopped = base;
+        stopped.phase = "stopped".to_owned();
+        stopped.updated_at = Some(OffsetDateTime::now_utc());
+        status::write(&state, &stopped);
+        return Ok(Exit::Shutdown);
+    }
+
+    tracing::error!(
+        "the control plane revoked this node (node_revoked): stopping every instance and wiping credentials"
+    );
+    match reconciler::fence(runtime.as_ref(), network.as_ref(), &settings).await {
+        Ok(()) => tracing::info!("all managed instances stopped and removed"),
+        Err(e) => tracing::error!(error = %e, "fencing could not remove every instance"),
+    }
+    if let Err(e) = state.wipe_credentials() {
+        tracing::error!(error = %e, "cannot wipe every credential file");
+    }
+    let mut fenced_status = base;
+    fenced_status.phase = "fenced".to_owned();
+    fenced_status.last_error = Some("node_revoked".to_owned());
+    fenced_status.updated_at = Some(OffsetDateTime::now_utc());
+    status::write(&state, &fenced_status);
+    Ok(Exit::Fenced)
+}
+
+fn load_cached_desired(state: &StateDir, wg_public: [u8; 32]) -> Option<Arc<DesiredState>> {
+    let bytes = match state.read_limited(&state.desired_path(), MAX_DESIRED_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read the cached desired state");
+            return None;
+        }
+    };
+    match validate::parse_desired_state(&bytes, Some(wg_public)) {
+        Ok(d) => Some(Arc::new(d)),
+        Err(e) => {
+            tracing::warn!(error = %e, "ignoring an invalid cached desired state");
+            None
+        }
+    }
+}
+
+async fn poll_loop(
+    shared: Arc<Shared>,
+    state: StateDir,
+    desired_tx: watch::Sender<Option<Arc<DesiredState>>>,
+    wg_public: [u8; 32],
+) {
+    // Full snapshot first after every start.
+    let mut since = 0u64;
+    let mut backoff = Backoff::control_plane();
+    loop {
+        let client = shared.client();
+        match client.desired(since, LONG_POLL_WAIT_S).await {
+            Ok(Some(body)) => match validate::parse_desired_state(&body, Some(wg_public)) {
+                Ok(desired) => {
+                    if let Err(e) = crate::state::write_atomic(&state.desired_path(), &body) {
+                        tracing::warn!(error = %e, "cannot cache the desired state");
+                    }
+                    since = desired.generation;
+                    tracing::info!(
+                        generation = desired.generation,
+                        instances = desired.instances.len(),
+                        rejected = desired.rejected.len(),
+                        operations = desired.operations.len(),
+                        "desired state received"
+                    );
+                    for r in &desired.rejected {
+                        tracing::warn!(instance = %r.id, reason = %r.message, "instance rejected");
+                    }
+                    if let Some(e) = &desired.network_error {
+                        tracing::warn!(error = %e, "network section rejected; keeping the previous one");
+                    }
+                    let generation = desired.generation;
+                    shared.update(|c| {
+                        c.connected = true;
+                        c.last_error = None;
+                        c.desired_generation = generation;
+                    });
+                    desired_tx.send_replace(Some(Arc::new(desired)));
+                    backoff.reset();
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "the control plane sent an invalid desired state; keeping the current one");
+                    let message = format!("desired state rejected: {e}");
+                    shared.update(|c| c.last_error = Some(message));
+                    tokio::time::sleep(backoff.next_delay()).await;
+                }
+            },
+            Ok(None) => {
+                backoff.reset();
+                shared.update(|c| {
+                    if !c.connected {
+                        c.connected = true;
+                        c.last_error = None;
+                    }
+                });
+            }
+            Err(e) => {
+                if shared.api_error("desired", &e) {
+                    return;
+                }
+                let delay = backoff.next_delay();
+                tokio::time::sleep(e.retry_after().map_or(delay, |r| r.max(delay))).await;
+            }
+        }
+    }
+}
+
+async fn report_loop<N: NetworkDriver>(
+    shared: Arc<Shared>,
+    mut status_rx: watch::Receiver<NodeStatus>,
+    network: Arc<N>,
+    disk_path: std::path::PathBuf,
+) {
+    let mut sampler = UsageSampler::new(disk_path);
+    let mut interval = DEFAULT_REPORT_INTERVAL;
+    let mut backoff = Backoff::control_plane();
+    let mut next = Instant::now();
+    let mut last_attempt: Option<Instant> = None;
+    let mut failing = false;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep_until(next) => {}
+            changed = status_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                if !failing {
+                    let earliest = last_attempt.map_or_else(Instant::now, |t| t + REPORT_DEBOUNCE);
+                    next = next.min(earliest.max(Instant::now()));
+                }
+                continue;
+            }
+        }
+        let status = status_rx.borrow_and_update().clone();
+        let mesh = network.status().await;
+        let report = Report {
+            observed_generation: status.observed_generation,
+            agent_version: crate::AGENT_VERSION.to_owned(),
+            usage: sampler.sample(),
+            instances: status.instances,
+            operations: status.operations,
+            wireguard: WireguardReport { public_key: mesh.public_key, peers_up: mesh.peers_up },
+        };
+        last_attempt = Some(Instant::now());
+        match shared.client().report(&report).await {
+            Ok(response) => {
+                if let Some(s) = response.report_interval_seconds {
+                    interval = Duration::from_secs(s.clamp(1, 300));
+                }
+                backoff.reset();
+                failing = false;
+                shared.update(|c| {
+                    c.connected = true;
+                    c.last_error = None;
+                    c.last_report_at = Some(OffsetDateTime::now_utc());
+                    c.peers_up = mesh.peers_up;
+                });
+                next = Instant::now() + interval;
+            }
+            Err(e) => {
+                if shared.api_error("report", &e) {
+                    return;
+                }
+                failing = true;
+                let delay = backoff.next_delay();
+                next = Instant::now() + e.retry_after().map_or(delay, |r| r.max(delay));
+            }
+        }
+    }
+}
+
+async fn renew_loop(
+    shared: Arc<Shared>,
+    state: StateDir,
+    key: NodeKey,
+    server: ServerUrl,
+    ca_pem: String,
+    mut cert_pem: String,
+    mut node: NodeRecord,
+) {
+    let hostname = super::join::hostname();
+    let mut backoff = Backoff::control_plane();
+    let mut failed_last = false;
+    let mut renewed_once = false;
+    loop {
+        let info = match identity::parse_cert_pem(&cert_pem) {
+            Ok((_, info)) => info,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot parse the node certificate; renewal disabled");
+                return;
+            }
+        };
+        let now = OffsetDateTime::now_utc();
+        let renew_at = info.renew_at(node.renew_after);
+        let wait = if failed_last {
+            backoff.next_delay()
+        } else {
+            let due = Duration::try_from(renew_at - now).unwrap_or(Duration::ZERO);
+            if renewed_once {
+                // A server that issues certificates already due for renewal
+                // must not make the agent renew in a tight loop.
+                let lifetime = Duration::try_from(info.not_after - info.not_before).unwrap_or(Duration::ZERO);
+                due.max((lifetime / 10).clamp(Duration::from_secs(1), Duration::from_secs(60)))
+            } else {
+                due
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = shared.renew_now.notified() => tracing::info!("certificate renewal requested (401 from the control plane)"),
+        }
+        match renew_once(&shared, &state, &key, &hostname, &server, &ca_pem, &mut node).await {
+            Ok(new_pem) => {
+                if let Ok((_, new_info)) = identity::parse_cert_pem(&new_pem) {
+                    tracing::info!(not_after = %new_info.not_after, "node certificate renewed");
+                    shared.update(|c| c.certificate_not_after = Some(new_info.not_after));
+                }
+                cert_pem = new_pem;
+                backoff.reset();
+                failed_last = false;
+                renewed_once = true;
+            }
+            Err(RenewError::Revoked) => return,
+            Err(RenewError::Failed(message)) => {
+                failed_last = true;
+                if info.is_expired(OffsetDateTime::now_utc()) {
+                    tracing::error!(error = %message, "the node certificate has EXPIRED and cannot be renewed; the cached desired state is still enforced. Rejoin the node if this persists");
+                } else {
+                    tracing::warn!(error = %message, not_after = %info.not_after, "certificate renewal failed; retrying");
+                }
+            }
+        }
+    }
+}
+
+enum RenewError {
+    Revoked,
+    Failed(String),
+}
+
+async fn renew_once(
+    shared: &Shared,
+    state: &StateDir,
+    key: &NodeKey,
+    hostname: &str,
+    server: &ServerUrl,
+    ca_pem: &str,
+    node: &mut NodeRecord,
+) -> Result<String, RenewError> {
+    let failed = |m: String| RenewError::Failed(m);
+    let csr = key.csr_pem(hostname).map_err(|e| failed(e.to_string()))?;
+    let response = match shared.client().renew(csr).await {
+        Ok(r) => r,
+        Err(e) => {
+            if shared.api_error("certificate", &e) {
+                return Err(RenewError::Revoked);
+            }
+            return Err(failed(e.to_string()));
+        }
+    };
+    let (_, cert) = identity::parse_cert_pem(&response.certificate_pem).map_err(|e| failed(e.to_string()))?;
+    let uri = format!("urn:paas:node:{}", node.node_id);
+    if cert.common_name.as_deref() != Some(node.node_id.as_str()) || !cert.san_uris.contains(&uri) {
+        return Err(failed("renewed certificate names another node".to_owned()));
+    }
+    if cert.spki_pin != key.spki_pin().map_err(|e| failed(e.to_string()))? {
+        return Err(failed("renewed certificate is not for this node's key".to_owned()));
+    }
+    let tls =
+        crate::tls::mtls_config(ca_pem, &response.certificate_pem, key.pem()).map_err(|e| failed(e.to_string()))?;
+    crate::state::write_atomic_mode(&state.cert_path(), response.certificate_pem.as_bytes(), 0o644)
+        .map_err(|e| failed(format!("cannot store the certificate: {e}")))?;
+    node.renew_after = response.renew_after;
+    if let Err(e) = state.write_node(node) {
+        tracing::warn!(error = %e, "cannot update node.json");
+    }
+    shared.set_client(ControlPlane::new(server.clone(), tls));
+    Ok(response.certificate_pem)
+}
+
+async fn status_loop(
+    shared: Arc<Shared>,
+    state: StateDir,
+    mut status_rx: watch::Receiver<NodeStatus>,
+    base: LocalStatus,
+) {
+    let mut last_written: Option<LocalStatus> = None;
+    loop {
+        let node_status = status_rx.borrow_and_update().clone();
+        let mut snapshot = base.clone();
+        match shared.connection.lock() {
+            Ok(c) => fill(&mut snapshot, &c, &node_status),
+            Err(poisoned) => fill(&mut snapshot, &poisoned.into_inner(), &node_status),
+        }
+        if last_written.as_ref() != Some(&snapshot) {
+            let mut stamped = snapshot.clone();
+            stamped.updated_at = Some(OffsetDateTime::now_utc());
+            status::write(&state, &stamped);
+            last_written = Some(snapshot);
+        }
+        tokio::select! {
+            changed = status_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = shared.changed.notified() => {}
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn fill(s: &mut LocalStatus, c: &Connection, n: &NodeStatus) {
+    s.connected = c.connected;
+    s.last_report_at = c.last_report_at;
+    s.last_error = c.last_error.clone();
+    s.certificate_not_after = c.certificate_not_after;
+    s.desired_generation = c.desired_generation;
+    s.peers_up = c.peers_up;
+    s.observed_generation = n.observed_generation;
+    s.network_error = n.network_error.clone();
+    s.runtime_error = n.runtime_error.clone();
+    s.instances = n.instances.clone();
+    s.operations = n.operations.clone();
+}

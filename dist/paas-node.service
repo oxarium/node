@@ -1,0 +1,57 @@
+[Unit]
+Description=paas node agent (converges this server to the control plane's desired state)
+Documentation=https://github.com/paas/paas/blob/main/node/README.md
+Wants=network-online.target containerd.service
+After=network-online.target containerd.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/paas-node run
+Environment=PAAS_NODE_LOG_FORMAT=json
+Restart=always
+RestartSec=2
+# Exit code 3: the control plane revoked this node and the agent fenced
+# itself (instances removed, credentials wiped). Do not restart it.
+RestartPreventExitStatus=3
+# Workloads belong to containerd (their shims are not in this unit's
+# cgroup); stopping the agent never stops them.
+KillMode=mixed
+TimeoutStopSec=30
+OOMScoreAdjust=-500
+MemoryMax=256M
+TasksMax=128
+LimitNOFILE=65536
+UMask=0077
+
+# --- Sandboxing -------------------------------------------------------------
+# The agent must share the host mount namespace: it pins network
+# namespaces with bind mounts under /run/paas-node/netns that runc (started
+# by containerd, outside this unit) must see. Every option that gives the
+# unit a private mount namespace (ProtectSystem=, ProtectHome=, PrivateTmp=,
+# ReadWritePaths=, ProtectKernelTunables=, ProtectKernelModules=,
+# ProtectKernelLogs=, ProtectControlGroups=, PrivateDevices=, ...) would
+# hide those mounts, so confinement relies on the options below.
+NoNewPrivileges=yes
+# NET_ADMIN: netlink (WireGuard, links, routes), nftables, CNI.
+# SYS_ADMIN: unshare/setns of network namespaces, bind mounts, read-only
+#            mounts of image layers to resolve USER names.
+# NET_RAW:   CNI bridge plugin (gratuitous ARP).
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+RestrictNamespaces=net
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectHostname=yes
+ProtectClock=yes
+DevicePolicy=closed
+IPAccounting=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+# Override: join the dev nodes to the real control plane (the backend/ compose
+# project `paas`) instead of fakecp. The backend publishes its agent listener
+# on the host's loopback only (127.0.0.1:8490), which containers cannot reach,
+# so the nodes also join the backend's network and dial the backend container
+# directly. Its server certificate already lists `paas-backend-1` and `backend`
+# (AGENT_PUBLIC_HOSTS).
+#
+#   PAAS_CA_PIN=sha256:<pin> NODE1_TOKEN=pjt_... NODE2_TOKEN=pjt_... NODE3_TOKEN=pjt_... \
+#     docker compose -f dev/compose.yaml -f dev/compose.backend.yaml up -d node1 node2 node3
+#
+# Requires the backend stack to be running (network `paas_default`).
+networks:
+  backend:
+    name: ${PAAS_BACKEND_NETWORK:-paas_default}
+    external: true
+
+x-backend-node: &backend-node
+  networks: [paas-fleet, backend]
+
+services:
+  node1:
+    <<: *backend-node
+    environment:
+      PAAS_SERVER: ${PAAS_SERVER:-https://paas-backend-1:8443}
+  node2:
+    <<: *backend-node
+    environment:
+      PAAS_SERVER: ${PAAS_SERVER:-https://paas-backend-1:8443}
+  node3:
+    <<: *backend-node
+    environment:
+      PAAS_SERVER: ${PAAS_SERVER:-https://paas-backend-1:8443}

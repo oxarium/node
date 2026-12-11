@@ -1,0 +1,1223 @@
+//! Validation of everything the control plane sends.
+//!
+//! The control plane is treated as untrusted input: a compromised or buggy
+//! control plane must not be able to make the agent run something other than
+//! a container from a well-formed image reference, with bounded resources,
+//! inside the overlay ranges. Every string that reaches a file, a netlink
+//! message, an OCI spec or a child process is checked here first. Nothing
+//! is ever passed to a shell.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::str::FromStr;
+
+use serde::Deserialize;
+use time::OffsetDateTime;
+
+use crate::identity;
+use crate::protocol::types::RawDesiredState;
+
+pub const MAX_INSTANCES: usize = 1000;
+pub const MAX_OPERATIONS: usize = 1000;
+pub const MAX_PEERS: usize = 4096;
+const MAX_ARGS: usize = 256;
+const MAX_ARG_BYTES: usize = 4096;
+const MAX_ENV: usize = 512;
+const MAX_ENV_VALUE_BYTES: usize = 32 * 1024;
+const MAX_ENV_TOTAL_BYTES: usize = 256 * 1024;
+const MAX_PORTS: usize = 64;
+pub const MIN_MEMORY_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_MEMORY_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+pub const MIN_CPU_MILLIS: u32 = 10;
+pub const MAX_CPU_MILLIS: u32 = 256_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationError(pub String);
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+fn invalid(msg: impl Into<String>) -> ValidationError {
+    ValidationError(msg.into())
+}
+
+// ---------------------------------------------------------------------------
+// Identifiers
+
+/// Canonical (lower-case) UUID text: `8-4-4-4-12` hex digits.
+pub fn parse_uuid(text: &str) -> Result<String, ValidationError> {
+    let bytes = text.as_bytes();
+    let ok = bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    if ok { Ok(text.to_ascii_lowercase()) } else { Err(invalid(format!("{:?} is not a UUID", truncate(text, 64)))) }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 networks
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Ipv4Net {
+    addr: Ipv4Addr,
+    prefix: u8,
+}
+
+impl Ipv4Net {
+    /// A network; host bits must be zero.
+    pub fn new(addr: Ipv4Addr, prefix: u8) -> Result<Self, ValidationError> {
+        if prefix > 32 {
+            return Err(invalid(format!("prefix /{prefix} is out of range")));
+        }
+        let net = Self { addr, prefix };
+        if net.network() != addr {
+            return Err(invalid(format!("{addr}/{prefix} has host bits set")));
+        }
+        Ok(net)
+    }
+
+    pub fn addr(&self) -> Ipv4Addr {
+        self.addr
+    }
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    fn mask(prefix: u8) -> u32 {
+        if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix)) }
+    }
+
+    pub fn network(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.addr) & Self::mask(self.prefix))
+    }
+
+    pub fn broadcast(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.addr) | !Self::mask(self.prefix))
+    }
+
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        u32::from(ip) & Self::mask(self.prefix) == u32::from(self.network())
+    }
+
+    pub fn contains_net(&self, other: &Ipv4Net) -> bool {
+        other.prefix >= self.prefix && self.contains(other.addr)
+    }
+
+    pub fn overlaps(&self, other: &Ipv4Net) -> bool {
+        self.contains_net(other) || other.contains_net(self)
+    }
+
+    /// The n-th address of the network (0 = network address).
+    pub fn nth(&self, n: u32) -> Option<Ipv4Addr> {
+        let size = if self.prefix == 0 { u64::from(u32::MAX) + 1 } else { 1u64 << (32 - u32::from(self.prefix)) };
+        if u64::from(n) >= size {
+            return None;
+        }
+        Some(Ipv4Addr::from(u32::from(self.network()).wrapping_add(n)))
+    }
+
+    pub fn size(&self) -> u64 {
+        1u64 << (32 - u32::from(self.prefix))
+    }
+}
+
+impl fmt::Display for Ipv4Net {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+impl FromStr for Ipv4Net {
+    type Err = ValidationError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (addr, prefix) =
+            s.split_once('/').ok_or_else(|| invalid(format!("{:?} is not a CIDR", truncate(s, 64))))?;
+        let addr: Ipv4Addr = addr.parse().map_err(|_| invalid(format!("{:?} is not an IPv4 CIDR", truncate(s, 64))))?;
+        if prefix.is_empty() || prefix.len() > 2 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid(format!("{:?} has an invalid prefix", truncate(s, 64))));
+        }
+        let prefix: u8 = prefix.parse().map_err(|_| invalid(format!("{:?} has an invalid prefix", truncate(s, 64))))?;
+        Self::new(addr, prefix)
+    }
+}
+
+/// Private ranges the overlay may live in (RFC 1918 + RFC 6598 CGNAT).
+fn is_private_range(net: &Ipv4Net) -> bool {
+    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
+        .iter()
+        .filter_map(|r| r.parse::<Ipv4Net>().ok())
+        .any(|range| range.contains_net(net))
+}
+
+// ---------------------------------------------------------------------------
+// Image references (distribution/reference grammar)
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ImageRef {
+    /// Fully qualified, normalised: `docker.io/library/alpine:3.20`,
+    /// `registry:5000/team/app@sha256:…`.
+    canonical: String,
+}
+
+impl ImageRef {
+    pub fn as_str(&self) -> &str {
+        &self.canonical
+    }
+}
+
+impl fmt::Display for ImageRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.canonical)
+    }
+}
+
+fn is_alnum_lower(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+/// `path-component := [a-z0-9]+ (separator [a-z0-9]+)*`,
+/// `separator := [_.] | __ | [-]+`.
+fn valid_path_component(c: &str) -> bool {
+    let b = c.as_bytes();
+    if b.is_empty() || !is_alnum_lower(b[0]) || !is_alnum_lower(b[b.len() - 1]) {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if is_alnum_lower(b[i]) {
+            i += 1;
+            continue;
+        }
+        // separator
+        let start = i;
+        if b[i] == b'-' {
+            while i < b.len() && b[i] == b'-' {
+                i += 1;
+            }
+        } else if b[i] == b'_' && i + 1 < b.len() && b[i + 1] == b'_' {
+            i += 2;
+        } else if b[i] == b'.' || b[i] == b'_' {
+            i += 1;
+        } else {
+            return false;
+        }
+        if i == start || i >= b.len() || !is_alnum_lower(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_domain(d: &str) -> bool {
+    let (host, port) = match d.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(']') || !p.is_empty() => (h, Some(p)),
+        _ => (d, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty()
+            || port.len() > 5
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    if host.starts_with('[') {
+        return host.ends_with(']') && host[1..host.len() - 1].parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            let b = label.as_bytes();
+            !b.is_empty()
+                && b.len() <= 63
+                && b[0].is_ascii_alphanumeric()
+                && b[b.len() - 1].is_ascii_alphanumeric()
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        })
+}
+
+fn valid_tag(t: &str) -> bool {
+    let b = t.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && (b[0].is_ascii_alphanumeric() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+fn valid_digest(d: &str) -> bool {
+    match d.split_once(':') {
+        Some(("sha256", hex)) => {
+            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        Some(("sha512", hex)) => {
+            hex.len() == 128 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        _ => false,
+    }
+}
+
+impl FromStr for ImageRef {
+    type Err = ValidationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = || invalid(format!("invalid image reference {:?}", truncate(s, 300)));
+        if s.is_empty()
+            || s.len() > 512
+            || !s.is_ascii()
+            || s.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(bad());
+        }
+        let (rest, digest) = match s.split_once('@') {
+            Some((r, d)) => {
+                if !valid_digest(d) {
+                    return Err(bad());
+                }
+                (r, Some(d))
+            }
+            None => (s, None),
+        };
+        // A tag is the part after the last ':' if it contains no '/'.
+        let (name, tag) = match rest.rfind(':') {
+            Some(i) if !rest[i + 1..].contains('/') => (&rest[..i], Some(&rest[i + 1..])),
+            _ => (rest, None),
+        };
+        if let Some(tag) = tag
+            && !valid_tag(tag)
+        {
+            return Err(bad());
+        }
+        let mut parts: Vec<&str> = name.split('/').collect();
+        let first = parts.first().copied().ok_or_else(bad)?;
+        let has_domain = parts.len() > 1
+            && (first.contains('.') || first.contains(':') || first == "localhost" || first.starts_with('['));
+        let domain = if has_domain {
+            if !valid_domain(first) {
+                return Err(bad());
+            }
+            parts.remove(0);
+            first.to_owned()
+        } else {
+            "docker.io".to_owned()
+        };
+        if parts.is_empty() || !parts.iter().all(|c| valid_path_component(c)) {
+            return Err(bad());
+        }
+        if domain == "docker.io" && parts.len() == 1 {
+            parts.insert(0, "library");
+        }
+        let path = parts.join("/");
+        if domain.len() + 1 + path.len() > 255 {
+            return Err(bad());
+        }
+        let mut canonical = format!("{domain}/{path}");
+        match (tag, digest) {
+            (Some(tag), Some(d)) => canonical.push_str(&format!(":{tag}@{d}")),
+            (Some(tag), None) => canonical.push_str(&format!(":{tag}")),
+            (None, Some(d)) => canonical.push_str(&format!("@{d}")),
+            (None, None) => canonical.push_str(":latest"),
+        }
+        Ok(Self { canonical })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Container spec
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sandbox {
+    Runc,
+    Gvisor,
+}
+
+impl Sandbox {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Runc => "runc",
+            Self::Gvisor => "gvisor",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Port {
+    pub name: Option<String>,
+    pub container_port: u16,
+    pub protocol: Protocol,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HealthCheck {
+    pub http_path: String,
+    pub port: u16,
+    pub interval_s: u32,
+    pub timeout_s: u32,
+    pub failure_threshold: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Resources {
+    pub cpu_millis: u32,
+    pub memory_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ContainerSpec {
+    pub image: ImageRef,
+    pub command: Option<Vec<String>>,
+    pub args: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+    pub resources: Resources,
+    pub ports: Vec<Port>,
+    pub sandbox: Sandbox,
+    pub health: Option<HealthCheck>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawContainerSpec {
+    image: String,
+    #[serde(default)]
+    command: Option<Vec<String>>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+    resources: RawResources,
+    #[serde(default)]
+    ports: Option<Vec<RawPort>>,
+    #[serde(default)]
+    sandbox: Option<Sandbox>,
+    #[serde(default)]
+    health: Option<RawHealth>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawResources {
+    cpu_millis: u64,
+    memory_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPort {
+    #[serde(default)]
+    name: Option<String>,
+    container_port: u64,
+    #[serde(default)]
+    protocol: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHealth {
+    http_path: String,
+    port: u64,
+    #[serde(default)]
+    interval_s: Option<u64>,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+    #[serde(default)]
+    failure_threshold: Option<u64>,
+}
+
+fn validate_argv(field: &str, list: Option<Vec<String>>) -> Result<Option<Vec<String>>, ValidationError> {
+    let Some(list) = list else { return Ok(None) };
+    if list.len() > MAX_ARGS {
+        return Err(invalid(format!("{field} has more than {MAX_ARGS} entries")));
+    }
+    for (i, arg) in list.iter().enumerate() {
+        if arg.len() > MAX_ARG_BYTES {
+            return Err(invalid(format!("{field}[{i}] is longer than {MAX_ARG_BYTES} bytes")));
+        }
+        if arg.contains('\0') {
+            return Err(invalid(format!("{field}[{i}] contains a NUL byte")));
+        }
+    }
+    Ok(Some(list))
+}
+
+/// `^[A-Za-z_][A-Za-z0-9_]{0,255}$`
+pub fn valid_env_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    !b.is_empty()
+        && b.len() <= 256
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// IANA service name style: `^[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?$`.
+fn valid_port_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 15
+        && is_alnum_lower(b[0])
+        && is_alnum_lower(b[b.len() - 1])
+        && b.iter().all(|c| is_alnum_lower(*c) || *c == b'-')
+}
+
+fn port_number(field: &str, value: u64) -> Result<u16, ValidationError> {
+    match u16::try_from(value) {
+        Ok(p) if p > 0 => Ok(p),
+        _ => Err(invalid(format!("{field} must be between 1 and 65535"))),
+    }
+}
+
+/// HTTP path for health checks: absolute, visible ASCII only (no spaces,
+/// no CR/LF, so it cannot inject headers).
+fn valid_http_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= 1024 && path.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, ValidationError> {
+    let raw: RawContainerSpec = serde_json::from_value(value.clone()).map_err(|e| invalid(format!("spec: {e}")))?;
+    let image: ImageRef = raw.image.parse()?;
+    let command = validate_argv("command", raw.command)?;
+    let args = validate_argv("args", raw.args)?;
+
+    let env = raw.env.unwrap_or_default();
+    if env.len() > MAX_ENV {
+        return Err(invalid(format!("env has more than {MAX_ENV} entries")));
+    }
+    let mut total = 0usize;
+    for (key, value) in &env {
+        if !valid_env_key(key) {
+            return Err(invalid(format!(
+                "env key {:?} must match ^[A-Za-z_][A-Za-z0-9_]{{0,255}}$",
+                truncate(key, 64)
+            )));
+        }
+        if value.len() > MAX_ENV_VALUE_BYTES || value.contains('\0') {
+            return Err(invalid(format!("env {key}: value too long or contains NUL")));
+        }
+        total += key.len() + value.len() + 2;
+    }
+    if total > MAX_ENV_TOTAL_BYTES {
+        return Err(invalid("env is larger than 256 KiB in total"));
+    }
+
+    let cpu_millis = u32::try_from(raw.resources.cpu_millis)
+        .ok()
+        .filter(|c| (MIN_CPU_MILLIS..=MAX_CPU_MILLIS).contains(c))
+        .ok_or_else(|| {
+            invalid(format!("resources.cpu_millis must be between {MIN_CPU_MILLIS} and {MAX_CPU_MILLIS}"))
+        })?;
+    let memory_bytes = raw.resources.memory_bytes;
+    if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&memory_bytes) {
+        return Err(invalid("resources.memory_bytes must be between 8 MiB and 1 TiB"));
+    }
+
+    let raw_ports = raw.ports.unwrap_or_default();
+    if raw_ports.len() > MAX_PORTS {
+        return Err(invalid(format!("more than {MAX_PORTS} ports")));
+    }
+    let mut ports = Vec::with_capacity(raw_ports.len());
+    let mut seen = HashSet::new();
+    for (i, p) in raw_ports.into_iter().enumerate() {
+        if let Some(name) = &p.name
+            && !valid_port_name(name)
+        {
+            return Err(invalid(format!("ports[{i}].name must match ^[a-z0-9]([a-z0-9-]{{0,13}}[a-z0-9])?$")));
+        }
+        let container_port = port_number(&format!("ports[{i}].container_port"), p.container_port)?;
+        let protocol = match p.protocol.as_deref() {
+            None | Some("tcp") => Protocol::Tcp,
+            Some("udp") => Protocol::Udp,
+            Some(_) => return Err(invalid(format!("ports[{i}].protocol must be tcp or udp"))),
+        };
+        if !seen.insert((container_port, protocol)) {
+            return Err(invalid(format!("ports[{i}] duplicates another port")));
+        }
+        ports.push(Port { name: p.name, container_port, protocol });
+    }
+
+    let health = match raw.health {
+        None => None,
+        Some(h) => {
+            if !valid_http_path(&h.http_path) {
+                return Err(invalid("health.http_path must start with '/' and contain only visible ASCII"));
+            }
+            let port = port_number("health.port", h.port)?;
+            let interval_s = h.interval_s.unwrap_or(10);
+            let timeout_s = h.timeout_s.unwrap_or(2);
+            let failure_threshold = h.failure_threshold.unwrap_or(3);
+            if !(1..=3600).contains(&interval_s) {
+                return Err(invalid("health.interval_s must be between 1 and 3600"));
+            }
+            if !(1..=60).contains(&timeout_s) || timeout_s > interval_s {
+                return Err(invalid("health.timeout_s must be between 1 and 60 and not exceed interval_s"));
+            }
+            if !(1..=100).contains(&failure_threshold) {
+                return Err(invalid("health.failure_threshold must be between 1 and 100"));
+            }
+            Some(HealthCheck {
+                http_path: h.http_path,
+                port,
+                interval_s: interval_s as u32,
+                timeout_s: timeout_s as u32,
+                failure_threshold: failure_threshold as u32,
+            })
+        }
+    };
+
+    Ok(ContainerSpec {
+        image,
+        command,
+        args,
+        env,
+        resources: Resources { cpu_millis, memory_bytes },
+        ports,
+        sandbox: raw.sandbox.unwrap_or(Sandbox::Runc),
+        health,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Desired state
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RunState {
+    Running,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesiredInstance {
+    pub id: String,
+    pub workload_id: Option<String>,
+    pub generation: u64,
+    pub desired: RunState,
+    pub spec: ContainerSpec,
+}
+
+/// An instance the agent will not run; reported as `failed` with `message`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedInstance {
+    pub id: String,
+    pub generation: u64,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub node_id: String,
+    pub public_key: [u8; 32],
+    pub endpoint: Option<SocketAddr>,
+    pub allowed_ips: Vec<Ipv4Net>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkConfig {
+    pub overlay_cidr: Ipv4Net,
+    pub overlay_address: Ipv4Addr,
+    pub instance_cidr: Ipv4Net,
+    pub instance_subnet: Ipv4Net,
+    pub listen_port: u16,
+    pub peers: Vec<Peer>,
+}
+
+impl NetworkConfig {
+    /// Gateway of the instance bridge: first host address of the subnet.
+    pub fn bridge_gateway(&self) -> Option<Ipv4Addr> {
+        self.instance_subnet.nth(1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationKind {
+    InstanceRestart {
+        instance_id: String,
+    },
+    /// Reported `failed` (`unsupported_operation`), never run.
+    Unsupported(String),
+    /// Known kind with bad parameters: reported `failed`, never run.
+    Invalid(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Operation {
+    pub id: String,
+    pub kind: OperationKind,
+    pub deadline: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct NodeInfo {
+    pub id: Option<String>,
+    pub pool: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesiredState {
+    pub generation: u64,
+    pub node: NodeInfo,
+    pub instances: Vec<DesiredInstance>,
+    pub rejected: Vec<RejectedInstance>,
+    pub network: Option<NetworkConfig>,
+    /// Why the network section was ignored (the previous one stays applied).
+    pub network_error: Option<String>,
+    pub operations: Vec<Operation>,
+}
+
+impl DesiredState {
+    pub fn empty() -> Self {
+        Self {
+            generation: 0,
+            node: NodeInfo::default(),
+            instances: vec![],
+            rejected: vec![],
+            network: None,
+            network_error: None,
+            operations: vec![],
+        }
+    }
+}
+
+/// Parses and validates a desired-state document. Only a malformed top
+/// level (not JSON, no `generation`, too many entries) rejects the whole
+/// document; a bad instance, peer or operation is isolated.
+pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> Result<DesiredState, ValidationError> {
+    let raw: RawDesiredState = serde_json::from_slice(body).map_err(|e| invalid(format!("desired state: {e}")))?;
+    if raw.instances.len() > MAX_INSTANCES {
+        return Err(invalid(format!("desired state lists more than {MAX_INSTANCES} instances")));
+    }
+    if raw.operations.len() > MAX_OPERATIONS {
+        return Err(invalid(format!("desired state lists more than {MAX_OPERATIONS} operations")));
+    }
+
+    let node = raw.node.as_ref().map(parse_node_info).unwrap_or_default();
+
+    let mut instances = Vec::new();
+    let mut rejected = Vec::new();
+    let mut seen = HashSet::new();
+    for value in &raw.instances {
+        match parse_instance(value) {
+            Ok(Parsed::Valid(instance)) => {
+                if seen.insert(instance.id.clone()) {
+                    instances.push(instance);
+                } else {
+                    tracing::warn!(instance = %instance.id, "duplicate instance id in desired state; ignoring the duplicate");
+                }
+            }
+            Ok(Parsed::Rejected(r)) => {
+                if seen.insert(r.id.clone()) {
+                    rejected.push(r);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "ignoring an instance without a usable id"),
+        }
+    }
+
+    let (network, network_error) = match &raw.network {
+        None => (None, None),
+        Some(value) => match parse_network(value, own_wg_public_key) {
+            Ok(net) => (Some(net), None),
+            Err(e) => (None, Some(e.0)),
+        },
+    };
+
+    let mut operations = Vec::new();
+    let mut op_ids = HashSet::new();
+    for value in &raw.operations {
+        match parse_operation(value) {
+            Ok(op) => {
+                if op_ids.insert(op.id.clone()) {
+                    operations.push(op);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "ignoring an operation without a usable id"),
+        }
+    }
+
+    Ok(DesiredState { generation: raw.generation, node, instances, rejected, network, network_error, operations })
+}
+
+fn parse_node_info(value: &serde_json::Value) -> NodeInfo {
+    let field =
+        |name: &str| value.get(name).and_then(|v| v.as_str()).filter(|s| s.len() <= 64).map(|s| truncate(s, 64));
+    NodeInfo { id: field("id"), pool: field("pool"), status: field("status") }
+}
+
+enum Parsed {
+    Valid(DesiredInstance),
+    Rejected(RejectedInstance),
+}
+
+fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> {
+    let id = value.get("id").and_then(|v| v.as_str()).ok_or_else(|| invalid("instance without id"))?;
+    let id = parse_uuid(id)?;
+    let generation = value
+        .get("generation")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| invalid(format!("instance {id}: no generation")))?;
+    let reject = |message: String| Ok(Parsed::Rejected(RejectedInstance { id: id.clone(), generation, message }));
+
+    let workload_id = match value.get("workload_id").and_then(|v| v.as_str()) {
+        Some(w) => match parse_uuid(w) {
+            Ok(w) => Some(w),
+            Err(e) => return reject(format!("invalid_spec: workload_id: {e}")),
+        },
+        None => None,
+    };
+    match value.get("kind").and_then(|v| v.as_str()) {
+        Some("container") => {}
+        _ => return reject("unsupported_kind".to_owned()),
+    }
+    let desired = match value.get("desired_state").and_then(|v| v.as_str()) {
+        Some("running") => RunState::Running,
+        Some("stopped") => RunState::Stopped,
+        _ => return reject("invalid_spec: desired_state must be running or stopped".to_owned()),
+    };
+    let Some(spec) = value.get("spec") else { return reject("invalid_spec: missing spec".to_owned()) };
+    match parse_container_spec(spec) {
+        Ok(spec) => Ok(Parsed::Valid(DesiredInstance { id, workload_id, generation, desired, spec })),
+        Err(e) => reject(format!("invalid_spec: {e}")),
+    }
+}
+
+fn str_field<'a>(value: &'a serde_json::Value, name: &str) -> Result<&'a str, ValidationError> {
+    value.get(name).and_then(|v| v.as_str()).ok_or_else(|| invalid(format!("network.{name} is missing")))
+}
+
+fn parse_network(value: &serde_json::Value, own_key: Option<[u8; 32]>) -> Result<NetworkConfig, ValidationError> {
+    let overlay_cidr: Ipv4Net = str_field(value, "overlay_cidr")?.parse()?;
+    let instance_cidr: Ipv4Net = str_field(value, "instance_cidr")?.parse()?;
+    let instance_subnet: Ipv4Net = str_field(value, "instance_subnet")?.parse()?;
+    let overlay_address: Ipv4Addr = str_field(value, "overlay_address")?
+        .parse()
+        .map_err(|_| invalid("network.overlay_address is not an IPv4 address"))?;
+    for (name, net) in [("overlay_cidr", &overlay_cidr), ("instance_cidr", &instance_cidr)] {
+        if !is_private_range(net) || net.prefix() < 8 || net.prefix() > 28 {
+            return Err(invalid(format!("network.{name} {net} must be a private range between /8 and /28")));
+        }
+    }
+    if overlay_cidr.overlaps(&instance_cidr) {
+        return Err(invalid("network.overlay_cidr and instance_cidr overlap"));
+    }
+    if !overlay_cidr.contains(overlay_address)
+        || overlay_address == overlay_cidr.network()
+        || overlay_address == overlay_cidr.broadcast()
+    {
+        return Err(invalid("network.overlay_address is not a host address of overlay_cidr"));
+    }
+    if !instance_cidr.contains_net(&instance_subnet) || instance_subnet.prefix() < 16 || instance_subnet.prefix() > 28 {
+        return Err(invalid("network.instance_subnet must be a /16–/28 inside instance_cidr"));
+    }
+    let listen_port = value
+        .get("listen_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .ok_or_else(|| invalid("network.listen_port must be between 1 and 65535"))?;
+
+    let raw_peers = match value.get("peers") {
+        None | Some(serde_json::Value::Null) => vec![],
+        Some(serde_json::Value::Array(peers)) => peers.clone(),
+        Some(_) => return Err(invalid("network.peers must be a list")),
+    };
+    if raw_peers.len() > MAX_PEERS {
+        return Err(invalid(format!("more than {MAX_PEERS} peers")));
+    }
+    let mut peers = Vec::new();
+    let mut keys = HashSet::new();
+    for (i, p) in raw_peers.iter().enumerate() {
+        match parse_peer(p, &overlay_cidr, &instance_cidr, overlay_address, &instance_subnet) {
+            Ok(peer) => {
+                if Some(peer.public_key) == own_key {
+                    tracing::warn!(peer = i, "ignoring a peer with this node's own public key");
+                } else if !keys.insert(peer.public_key) {
+                    tracing::warn!(peer = i, "ignoring a peer with a duplicate public key");
+                } else {
+                    peers.push(peer);
+                }
+            }
+            Err(e) => tracing::warn!(peer = i, error = %e, "ignoring an invalid peer"),
+        }
+    }
+    // Allowed IPs must not overlap between peers (WireGuard would silently
+    // move the range to the last peer).
+    let mut claimed: Vec<Ipv4Net> = Vec::new();
+    peers.retain(|peer| {
+        if peer.allowed_ips.iter().any(|a| claimed.iter().any(|c| c.overlaps(a))) {
+            tracing::warn!(node = %peer.node_id, "ignoring a peer whose allowed_ips overlap another peer");
+            return false;
+        }
+        claimed.extend(peer.allowed_ips.iter().copied());
+        true
+    });
+
+    Ok(NetworkConfig { overlay_cidr, overlay_address, instance_cidr, instance_subnet, listen_port, peers })
+}
+
+fn parse_peer(
+    value: &serde_json::Value,
+    overlay_cidr: &Ipv4Net,
+    instance_cidr: &Ipv4Net,
+    own_address: Ipv4Addr,
+    own_subnet: &Ipv4Net,
+) -> Result<Peer, ValidationError> {
+    let node_id = value.get("node_id").and_then(|v| v.as_str()).unwrap_or_default();
+    if node_id.is_empty() || node_id.len() > 64 || !node_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(invalid("peer node_id is missing or malformed"));
+    }
+    let key = value.get("public_key").and_then(|v| v.as_str()).unwrap_or_default();
+    let public_key = identity::decode_wg_public_key(key).map_err(|e| invalid(format!("peer {node_id}: {e}")))?;
+    let endpoint = match value.get("endpoint").and_then(|v| v.as_str()) {
+        None | Some("") => None,
+        Some(e) => Some(
+            e.parse::<SocketAddr>()
+                .ok()
+                .filter(|a| a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast())
+                .ok_or_else(|| invalid(format!("peer {node_id}: endpoint must be IP:port")))?,
+        ),
+    };
+    let allowed = value.get("allowed_ips").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if allowed.is_empty() || allowed.len() > 16 {
+        return Err(invalid(format!("peer {node_id}: allowed_ips must list 1–16 ranges")));
+    }
+    let mut allowed_ips = Vec::new();
+    for a in &allowed {
+        let net: Ipv4Net = a.as_str().unwrap_or_default().parse()?;
+        // Only overlay ranges may be routed to a peer: a peer can never
+        // capture the default route, the node's own networks or anything
+        // outside the fleet ranges.
+        if !(overlay_cidr.contains_net(&net) || instance_cidr.contains_net(&net)) {
+            return Err(invalid(format!("peer {node_id}: allowed_ip {net} is outside the overlay ranges")));
+        }
+        if net.contains(own_address) || net.overlaps(own_subnet) {
+            return Err(invalid(format!("peer {node_id}: allowed_ip {net} covers this node's own addresses")));
+        }
+        allowed_ips.push(net);
+    }
+    Ok(Peer { node_id: node_id.to_owned(), public_key, endpoint, allowed_ips })
+}
+
+fn parse_operation(value: &serde_json::Value) -> Result<Operation, ValidationError> {
+    let id = parse_uuid(value.get("id").and_then(|v| v.as_str()).ok_or_else(|| invalid("operation without id"))?)?;
+    let deadline = match value.get("deadline").and_then(|v| v.as_str()) {
+        Some(d) => match OffsetDateTime::parse(d, &time::format_description::well_known::Rfc3339) {
+            Ok(t) => Some(t),
+            Err(_) => {
+                return Ok(Operation {
+                    id,
+                    kind: OperationKind::Invalid("invalid deadline".to_owned()),
+                    deadline: None,
+                });
+            }
+        },
+        None => None,
+    };
+    let kind = match value.get("kind").and_then(|v| v.as_str()) {
+        Some("instance.restart") => {
+            let params = value.get("params").cloned().unwrap_or(serde_json::Value::Null);
+            match params.get("instance_id").and_then(|v| v.as_str()).map(parse_uuid) {
+                Some(Ok(instance_id)) if params.as_object().is_some_and(|o| o.keys().all(|k| k == "instance_id")) => {
+                    OperationKind::InstanceRestart { instance_id }
+                }
+                _ => OperationKind::Invalid("params must be {\"instance_id\": <uuid>}".to_owned()),
+            }
+        }
+        Some(other) => OperationKind::Unsupported(truncate(other, 64)),
+        None => OperationKind::Unsupported(String::new()),
+    };
+    Ok(Operation { id, kind, deadline })
+}
+
+/// Join labels (contract): keys `^[a-z0-9][a-z0-9.\-/]{0,62}$`, values ≤ 63
+/// characters, at most 16; `pool`, `node_id` and `paas.*` are reserved.
+pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), ValidationError> {
+    if labels.len() > 16 {
+        return Err(invalid("at most 16 labels"));
+    }
+    for (key, value) in labels {
+        let b = key.as_bytes();
+        let key_ok = !b.is_empty()
+            && b.len() <= 63
+            && is_alnum_lower(b[0])
+            && b.iter().all(|c| is_alnum_lower(*c) || matches!(c, b'.' | b'-' | b'/'));
+        if !key_ok {
+            return Err(invalid(format!(
+                "label key {:?} must match ^[a-z0-9][a-z0-9.\\-/]{{0,62}}$",
+                truncate(key, 64)
+            )));
+        }
+        if key == "pool" || key == "node_id" || key.starts_with("paas.") {
+            return Err(invalid(format!("label key {key:?} is reserved")));
+        }
+        if value.chars().count() > 63 || value.chars().any(|c| c.is_control()) {
+            return Err(invalid(format!(
+                "label {key}: value must be at most 63 characters without control characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn image(s: &str) -> Result<String, ValidationError> {
+        s.parse::<ImageRef>().map(|r| r.as_str().to_owned())
+    }
+
+    #[test]
+    fn image_references_are_normalised() {
+        assert_eq!(image("alpine").ok().as_deref(), Some("docker.io/library/alpine:latest"));
+        assert_eq!(image("traefik/whoami:v1.10").ok().as_deref(), Some("docker.io/traefik/whoami:v1.10"));
+        assert_eq!(image("docker.io/traefik/whoami:v1.10").ok().as_deref(), Some("docker.io/traefik/whoami:v1.10"));
+        assert_eq!(image("ghcr.io/a/b/c:1.0").ok().as_deref(), Some("ghcr.io/a/b/c:1.0"));
+        assert_eq!(image("localhost:5000/app").ok().as_deref(), Some("localhost:5000/app:latest"));
+        assert!(image("registry.example.com:5000/team/app_x__y-z.v2:tag_1.0-rc").is_ok());
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(image(&format!("alpine@{digest}")).ok(), Some(format!("docker.io/library/alpine@{digest}")));
+        assert_eq!(image(&format!("alpine:3@{digest}")).ok(), Some(format!("docker.io/library/alpine:3@{digest}")));
+    }
+
+    #[test]
+    fn hostile_image_references_are_rejected() {
+        for bad in [
+            "",
+            "Alpine",
+            "alpine:",
+            "alpine:-bad",
+            "alpine;rm -rf /",
+            "alpine $(id)",
+            "../etc/passwd",
+            "a//b",
+            "a/-b",
+            "a/b_",
+            "alpine@sha256:abc",
+            "alpine@md5:aaaa",
+            "exa mple.com/a",
+            "example.com:99999/a",
+            "-example.com/a",
+            "alpine\n",
+            &"a".repeat(600),
+        ] {
+            assert!(image(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    fn spec() -> serde_json::Value {
+        json!({
+            "image": "docker.io/traefik/whoami:v1.10",
+            "command": null,
+            "args": ["--port", "8080"],
+            "env": { "WHOAMI_NAME": "probe" },
+            "resources": { "cpu_millis": 100, "memory_bytes": 33554432 },
+            "ports": [ { "name": "http", "container_port": 8080, "protocol": "tcp" } ],
+            "sandbox": "runc",
+            "health": { "http_path": "/health", "port": 8080, "interval_s": 10, "timeout_s": 2, "failure_threshold": 3 }
+        })
+    }
+
+    #[test]
+    fn contract_example_spec_is_valid() {
+        let s = parse_container_spec(&spec()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(s.resources.memory_bytes, 33_554_432);
+        assert_eq!(s.args.as_deref().map(<[String]>::len), Some(2));
+        assert_eq!(s.health.as_ref().map(|h| h.port), Some(8080));
+        assert_eq!(s.sandbox, Sandbox::Runc);
+    }
+
+    #[test]
+    fn spec_limits() {
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            ("/env", json!({ "BAD-KEY": "x" })),
+            ("/env", json!({ "1ABC": "x" })),
+            ("/env", json!({ "A": "x\u{0000}" })),
+            ("/resources/cpu_millis", json!(0)),
+            ("/resources/memory_bytes", json!(1024)),
+            ("/resources/memory_bytes", json!(u64::MAX)),
+            ("/ports", json!([{ "container_port": 0 }])),
+            ("/ports", json!([{ "container_port": 70000 }])),
+            ("/ports", json!([{ "container_port": 80, "protocol": "sctp" }])),
+            ("/ports", json!([{ "container_port": 80 }, { "container_port": 80 }])),
+            ("/ports", json!([{ "name": "HTTP", "container_port": 80 }])),
+            ("/sandbox", json!("kata")),
+            ("/health/http_path", json!("health")),
+            ("/health/http_path", json!("/a\r\nX-Injected: 1")),
+            ("/health/http_path", json!("/a b")),
+            ("/health/timeout_s", json!(30)),
+            ("/args", json!(["a\u{0000}b"])),
+            ("/image", json!("not a valid ref")),
+        ];
+        for (pointer, value) in cases {
+            let mut s = spec();
+            if let Some(slot) = s.pointer_mut(pointer) {
+                *slot = value.clone();
+            }
+            assert!(parse_container_spec(&s).is_err(), "{pointer} = {value} should be rejected");
+        }
+        let mut s = spec();
+        if let Some(obj) = s.as_object_mut() {
+            obj.insert("privileged".into(), json!(true));
+        }
+        assert!(parse_container_spec(&s).is_err(), "unknown fields are rejected, never ignored");
+        let mut s = spec();
+        if let Some(args) = s.pointer_mut("/args") {
+            *args = json!(vec!["x"; 300]);
+        }
+        assert!(parse_container_spec(&s).is_err());
+    }
+
+    fn network() -> serde_json::Value {
+        let key = data_encoding::BASE64.encode(&[7u8; 32]);
+        json!({
+            "overlay_cidr": "10.90.0.0/16",
+            "overlay_address": "10.90.0.7",
+            "instance_cidr": "10.96.0.0/12",
+            "instance_subnet": "10.96.7.0/24",
+            "listen_port": 51820,
+            "peers": [
+                { "node_id": "0193-a", "public_key": key, "endpoint": "10.0.1.24:51820", "allowed_ips": ["10.90.0.8/32", "10.96.8.0/24"] }
+            ]
+        })
+    }
+
+    fn doc(instances: serde_json::Value, network: serde_json::Value, operations: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "generation": 42,
+            "node": { "id": "n1", "pool": "compute", "status": "ready", "labels": {} },
+            "instances": instances,
+            "network": network,
+            "operations": operations,
+        }))
+        .unwrap_or_default()
+    }
+
+    const ID: &str = "0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";
+
+    #[test]
+    fn desired_state_isolates_bad_entries() {
+        let instances = json!([
+            { "id": ID, "workload_id": ID, "generation": 3, "kind": "container", "desired_state": "running", "spec": spec() },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000001", "generation": 1, "kind": "postgres", "desired_state": "running", "spec": {} },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000002", "generation": 1, "kind": "container", "desired_state": "running", "spec": { "image": "x" } },
+            { "id": "../../etc", "generation": 1, "kind": "container" },
+        ]);
+        let ops = json!([
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000010", "kind": "instance.restart", "params": { "instance_id": ID } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000011", "kind": "host.exec", "params": { "cmd": "id" } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000012", "kind": "instance.restart", "params": { "instance_id": "x" } },
+        ]);
+        let state = parse_desired_state(&doc(instances, network(), ops), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state.generation, 42);
+        assert_eq!(state.instances.len(), 1);
+        assert_eq!(state.rejected.len(), 2);
+        assert_eq!(state.rejected[0].message, "unsupported_kind");
+        assert!(state.rejected[1].message.starts_with("invalid_spec"));
+        assert!(state.network.is_some());
+        assert_eq!(state.operations.len(), 3);
+        assert_eq!(state.operations[0].kind, OperationKind::InstanceRestart { instance_id: ID.to_owned() });
+        assert_eq!(state.operations[1].kind, OperationKind::Unsupported("host.exec".to_owned()));
+        assert!(matches!(state.operations[2].kind, OperationKind::Invalid(_)));
+    }
+
+    #[test]
+    fn hostile_network_settings_are_refused() {
+        let own = [9u8; 32];
+        let mut peer_default_route = network();
+        if let Some(p) = peer_default_route.pointer_mut("/peers/0/allowed_ips") {
+            *p = json!(["0.0.0.0/0"]);
+        }
+        let state = parse_desired_state(&doc(json!([]), peer_default_route, json!([])), Some(own))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state.network.map(|n| n.peers.len()), Some(0), "a peer may not capture the default route");
+
+        let mut own_subnet = network();
+        if let Some(p) = own_subnet.pointer_mut("/peers/0/allowed_ips") {
+            *p = json!(["10.96.7.0/24"]);
+        }
+        let state =
+            parse_desired_state(&doc(json!([]), own_subnet, json!([])), Some(own)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state.network.map(|n| n.peers.len()), Some(0));
+
+        let mut public_overlay = network();
+        if let Some(p) = public_overlay.pointer_mut("/overlay_cidr") {
+            *p = json!("8.8.0.0/16");
+        }
+        let state = parse_desired_state(&doc(json!([]), public_overlay, json!([])), Some(own))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(state.network.is_none() && state.network_error.is_some());
+
+        let mut hostname_endpoint = network();
+        if let Some(p) = hostname_endpoint.pointer_mut("/peers/0/endpoint") {
+            *p = json!("evil.example.com:51820");
+        }
+        let state = parse_desired_state(&doc(json!([]), hostname_endpoint, json!([])), Some(own))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state.network.map(|n| n.peers.len()), Some(0));
+
+        let state = parse_desired_state(&doc(json!([]), network(), json!([])), Some([7u8; 32]))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state.network.map(|n| n.peers.len()), Some(0), "own key is never a peer");
+    }
+
+    #[test]
+    fn malformed_documents_are_rejected() {
+        assert!(parse_desired_state(b"{}", None).is_err());
+        assert!(parse_desired_state(b"not json", None).is_err());
+        let many: Vec<_> = (0..1001).map(|_| json!({})).collect();
+        assert!(parse_desired_state(&doc(json!(many), json!(null), json!([])), None).is_err());
+    }
+
+    #[test]
+    fn cidr_math() {
+        let net: Ipv4Net = "10.96.7.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(net.nth(1), Some(Ipv4Addr::new(10, 96, 7, 1)));
+        assert_eq!(net.broadcast(), Ipv4Addr::new(10, 96, 7, 255));
+        assert!(net.contains(Ipv4Addr::new(10, 96, 7, 200)));
+        assert!(!net.contains(Ipv4Addr::new(10, 96, 8, 1)));
+        assert!("10.96.7.1/24".parse::<Ipv4Net>().is_err(), "host bits must be zero");
+        assert!("10.96.7.0/33".parse::<Ipv4Net>().is_err());
+        let big: Ipv4Net = "10.96.0.0/12".parse().unwrap_or_else(|e| panic!("{e}"));
+        assert!(big.contains_net(&net) && big.overlaps(&net) && net.overlaps(&big));
+    }
+
+    #[test]
+    fn labels() {
+        let mut ok = BTreeMap::new();
+        ok.insert("region".to_owned(), "ap-southeast-3".to_owned());
+        ok.insert("topology.example/zone".to_owned(), "a".to_owned());
+        assert!(validate_labels(&ok).is_ok());
+        for key in ["pool", "node_id", "paas.x", "Upper", "-x", ""] {
+            let mut bad = BTreeMap::new();
+            bad.insert(key.to_owned(), "v".to_owned());
+            assert!(validate_labels(&bad).is_err(), "{key:?}");
+        }
+        let mut long = BTreeMap::new();
+        long.insert("k".to_owned(), "v".repeat(64));
+        assert!(validate_labels(&long).is_err());
+    }
+
+    #[test]
+    fn uuids() {
+        assert_eq!(parse_uuid("0193AAAA-bbbb-7ccc-8ddd-eeeeeeeeeeee").ok().as_deref(), Some(ID));
+        assert!(parse_uuid("0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeee").is_err());
+        assert!(parse_uuid("0193aaaa_bbbb-7ccc-8ddd-eeeeeeeeeeee").is_err());
+        assert!(parse_uuid("../../../../etc/passwd/xxxxxxxxxxxxxxx").is_err());
+    }
+}

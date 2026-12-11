@@ -1,0 +1,172 @@
+//! Wire types of `/agent/v1` (contract: `fleet-protocol.md`).
+//!
+//! Outgoing types are exact. Incoming documents are parsed leniently at the
+//! top level (unknown fields are ignored so a newer control plane does not
+//! break an older agent) and then validated strictly by [`crate::validate`].
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Capacity {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireguardJoin {
+    pub public_key: String,
+    pub listen_port: u16,
+}
+
+#[derive(Clone, Serialize)]
+pub struct JoinRequest {
+    pub token: String,
+    pub csr_pem: String,
+    pub hostname: String,
+    pub agent_version: String,
+    pub os: String,
+    pub arch: String,
+    pub capacity: Capacity,
+    pub labels: BTreeMap<String, String>,
+    pub advertise_address: String,
+    pub wireguard: WireguardJoin,
+}
+
+impl std::fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("token", &"<redacted>")
+            .field("hostname", &self.hostname)
+            .field("advertise_address", &self.advertise_address)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct JoinResponse {
+    pub node_id: String,
+    pub pool: String,
+    pub certificate_pem: String,
+    pub ca_pem: String,
+    #[serde(with = "time::serde::rfc3339::option", default)]
+    pub renew_after: Option<OffsetDateTime>,
+    pub overlay_address: String,
+    pub instance_subnet: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RenewRequest {
+    pub csr_pem: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RenewResponse {
+    pub certificate_pem: String,
+    #[serde(with = "time::serde::rfc3339::option", default)]
+    pub renew_after: Option<OffsetDateTime>,
+}
+
+/// Top level of `GET /agent/v1/desired`. Instances and operations are kept
+/// as raw JSON so one malformed entry cannot poison the whole snapshot.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RawDesiredState {
+    pub generation: u64,
+    #[serde(default)]
+    pub node: Option<serde_json::Value>,
+    #[serde(default)]
+    pub instances: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub network: Option<serde_json::Value>,
+    #[serde(default)]
+    pub operations: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum InstanceState {
+    Pending,
+    Pulling,
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OperationState {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Usage {
+    pub cpu_millis_used: u64,
+    pub memory_bytes_used: u64,
+    pub memory_bytes_available: u64,
+    pub disk_bytes_used: u64,
+    pub disk_bytes_available: u64,
+    pub load1: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InstanceReport {
+    pub id: String,
+    pub generation: u64,
+    pub state: InstanceState,
+    pub message: Option<String>,
+    pub restarts: u32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    pub healthy: Option<bool>,
+    pub address: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct OperationReport {
+    pub id: String,
+    pub state: OperationState,
+    pub message: Option<String>,
+    pub result: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WireguardReport {
+    pub public_key: String,
+    pub peers_up: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Report {
+    pub observed_generation: u64,
+    pub agent_version: String,
+    pub usage: Usage,
+    pub instances: Vec<InstanceReport>,
+    pub operations: Vec<OperationReport>,
+    pub wireguard: WireguardReport,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ReportResponse {
+    #[serde(default)]
+    pub server_time: Option<String>,
+    #[serde(default)]
+    pub report_interval_seconds: Option<u64>,
+}
+
+/// RFC 9457 problem document; only `code` drives agent behaviour.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Problem {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
