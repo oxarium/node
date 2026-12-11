@@ -1,4 +1,4 @@
-# containerd for a paas-node dev server: no CRI (the agent talks to the
+# containerd for a oxarium-node dev server: no CRI (the agent talks to the
 # native API in its own namespace), overlayfs snapshotter.
 version = 3
 root = "/var/lib/containerd"

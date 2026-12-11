@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use paas_node::network::{MeshStatus, NetError, NetworkDriver};
-use paas_node::runtime::{
+use oxarium_node::network::{MeshStatus, NetError, NetworkDriver};
+use oxarium_node::runtime::{
     CreateRequest, ObservedWorkload, RuntimeDriver, RuntimeError, TaskState, TaskStatus, WorkloadKey,
 };
-use paas_node::validate::{ImageRef, NetworkConfig, Sandbox};
+use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Debug)]
@@ -241,7 +241,7 @@ impl NetworkDriver for FakeNetwork {
 /// Agent logs on stderr when `TEST_LOG=1`.
 pub fn init_logs() {
     if std::env::var("TEST_LOG").is_ok_and(|v| v == "1") {
-        let _ = paas_node::telemetry::init(paas_node::telemetry::LogFormat::Pretty, "info");
+        let _ = oxarium_node::telemetry::init(oxarium_node::telemetry::LogFormat::Pretty, "info");
     }
 }
 

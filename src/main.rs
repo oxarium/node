@@ -1,17 +1,17 @@
-//! `paas-node` binary: see [`paas_node::cli::USAGE`].
+//! `oxarium-node` binary: see [`oxarium_node::cli::USAGE`].
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use paas_node::agent::daemon::{self, Exit};
-use paas_node::agent::{AgentError, exit_code, join, status};
-use paas_node::cli::{self, Command};
-use paas_node::config::{Config, Overrides};
-use paas_node::state::StateDir;
+use oxarium_node::agent::daemon::{self, Exit};
+use oxarium_node::agent::{AgentError, exit_code, join, status};
+use oxarium_node::cli::{self, Command};
+use oxarium_node::config::{Config, Overrides};
+use oxarium_node::state::StateDir;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let env_token = std::env::var("PAAS_NODE_JOIN_TOKEN").ok();
+    let env_token = std::env::var("OXARIUM_NODE_JOIN_TOKEN").ok();
     let command = match cli::parse(&args, env_token) {
         Ok(c) => c,
         Err(e) => {
@@ -25,7 +25,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Version => {
-            println!("paas-node {} ({}-{})", paas_node::AGENT_VERSION, std::env::consts::OS, std::env::consts::ARCH);
+            println!(
+                "oxarium-node {} ({}-{})",
+                oxarium_node::AGENT_VERSION,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
             ExitCode::SUCCESS
         }
         Command::Status { json, overrides } => status_command(&overrides, json),
@@ -38,7 +43,7 @@ fn main() -> ExitCode {
             match result {
                 Ok(Ok(node)) => {
                     println!(
-                        "joined: node {} (pool {}), overlay {}, instance subnet {}\nstart the agent: systemctl enable --now paas-node",
+                        "joined: node {} (pool {}), overlay {}, instance subnet {}\nstart the agent: systemctl enable --now oxarium-node",
                         node.node_id, node.pool, node.overlay_address, node.instance_subnet
                     );
                     ExitCode::SUCCESS
@@ -52,7 +57,7 @@ fn main() -> ExitCode {
                 Ok(c) => c,
                 Err(code) => return code,
             };
-            if let Err(e) = paas_node::telemetry::init(config.log_format, &config.log_level) {
+            if let Err(e) = oxarium_node::telemetry::init(config.log_format, &config.log_level) {
                 eprintln!("error: {e}");
                 return ExitCode::from(exit_code::USAGE);
             }
@@ -128,9 +133,9 @@ fn status_command(overrides: &Overrides, json: bool) -> ExitCode {
         }
         Ok(None) => {
             if state.is_joined() {
-                println!("joined, but the agent has not written a status yet (is `paas-node run` running?)");
+                println!("joined, but the agent has not written a status yet (is `oxarium-node run` running?)");
             } else {
-                println!("not joined (run `paas-node join`)");
+                println!("not joined (run `oxarium-node join`)");
             }
             ExitCode::from(exit_code::FAILURE)
         }

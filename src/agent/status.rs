@@ -1,4 +1,4 @@
-//! Local status (`status.json` in the state dir) for `paas-node status`.
+//! Local status (`status.json` in the state dir) for `oxarium-node status`.
 //! Written by the daemon (atomically, rate-limited); read by the CLI. It
 //! holds no secrets.
 
@@ -58,7 +58,7 @@ pub fn read(state: &StateDir) -> std::io::Result<Option<LocalStatus>> {
 pub fn process_alive(pid: u32) -> bool {
     pid != 0
         && std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .map(|c| c.trim().starts_with("paas-node"))
+            .map(|c| c.trim().starts_with("oxarium-node"))
             .unwrap_or(false)
 }
 

@@ -122,7 +122,7 @@ impl UsageSampler {
     }
 }
 
-/// Per-instance usage from its cgroup v2 directory (shown by `paas-node
+/// Per-instance usage from its cgroup v2 directory (shown by `oxarium-node
 /// status`; the contract's report has no per-instance usage fields).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CgroupUsage {

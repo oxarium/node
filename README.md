@@ -1,6 +1,6 @@
-# paas-node — the node agent
+# oxarium-node — the node agent
 
-`paas-node` runs on every server of the fleet. It dials out to the control
+`oxarium-node` runs on every server of the fleet. It dials out to the control
 plane over mTLS, long-polls the desired state of its node, converges the host
 to it (containers, WireGuard mesh, instance network, firewall) and reports
 what it observes. The protocol is `contract/fleet-protocol.md`; this README
@@ -19,12 +19,12 @@ describes the agent side.
                  ▲ join / renew        ▲ long-poll         ▲ report
                  │                     │ desired           │
 ┌────────────────┴─────────────────────┴───────────────────┴──────────────┐
-│ paas-node (one current-thread tokio runtime)                             │
+│ oxarium-node (one current-thread tokio runtime)                             │
 │                                                                          │
 │  poller ──validate──► desired.json (cache) ──watch──► reconciler ──┐     │
 │  renewer (2/3 of lifetime, or on 401)        status ◄────────────┘ │     │
 │  reporter (interval from server, debounced 1/s on change)          │     │
-│  status writer (status.json for `paas-node status`)                 │     │
+│  status writer (status.json for `oxarium-node status`)                 │     │
 │                                                                    ▼     │
 │        RuntimeDriver              NetworkDriver           StorageDriver  │
 │   containerd gRPC (unix sock)  WireGuard + CNI + nftables   dir (ZFS: it.3)│
@@ -40,14 +40,14 @@ describes the agent side.
 | `agent` | `join`, the daemon tasks, fencing, local status |
 | `reconciler` | level-triggered convergence loop, health checks, at-most-once operations |
 | `runtime::containerd` | containerd 2.x driver (gRPC over the unix socket) |
-| `network` | WireGuard (`paas0`) via netlink, per-container netns + CNI bridge (`paas-br0`), nftables table `inet paas_node` |
+| `network` | WireGuard (`oxarium0`) via netlink, per-container netns + CNI bridge (`oxarium-br0`), nftables table `inet oxarium_node` |
 | `storage` | storage driver trait + `dir` implementation (ZFS comes with iteration 3) |
 | `metrics` | usage from `/proc` and cgroup v2 |
 
 ### Join
 
-`paas-node join --server URL --token T --ca-pin sha256:HEX` (token also from
-`PAAS_NODE_JOIN_TOKEN`, which keeps it out of `ps`):
+`oxarium-node join --server URL --token T --ca-pin sha256:HEX` (token also from
+`OXARIUM_NODE_JOIN_TOKEN`, which keeps it out of `ps`):
 
 1. Generates the node's P-256 key and WireGuard key locally.
 2. Connects with a custom rustls verifier: the server chain must contain a CA
@@ -55,11 +55,11 @@ describes the agent side.
    (signatures, validity, server name) must verify against that CA as the only
    trust anchor. Only then is the token sent. TLS 1.3 only.
 3. Checks the answer: certificate issued **for our key**, `CN` and SAN
-   `urn:paas:node:<id>` match the returned node id, the returned CA matches the
+   `urn:oxarium:node:<id>` match the returned node id, the returned CA matches the
    pin, addresses parse. Then writes keys (0600), certificates and `node.json`
    (written last: it marks the node as joined).
 
-### Daemon (`paas-node run`)
+### Daemon (`oxarium-node run`)
 
 - **Poller:** `GET /agent/v1/desired?since=…&wait=55`, first with `since=0`
   after every start. Valid documents are cached in `desired.json` before they
@@ -69,7 +69,7 @@ describes the agent side.
   least every 10 s. Nothing is touched until a desired state is known (cache
   or server): an unknown state never removes workloads.
   - adopts running containers after a restart (only containers in the
-    `paas` namespace with `paas.managed=true` and a consistent id/label set);
+    `oxarium` namespace with `oxarium.managed=true` and a consistent id/label set);
   - replaces a changed generation make-before-break (new container started,
     old one removed once the new one ran or failed permanently);
   - stops and removes anything not listed (container, snapshot, netns, files);
@@ -93,7 +93,7 @@ describes the agent side.
 - **Errors:** 429/5xx/network → exponential backoff with jitter 1 s → 60 s
   (honours `Retry-After`), cached state keeps being enforced. `403
   node_revoked` → **fence**: every managed container is stopped and removed,
-  netns/CNI state released, `paas0` and the firewall table removed, keys,
+  netns/CNI state released, `oxarium0` and the firewall table removed, keys,
   certificates and cached state shredded, status `fenced`, exit code **3**
   (systemd: `RestartPreventExitStatus=3`).
 - **Signals:** SIGTERM/SIGINT stop only the agent.
@@ -101,10 +101,10 @@ describes the agent side.
 ### Containers (runtime driver)
 
 - containerd 2.x native API over `/run/containerd/containerd.sock`, namespace
-  `paas` (configurable), labels `paas.managed`, `paas.instance`,
-  `paas.generation`, `paas.address`, `paas.spec-hash`, `paas.sandbox`. Container
+  `oxarium` (configurable), labels `oxarium.managed`, `oxarium.instance`,
+  `oxarium.generation`, `oxarium.address`, `oxarium.spec-hash`, `oxarium.sandbox`. Container
   id `i-<instance uuid>-g<generation>`.
-- Pull: Transfer service (registry → image store with `paas.managed=true`,
+- Pull: Transfer service (registry → image store with `oxarium.managed=true`,
   host platform, unpack into overlayfs). Public registries only in iteration 2.
 - Create: lease → resolve index → manifest → config from the content store
   (size-capped, digest-verified) → snapshot on the layer chain id → container
@@ -118,7 +118,7 @@ describes the agent side.
   masked/readonly `/proc` paths, read-only `/sys` and cgroupfs, read-only
   `resolv.conf`/`hosts`/`hostname`.
 - Tasks: runc v2 shim or runsc shim; stdout/stderr written by the shim to
-  `/var/log/paas-node/<id>.log` (capped at 16 MiB, one rotated copy), so the
+  `/var/log/oxarium-node/<id>.log` (capped at 16 MiB, one rotated copy), so the
   agent holds no pipes. runc gets a `file://` URI; the runsc shim has no
   `file://` support, so the agent pre-creates the file (0600) and passes the
   plain path. Before a runsc start the agent removes a stale
@@ -128,21 +128,21 @@ describes the agent side.
 
 ### Network
 
-- **Mesh:** `paas0` (WireGuard, kernel module) via rtnetlink + the WireGuard
+- **Mesh:** `oxarium0` (WireGuard, kernel module) via rtnetlink + the WireGuard
   generic-netlink family. Key, port and peers are converged by diff: peers
   not listed are removed, changed peers get `REPLACE_ALLOWEDIPS`, unchanged
-  peers keep their sessions. Overlay address on `paas0`, route for the whole
-  instance range via `paas0` (the local /24 is more specific, on the bridge).
+  peers keep their sessions. Overlay address on `oxarium0`, route for the whole
+  instance range via `oxarium0` (the local /24 is more specific, on the bridge).
 - **Instances:** each container gets a network namespace pinned by the agent
-  (`/run/paas-node/netns/<id>`, created with `unshare` + bind mount, no helper
+  (`/run/oxarium-node/netns/<id>`, created with `unshare` + bind mount, no helper
   process) before the container exists, so runc *and* gVisor see the
-  interface at create time. The CNI `bridge` plugin (bridge `paas-br0`,
+  interface at create time. The CNI `bridge` plugin (bridge `oxarium-br0`,
   gateway `.1`) with `static` IPAM gives it an address chosen by the agent
-  (lowest free in `.2–.254`) and recorded on the container (`paas.address`):
+  (lowest free in `.2–.254`) and recorded on the container (`oxarium.address`):
   stable across task restarts, agent restarts and reboots.
-- **Firewall** (`table inet paas_node`, replaced atomically with `nft -f -`):
+- **Firewall** (`table inet oxarium_node`, replaced atomically with `nft -f -`):
   into the instance subnet only replies, traffic from the overlay/instance
-  ranges **arriving on `paas0` or the bridge**, and the node itself; everything
+  ranges **arriving on `oxarium0` or the bridge**, and the node itself; everything
   else is dropped and counted. Instances may not reach link-local addresses
   (cloud metadata), may not open connections to any node's host services
   (bridge input, overlay addresses). Outbound traffic to non-fleet addresses is
@@ -150,31 +150,31 @@ describes the agent side.
 
 ## Configuration
 
-Precedence: defaults < `/etc/paas-node/config.toml` < `PAAS_NODE_*`
+Precedence: defaults < `/etc/oxarium-node/config.toml` < `OXARIUM_NODE_*`
 environment < flags. Unknown TOML keys are rejected; all errors are reported
 together.
 
 | key (`config.toml`) | env | default |
 | --- | --- | --- |
-| `state_dir` | `PAAS_NODE_STATE_DIR` | `/var/lib/paas-node` |
-| `run_dir` | `PAAS_NODE_RUN_DIR` | `/run/paas-node` |
-| `log_dir` | `PAAS_NODE_LOG_DIR` | `/var/log/paas-node` |
-| `containerd_socket` | `PAAS_NODE_CONTAINERD_SOCKET` | `/run/containerd/containerd.sock` |
-| `containerd_namespace` | `PAAS_NODE_CONTAINERD_NAMESPACE` | `paas` |
-| `snapshotter` | `PAAS_NODE_SNAPSHOTTER` | `overlayfs` |
-| `cni_bin_dir` | `PAAS_NODE_CNI_BIN_DIR` | `/opt/cni/bin` |
-| `nft_binary` | `PAAS_NODE_NFT_BINARY` | `/usr/sbin/nft` |
+| `state_dir` | `OXARIUM_NODE_STATE_DIR` | `/var/lib/oxarium-node` |
+| `run_dir` | `OXARIUM_NODE_RUN_DIR` | `/run/oxarium-node` |
+| `log_dir` | `OXARIUM_NODE_LOG_DIR` | `/var/log/oxarium-node` |
+| `containerd_socket` | `OXARIUM_NODE_CONTAINERD_SOCKET` | `/run/containerd/containerd.sock` |
+| `containerd_namespace` | `OXARIUM_NODE_CONTAINERD_NAMESPACE` | `oxarium` |
+| `snapshotter` | `OXARIUM_NODE_SNAPSHOTTER` | `overlayfs` |
+| `cni_bin_dir` | `OXARIUM_NODE_CNI_BIN_DIR` | `/opt/cni/bin` |
+| `nft_binary` | `OXARIUM_NODE_NFT_BINARY` | `/usr/sbin/nft` |
 | `shim_search_path` | — | `/usr/local/bin`, `/usr/bin`, `/usr/local/sbin`, `/usr/sbin` |
-| `storage_dir` | `PAAS_NODE_STORAGE_DIR` | `/var/lib/paas-node/volumes` |
-| `disk_path` | `PAAS_NODE_DISK_PATH` | `/var/lib/containerd` |
-| `instance_dns` | `PAAS_NODE_INSTANCE_DNS` (comma list) | `1.1.1.1, 9.9.9.9` |
-| `advertise_address` | `PAAS_NODE_ADVERTISE_ADDRESS` | detected (route to the server) |
+| `storage_dir` | `OXARIUM_NODE_STORAGE_DIR` | `/var/lib/oxarium-node/volumes` |
+| `disk_path` | `OXARIUM_NODE_DISK_PATH` | `/var/lib/containerd` |
+| `instance_dns` | `OXARIUM_NODE_INSTANCE_DNS` (comma list) | `1.1.1.1, 9.9.9.9` |
+| `advertise_address` | `OXARIUM_NODE_ADVERTISE_ADDRESS` | detected (route to the server) |
 | `labels` (table) | — (`--label k=v`) | — |
 | `wireguard_listen_port` | — | `51820` |
 | `stop_timeout_seconds`, `pids_limit`, `max_log_bytes` | — | `10`, `4096`, 16 MiB |
-| `log_format`, `log_level` | `PAAS_NODE_LOG_FORMAT`, `PAAS_NODE_LOG_LEVEL` | `json`, `info` |
+| `log_format`, `log_level` | `OXARIUM_NODE_LOG_FORMAT`, `OXARIUM_NODE_LOG_LEVEL` | `json`, `info` |
 
-`paas-node status [--json]` prints the local view (node, connection, last
+`oxarium-node status [--json]` prints the local view (node, connection, last
 report, certificate expiry, generations, instances) from `status.json`.
 
 ## How a real server joins
@@ -187,15 +187,15 @@ uses its own namespace), runc ≥ 1.6.0, CNI plugins ≥ 1.10.0 (`bridge`,
 
 ```sh
 # 1. install (checksum from the release notes)
-sudo dist/install.sh --url https://…/paas-node-x86_64 --sha256 <hex>
+sudo dist/install.sh --url https://…/oxarium-node-x86_64 --sha256 <hex>
 # 2. join: command shown once by the dashboard
-sudo PAAS_NODE_JOIN_TOKEN=pjt_… paas-node join --server https://cp.example.com:8443 --ca-pin sha256:<hex>
+sudo OXARIUM_NODE_JOIN_TOKEN=oxj_… oxarium-node join --server https://cp.example.com:8443 --ca-pin sha256:<hex>
 # 3. run
-sudo systemctl enable --now paas-node
-paas-node status
+sudo systemctl enable --now oxarium-node
+oxarium-node status
 ```
 
-`dist/paas-node.service` sandboxes the agent as far as its job allows: capability
+`dist/oxarium-node.service` sandboxes the agent as far as its job allows: capability
 bounding set `NET_ADMIN SYS_ADMIN NET_RAW`, `NoNewPrivileges`, syscall filter,
 address families, namespace restriction to `net`, MDWE, memory/tasks limits.
 It deliberately does **not** use options that create a private mount namespace
@@ -204,35 +204,35 @@ runc, started by containerd outside the unit, must see.
 
 ## Dev cluster (`dev/`)
 
-Compose project `paas-nodes`, docker network `paas-fleet`, three privileged
+Compose project `oxarium-nodes`, docker network `oxarium-fleet`, three privileged
 "server" containers (kind-style: `privileged`, `cgroup: private`, `init`, no
 host network or PID namespace, only `/lib/modules` mounted read-only), each
 running containerd 2.3.8 + runc 1.6.0 + CNI 1.10.0 + nftables + WireGuard
-tools + gVisor 20261207.3 + paas-node, and a fake control plane (`fakecp`,
+tools + gVisor 20261207.3 + oxarium-node, and a fake control plane (`fakecp`,
 admin API on `127.0.0.1:8491`).
 
 ```sh
-dev/build.sh          # static binaries -> dev/.bin, images paas-nodes/{node,fakecp}:dev
+dev/build.sh          # static binaries -> dev/.bin, images oxarium-nodes/{node,fakecp}:dev
 dev/e2e.sh            # build, run the 8 scenarios, tear down (KEEP=1 keeps it running)
 ```
 
 The node entrypoint moves itself into a child cgroup (cgroup v2 delegation),
-starts containerd, joins when `PAAS_NODE_JOIN_TOKEN` is set, and supervises
-`paas-node run` (restarted after a kill or crash, not after exit code 3).
+starts containerd, joins when `OXARIUM_NODE_JOIN_TOKEN` is set, and supervises
+`oxarium-node run` (restarted after a kill or crash, not after exit code 3).
 
 **Joining the real control plane** instead of `fakecp`: the backend
 publishes its agent listener on the host's loopback only (`127.0.0.1:8490`),
 which containers cannot reach, so `dev/compose.backend.yaml` also attaches the
-nodes to the backend's network (`paas_default`) and dials
-`https://paas-backend-1:8443`. That name is already in the backend's
+nodes to the backend's network (`oxarium_default`) and dials
+`https://oxarium-backend-1:8443`. That name is already in the backend's
 `AGENT_PUBLIC_HOSTS`, so it is in its server certificate.
 
 ```sh
-PAAS_CA_PIN=sha256:<pin> NODE1_TOKEN=pjt_… NODE2_TOKEN=pjt_… NODE3_TOKEN=pjt_… \
+OXARIUM_NODE_CA_PIN=sha256:<pin> NODE1_TOKEN=oxj_… NODE2_TOKEN=oxj_… NODE3_TOKEN=oxj_… \
   docker compose -f dev/compose.yaml -f dev/compose.backend.yaml up -d node1 node2 node3
 ```
 
-`PAAS_SERVER` and `PAAS_BACKEND_NETWORK` override the URL and network name.
+`OXARIUM_NODE_SERVER` and `OXARIUM_BACKEND_NETWORK` override the URL and network name.
 
 ## Tests
 
@@ -276,7 +276,7 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
 2. **Firewall additions:** besides the contract's default policy, instances
    cannot reach link-local/metadata addresses or any node's own services
    (overlay addresses, bridge input), and fleet source addresses are accepted
-   only on `paas0`/`paas-br0` (anti-spoofing). The iteration-3 wake API on the
+   only on `oxarium0`/`oxarium-br0` (anti-spoofing). The iteration-3 wake API on the
    overlay will need an explicit exception for routers.
 3. **Peer validation:** a peer's `allowed_ips` must lie inside the overlay or
    instance ranges, may not overlap other peers or cover this node's own
@@ -289,7 +289,7 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
 
 - The agent listener must send the **fleet CA in its certificate chain**
   (leaf + CA); the pin is checked against a certificate in the presented chain.
-- Node certificates: `CN=<node_id>`, SAN URI `urn:paas:node:<node_id>`,
+- Node certificates: `CN=<node_id>`, SAN URI `urn:oxarium:node:<node_id>`,
   issued for the CSR's key, EKU clientAuth. `ca_pem` in the join answer must
   be the pinned CA.
 - Problem documents need the `code` field (`node_revoked`,

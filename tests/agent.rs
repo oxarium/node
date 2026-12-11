@@ -13,13 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{FakeNetwork, FakeRuntime, eventually};
-use paas_fakecp::{Handle, Options};
-use paas_node::agent::AgentError;
-use paas_node::agent::daemon::{Exit, run_with};
-use paas_node::agent::join::{JoinArgs, join};
-use paas_node::config::Config;
-use paas_node::identity::WireguardKey;
-use paas_node::state::StateDir;
+use oxarium_fakecp::{Handle, Options};
+use oxarium_node::agent::AgentError;
+use oxarium_node::agent::daemon::{Exit, run_with};
+use oxarium_node::agent::join::{JoinArgs, join};
+use oxarium_node::config::Config;
+use oxarium_node::identity::WireguardKey;
+use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 const WAIT: Duration = Duration::from_secs(20);
 
 async fn control_plane(state: &Path, port: u16, cert_ttl: Duration) -> Handle {
-    paas_fakecp::start(Options {
+    oxarium_fakecp::start(Options {
         agent_bind: SocketAddr::from(([127, 0, 0, 1], port)),
         state_path: Some(state.to_path_buf()),
         cert_ttl,

@@ -1,13 +1,13 @@
 [Unit]
-Description=paas node agent (converges this server to the control plane's desired state)
-Documentation=https://github.com/paas/paas/blob/main/node/README.md
+Description=oxarium node agent (converges this server to the control plane's desired state)
+Documentation=https://github.com/oxarium/oxarium/blob/main/node/README.md
 Wants=network-online.target containerd.service
 After=network-online.target containerd.service
 
 [Service]
 Type=exec
-ExecStart=/usr/local/bin/paas-node run
-Environment=PAAS_NODE_LOG_FORMAT=json
+ExecStart=/usr/local/bin/oxarium-node run
+Environment=OXARIUM_NODE_LOG_FORMAT=json
 Restart=always
 RestartSec=2
 # Exit code 3: the control plane revoked this node and the agent fenced
@@ -25,7 +25,7 @@ UMask=0077
 
 # --- Sandboxing -------------------------------------------------------------
 # The agent must share the host mount namespace: it pins network
-# namespaces with bind mounts under /run/paas-node/netns that runc (started
+# namespaces with bind mounts under /run/oxarium-node/netns that runc (started
 # by containerd, outside this unit) must see. Every option that gives the
 # unit a private mount namespace (ProtectSystem=, ProtectHome=, PrivateTmp=,
 # ReadWritePaths=, ProtectKernelTunables=, ProtectKernelModules=,

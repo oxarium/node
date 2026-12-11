@@ -1,7 +1,7 @@
-//! `paas-fakecp`: runs the fake control plane (dev cluster, manual tests).
+//! `oxarium-fakecp`: runs the fake control plane (dev cluster, manual tests).
 //!
 //! ```text
-//! paas-fakecp [--agent-bind ADDR] [--admin-bind ADDR] [--state FILE]
+//! oxarium-fakecp [--agent-bind ADDR] [--admin-bind ADDR] [--state FILE]
 //!             [--host NAME]... [--cert-ttl SECONDS] [--report-interval SECONDS]
 //! ```
 
@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-fn parse(args: &[String]) -> Result<paas_fakecp::Options, String> {
-    let mut o = paas_fakecp::Options {
+fn parse(args: &[String]) -> Result<oxarium_fakecp::Options, String> {
+    let mut o = oxarium_fakecp::Options {
         agent_bind: SocketAddr::from(([0, 0, 0, 0], 8443)),
         admin_bind: Some(SocketAddr::from(([0, 0, 0, 0], 8491))),
         hosts: vec![],
@@ -64,7 +64,7 @@ fn main() -> ExitCode {
         }
     };
     runtime.block_on(async {
-        match paas_fakecp::start(options).await {
+        match oxarium_fakecp::start(options).await {
             Ok(handle) => {
                 tracing::info!(agent = %handle.agent_addr, admin = ?handle.admin_addr, pin = %handle.ca_pin, "fake control plane listening");
                 match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {

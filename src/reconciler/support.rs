@@ -66,7 +66,7 @@ pub async fn http_check(address: Ipv4Addr, port: u16, path: &str, timeout: Durat
         });
         let request = http::Request::get(path)
             .header(HOST, format!("{address}:{port}"))
-            .header(USER_AGENT, concat!("paas-node-health/", env!("CARGO_PKG_VERSION")))
+            .header(USER_AGENT, concat!("oxarium-node-health/", env!("CARGO_PKG_VERSION")))
             .body(Empty::<Bytes>::new())
             .map_err(|e| format!("request: {e}"));
         let result = match request {

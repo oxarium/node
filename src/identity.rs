@@ -72,7 +72,7 @@ impl NodeKey {
             .map_err(|e| err(format!("cannot build the CSR: {e}")))?;
         let mut dn = rcgen::DistinguishedName::new();
         let cn: String = hostname.chars().filter(|c| c.is_ascii_graphic()).take(64).collect();
-        dn.push(rcgen::DnType::CommonName, if cn.is_empty() { "paas-node".to_owned() } else { cn });
+        dn.push(rcgen::DnType::CommonName, if cn.is_empty() { "oxarium-node".to_owned() } else { cn });
         params.distinguished_name = dn;
         let csr = params.serialize_request(&key).map_err(|e| err(format!("cannot sign the CSR: {e}")))?;
         csr.pem().map_err(|e| err(format!("cannot encode the CSR: {e}")))

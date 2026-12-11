@@ -1,4 +1,4 @@
-//! `paas-node run`: the long-running agent.
+//! `oxarium-node run`: the long-running agent.
 //!
 //! Tasks (one current-thread tokio runtime):
 //! * **poller**: long-polls `GET /agent/v1/desired` (first with `since=0`
@@ -10,7 +10,7 @@
 //!   and, debounced to one per second, whenever the status changes;
 //! * **renewer**: renews the node certificate at 2/3 of its lifetime, or
 //!   when the control plane answers `401`;
-//! * **status writer**: keeps `status.json` current for `paas-node status`.
+//! * **status writer**: keeps `status.json` current for `oxarium-node status`.
 //!
 //! `403 node_revoked` from any call fences the node: every managed
 //! instance is stopped and removed, the mesh is torn down, credentials and
@@ -166,7 +166,7 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
     let state = StateDir::open(&config.state_dir).map_err(state_err("state dir"))?;
     if !state.is_joined() {
         return Err(AgentError::Usage(format!(
-            "this node has not joined a fleet ({} is missing); run `paas-node join` first",
+            "this node has not joined a fleet ({} is missing); run `oxarium-node join` first",
             state.node_path().display()
         )));
     }
@@ -564,7 +564,7 @@ async fn renew_once(
         }
     };
     let (_, cert) = identity::parse_cert_pem(&response.certificate_pem).map_err(|e| failed(e.to_string()))?;
-    let uri = format!("urn:paas:node:{}", node.node_id);
+    let uri = format!("urn:oxarium:node:{}", node.node_id);
     if cert.common_name.as_deref() != Some(node.node_id.as_str()) || !cert.san_uris.contains(&uri) {
         return Err(failed("renewed certificate names another node".to_owned()));
     }

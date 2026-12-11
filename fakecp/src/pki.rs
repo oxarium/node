@@ -28,7 +28,7 @@ impl Ca {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(e("CA key"))?;
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "paas fleet CA (fake control plane)");
+        dn.push(DnType::CommonName, "oxarium fleet CA (fake control plane)");
         params.distinguished_name = dn;
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages =
@@ -77,15 +77,16 @@ impl Ca {
     }
 
     /// Node certificate: the CSR's key, `CN=<node_id>`, SAN
-    /// `urn:paas:node:<node_id>`; the CSR subject is ignored.
+    /// `urn:oxarium:node:<node_id>`; the CSR subject is ignored.
     pub fn node_cert(&self, csr_pem: &str, node_id: &str, ttl: Duration) -> PkiResult<String> {
         let csr = CertificateSigningRequestParams::from_pem(csr_pem).map_err(e("CSR"))?;
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, node_id);
         params.distinguished_name = dn;
-        params.subject_alt_names =
-            vec![SanType::URI(Ia5String::try_from(format!("urn:paas:node:{node_id}")).map_err(|err| err.to_string())?)];
+        params.subject_alt_names = vec![SanType::URI(
+            Ia5String::try_from(format!("urn:oxarium:node:{node_id}")).map_err(|err| err.to_string())?,
+        )];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         let now = OffsetDateTime::now_utc();
@@ -104,12 +105,12 @@ pub fn pem_to_der(pem: &str) -> PkiResult<Vec<u8>> {
     CertificateDer::from_pem_slice(pem.as_bytes()).map(|d| d.to_vec()).map_err(|err| format!("PEM: {err}"))
 }
 
-/// Node id from a client certificate (SAN `urn:paas:node:<id>`).
+/// Node id from a client certificate (SAN `urn:oxarium:node:<id>`).
 pub fn node_id_from_cert(der: &[u8]) -> Option<String> {
     let (_, cert) = X509Certificate::from_der(der).ok()?;
     let san = cert.subject_alternative_name().ok()??;
     san.value.general_names.iter().find_map(|name| match name {
-        x509_parser::extensions::GeneralName::URI(uri) => uri.strip_prefix("urn:paas:node:").map(str::to_owned),
+        x509_parser::extensions::GeneralName::URI(uri) => uri.strip_prefix("urn:oxarium:node:").map(str::to_owned),
         _ => None,
     })
 }

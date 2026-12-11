@@ -1,22 +1,22 @@
 #!/bin/sh
-# Installs the paas-node agent and its systemd unit.
+# Installs the oxarium-node agent and its systemd unit.
 #
-#   install.sh --url https://.../paas-node-x86_64 --sha256 <64 hex>
-#   install.sh --binary ./paas-node --sha256 <64 hex>
+#   install.sh --url https://.../oxarium-node-x86_64 --sha256 <64 hex>
+#   install.sh --binary ./oxarium-node --sha256 <64 hex>
 #
 # The binary is installed only if its SHA-256 matches the given checksum
 # (taken from the release notes / dashboard, not from the same server as
 # the binary). Then join and start:
 #
-#   PAAS_NODE_JOIN_TOKEN=pjt_... paas-node join --server https://cp:8443 --ca-pin sha256:...
-#   systemctl enable --now paas-node
+#   OXARIUM_NODE_JOIN_TOKEN=oxj_... oxarium-node join --server https://cp:8443 --ca-pin sha256:...
+#   systemctl enable --now oxarium-node
 set -eu
 
 url=""
 binary=""
 sha=""
 prefix="/usr/local"
-unit_src="$(dirname "$0")/paas-node.service"
+unit_src="$(dirname "$0")/oxarium-node.service"
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 
@@ -42,23 +42,23 @@ trap 'rm -rf "$tmp"' EXIT
 if [ -n "$url" ]; then
   case "$url" in https://*) ;; *) die "--url must use https://" ;; esac
   command -v curl >/dev/null || die "curl is required for --url"
-  curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/paas-node" "$url"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/oxarium-node" "$url"
 else
-  cp "$binary" "$tmp/paas-node"
+  cp "$binary" "$tmp/oxarium-node"
 fi
 
-actual="$(sha256sum "$tmp/paas-node" | awk '{print $1}')"
+actual="$(sha256sum "$tmp/oxarium-node" | awk '{print $1}')"
 expected="$(printf '%s' "$sha" | tr 'A-F' 'a-f')"
 [ "$actual" = "$expected" ] || die "checksum mismatch: expected $expected, got $actual (not installed)"
-chmod 0755 "$tmp/paas-node"
-"$tmp/paas-node" version >/dev/null || die "the binary does not run on this machine"
+chmod 0755 "$tmp/oxarium-node"
+"$tmp/oxarium-node" version >/dev/null || die "the binary does not run on this machine"
 
 install -d -m 0755 "$prefix/bin"
-install -m 0755 "$tmp/paas-node" "$prefix/bin/paas-node"
-install -d -m 0755 /etc/paas-node
-install -d -m 0700 /var/lib/paas-node /var/log/paas-node
-sed "s#/usr/local/bin/paas-node#$prefix/bin/paas-node#" "$unit_src" > "$tmp/paas-node.service"
-install -m 0644 "$tmp/paas-node.service" /etc/systemd/system/paas-node.service
+install -m 0755 "$tmp/oxarium-node" "$prefix/bin/oxarium-node"
+install -d -m 0755 /etc/oxarium-node
+install -d -m 0700 /var/lib/oxarium-node /var/log/oxarium-node
+sed "s#/usr/local/bin/oxarium-node#$prefix/bin/oxarium-node#" "$unit_src" > "$tmp/oxarium-node.service"
+install -m 0644 "$tmp/oxarium-node.service" /etc/systemd/system/oxarium-node.service
 command -v systemctl >/dev/null && systemctl daemon-reload
 
 # Prerequisites (reported, never installed by this script).
@@ -68,6 +68,6 @@ for plugin in bridge static; do [ -x "/opt/cni/bin/$plugin" ] || missing="$missi
 [ -d /sys/module/wireguard ] || modprobe -n wireguard 2>/dev/null || missing="$missing wireguard-module"
 [ -n "$missing" ] && echo "warning: missing prerequisites:$missing"
 
-echo "installed $prefix/bin/paas-node ($("$prefix/bin/paas-node" version))"
-echo "next: PAAS_NODE_JOIN_TOKEN=pjt_... paas-node join --server https://<control-plane>:8443 --ca-pin sha256:<hex>"
-echo "      systemctl enable --now paas-node"
+echo "installed $prefix/bin/oxarium-node ($("$prefix/bin/oxarium-node" version))"
+echo "next: OXARIUM_NODE_JOIN_TOKEN=oxj_... oxarium-node join --server https://<control-plane>:8443 --ca-pin sha256:<hex>"
+echo "      systemctl enable --now oxarium-node"

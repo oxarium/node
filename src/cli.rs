@@ -6,18 +6,18 @@ use std::path::PathBuf;
 use crate::config::Overrides;
 
 pub const USAGE: &str = "\
-paas-node — node agent of the fleet
+oxarium-node — node agent of the fleet
 
 USAGE:
-  paas-node join --server URL --token TOKEN --ca-pin sha256:HEX
+  oxarium-node join --server URL --token TOKEN --ca-pin sha256:HEX
                  [--advertise-address IP] [--label key=value]... [--state-dir DIR] [--config FILE]
-  paas-node run [--state-dir DIR] [--config FILE]
-  paas-node status [--json] [--state-dir DIR] [--config FILE]
-  paas-node version
+  oxarium-node run [--state-dir DIR] [--config FILE]
+  oxarium-node status [--json] [--state-dir DIR] [--config FILE]
+  oxarium-node version
 
-The join token may also be given in PAAS_NODE_JOIN_TOKEN (keeps it out of
-the process list). Configuration: /etc/paas-node/config.toml and
-PAAS_NODE_* environment variables (see README.md).
+The join token may also be given in OXARIUM_NODE_JOIN_TOKEN (keeps it out of
+the process list). Configuration: /etc/oxarium-node/config.toml and
+OXARIUM_NODE_* environment variables (see README.md).
 
 Exit codes: 0 ok, 1 failure, 2 usage, 3 node revoked (credentials wiped).
 ";
@@ -43,7 +43,7 @@ impl PartialEq for Overrides {
 impl Eq for Overrides {}
 
 /// Parses `args` (without the program name). `env_token` is the value of
-/// `PAAS_NODE_JOIN_TOKEN`.
+/// `OXARIUM_NODE_JOIN_TOKEN`.
 pub fn parse(args: &[String], env_token: Option<String>) -> Result<Command, String> {
     let Some((sub, rest)) = args.split_first() else { return Ok(Command::Help) };
     let mut overrides = Overrides::default();
@@ -84,8 +84,10 @@ pub fn parse(args: &[String], env_token: Option<String>) -> Result<Command, Stri
     match sub.as_str() {
         "join" => {
             let server = server.ok_or("join needs --server")?;
-            let token =
-                token.or(env_token).filter(|t| !t.is_empty()).ok_or("join needs --token (or PAAS_NODE_JOIN_TOKEN)")?;
+            let token = token
+                .or(env_token)
+                .filter(|t| !t.is_empty())
+                .ok_or("join needs --token (or OXARIUM_NODE_JOIN_TOKEN)")?;
             let ca_pin = ca_pin.ok_or("join needs --ca-pin")?;
             Ok(Command::Join { server, token, ca_pin, overrides })
         }
@@ -109,10 +111,10 @@ mod tests {
     fn join_flags_and_env_token() {
         let cmd = parse(
             &args(&["join", "--server", "https://cp:8443", "--ca-pin=sha256:ab", "--label", "a=b", "--label=c=d"]),
-            Some("pjt_x_y".into()),
+            Some("oxj_x_y".into()),
         );
         let Ok(Command::Join { server, token, ca_pin, overrides }) = cmd else { panic!("{cmd:?}") };
-        assert_eq!((server.as_str(), token.as_str(), ca_pin.as_str()), ("https://cp:8443", "pjt_x_y", "sha256:ab"));
+        assert_eq!((server.as_str(), token.as_str(), ca_pin.as_str()), ("https://cp:8443", "oxj_x_y", "sha256:ab"));
         assert_eq!(overrides.labels, vec!["a=b".to_owned(), "c=d".to_owned()]);
     }
 

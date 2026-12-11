@@ -944,7 +944,7 @@ fn parse_operation(value: &serde_json::Value) -> Result<Operation, ValidationErr
 }
 
 /// Join labels (contract): keys `^[a-z0-9][a-z0-9.\-/]{0,62}$`, values ≤ 63
-/// characters, at most 16; `pool`, `node_id` and `paas.*` are reserved.
+/// characters, at most 16; `pool`, `node_id` and `oxarium.*` are reserved.
 pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), ValidationError> {
     if labels.len() > 16 {
         return Err(invalid("at most 16 labels"));
@@ -961,7 +961,7 @@ pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), Validati
                 truncate(key, 64)
             )));
         }
-        if key == "pool" || key == "node_id" || key.starts_with("paas.") {
+        if key == "pool" || key == "node_id" || key.starts_with("oxarium.") {
             return Err(invalid(format!("label key {key:?} is reserved")));
         }
         if value.chars().count() > 63 || value.chars().any(|c| c.is_control()) {
@@ -1203,7 +1203,7 @@ mod tests {
         ok.insert("region".to_owned(), "ap-southeast-3".to_owned());
         ok.insert("topology.example/zone".to_owned(), "a".to_owned());
         assert!(validate_labels(&ok).is_ok());
-        for key in ["pool", "node_id", "paas.x", "Upper", "-x", ""] {
+        for key in ["pool", "node_id", "oxarium.x", "Upper", "-x", ""] {
             let mut bad = BTreeMap::new();
             bad.insert(key.to_owned(), "v".to_owned());
             assert!(validate_labels(&bad).is_err(), "{key:?}");

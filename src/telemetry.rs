@@ -24,7 +24,7 @@ impl std::str::FromStr for LogFormat {
 }
 
 /// Installs the global subscriber. `filter` uses the `target=level,...`
-/// syntax (`info`, `warn,paas_node=debug`). Logs go to stderr.
+/// syntax (`info`, `warn,oxarium_node=debug`). Logs go to stderr.
 pub fn init(format: LogFormat, filter: &str) -> Result<(), String> {
     let targets: Targets = filter.parse().map_err(|err| format!("invalid log level {filter:?}: {err}"))?;
     let result = match format {

@@ -41,7 +41,7 @@ pub fn create(path: &Path) -> io::Result<bool> {
     }
     let target = path.to_path_buf();
     let result = std::thread::Builder::new()
-        .name("paas-netns".to_owned())
+        .name("oxarium-netns".to_owned())
         .spawn(move || -> nix::Result<()> {
             // Only this thread changes namespace; it exits right after.
             nix::sched::unshare(CloneFlags::CLONE_NEWNET)?;

@@ -1,4 +1,4 @@
-//! `paas-node`: the node agent of the fleet.
+//! `oxarium-node`: the node agent of the fleet.
 //!
 //! The agent dials out to the control plane (mTLS), long-polls the desired
 //! state of its node, converges the host to it through drivers (runtime,

@@ -295,17 +295,17 @@ mod tests {
             },
             spec_hash: String::new(),
             address: Ipv4Addr::new(10, 96, 7, 2),
-            netns_path: PathBuf::from("/run/paas-node/netns/x"),
+            netns_path: PathBuf::from("/run/oxarium-node/netns/x"),
             hostname: "h".into(),
-            etc_dir: PathBuf::from("/run/paas-node/instances/x"),
+            etc_dir: PathBuf::from("/run/oxarium-node/instances/x"),
             pids_limit: 4096,
         };
-        let spec =
-            build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/paas/x").unwrap_or_else(|e| panic!("{e}"));
+        let spec = build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.pointer("/linux/resources/memory/limit"), Some(&json!(64u64 << 20)));
         assert_eq!(spec.pointer("/linux/resources/cpu/quota"), Some(&json!(25_000)));
         assert_eq!(spec.pointer("/linux/resources/pids/limit"), Some(&json!(4096)));
-        assert_eq!(spec.pointer("/linux/namespaces/5/path"), Some(&json!("/run/paas-node/netns/x")));
+        assert_eq!(spec.pointer("/linux/namespaces/5/path"), Some(&json!("/run/oxarium-node/netns/x")));
         assert_eq!(spec.pointer("/process/noNewPrivileges"), Some(&json!(true)));
         let caps =
             spec.pointer("/process/capabilities/bounding").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -317,7 +317,7 @@ mod tests {
         }
         let empty = ProcessConfig::default();
         assert!(matches!(
-            build(&request, &empty, &ProcessIdentity { uid: 0, gid: 0 }, "/paas/x"),
+            build(&request, &empty, &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x"),
             Err(RuntimeError::Invalid(_))
         ));
     }

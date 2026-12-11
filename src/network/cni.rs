@@ -14,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 use super::{BRIDGE_INTERFACE, NetError};
 use crate::validate::Ipv4Net;
 
-pub const NETWORK_NAME: &str = "paas";
+pub const NETWORK_NAME: &str = "oxarium";
 const PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -124,7 +124,7 @@ mod tests {
     fn bridge_config_uses_static_ipam_without_masquerade() {
         let subnet: Ipv4Net = "10.96.7.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
         let cfg = bridge_config(&subnet, Ipv4Addr::new(10, 96, 7, 1), Ipv4Addr::new(10, 96, 7, 9));
-        assert_eq!(cfg.pointer("/bridge"), Some(&json!("paas-br0")));
+        assert_eq!(cfg.pointer("/bridge"), Some(&json!("oxarium-br0")));
         assert_eq!(cfg.pointer("/ipMasq"), Some(&json!(false)));
         assert_eq!(cfg.pointer("/ipam/type"), Some(&json!("static")));
         assert_eq!(cfg.pointer("/ipam/addresses/0/address"), Some(&json!("10.96.7.9/24")));

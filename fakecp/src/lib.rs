@@ -4,9 +4,9 @@
 //! unauthenticated admin API meant for a private network only.
 //!
 //! Implemented: fleet CA and CA pin, server certificate with the CA in the
-//! chain, single-use expiring join tokens (`pjt_<id>_<secret>`, only the
+//! chain, single-use expiring join tokens (`oxj_<id>_<secret>`, only the
 //! secret's SHA-256 is stored), node certificates (`CN=<id>`, SAN
-//! `urn:paas:node:<id>`, configurable lifetime), mTLS identification,
+//! `urn:oxarium:node:<id>`, configurable lifetime), mTLS identification,
 //! per-node generations with long-poll wake-up, report intake (final
 //! operation results drop the operation), WireGuard peer lists, overlay and
 //! instance subnet allocation, revocation (`403 node_revoked`).
@@ -280,10 +280,10 @@ async fn join(State(inner): State<AppState>, body: axum::body::Bytes) -> Respons
     {
         return problem(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     }
-    // pjt_<id>_<secret>
+    // oxj_<id>_<secret>
     let parts: Vec<&str> = req.token.splitn(3, '_').collect();
     let (token_id, secret) = match parts.as_slice() {
-        ["pjt", id, secret] => ((*id).to_owned(), (*secret).to_owned()),
+        ["oxj", id, secret] => ((*id).to_owned(), (*secret).to_owned()),
         _ => return problem(StatusCode::UNAUTHORIZED, "join_token_invalid"),
     };
     let ca = inner.read(|d| pki::Ca { cert_pem: d.ca_cert_pem.clone(), key_pem: d.ca_key_pem.clone() });
@@ -552,7 +552,7 @@ fn create_token(inner: &Inner, req: &TokenRequest) -> String {
         used: false,
     };
     inner.with(|d| d.tokens.push(token));
-    format!("pjt_{id}_{secret}")
+    format!("oxj_{id}_{secret}")
 }
 
 fn set_list(inner: &Inner, id: &str, f: impl FnOnce(&mut Node)) -> Option<u64> {

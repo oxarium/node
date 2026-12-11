@@ -1,4 +1,4 @@
-# paas-node security
+# oxarium-node security
 
 The agent runs as root on every server and drives containerd, so it is a
 high-value target. This document lists what it defends against, how, and
@@ -54,7 +54,7 @@ Controls:
   layers, so a hostile image cannot point the agent at host files).
 - **Peers:** a control plane can add WireGuard peers, but their allowed IPs
   are limited to the fleet ranges, and the firewall only trusts fleet sources
-  that arrive on `paas0` (cryptographically bound to a peer key).
+  that arrive on `oxarium0` (cryptographically bound to a peer key).
 - **Join:** the token is sent only after the server chain verified against
   the pinned CA; the returned certificate must be for the node's own key and
   the returned CA must equal the pin. TLS 1.3 only, no fallback.
@@ -75,7 +75,7 @@ Controls:
   gVisor), per-instance cgroup limits for CPU, memory (no swap) and PIDs, log
   files capped at 16 MiB.
 - **Network:** instances can not open connections to the host (input on
-  `paas-br0` only allows replies and ICMP), to any node's host services
+  `oxarium-br0` only allows replies and ICMP), to any node's host services
   (overlay addresses), or to link-local/metadata endpoints
   (169.254.0.0/16). Traffic into other instances is accepted only from fleet
   ranges on the overlay or the bridge. `NET_RAW` is not granted, so instances
@@ -125,7 +125,7 @@ dependency and binary size; revisit before GA.
   fsync + rename), state dir forced to 0700, `Debug` impls redact them,
   never logged, zeroized in memory where the crates allow (`Zeroizing`,
   `x25519-dalek` zeroize), overwritten before unlinking when fencing.
-- systemd unit (`dist/paas-node.service`): capability bounding set
+- systemd unit (`dist/oxarium-node.service`): capability bounding set
   `CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW`, `NoNewPrivileges`, syscall
   filter `@system-service @mount` minus `@clock @debug @module @raw-io
   @reboot @swap …`, address families `unix inet inet6 netlink packet`,

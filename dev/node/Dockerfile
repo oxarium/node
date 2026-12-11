@@ -1,5 +1,5 @@
 # Dev "server" image: Debian trixie + containerd 2.x + runc + CNI plugins +
-# WireGuard tools + nftables (+ gVisor), running paas-node. Every download
+# WireGuard tools + nftables (+ gVisor), running oxarium-node. Every download
 # is pinned to a version with all known CVEs fixed and verified by checksum
 # (see SECURITY.md for the CVE table).
 FROM debian:trixie-slim
@@ -53,9 +53,9 @@ RUN if [ "${WITH_GVISOR}" = "1" ]; then \
     fi
 
 COPY dev/node/containerd.toml /etc/containerd/config.toml
-COPY dev/node/entrypoint.sh /usr/local/bin/paas-dev-entrypoint
-COPY dev/.bin/paas-node /usr/local/bin/paas-node
-RUN chmod 0755 /usr/local/bin/paas-dev-entrypoint /usr/local/bin/paas-node \
- && mkdir -p /etc/paas-node
+COPY dev/node/entrypoint.sh /usr/local/bin/oxarium-dev-entrypoint
+COPY dev/.bin/oxarium-node /usr/local/bin/oxarium-node
+RUN chmod 0755 /usr/local/bin/oxarium-dev-entrypoint /usr/local/bin/oxarium-node \
+ && mkdir -p /etc/oxarium-node
 
-ENTRYPOINT ["/usr/local/bin/paas-dev-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/oxarium-dev-entrypoint"]

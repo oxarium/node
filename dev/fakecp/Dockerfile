@@ -1,4 +1,4 @@
 FROM debian:trixie-slim
-COPY dev/.bin/paas-fakecp /usr/local/bin/paas-fakecp
-RUN chmod 0755 /usr/local/bin/paas-fakecp && mkdir -p /data
-ENTRYPOINT ["/usr/local/bin/paas-fakecp"]
+COPY dev/.bin/oxarium-fakecp /usr/local/bin/oxarium-fakecp
+RUN chmod 0755 /usr/local/bin/oxarium-fakecp && mkdir -p /data
+ENTRYPOINT ["/usr/local/bin/oxarium-fakecp"]

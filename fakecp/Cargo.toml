@@ -1,5 +1,5 @@
 [package]
-name = "paas-fakecp"
+name = "oxarium-fakecp"
 version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ description = "Fake control plane: minimal, faithful server side of the fleet pr
 path = "src/lib.rs"
 
 [[bin]]
-name = "paas-fakecp"
+name = "oxarium-fakecp"
 path = "src/main.rs"
 
 [dependencies]

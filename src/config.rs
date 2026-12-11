@@ -1,5 +1,5 @@
-//! Agent configuration: defaults < `/etc/paas-node/config.toml` < environment
-//! (`PAAS_NODE_*`) < command-line flags. Validated once; all problems are
+//! Agent configuration: defaults < `/etc/oxarium-node/config.toml` < environment
+//! (`OXARIUM_NODE_*`) < command-line flags. Validated once; all problems are
 //! reported together.
 
 use std::collections::BTreeMap;
@@ -11,8 +11,8 @@ use serde::Deserialize;
 
 use crate::telemetry::LogFormat;
 
-pub const DEFAULT_CONFIG_PATH: &str = "/etc/paas-node/config.toml";
-pub const DEFAULT_STATE_DIR: &str = "/var/lib/paas-node";
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/oxarium-node/config.toml";
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/oxarium-node";
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -48,10 +48,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
-            run_dir: PathBuf::from("/run/paas-node"),
-            log_dir: PathBuf::from("/var/log/paas-node"),
+            run_dir: PathBuf::from("/run/oxarium-node"),
+            log_dir: PathBuf::from("/var/log/oxarium-node"),
             containerd_socket: PathBuf::from("/run/containerd/containerd.sock"),
-            containerd_namespace: "paas".to_owned(),
+            containerd_namespace: "oxarium".to_owned(),
             snapshotter: "overlayfs".to_owned(),
             cni_bin_dir: PathBuf::from("/opt/cni/bin"),
             nft_binary: PathBuf::from("/usr/sbin/nft"),
@@ -59,7 +59,7 @@ impl Default for Config {
                 .iter()
                 .map(PathBuf::from)
                 .collect(),
-            storage_dir: PathBuf::from("/var/lib/paas-node/volumes"),
+            storage_dir: PathBuf::from("/var/lib/oxarium-node/volumes"),
             disk_path: PathBuf::from("/var/lib/containerd"),
             instance_dns: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)],
             log_format: LogFormat::Json,
@@ -115,7 +115,7 @@ impl Config {
     /// missing explicitly named one is an error.
     pub fn load(overrides: &Overrides) -> Result<Self, String> {
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let (path, explicit) = match (&overrides.config_path, env("PAAS_NODE_CONFIG")) {
+        let (path, explicit) = match (&overrides.config_path, env("OXARIUM_NODE_CONFIG")) {
             (Some(p), _) => (p.clone(), true),
             (None, Some(p)) => (PathBuf::from(p), true),
             (None, None) => (PathBuf::from(DEFAULT_CONFIG_PATH), false),
@@ -138,17 +138,17 @@ impl Config {
                 }
             };
         }
-        set!(state_dir, file.state_dir, "PAAS_NODE_STATE_DIR");
-        set!(run_dir, file.run_dir, "PAAS_NODE_RUN_DIR");
-        set!(log_dir, file.log_dir, "PAAS_NODE_LOG_DIR");
-        set!(containerd_socket, file.containerd_socket, "PAAS_NODE_CONTAINERD_SOCKET");
-        set!(containerd_namespace, file.containerd_namespace, "PAAS_NODE_CONTAINERD_NAMESPACE");
-        set!(snapshotter, file.snapshotter, "PAAS_NODE_SNAPSHOTTER");
-        set!(cni_bin_dir, file.cni_bin_dir, "PAAS_NODE_CNI_BIN_DIR");
-        set!(nft_binary, file.nft_binary, "PAAS_NODE_NFT_BINARY");
-        set!(storage_dir, file.storage_dir, "PAAS_NODE_STORAGE_DIR");
-        set!(disk_path, file.disk_path, "PAAS_NODE_DISK_PATH");
-        set!(log_level, file.log_level, "PAAS_NODE_LOG_LEVEL");
+        set!(state_dir, file.state_dir, "OXARIUM_NODE_STATE_DIR");
+        set!(run_dir, file.run_dir, "OXARIUM_NODE_RUN_DIR");
+        set!(log_dir, file.log_dir, "OXARIUM_NODE_LOG_DIR");
+        set!(containerd_socket, file.containerd_socket, "OXARIUM_NODE_CONTAINERD_SOCKET");
+        set!(containerd_namespace, file.containerd_namespace, "OXARIUM_NODE_CONTAINERD_NAMESPACE");
+        set!(snapshotter, file.snapshotter, "OXARIUM_NODE_SNAPSHOTTER");
+        set!(cni_bin_dir, file.cni_bin_dir, "OXARIUM_NODE_CNI_BIN_DIR");
+        set!(nft_binary, file.nft_binary, "OXARIUM_NODE_NFT_BINARY");
+        set!(storage_dir, file.storage_dir, "OXARIUM_NODE_STORAGE_DIR");
+        set!(disk_path, file.disk_path, "OXARIUM_NODE_DISK_PATH");
+        set!(log_level, file.log_level, "OXARIUM_NODE_LOG_LEVEL");
         if let Some(v) = file.shim_search_path {
             c.shim_search_path = v;
         }
@@ -156,13 +156,13 @@ impl Config {
             c.state_dir = state_dir.clone();
         }
 
-        if let Some(v) = env("PAAS_NODE_LOG_FORMAT").or(file.log_format) {
+        if let Some(v) = env("OXARIUM_NODE_LOG_FORMAT").or(file.log_format) {
             match v.parse() {
                 Ok(f) => c.log_format = f,
                 Err(e) => errors.push(e),
             }
         }
-        let dns = env("PAAS_NODE_INSTANCE_DNS")
+        let dns = env("OXARIUM_NODE_INSTANCE_DNS")
             .map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>())
             .or(file.instance_dns);
         if let Some(list) = dns {
@@ -198,7 +198,7 @@ impl Config {
         }
 
         let advertise =
-            overrides.advertise_address.clone().or(env("PAAS_NODE_ADVERTISE_ADDRESS")).or(file.advertise_address);
+            overrides.advertise_address.clone().or(env("OXARIUM_NODE_ADVERTISE_ADDRESS")).or(file.advertise_address);
         if let Some(a) = advertise {
             match a.parse::<IpAddr>() {
                 Ok(ip) if !ip.is_unspecified() && !ip.is_multicast() => c.advertise_address = Some(ip),
@@ -276,21 +276,21 @@ mod tests {
     fn precedence_defaults_file_env_flags() {
         let c = build(
             "state_dir = \"/srv/a\"\nlog_level = \"debug\"\n[labels]\nregion = \"ap-southeast-3\"\n",
-            &[("PAAS_NODE_STATE_DIR", "/srv/b")],
+            &[("OXARIUM_NODE_STATE_DIR", "/srv/b")],
             Overrides { state_dir: Some("/srv/c".into()), labels: vec!["zone=a".into()], ..Default::default() },
         )
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(c.state_dir, PathBuf::from("/srv/c"));
         assert_eq!(c.log_level, "debug");
         assert_eq!(c.labels.len(), 2);
-        assert_eq!(c.containerd_namespace, "paas");
+        assert_eq!(c.containerd_namespace, "oxarium");
     }
 
     #[test]
     fn errors_are_collected() {
         let err = build(
             "pids_limit = 1\ncontainerd_namespace = \"Bad NS\"\n",
-            &[("PAAS_NODE_LOG_FORMAT", "xml")],
+            &[("OXARIUM_NODE_LOG_FORMAT", "xml")],
             Overrides { labels: vec!["pool=x".into(), "novalue".into()], ..Default::default() },
         )
         .err()

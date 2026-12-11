@@ -1,4 +1,4 @@
-//! The agent's nftables table (`inet paas_node`), replaced atomically.
+//! The agent's nftables table (`inet oxarium_node`), replaced atomically.
 //!
 //! Policy (contract "Default policy"):
 //! * into the instance subnet: replies to connections instances opened,
@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 use super::{BRIDGE_INTERFACE, NetError, WIREGUARD_INTERFACE};
 use crate::validate::Ipv4Net;
 
-pub const TABLE: &str = "paas_node";
+pub const TABLE: &str = "oxarium_node";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -127,13 +127,13 @@ mod tests {
             instance_subnet: "10.96.7.0/24".parse().unwrap_or_else(|e| panic!("{e}")),
         };
         let text = ruleset(&p);
-        assert!(text.starts_with("table inet paas_node\ndelete table inet paas_node\n"));
+        assert!(text.starts_with("table inet oxarium_node\ndelete table inet oxarium_node\n"));
         assert!(text.contains(
-            "ip daddr 10.96.7.0/24 iifname { \"paas0\", \"paas-br0\" } ip saddr { 10.90.0.0/16, 10.96.0.0/12 } accept"
+            "ip daddr 10.96.7.0/24 iifname { \"oxarium0\", \"oxarium-br0\" } ip saddr { 10.90.0.0/16, 10.96.0.0/12 } accept"
         ));
         assert!(text.contains("ip daddr 10.96.7.0/24 counter drop"));
         assert!(text.contains(
-            "ip saddr 10.96.7.0/24 ip daddr != { 10.90.0.0/16, 10.96.0.0/12 } oifname != \"paas-br0\" masquerade"
+            "ip saddr 10.96.7.0/24 ip daddr != { 10.90.0.0/16, 10.96.0.0/12 } oifname != \"oxarium-br0\" masquerade"
         ));
         assert!(text.contains("169.254.0.0/16"));
     }

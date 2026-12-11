@@ -1,4 +1,4 @@
-//! WireGuard mesh over netlink: the `paas0` link (rtnetlink), its overlay
+//! WireGuard mesh over netlink: the `oxarium0` link (rtnetlink), its overlay
 //! address and the route for the instance range, and the device
 //! configuration (generic netlink `wireguard` family). Peers are converged
 //! by diff, so unchanged peers keep their sessions.

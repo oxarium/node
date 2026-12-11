@@ -829,7 +829,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "paas-fakecp"
+name = "oxarium-fakecp"
 version = "0.2.0"
 dependencies = [
  "axum",
@@ -854,7 +854,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "paas-node"
+name = "oxarium-node"
 version = "0.2.0"
 dependencies = [
  "bytes",
@@ -872,7 +872,7 @@ dependencies = [
  "netlink-packet-route",
  "netlink-packet-wireguard",
  "nix",
- "paas-fakecp",
+ "oxarium-fakecp",
  "prost",
  "prost-types",
  "rcgen",

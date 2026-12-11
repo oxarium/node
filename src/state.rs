@@ -1,4 +1,4 @@
-//! The agent's state directory (default `/var/lib/paas-node`, mode 0700).
+//! The agent's state directory (default `/var/lib/oxarium-node`, mode 0700).
 //!
 //! Layout:
 //!
@@ -12,7 +12,7 @@
 //! | `desired.json` | 0600 | last accepted desired state (raw JSON) |
 //! | `operations.json` | 0600 | operation ids already run (at-most-once) |
 //! | `runtime.json` | 0600 | per-instance restart counters |
-//! | `status.json` | 0600 | last report, for `paas-node status` |
+//! | `status.json` | 0600 | last report, for `oxarium-node status` |
 //!
 //! Every write goes to a temporary file created with its final mode
 //! (`O_EXCL`), is fsynced, renamed over the target and the directory is

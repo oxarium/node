@@ -20,12 +20,12 @@ use time::OffsetDateTime;
 
 use crate::validate::{ContainerSpec, ImageRef, Sandbox};
 
-pub const LABEL_MANAGED: &str = "paas.managed";
-pub const LABEL_INSTANCE: &str = "paas.instance";
-pub const LABEL_GENERATION: &str = "paas.generation";
-pub const LABEL_ADDRESS: &str = "paas.address";
-pub const LABEL_SPEC_HASH: &str = "paas.spec-hash";
-pub const LABEL_SANDBOX: &str = "paas.sandbox";
+pub const LABEL_MANAGED: &str = "oxarium.managed";
+pub const LABEL_INSTANCE: &str = "oxarium.instance";
+pub const LABEL_GENERATION: &str = "oxarium.generation";
+pub const LABEL_ADDRESS: &str = "oxarium.address";
+pub const LABEL_SPEC_HASH: &str = "oxarium.spec-hash";
+pub const LABEL_SANDBOX: &str = "oxarium.sandbox";
 
 /// One container = one generation of one instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -2,11 +2,11 @@
 //! firewall policy.
 //!
 //! [`host::HostNetwork`] is the Linux implementation:
-//! * [`wireguard`]: interface `paas0` via rtnetlink + the WireGuard generic
+//! * [`wireguard`]: interface `oxarium0` via rtnetlink + the WireGuard generic
 //!   netlink family; peers exactly as listed; overlay address and a route
 //!   for the instance range.
 //! * [`netns`] + [`cni`]: one pinned network namespace per container,
-//!   attached to bridge `paas-br0` through the CNI `bridge` plugin with
+//!   attached to bridge `oxarium-br0` through the CNI `bridge` plugin with
 //!   `static` IPAM (the agent allocates addresses from the node's instance
 //!   subnet and records them on the container, so an address is stable
 //!   across task restarts and agent restarts).
@@ -26,8 +26,8 @@ use std::path::PathBuf;
 
 use crate::validate::NetworkConfig;
 
-pub const WIREGUARD_INTERFACE: &str = "paas0";
-pub const BRIDGE_INTERFACE: &str = "paas-br0";
+pub const WIREGUARD_INTERFACE: &str = "oxarium0";
+pub const BRIDGE_INTERFACE: &str = "oxarium-br0";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetError(pub String);

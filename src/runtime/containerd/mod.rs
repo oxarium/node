@@ -10,8 +10,8 @@
 //! * Stdout/stderr go to log files written by the shim itself (`file://`
 //!   for runc, a pre-created file for runsc), so the agent holds no pipes and
 //!   can restart without touching workloads.
-//! * Everything lives in a dedicated namespace (default `paas`) and carries
-//!   `paas.managed=true`; nothing else is ever listed or modified.
+//! * Everything lives in a dedicated namespace (default `oxarium`) and carries
+//!   `oxarium.managed=true`; nothing else is ever listed or modified.
 
 mod api;
 mod channel;
@@ -267,7 +267,7 @@ impl Containerd {
                 Ok(spec::ProcessIdentity { uid, gid: gid.unwrap_or(if uid == 0 { 0 } else { uid }) })
             }
             ImageUser::Named { user, group } => {
-                let view_key = format!("paas-view-{id}");
+                let view_key = format!("oxarium-view-{id}");
                 let mounts = with_timeout(
                     CALL_TIMEOUT,
                     self.snapshots().view(request(
@@ -494,11 +494,11 @@ impl RuntimeDriver for Containerd {
         let config = self.resolve(req.spec.image.as_str()).await?;
         let chain_id = config.chain_id().map_err(RuntimeError::Image)?;
         let process = config.process();
-        let lease = format!("paas-create-{id}");
+        let lease = format!("oxarium-create-{id}");
         self.create_lease(&lease).await?;
         let result = async {
             let user = self.resolve_user(&process, &chain_id, &lease, &id).await?;
-            let cgroups_path = format!("/paas/{id}");
+            let cgroups_path = format!("/oxarium/{id}");
             let spec = spec::build(req, &process, &user, &cgroups_path)?;
             let spec_bytes = serde_json::to_vec(&spec).map_err(|e| RuntimeError::Other(e.to_string()))?;
 
@@ -692,7 +692,7 @@ impl RuntimeDriver for Containerd {
     }
 
     fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {
-        Some(self.config.cgroup_root.join("paas").join(container_id))
+        Some(self.config.cgroup_root.join("oxarium").join(container_id))
     }
 
     fn watch_exits(&self) -> Option<mpsc::Receiver<()>> {

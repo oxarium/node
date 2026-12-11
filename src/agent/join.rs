@@ -1,4 +1,4 @@
-//! `paas-node join`: redeems a join token for a node certificate.
+//! `oxarium-node join`: redeems a join token for a node certificate.
 //!
 //! The token is sent only to a server whose certificate chain leads to the
 //! pinned fleet CA ([`crate::tls::join_config`]). The node key and the
@@ -24,17 +24,17 @@ pub struct JoinArgs {
     pub ca_pin: String,
 }
 
-/// Join tokens: `pjt_<26 base32>_<43 base62>` (checked loosely; the
+/// Join tokens: `oxj_<26 base32>_<43 base62>` (checked loosely; the
 /// server is the authority).
 fn plausible_token(token: &str) -> bool {
-    token.len() <= 128 && token.starts_with("pjt_") && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    token.len() <= 128 && token.starts_with("oxj_") && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 pub fn hostname() -> String {
     let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     let host: String =
         raw.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.').take(253).collect();
-    if host.is_empty() { "paas-node".to_owned() } else { host }
+    if host.is_empty() { "oxarium-node".to_owned() } else { host }
 }
 
 /// The local address used to reach the control plane (no packet is sent).
@@ -55,7 +55,7 @@ fn check_response(response: &JoinResponse, key: &NodeKey, pin: &str) -> Result<(
     if cert.common_name.as_deref() != Some(response.node_id.as_str()) {
         return Err(bad("certificate CN is not the node id".into()));
     }
-    let uri = format!("urn:paas:node:{}", response.node_id);
+    let uri = format!("urn:oxarium:node:{}", response.node_id);
     if !cert.san_uris.contains(&uri) {
         return Err(bad(format!("certificate lacks SAN {uri}")));
     }
@@ -79,7 +79,7 @@ pub async fn join(config: &Config, args: JoinArgs) -> Result<NodeRecord, AgentEr
     let pin = identity::normalize_pin(&args.ca_pin).map_err(|e| AgentError::Usage(e.to_string()))?;
     let pin_bytes = identity::parse_pin(&pin).map_err(|e| AgentError::Usage(e.to_string()))?;
     if !plausible_token(&args.token) {
-        return Err(AgentError::Usage("the join token must look like pjt_<id>_<secret>".into()));
+        return Err(AgentError::Usage("the join token must look like oxj_<id>_<secret>".into()));
     }
     validate::validate_labels(&config.labels).map_err(|e| AgentError::Usage(e.to_string()))?;
 
@@ -150,9 +150,9 @@ mod tests {
 
     #[test]
     fn token_shape() {
-        assert!(plausible_token("pjt_01jabcdefghjkmnpqrstvwxyz0_abcDEF123"));
-        assert!(!plausible_token("pjt_with space"));
+        assert!(plausible_token("oxj_01jabcdefghjkmnpqrstvwxyz0_abcDEF123"));
+        assert!(!plausible_token("oxj_with space"));
         assert!(!plausible_token("token"));
-        assert!(!plausible_token(&format!("pjt_{}", "a".repeat(200))));
+        assert!(!plausible_token(&format!("oxj_{}", "a".repeat(200))));
     }
 }

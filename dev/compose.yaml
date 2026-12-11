@@ -1,33 +1,33 @@
 # Dev fleet: a fake control plane and three privileged "server" containers
 # (kind-style: own cgroup namespace, no host network, no host PID, only
-# /lib/modules mounted read-only). Each runs containerd + paas-node.
+# /lib/modules mounted read-only). Each runs containerd + oxarium-node.
 #
-# To join a real control plane instead of the fake one, set PAAS_SERVER,
-# PAAS_CA_PIN and NODE1_TOKEN/NODE2_TOKEN/NODE3_TOKEN; for the backend/ stack
+# To join a real control plane instead of the fake one, set OXARIUM_NODE_SERVER,
+# OXARIUM_NODE_CA_PIN and NODE1_TOKEN/NODE2_TOKEN/NODE3_TOKEN; for the backend/ stack
 # on this machine add `-f dev/compose.backend.yaml` (see README.md).
-name: paas-nodes
+name: oxarium-nodes
 
 networks:
-  paas-fleet:
-    name: paas-fleet
+  oxarium-fleet:
+    name: oxarium-fleet
 
 x-node: &node
-  image: paas-nodes/node:dev
+  image: oxarium-nodes/node:dev
   privileged: true
   cgroup: private
   init: true
-  networks: [paas-fleet]
+  networks: [oxarium-fleet]
   extra_hosts:
     - "host.docker.internal:host-gateway"
   environment: &node-env
-    PAAS_SERVER: ${PAAS_SERVER:-https://fakecp:8443}
-    PAAS_CA_PIN: ${PAAS_CA_PIN:-}
-    PAAS_NODE_LOG_FORMAT: ${PAAS_NODE_LOG_FORMAT:-json}
-    PAAS_NODE_LOG_LEVEL: ${PAAS_NODE_LOG_LEVEL:-info}
+    OXARIUM_NODE_SERVER: ${OXARIUM_NODE_SERVER:-https://fakecp:8443}
+    OXARIUM_NODE_CA_PIN: ${OXARIUM_NODE_CA_PIN:-}
+    OXARIUM_NODE_LOG_FORMAT: ${OXARIUM_NODE_LOG_FORMAT:-json}
+    OXARIUM_NODE_LOG_LEVEL: ${OXARIUM_NODE_LOG_LEVEL:-info}
 
 services:
   fakecp:
-    image: paas-nodes/fakecp:dev
+    image: oxarium-nodes/fakecp:dev
     command:
       - --agent-bind=0.0.0.0:8443
       - --admin-bind=0.0.0.0:8491
@@ -38,40 +38,40 @@ services:
       - fakecp-data:/data
     ports:
       - "127.0.0.1:${FAKECP_ADMIN_PORT:-8491}:8491"
-    networks: [paas-fleet]
+    networks: [oxarium-fleet]
 
   node1:
     <<: *node
     hostname: node1
     environment:
       <<: *node-env
-      PAAS_NODE_JOIN_TOKEN: ${NODE1_TOKEN:-}
+      OXARIUM_NODE_JOIN_TOKEN: ${NODE1_TOKEN:-}
     volumes:
       - /lib/modules:/lib/modules:ro
       - node1-containerd:/var/lib/containerd
-      - node1-state:/var/lib/paas-node
+      - node1-state:/var/lib/oxarium-node
 
   node2:
     <<: *node
     hostname: node2
     environment:
       <<: *node-env
-      PAAS_NODE_JOIN_TOKEN: ${NODE2_TOKEN:-}
+      OXARIUM_NODE_JOIN_TOKEN: ${NODE2_TOKEN:-}
     volumes:
       - /lib/modules:/lib/modules:ro
       - node2-containerd:/var/lib/containerd
-      - node2-state:/var/lib/paas-node
+      - node2-state:/var/lib/oxarium-node
 
   node3:
     <<: *node
     hostname: node3
     environment:
       <<: *node-env
-      PAAS_NODE_JOIN_TOKEN: ${NODE3_TOKEN:-}
+      OXARIUM_NODE_JOIN_TOKEN: ${NODE3_TOKEN:-}
     volumes:
       - /lib/modules:/lib/modules:ro
       - node3-containerd:/var/lib/containerd
-      - node3-state:/var/lib/paas-node
+      - node3-state:/var/lib/oxarium-node
 
 volumes:
   fakecp-data:
