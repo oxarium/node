@@ -53,6 +53,8 @@ const TICK: Duration = Duration::from_secs(15);
 const SMART_STOP: Duration = Duration::from_secs(10);
 const FAST_STOP: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
+/// Longest time a starting instance runs without its CPU limit.
+const START_BOOST: Duration = Duration::from_secs(15);
 /// How long a start trusts `postmaster.pid` before it polls the socket.
 const PID_FILE_GRACE: Duration = Duration::from_secs(10);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
@@ -107,6 +109,55 @@ pub fn restart_hash(spec: &PostgresSpec) -> String {
         h.update(format!("{k}={v}\0"));
     }
     data_encoding::HEXLOWER.encode(&h.finalize()[..16])
+}
+
+/// The CPU limit of a starting instance, lifted until [`StartBoost::end`]
+/// or [`START_BOOST`], whichever comes first. Works on the cgroup v2 file
+/// directly: the container keeps the limit of its specification, which is
+/// written back.
+struct StartBoost {
+    restore: Option<(PathBuf, String)>,
+    timer: Option<JoinHandle<()>>,
+}
+
+impl StartBoost {
+    fn begin(cgroup_dir: Option<PathBuf>) -> Self {
+        let none = Self { restore: None, timer: None };
+        let Some(file) = cgroup_dir.map(|d| d.join("cpu.max")) else { return none };
+        let Ok(limit) = std::fs::read_to_string(&file) else { return none };
+        let limit = limit.trim().to_owned();
+        // "<quota> <period>": nothing to lift when the quota is already "max".
+        let Some((quota, period)) = limit.split_once(' ') else { return none };
+        if quota == "max" || std::fs::write(&file, format!("max {period}")).is_err() {
+            return none;
+        }
+        let (path, value) = (file.clone(), limit.clone());
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(START_BOOST).await;
+            let _ = std::fs::write(&path, &value);
+        });
+        Self { restore: Some((file, limit)), timer: Some(timer) }
+    }
+
+    fn end(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+        if let Some((file, limit)) = self.restore.take() {
+            // The cgroup is gone when the task died: nothing to restore then.
+            let _ = std::fs::write(&file, &limit);
+        }
+    }
+}
+
+impl Drop for StartBoost {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 /// Deterministic per-instance jitter in `[0, max)`.
@@ -735,10 +786,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
         let timeout = if restoring { RESTORE_TIMEOUT } else { READY_TIMEOUT };
         let task_ms = began.elapsed().as_millis() as u64;
+        // Starting Postgres needs a burst of CPU (100-200 ms of it). Under a
+        // small CFS quota that burst is stretched over many periods and a
+        // waiting client pays for it: lift the limit until the server
+        // accepts connections, for START_BOOST at most.
+        let boost = StartBoost::begin(self.ctx.runtime.cgroup_dir(&c.id));
         // Waking from a clean sleep: the status line is enough, the first
         // connection is the client's.
         let trust_status = was_sleeping && !restoring;
-        if let Err(e) = self.wait_ready(&c.id, timeout, task_started, trust_status).await {
+        let ready = self.wait_ready(&c.id, timeout, task_started, trust_status).await;
+        boost.end();
+        if let Err(e) = ready {
             self.fail(e);
             return;
         }
@@ -1606,6 +1664,30 @@ mod tests {
         v = sample();
         v["resources"]["memory_bytes"] = serde_json::json!(536_870_912u64);
         assert_ne!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
+    }
+
+    #[test]
+    fn start_boost_lifts_the_cpu_limit_and_puts_it_back() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap_or_else(|e| panic!("{e}"));
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+            let file = dir.path().join("cpu.max");
+            let read = || std::fs::read_to_string(&file).unwrap_or_default();
+            std::fs::write(&file, "5000 100000\n").unwrap_or_else(|e| panic!("{e}"));
+            let boost = StartBoost::begin(Some(dir.path().to_path_buf()));
+            assert_eq!(read(), "max 100000");
+            boost.end();
+            assert_eq!(read(), "5000 100000");
+            // Dropped on an early return: restored as well.
+            drop(StartBoost::begin(Some(dir.path().to_path_buf())));
+            assert_eq!(read(), "5000 100000");
+            // No limit, no cgroup: nothing happens.
+            std::fs::write(&file, "max 100000\n").unwrap_or_else(|e| panic!("{e}"));
+            StartBoost::begin(Some(dir.path().to_path_buf())).end();
+            assert_eq!(read(), "max 100000\n");
+            StartBoost::begin(Some(dir.path().join("missing"))).end();
+            StartBoost::begin(None).end();
+        });
     }
 
     #[test]
