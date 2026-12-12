@@ -853,7 +853,7 @@ backend with its own Postgres and fresh random secrets, the real
 OCI registry, an S3 store and six "server" containers (`node1`-`node3`
 compute, `db` db-free, `dbp` db-paid, `edge`). No fake control plane. Host
 ports: `127.0.0.1:8580` (API), `8590` (agents), `5580` (Postgres), `5590`
-(registry). The development stack (compose project `oxarium`, ports
+(registry; `5591` for the token-checking front of the compute scenarios). The development stack (compose project `oxarium`, ports
 8480/8490/5480) is never touched.
 
 ```sh
@@ -862,6 +862,8 @@ SCENARIOS=fleet dev/integration.sh  # iteration 2 only
 SCENARIOS=db dev/integration.sh     # iteration 3 only
 KEEP=1 dev/integration.sh           # leave the stack; dev/int-stack.sh down removes it
 REUSE=1 SCENARIOS=db SKIP="D3 D4 D5" dev/integration.sh   # rerun parts on a kept stack
+SCENARIOS=apps dev/integration.sh   # iteration 4 only (compute; not part of the default)
+REUSE=1 KEEP=1 SCENARIOS=apps ONLY="A3 A4" dev/integration.sh   # rerun some of them
 ```
 
 - *Fleet (iteration 2):* first-run setup with TOTP, join tokens from the admin
@@ -871,6 +873,27 @@ REUSE=1 SCENARIOS=db SKIP="D3 D4 D5" dev/integration.sh   # rerun parts on a kep
   renewal, node failure (agent frozen: `suspect` → `down` → rescheduled; on
   return the stale instance is stopped), cordon/uncordon, drain
   (make-before-break) and removal (fenced, exit code 3, peers drop it).
+- *Compute (iteration 4, `dev/int-apps.sh` and `dev/int-apps-scenarios.sh`,
+  `SCENARIOS=apps`):* the control plane with compute on (`APPS_DOMAIN`, a
+  wildcard certificate made at run time, `COMPUTE_SANDBOX=runc`), the real
+  `oxarium-http-router` (built from `../http-router`) on `edge`, `node1` and
+  `node2` as compute nodes, `node3` as the builder node running the real
+  builder image, the `oxa` CLI built from `../cli`, and a second registry
+  front (`regauth`, host port 5591) that checks the control plane's tokens.
+  Three containers and the nodes have fixed addresses in `172.30.158.0/24`
+  (`INT_NET_PREFIX`): the host and build instances have no Docker DNS.
+  Scenarios: A1 deploy by the CLI (`oxa deploy --image`, images built from
+  the template's Dockerfiles), A2 deploy by the on-platform build (source
+  upload → `build` instance → registry → release), A3 timed wakes through
+  the router (`WAKES`, default 20) and the requests right behind a wake,
+  A4 rollback, A5 requests during a release, A6 preview environment, A7 logs
+  (query, live tail, build output), A8 a token's production deploy held for
+  approval, A9 isolation between two projects, A10 HTTPS with the wildcard
+  certificate, A11 a build over its memory limit, A12 memory at rest, A13
+  (`NEXTJS=1`) the nextjs template through the build path. Every scenario
+  reports PASS, FAIL or NOT RUN with its reason; a failure does not stop the
+  others. `dev/int-token-shim.js` is started only when A2 fails on the token
+  endpoint's `POST` (see the file), and what ran behind it says so.
 - *Databases (iteration 3, `dev/int-db.sh`):*
   - D1 the router runs on `edge` with its three listeners and loads routes;
   - D2 create a database, log in through the router with temporary
