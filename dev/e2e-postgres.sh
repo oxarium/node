@@ -169,6 +169,9 @@ push() { # node-id assoc-name
 
 # ---------------------------------------------------------------------------
 say "setup: data plane, images, fleet"
+# Before the data plane: when this script starts it, its volumes carry the
+# same project label and would count as leftovers.
+teardown || fail "cannot remove the previous oxarium-nodes project"
 docker network inspect oxarium_default >/dev/null 2>&1 || docker network create oxarium_default >/dev/null
 if ! docker inspect -f '{{.State.Running}}' oxarium-registry oxarium-s3 2>/dev/null | grep -qv false; then
   STARTED_DATAPLANE=1
@@ -185,7 +188,6 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 fi
 PG_IMAGE="oxarium-registry:5000/$(cat "$here/.bin/postgres-image")"
 echo "postgres image: $PG_IMAGE; S3 at $OXARIUM_S3_ADDRESS, bucket $BUCKET"
-teardown || fail "cannot remove the previous oxarium-nodes project"
 compose up -d
 wait_for "fake control plane" 60 api "$ADMIN/admin/ca"
 PIN=$(api "$ADMIN/admin/ca" | jq -r .pin)
