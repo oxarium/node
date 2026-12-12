@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::image::ProcessConfig;
 use crate::runtime::{CreateRequest, ExecRequest, RuntimeError, WorkloadNetwork};
+use crate::validate::ServiceIdentity;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub const CPU_PERIOD_US: u64 = 100_000;
@@ -168,6 +169,16 @@ fn full_env(spec: &crate::validate::ContainerSpec) -> std::collections::BTreeMap
     env
 }
 
+/// Capabilities that survive the exec of a process that is not root. Only
+/// the HTTP router has one: it runs as uid 65532 on the host network and
+/// binds 80 and 443. Never a tenant's container.
+fn ambient_capabilities(request: &CreateRequest) -> &'static [&'static str] {
+    let router = request.kind == crate::runtime::WorkloadKind::Container
+        && !request.locked_down
+        && request.spec.identity == Some(ServiceIdentity::HttpRouter);
+    if router { &["CAP_NET_BIND_SERVICE"] } else { &[] }
+}
+
 pub struct ProcessIdentity {
     pub uid: u32,
     pub gid: u32,
@@ -191,6 +202,7 @@ pub fn build(
     let etc = |name: &str| request.etc_dir.join(name).to_string_lossy().into_owned();
     let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
     let capabilities: &[&str] = if request.locked_down { &[] } else { CAPABILITIES };
+    let ambient = ambient_capabilities(request);
 
     let mut mounts = vec![
         json!({ "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] }),
@@ -247,7 +259,9 @@ pub fn build(
             "capabilities": {
                 "bounding": capabilities,
                 "effective": capabilities,
-                "permitted": capabilities
+                "permitted": capabilities,
+                "inheritable": ambient,
+                "ambient": ambient
             },
             "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
             "noNewPrivileges": true,
@@ -380,6 +394,35 @@ mod tests {
             build(&request, &empty, &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x"),
             Err(RuntimeError::Invalid(_))
         ));
+
+        // Nothing survives the exec of a non-root process, except for the
+        // HTTP router, which keeps the right to bind 80 and 443 and no other.
+        assert_eq!(spec.pointer("/process/capabilities/ambient"), Some(&json!([])));
+        assert_eq!(spec.pointer("/process/capabilities/inheritable"), Some(&json!([])));
+        let mut router = request.clone();
+        router.network = WorkloadNetwork::Host;
+        router.spec.identity = Some(ServiceIdentity::HttpRouter);
+        let built = build(&router, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(built.pointer("/process/capabilities/ambient"), Some(&json!(["CAP_NET_BIND_SERVICE"])));
+        assert_eq!(built.pointer("/process/capabilities/inheritable"), Some(&json!(["CAP_NET_BIND_SERVICE"])));
+        assert_eq!(
+            built.pointer("/process/rlimits"),
+            Some(&json!([{ "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 }]))
+        );
+        for (identity, kind) in [
+            (Some(ServiceIdentity::DbRouter), crate::runtime::WorkloadKind::Container),
+            (Some(ServiceIdentity::HttpRouter), crate::runtime::WorkloadKind::App),
+            (None, crate::runtime::WorkloadKind::App),
+        ] {
+            let mut other = router.clone();
+            other.spec.identity = identity;
+            other.kind = kind;
+            let built = build(&other, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(built.pointer("/process/capabilities/ambient"), Some(&json!([])), "{identity:?} {kind:?}");
+            assert_eq!(built.pointer("/process/capabilities/inheritable"), Some(&json!([])));
+        }
 
         // Host network: no network namespace and no (host-wide) net sysctls.
         let mut host = request.clone();

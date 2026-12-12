@@ -1126,6 +1126,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.set(Phase::Dozing, None);
         self.publish();
         self.ctx.pressure.remove(&self.id);
+        let began = Instant::now();
         match self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await {
             Ok(()) => {
                 self.clear_running();
@@ -1134,6 +1135,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 // not take a sleeping instance for one to start.
                 self.save().await;
                 self.set(Phase::Sleeping, None);
+                let stop_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::info!(instance = %self.id, stop_ms, "app instance is asleep");
             }
             Err(e) => {
                 tracing::warn!(instance = %self.id, error = %e, "cannot stop the idle instance; it stays awake");

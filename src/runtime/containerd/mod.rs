@@ -328,7 +328,8 @@ impl Containerd {
         self.config.log_dir.join(format!("{container_id}.log"))
     }
 
-    async fn runtime_name(&self, container_id: &str) -> Result<Option<String>, RuntimeError> {
+    /// The runtime (shim) name and the kind of a container.
+    async fn runtime_and_kind(&self, container_id: &str) -> Result<(Option<String>, WorkloadKind), RuntimeError> {
         let container = with_timeout(
             CALL_TIMEOUT,
             self.containers().get(containers::GetContainerRequest { id: container_id.to_owned() }),
@@ -336,7 +337,68 @@ impl Containerd {
         .await?
         .into_inner()
         .container;
-        Ok(container.and_then(|c| c.runtime).map(|r| r.name))
+        let kind =
+            WorkloadKind::from_label(container.as_ref().and_then(|c| c.labels.get(LABEL_KIND)).map(String::as_str));
+        Ok((container.and_then(|c| c.runtime).map(|r| r.name), kind))
+    }
+
+    async fn rootfs_mounts(&self, container_id: &str) -> Result<Vec<api::containerd::types::Mount>, RuntimeError> {
+        Ok(with_timeout(
+            CALL_TIMEOUT,
+            self.snapshots().mounts(snapshots::MountsRequest {
+                snapshotter: self.config.snapshotter.clone(),
+                key: container_id.to_owned(),
+            }),
+        )
+        .await?
+        .into_inner()
+        .mounts)
+    }
+
+    /// Replaces the writable layer of a container by an empty one on the
+    /// same image layers.
+    async fn reset_rootfs(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let snapshotter = self.config.snapshotter.clone();
+        let info = with_timeout(
+            CALL_TIMEOUT,
+            self.snapshots().stat(snapshots::StatSnapshotRequest {
+                snapshotter: snapshotter.clone(),
+                key: container_id.to_owned(),
+            }),
+        )
+        .await?
+        .into_inner()
+        .info
+        .ok_or_else(|| RuntimeError::Other(format!("{container_id}: snapshot without info")))?;
+        let lease = format!("oxarium-reset-{container_id}");
+        self.create_lease(&lease).await?;
+        let result = async {
+            with_timeout(
+                CALL_TIMEOUT,
+                self.snapshots().remove(snapshots::RemoveSnapshotRequest {
+                    snapshotter: snapshotter.clone(),
+                    key: container_id.to_owned(),
+                }),
+            )
+            .await?;
+            with_timeout(
+                CALL_TIMEOUT,
+                self.snapshots().prepare(request(
+                    snapshots::PrepareSnapshotRequest {
+                        snapshotter,
+                        key: container_id.to_owned(),
+                        parent: info.parent,
+                        labels: HashMap::new(),
+                    },
+                    Some(&lease),
+                )),
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        self.delete_lease(&lease).await;
+        result
     }
 
     fn shim_available(&self, binary: &str) -> bool {
@@ -677,17 +739,24 @@ impl RuntimeDriver for Containerd {
             }
             self.remove_task(container_id).await?;
         }
-        let mounts = with_timeout(
-            CALL_TIMEOUT,
-            self.snapshots().mounts(snapshots::MountsRequest {
-                snapshotter: self.config.snapshotter.clone(),
-                key: container_id.to_owned(),
-            }),
-        )
-        .await?
-        .into_inner()
-        .mounts;
-        let gvisor = self.runtime_name(container_id).await?.as_deref() == Some(RUNSC_SHIM);
+        let mut mounts = self.rootfs_mounts(container_id).await?;
+        let (runtime, kind) = self.runtime_and_kind(container_id).await?;
+        let gvisor = runtime.as_deref() == Some(RUNSC_SHIM);
+        // The writable layer of an app is not durable (see `make_volatile`).
+        if kind == WorkloadKind::App && volatile_supported() {
+            if stale_volatile_marker(&mounts) {
+                // The node went down with the layer mounted: the kernel
+                // refuses to mount it again, and its content is not to be
+                // trusted. The instance starts on an empty layer.
+                tracing::warn!(
+                    container = container_id,
+                    "writable layer was not unmounted cleanly; starting on an empty one"
+                );
+                self.reset_rootfs(container_id).await?;
+                mounts = self.rootfs_mounts(container_id).await?;
+            }
+            make_volatile(&mut mounts);
+        }
         let log = self.log_path(container_id);
         rotate_log(&log);
         let log_uri = if gvisor {
@@ -1041,6 +1110,53 @@ fn remove_stale_filestore(mounts: &[api::containerd::types::Mount], container_id
     }
 }
 
+/// Mounts the writable layer of a container `volatile`: unmounting an
+/// overlay otherwise syncs the whole filesystem under its upper directory,
+/// which on a node that is writing a lot (an image pull, a build) holds
+/// the stop of an instance - and with it a sleep, or the wake that waits
+/// for it - for seconds to minutes. The price is that the layer does not
+/// survive a crash of the node; the layer of an app instance is not a
+/// place for data that must.
+fn make_volatile(mounts: &mut [api::containerd::types::Mount]) {
+    for mount in mounts {
+        if mount.r#type == "overlay"
+            && mount.options.iter().any(|o| o.starts_with("upperdir="))
+            && !mount.options.iter().any(|o| o == "volatile")
+        {
+            mount.options.push("volatile".to_owned());
+        }
+    }
+}
+
+/// Whether a volatile overlay was left mounted when the node went down:
+/// the kernel keeps `work/incompat/volatile` in the work directory while
+/// it is mounted, and refuses to mount the layer again while it exists.
+fn stale_volatile_marker(mounts: &[api::containerd::types::Mount]) -> bool {
+    mounts
+        .iter()
+        .filter(|m| m.r#type == "overlay")
+        .flat_map(|m| m.options.iter())
+        .filter_map(|o| o.strip_prefix("workdir="))
+        .any(|work| Path::new(work).join("work/incompat/volatile").exists())
+}
+
+/// The `volatile` overlay option exists since Linux 5.10.
+fn volatile_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| kernel_at_least(&release, 5, 10))
+    })
+}
+
+fn kernel_at_least(release: &str, major: u32, minor: u32) -> bool {
+    let mut parts = release.trim().split(|c: char| !c.is_ascii_digit());
+    let mut next = || parts.next().and_then(|p| p.parse::<u32>().ok());
+    match (next(), next()) {
+        (Some(a), Some(b)) => (a, b) >= (major, minor),
+        _ => false,
+    }
+}
+
 /// Keeps the previous log (one generation) so a crash loop leaves evidence
 /// but disk use stays bounded.
 fn rotate_log(path: &Path) {
@@ -1053,4 +1169,68 @@ fn previous_log(path: &Path) -> PathBuf {
     let mut previous = path.as_os_str().to_owned();
     previous.push(".1");
     PathBuf::from(previous)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::api::containerd::types::Mount;
+    use super::*;
+
+    fn overlay(work: &Path) -> Mount {
+        Mount {
+            r#type: "overlay".to_owned(),
+            source: "overlay".to_owned(),
+            options: vec![
+                "index=off".to_owned(),
+                format!("workdir={}", work.display()),
+                "upperdir=/snapshots/7/fs".to_owned(),
+                "lowerdir=/snapshots/3/fs".to_owned(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_a_writable_overlay_is_made_volatile_and_only_once() {
+        let read_only = Mount {
+            r#type: "overlay".to_owned(),
+            options: vec!["lowerdir=/snapshots/3/fs:/snapshots/2/fs".to_owned()],
+            ..Default::default()
+        };
+        let bind = Mount {
+            r#type: "bind".to_owned(),
+            options: vec!["rbind".to_owned(), "rw".to_owned()],
+            ..Default::default()
+        };
+        let mut mounts = vec![overlay(Path::new("/snapshots/7/work")), read_only.clone(), bind.clone()];
+        make_volatile(&mut mounts);
+        make_volatile(&mut mounts);
+        assert_eq!(mounts[0].options.iter().filter(|o| *o == "volatile").count(), 1);
+        assert_eq!(mounts[0].options.len(), 5);
+        assert_eq!(mounts[1], read_only);
+        assert_eq!(mounts[2], bind);
+    }
+
+    #[test]
+    fn a_layer_left_mounted_at_a_crash_is_recognised() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mounts = vec![overlay(dir.path())];
+        assert!(!stale_volatile_marker(&mounts));
+        // What the kernel leaves in the work directory after a clean unmount.
+        std::fs::create_dir_all(dir.path().join("work")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!stale_volatile_marker(&mounts));
+        std::fs::create_dir_all(dir.path().join("work/incompat/volatile")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(stale_volatile_marker(&mounts));
+    }
+
+    #[test]
+    fn kernel_releases_are_compared_by_major_and_minor() {
+        assert!(kernel_at_least("6.8.0-151-generic\n", 5, 10));
+        assert!(kernel_at_least("5.10.0", 5, 10));
+        assert!(kernel_at_least("5.15.167.4-microsoft-standard-WSL2", 5, 10));
+        assert!(!kernel_at_least("5.9.16", 5, 10));
+        assert!(!kernel_at_least("4.19.0-27-amd64", 5, 10));
+        assert!(!kernel_at_least("unknown", 5, 10));
+        assert!(!kernel_at_least("", 5, 10));
+    }
 }
