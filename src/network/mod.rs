@@ -14,6 +14,7 @@
 //!   instances except from the overlay, masquerade for outbound).
 
 pub mod cni;
+pub mod conntrack;
 pub mod firewall;
 pub mod host;
 pub mod netns;
@@ -23,7 +24,10 @@ use std::fmt;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
+pub use self::conntrack::Connections;
 use crate::validate::{HostPort, Ipv4Net, NetworkConfig};
 
 pub const WIREGUARD_INTERFACE: &str = "oxarium0";
@@ -53,11 +57,27 @@ pub struct PostgresIngress {
     pub allow_from: Vec<Ipv4Net>,
 }
 
+/// An isolated app instance (`isolation` of its spec).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AppRules {
+    pub address: Ipv4Addr,
+    pub tcp_ports: Vec<u16>,
+    pub udp_ports: Vec<u16>,
+    /// Opaque; only compared for equality.
+    pub group: String,
+    pub ingress_from: Vec<Ipv4Net>,
+    pub egress_routers: Vec<Ipv4Addr>,
+}
+
 /// Firewall rules that depend on the instances (in addition to the node
 /// policy derived from [`NetworkConfig`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstanceRules {
     pub postgres: Vec<PostgresIngress>,
+    pub apps: Vec<AppRules>,
+    /// DNS servers of the instances (reachable by isolated apps even when
+    /// they are inside the fleet ranges).
+    pub dns: Vec<Ipv4Addr>,
     /// Ports of host-network workloads.
     pub host_ports: Vec<HostPort>,
     /// The wake API's port on the overlay address.
@@ -97,6 +117,21 @@ pub trait NetworkDriver: Send + Sync + 'static {
     /// before an instance it covers starts listening. Idempotent.
     fn set_rules(&self, rules: &InstanceRules) -> impl Future<Output = Result<(), NetError>> + Send;
 
+    /// Open inbound TCP connections to this node's instances, by (instance
+    /// address, port), from a count at most `max_age` old. The agent's own
+    /// probes ([`probe_socket`]) are not counted.
+    fn connections(&self, max_age: Duration) -> impl Future<Output = Result<Arc<Connections>, NetError>> + Send;
+
     /// Removes the mesh interface and firewall table (fencing).
     fn teardown(&self) -> impl Future<Output = Result<(), NetError>> + Send;
+}
+
+/// A TCP socket for the agent's own probes of an instance (health checks,
+/// readiness polls): it carries [`conntrack::PROBE_MARK`], so the idle rule
+/// does not count the probe as a client. Without the privilege to set the
+/// mark (tests) the socket is returned unmarked.
+pub fn probe_socket() -> std::io::Result<tokio::net::TcpSocket> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    let _ = nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Mark, &conntrack::PROBE_MARK);
+    Ok(socket)
 }

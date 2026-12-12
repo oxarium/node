@@ -24,7 +24,19 @@
 //!   it is not listed for (`lo` excepted: the node itself), so a workload
 //!   listening on all addresses is not exposed on the public interface;
 //! * outbound traffic from instances to anything outside the fleet ranges
-//!   is masqueraded; overlay traffic keeps its source address.
+//!   is masqueraded; overlay traffic keeps its source address;
+//! * an isolated app instance (contract "App instances", `isolation`)
+//!   accepts only its listed ports and only from its `ingress_from` (and
+//!   the node itself); it reaches its `egress_routers` on TCP 80 and 5432,
+//!   the configured DNS servers and the internet, and nothing else in the
+//!   overlay and instance ranges, on this node's bridge or on the node
+//!   itself. Instances of different isolation groups never exchange a
+//!   frame, whatever their `ingress_from` says. IPv6 is not forwarded
+//!   between instances at all (they have no IPv6 addresses beyond
+//!   link-local ones);
+//! * connections opened from sockets carrying the agent's probe mark get
+//!   that mark as their conntrack mark, so the idle rule can tell the
+//!   agent's own health probes from clients ([`super::conntrack`]).
 //!
 //! The ruleset text is built only from parsed addresses, CIDRs, numbers and
 //! fixed interface names and fed to `nft -f -` on stdin (no shell, no string
@@ -38,6 +50,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
+use super::conntrack::PROBE_MARK;
 use super::{BRIDGE_INTERFACE, InstanceRules, NetError, WIREGUARD_INTERFACE};
 use crate::validate::{HostInterface, Ipv4Net};
 
@@ -56,6 +69,113 @@ pub struct Policy {
 fn set(nets: &[Ipv4Net]) -> String {
     let items: Vec<String> = nets.iter().map(ToString::to_string).collect();
     format!("{{ {} }}", items.join(", "))
+}
+
+fn addresses(list: impl IntoIterator<Item = Ipv4Addr>) -> String {
+    let items: Vec<String> = list.into_iter().map(|a| a.to_string()).collect();
+    format!("{{ {} }}", items.join(", "))
+}
+
+fn ports(list: &[u16]) -> String {
+    let items: Vec<String> = list.iter().map(ToString::to_string).collect();
+    format!("{{ {} }}", items.join(", "))
+}
+
+/// Rules of the isolated app instances: `(inet forward, inet input, bridge
+/// forward)`. Isolation groups appear only as sets of addresses: the group
+/// string of the control plane never reaches the ruleset.
+fn app_rules(p: &Policy) -> (String, String, String) {
+    let apps = &p.rules.apps;
+    let (mut forward, mut input, mut bridge) = (String::new(), String::new(), String::new());
+    if apps.is_empty() {
+        return (forward, input, bridge);
+    }
+    let br = BRIDGE_INTERFACE;
+    let wg = WIREGUARD_INTERFACE;
+    let fleet = format!("{{ {}, {} }}", p.overlay_cidr, p.instance_cidr);
+    let all = addresses(apps.iter().map(|a| a.address));
+    let dns = (!p.rules.dns.is_empty()).then(|| addresses(p.rules.dns.iter().copied()));
+
+    // Different groups never reach each other (before anything is accepted).
+    let mut groups: Vec<&str> = apps.iter().map(|a| a.group.as_str()).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    if groups.len() > 1 {
+        for group in groups {
+            let members = addresses(apps.iter().filter(|a| a.group == group).map(|a| a.address));
+            let rule = format!(
+                "ip daddr {members} ip saddr {all} ip saddr != {members} counter drop comment \"app: another group\""
+            );
+            let _ = writeln!(forward, "\t\t{rule}");
+            let _ = writeln!(bridge, "\t\tether type ip {rule}");
+        }
+    }
+
+    // Outbound: the routers on 80 and 5432, DNS; nothing else in the fleet.
+    for app in apps.iter().filter(|a| !a.egress_routers.is_empty()) {
+        let routers = addresses(app.egress_routers.iter().copied());
+        let _ = writeln!(forward, "\t\tip saddr {} ip daddr {routers} tcp dport {{ 80, 5432 }} accept", app.address);
+    }
+    if let Some(dns) = &dns {
+        let rule = format!("ip saddr {all} ip daddr {dns} meta l4proto {{ tcp, udp }} th dport 53 accept");
+        let _ = writeln!(forward, "\t\t{rule}");
+        let _ = writeln!(input, "\t\tiifname \"{br}\" {rule}");
+    }
+    let _ = writeln!(
+        forward,
+        "\t\tip saddr {all} ip daddr {fleet} counter drop comment \"app: only its routers in the fleet ranges\""
+    );
+
+    // The node itself: only when it is one of the instance's routers.
+    let here: Vec<Ipv4Addr> =
+        apps.iter().filter(|a| a.egress_routers.contains(&p.overlay_address)).map(|a| a.address).collect();
+    if !here.is_empty() {
+        let here = addresses(here);
+        let _ = writeln!(
+            input,
+            "\t\tiifname \"{br}\" ip saddr {here} ip daddr {} tcp dport {{ 80, 5432 }} jump host_ports",
+            p.overlay_address
+        );
+    }
+    let _ = writeln!(
+        input,
+        "\t\tiifname \"{br}\" ip saddr {all} counter drop comment \"app: only its routers on the node\""
+    );
+
+    // Inbound: the listed ports from `ingress_from`.
+    for app in apps {
+        let a = app.address;
+        if app.ingress_from.is_empty() {
+            continue;
+        }
+        let allow = set(&app.ingress_from);
+        for (proto, list) in [("tcp", &app.tcp_ports), ("udp", &app.udp_ports)] {
+            if list.is_empty() {
+                continue;
+            }
+            let list = ports(list);
+            let _ = writeln!(
+                forward,
+                "\t\tip daddr {a} {proto} dport {list} iifname {{ \"{wg}\", \"{br}\" }} ip saddr {allow} accept"
+            );
+            let _ = writeln!(bridge, "\t\tether type ip ip daddr {a} {proto} dport {list} ip saddr {allow} accept");
+            // The bridge family is stateless here: let the answers back,
+            // never a connection the instance opens itself.
+            let answer = if proto == "tcp" { " tcp flags & (syn | ack) != syn" } else { "" };
+            let _ =
+                writeln!(bridge, "\t\tether type ip ip saddr {a} {proto} sport {list} ip daddr {allow}{answer} accept");
+        }
+    }
+    let _ = writeln!(forward, "\t\tip daddr {all} counter drop comment \"app: only ingress_from on its ports\"");
+    let _ = writeln!(
+        bridge,
+        "\t\tether type ip ip daddr {all} counter drop comment \"app: only ingress_from on its ports\""
+    );
+    let _ = writeln!(
+        bridge,
+        "\t\tether type ip ip saddr {all} counter drop comment \"app: no direct traffic to instances\""
+    );
+    (forward, input, bridge)
 }
 
 pub fn ruleset(p: &Policy) -> String {
@@ -85,6 +205,8 @@ pub fn ruleset(p: &Policy) -> String {
             "\t\tether type ip ip daddr {a} counter drop comment \"postgres: only ingress_from on 5432\""
         );
     }
+
+    let (app_forward, app_input, app_bridge) = app_rules(p);
 
     // The node's own ports.
     let mut input = String::new();
@@ -117,9 +239,10 @@ pub fn ruleset(p: &Policy) -> String {
             "\t\tiifname != \"lo\" tcp dport {port} counter drop comment \"host port: not on this interface\""
         );
     }
+    let mut wake = String::new();
     if let Some(port) = p.rules.wake_port {
         let _ = writeln!(
-            input,
+            wake,
             "\t\tiifname \"{wg}\" ip daddr {} ip saddr {overlay} tcp dport {port} accept comment \"wake API\"",
             p.overlay_address
         );
@@ -135,17 +258,24 @@ table inet {TABLE} {{
 		type filter hook forward priority filter; policy accept;
 		ct state established,related accept
 		ip saddr {subnet} ip daddr 169.254.0.0/16 counter drop comment \"instances may not reach link-local / metadata\"
-		ip saddr {subnet} ip daddr {overlay} counter drop comment \"instances may not open connections to nodes\"
+{app_forward}		ip saddr {subnet} ip daddr {overlay} counter drop comment \"instances may not open connections to nodes\"
 {pg_forward}		ip daddr {subnet} iifname {{ \"{wg}\", \"{br}\" }} ip saddr {fleet} accept
 		ip daddr {subnet} counter drop comment \"default deny into instances\"
 	}}
+	chain host_ports {{
+{input}	}}
 	chain input {{
 		type filter hook input priority filter; policy accept;
 		ct state established,related accept
-{input}		iifname \"{br}\" ip protocol icmp accept
+{app_input}		jump host_ports
+{wake}		iifname \"{br}\" ip protocol icmp accept
 		iifname \"{br}\" counter drop comment \"instances may not open connections to the node\"
 		iifname \"{wg}\" ip protocol icmp accept
 		iifname \"{wg}\" counter drop comment \"overlay: only listed ports\"
+	}}
+	chain output {{
+		type filter hook output priority filter; policy accept;
+		meta mark {PROBE_MARK:#x} ct mark set meta mark
 	}}
 	chain postrouting {{
 		type nat hook postrouting priority srcnat; policy accept;
@@ -155,7 +285,8 @@ table inet {TABLE} {{
 table bridge {TABLE} {{
 	chain forward {{
 		type filter hook forward priority filter; policy accept;
-{pg_bridge}	}}
+		ether type ip6 counter drop comment \"no IPv6 between instances\"
+{app_bridge}{pg_bridge}	}}
 }}
 "
     )
@@ -214,7 +345,7 @@ impl Firewall {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::PostgresIngress;
+    use crate::network::{AppRules, PostgresIngress};
     use crate::validate::HostPort;
 
     fn net(s: &str) -> Ipv4Net {
@@ -264,6 +395,7 @@ mod tests {
             ],
             wake_port: Some(8491),
             advertise_address: Some(Ipv4Addr::new(172, 18, 0, 5)),
+            ..Default::default()
         };
         let text = ruleset(&policy(rules));
         let pg = text.find("ip daddr 10.96.7.12 tcp dport 5432 iifname").unwrap_or(usize::MAX);
@@ -292,5 +424,127 @@ mod tests {
         let accept = text.find("iifname \"lo\" tcp dport 9432 accept").unwrap_or(usize::MAX);
         let closed = text.find("iifname != \"lo\" tcp dport 5432").unwrap_or(0);
         assert!(accept < closed);
+    }
+
+    fn app(last: u8, group: &str, ingress: &[&str], routers: &[[u8; 4]]) -> AppRules {
+        AppRules {
+            address: Ipv4Addr::new(10, 96, 7, last),
+            tcp_ports: vec![8080],
+            udp_ports: vec![],
+            group: group.to_owned(),
+            ingress_from: ingress.iter().map(|c| net(c)).collect(),
+            egress_routers: routers.iter().map(|r| Ipv4Addr::from(*r)).collect(),
+        }
+    }
+
+    /// Position of `needle` in `text` (panics when it is missing).
+    fn at(text: &str, needle: &str) -> usize {
+        text.find(needle).unwrap_or_else(|| panic!("missing rule: {needle}\n{text}"))
+    }
+
+    pub fn app_policy() -> Policy {
+        policy(InstanceRules {
+            apps: vec![
+                app(5, "env-a", &["10.90.0.3/32"], &[[10, 90, 0, 3]]),
+                app(6, "env-a", &["10.90.0.3/32", "10.90.0.7/32"], &[[10, 90, 0, 3], [10, 90, 0, 7]]),
+                app(9, "env-b\" accept; #", &[], &[]),
+            ],
+            postgres: vec![PostgresIngress {
+                address: Ipv4Addr::new(10, 96, 7, 12),
+                allow_from: vec![net("10.90.0.3/32")],
+            }],
+            host_ports: vec![HostPort {
+                port: 80,
+                interface: HostInterface::Overlay,
+                allow_from: vec![net("10.96.0.0/12")],
+            }],
+            dns: vec![Ipv4Addr::new(10, 90, 0, 53)],
+            wake_port: Some(8491),
+            advertise_address: None,
+        })
+    }
+
+    #[test]
+    fn app_isolation_rules() {
+        let text = ruleset(&app_policy());
+        let (inet, bridge) = text.split_at(at(&text, "table bridge oxarium_node {"));
+        let all = "{ 10.96.7.5, 10.96.7.6, 10.96.7.9 }";
+
+        // Outbound: the instance's routers on 80 and 5432, DNS, then nothing in the fleet ranges.
+        let routers = at(inet, "ip saddr 10.96.7.6 ip daddr { 10.90.0.3, 10.90.0.7 } tcp dport { 80, 5432 } accept");
+        at(inet, "ip saddr 10.96.7.5 ip daddr { 10.90.0.3 } tcp dport { 80, 5432 } accept");
+        assert!(!inet.contains("ip saddr 10.96.7.9 ip daddr {"), "no routers: nothing accepted");
+        let dns = at(
+            inet,
+            &format!("ip saddr {all} ip daddr {{ 10.90.0.53 }} meta l4proto {{ tcp, udp }} th dport 53 accept"),
+        );
+        let fleet_drop = at(inet, &format!("ip saddr {all} ip daddr {{ 10.90.0.0/16, 10.96.0.0/12 }} counter drop"));
+        assert!(routers < fleet_drop && dns < fleet_drop);
+        let metadata = at(inet, "ip daddr 169.254.0.0/16 counter drop");
+        assert!(metadata < routers, "link-local is dropped before anything is accepted");
+
+        // Inbound: the listed ports from ingress_from, then nothing.
+        let ingress = at(
+            inet,
+            "ip daddr 10.96.7.6 tcp dport { 8080 } iifname { \"oxarium0\", \"oxarium-br0\" } ip saddr { 10.90.0.3/32, 10.90.0.7/32 } accept",
+        );
+        let ingress_drop =
+            at(inet, &format!("ip daddr {all} counter drop comment \"app: only ingress_from on its ports\""));
+        let fleet_accept = at(inet, "ip daddr 10.96.7.0/24 iifname");
+        assert!(ingress < ingress_drop && ingress_drop < fleet_accept, "the fleet accept never applies to apps");
+        assert!(!inet.contains("ip daddr 10.96.7.9 tcp dport"), "no ingress_from: nothing accepted");
+
+        // Different groups never reach each other, whatever ingress_from says.
+        let group_a = at(
+            inet,
+            &format!(
+                "ip daddr {{ 10.96.7.5, 10.96.7.6 }} ip saddr {all} ip saddr != {{ 10.96.7.5, 10.96.7.6 }} counter drop"
+            ),
+        );
+        at(inet, &format!("ip daddr {{ 10.96.7.9 }} ip saddr {all} ip saddr != {{ 10.96.7.9 }} counter drop"));
+        assert!(group_a < routers && group_a < ingress);
+        assert!(!text.contains("env-a") && !text.contains("env-b"), "group names never reach the ruleset");
+
+        // The node itself: only for instances that have it as a router, and only through the host ports.
+        let jump = at(
+            inet,
+            "iifname \"oxarium-br0\" ip saddr { 10.96.7.6 } ip daddr 10.90.0.7 tcp dport { 80, 5432 } jump host_ports",
+        );
+        let node_drop = at(inet, &format!("iifname \"oxarium-br0\" ip saddr {all} counter drop"));
+        let host_ports = at(inet, "\t\tjump host_ports");
+        assert!(jump < node_drop && node_drop < host_ports);
+        at(inet, "chain host_ports {");
+        at(inet, "meta mark 0x6f787072 ct mark set meta mark");
+
+        // Frames between instances on this node's bridge.
+        at(bridge, "ether type ip6 counter drop");
+        let b_group = at(
+            bridge,
+            &format!("ether type ip ip daddr {{ 10.96.7.9 }} ip saddr {all} ip saddr != {{ 10.96.7.9 }} counter drop"),
+        );
+        let b_in = at(bridge, "ether type ip ip daddr 10.96.7.5 tcp dport { 8080 } ip saddr { 10.90.0.3/32 } accept");
+        at(
+            bridge,
+            "ether type ip ip saddr 10.96.7.5 tcp sport { 8080 } ip daddr { 10.90.0.3/32 } tcp flags & (syn | ack) != syn accept",
+        );
+        let b_to = at(bridge, &format!("ether type ip ip daddr {all} counter drop"));
+        let b_from = at(bridge, &format!("ether type ip ip saddr {all} counter drop"));
+        let b_pg = at(bridge, "ether type ip ip daddr 10.96.7.12 tcp dport 5432");
+        assert!(b_group < b_in && b_in < b_to && b_to < b_from && b_from < b_pg);
+    }
+
+    #[test]
+    fn no_apps_no_app_rules() {
+        let text = ruleset(&policy(InstanceRules::default()));
+        assert!(!text.contains("app:"));
+        assert!(text.contains("chain host_ports {\n\t}"));
+        assert!(text.contains("ether type ip6 counter drop"));
+    }
+
+    /// Prints the rulesets of the tests (checked with `nft -c` by `dev/check-nft.sh`).
+    #[test]
+    #[ignore = "prints the ruleset for a syntax check"]
+    fn print_rulesets() {
+        println!("{}", ruleset(&app_policy()));
     }
 }

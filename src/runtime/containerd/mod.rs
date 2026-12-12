@@ -47,7 +47,7 @@ use self::channel::UdsChannel;
 use self::image::{ImageConfig, ImageUser, Resolved};
 use super::{
     CreateRequest, Created, ExecOutput, ExecRequest, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE, LABEL_KIND,
-    LABEL_MANAGED, LABEL_SANDBOX, LABEL_SPEC_HASH, LABEL_USER, LABEL_VOLUME, ObservedWorkload, RuntimeDriver,
+    LABEL_MANAGED, LABEL_SANDBOX, LABEL_SPEC_HASH, LABEL_USER, LABEL_VOLUME, ObservedWorkload, PullAuth, RuntimeDriver,
     RuntimeError, TaskState, TaskStatus, WorkloadKey, WorkloadKind,
 };
 use crate::validate::{ImageRef, Sandbox};
@@ -401,13 +401,59 @@ impl Containerd {
         }
     }
 
-    fn resolver_for(&self, image: &ImageRef) -> Option<RegistryResolver> {
-        let domain = image.as_str().split('/').next().unwrap_or_default();
-        self.config
-            .insecure_registries
-            .iter()
-            .any(|r| r == domain)
-            .then(|| RegistryResolver { default_scheme: "http".to_owned(), ..Default::default() })
+    fn resolver_for(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Option<RegistryResolver> {
+        let domain = image.registry();
+        let insecure = self.config.insecure_registries.iter().any(|r| r == domain);
+        // The credential goes to its own registry only.
+        let auth = auth.filter(|a| a.registry == domain);
+        if !insecure && auth.is_none() {
+            return None;
+        }
+        let mut resolver = RegistryResolver::default();
+        if insecure {
+            resolver.default_scheme = "http".to_owned();
+        }
+        if let Some(auth) = auth {
+            resolver.headers.insert("Authorization".to_owned(), format!("Bearer {}", auth.token.expose()));
+        }
+        Some(resolver)
+    }
+
+    /// Bytes held by the content store and by the snapshots of the
+    /// agent's namespace, by name.
+    async fn storage_usage(&self) -> Result<(u64, HashMap<String, u64>), RuntimeError> {
+        let mut content_bytes = 0u64;
+        let mut stream =
+            with_timeout(CALL_TIMEOUT, self.content().list(content::ListContentRequest { filters: vec![] }))
+                .await?
+                .into_inner();
+        while let Some(page) = with_timeout(CALL_TIMEOUT, stream.message()).await? {
+            content_bytes += page.info.iter().map(|i| u64::try_from(i.size).unwrap_or(0)).sum::<u64>();
+        }
+        let snapshotter = self.config.snapshotter.clone();
+        let mut names = Vec::new();
+        let mut stream = with_timeout(
+            CALL_TIMEOUT,
+            self.snapshots()
+                .list(snapshots::ListSnapshotsRequest { snapshotter: snapshotter.clone(), filters: vec![] }),
+        )
+        .await?
+        .into_inner();
+        while let Some(page) = with_timeout(CALL_TIMEOUT, stream.message()).await? {
+            names.extend(page.info.into_iter().map(|i| i.name));
+        }
+        let mut usage = HashMap::with_capacity(names.len());
+        for name in names {
+            let request = snapshots::UsageRequest { snapshotter: snapshotter.clone(), key: name.clone() };
+            match with_timeout(CALL_TIMEOUT, self.snapshots().usage(request)).await {
+                Ok(response) => {
+                    usage.insert(name, u64::try_from(response.into_inner().size).unwrap_or(0));
+                }
+                Err(RuntimeError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((content_bytes, usage))
     }
 }
 
@@ -451,10 +497,7 @@ fn observed(c: &containers::Container) -> Option<ObservedWorkload> {
         Some("gvisor") => Sandbox::Gvisor,
         _ => Sandbox::Runc,
     };
-    let kind = match c.labels.get(LABEL_KIND).map(String::as_str) {
-        Some("postgres") => WorkloadKind::Postgres,
-        _ => WorkloadKind::Container,
-    };
+    let kind = WorkloadKind::from_label(c.labels.get(LABEL_KIND).map(String::as_str));
     let user = c.labels.get(LABEL_USER).and_then(|u| {
         let (uid, gid) = u.split_once(':')?;
         Some((uid.parse().ok()?, gid.parse().ok()?))
@@ -515,8 +558,8 @@ impl RuntimeDriver for Containerd {
         }
     }
 
-    async fn pull(&self, image: &ImageRef) -> Result<(), RuntimeError> {
-        let source = OciRegistry { reference: image.as_str().to_owned(), resolver: self.resolver_for(image) };
+    async fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
+        let source = OciRegistry { reference: image.as_str().to_owned(), resolver: self.resolver_for(image, auth) };
         let destination = ImageStore {
             name: image.as_str().to_owned(),
             labels: HashMap::from([(LABEL_MANAGED.to_owned(), "true".to_owned())]),
@@ -537,7 +580,10 @@ impl RuntimeDriver for Containerd {
         match with_timeout(PULL_TIMEOUT, client.transfer(request)).await {
             Ok(_) => Ok(()),
             Err(RuntimeError::Unavailable(m)) => Err(RuntimeError::Unavailable(m)),
-            Err(e) => Err(RuntimeError::Image(format!("pull {image}: {e}"))),
+            Err(e) => {
+                let secrets: Vec<&str> = auth.iter().map(|a| a.token.expose()).collect();
+                Err(RuntimeError::Image(crate::secret::redact(&format!("pull {image}: {e}"), &secrets)))
+            }
         }
     }
 
@@ -861,6 +907,51 @@ impl RuntimeDriver for Containerd {
             }
         }
         Ok(removed)
+    }
+
+    async fn prune_images(
+        &self,
+        keep_digests: &HashSet<String>,
+        in_use: &HashSet<String>,
+    ) -> Result<u64, RuntimeError> {
+        let listed = with_timeout(CALL_TIMEOUT, self.images().list(images::ListImagesRequest { filters: vec![] }))
+            .await?
+            .into_inner()
+            .images;
+        let doomed: Vec<String> = listed
+            .into_iter()
+            .filter(|image| {
+                let digest = image.target.as_ref().map_or("", |t| t.digest.as_str());
+                let name_digest = image.name.split_once('@').map_or("", |(_, d)| d);
+                image.labels.get(LABEL_MANAGED).map(String::as_str) == Some("true")
+                    && !in_use.contains(&image.name)
+                    && !keep_digests.contains(digest)
+                    && !keep_digests.contains(name_digest)
+            })
+            .map(|image| image.name)
+            .collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let (content_before, snapshots_before) = self.storage_usage().await?;
+        let last = doomed.len() - 1;
+        for (i, name) in doomed.iter().enumerate() {
+            // The last delete is synchronous: it returns after the garbage
+            // collection that frees everything the deleted images held.
+            let request = images::DeleteImageRequest { name: name.clone(), sync: i == last, target: None };
+            match with_timeout(DELETE_TIMEOUT, self.images().delete(request)).await {
+                Ok(_) => tracing::info!(image = %name, "image pruned"),
+                Err(RuntimeError::NotFound(_)) => {}
+                Err(e) => tracing::warn!(image = %name, error = %e, "cannot prune image"),
+            }
+        }
+        let (content_after, snapshots_after) = self.storage_usage().await?;
+        let snapshots_freed: u64 = snapshots_before
+            .iter()
+            .filter(|(name, _)| !snapshots_after.contains_key(*name))
+            .map(|(_, size)| size)
+            .sum();
+        Ok(content_before.saturating_sub(content_after) + snapshots_freed)
     }
 
     fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {

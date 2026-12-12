@@ -20,6 +20,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 
+use crate::secret::Secret;
 use crate::validate::{ContainerSpec, ImageRef, Sandbox};
 
 pub const LABEL_MANAGED: &str = "oxarium.managed";
@@ -39,6 +40,8 @@ pub enum WorkloadKind {
     #[default]
     Container,
     Postgres,
+    /// A container supervised by [`crate::app`] (sleep, cron, one-off).
+    App,
 }
 
 impl WorkloadKind {
@@ -46,8 +49,26 @@ impl WorkloadKind {
         match self {
             Self::Container => "container",
             Self::Postgres => "postgres",
+            Self::App => "app",
         }
     }
+
+    pub fn from_label(label: Option<&str>) -> Self {
+        match label {
+            Some("postgres") => Self::Postgres,
+            Some("app") => Self::App,
+            _ => Self::Container,
+        }
+    }
+}
+
+/// Bearer credential for pulls from one registry (`image_pull` of an app
+/// spec). Sent only to that registry; never logged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullAuth {
+    /// `host[:port]`.
+    pub registry: String,
+    pub token: Secret,
 }
 
 /// One container = one generation of one instance.
@@ -236,7 +257,9 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     /// Whether the image is present and unpacked.
     fn image_ready(&self, image: &ImageRef) -> impl Future<Output = Result<bool, RuntimeError>> + Send;
 
-    fn pull(&self, image: &ImageRef) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+    /// Pulls and unpacks the image. `auth` is used only when it is for the
+    /// image's registry.
+    fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// Creates the container (no task). Idempotent.
     fn create(&self, request: &CreateRequest) -> impl Future<Output = Result<Created, RuntimeError>> + Send;
@@ -281,6 +304,15 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     /// Deletes owned images not in `keep`; returns how many were removed.
     fn gc_images(&self, keep: &HashSet<String>) -> impl Future<Output = Result<usize, RuntimeError>> + Send;
 
+    /// Deletes owned images whose digest is not in `keep_digests` and whose
+    /// name is not in `in_use`, and waits for their content and snapshots
+    /// to be collected; returns the bytes freed.
+    fn prune_images(
+        &self,
+        keep_digests: &HashSet<String>,
+        in_use: &HashSet<String>,
+    ) -> impl Future<Output = Result<u64, RuntimeError>> + Send;
+
     /// cgroup v2 directory of a container, for usage numbers.
     fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf>;
 
@@ -305,8 +337,9 @@ impl<R: RuntimeDriver> Puller<R> {
         Self { runtime, inflight: Mutex::new(HashMap::new()) }
     }
 
-    /// Ensures the image is present, pulling it (once) if needed.
-    pub async fn ensure(self: &Arc<Self>, image: &ImageRef) -> Result<(), RuntimeError> {
+    /// Ensures the image is present, pulling it (once) if needed. Pulls
+    /// that share an image share the credential of the first caller.
+    pub async fn ensure(self: &Arc<Self>, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
         if self.runtime.image_ready(image).await? {
             return Ok(());
         }
@@ -319,9 +352,10 @@ impl<R: RuntimeDriver> Puller<R> {
                     map.insert(image.clone(), rx.clone());
                     let this = self.clone();
                     let image = image.clone();
+                    let auth = auth.cloned();
                     tokio::spawn(async move {
-                        tracing::info!(image = %image, "pulling image");
-                        let result = this.runtime.pull(&image).await;
+                        tracing::info!(image = %image, authenticated = auth.is_some(), "pulling image");
+                        let result = this.runtime.pull(&image, auth.as_ref()).await;
                         this.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&image);
                         let _ = tx.send(Some(result));
                     });

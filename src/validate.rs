@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
+use crate::app::spec::{AppSpec, RawAppFields, RawIsolation, RawSchedule, RawService, parse_app_fields};
 use crate::identity;
 use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec};
 use crate::protocol::types::RawDesiredState;
@@ -176,6 +177,16 @@ impl ImageRef {
     pub fn as_str(&self) -> &str {
         &self.canonical
     }
+
+    /// The registry part: `host[:port]`.
+    pub fn registry(&self) -> &str {
+        self.canonical.split('/').next().unwrap_or_default()
+    }
+
+    /// The `sha256:…` digest the reference is pinned to, if any.
+    pub fn digest(&self) -> Option<&str> {
+        self.canonical.split_once('@').map(|(_, d)| d)
+    }
 }
 
 impl fmt::Display for ImageRef {
@@ -221,7 +232,7 @@ fn valid_path_component(c: &str) -> bool {
     true
 }
 
-fn valid_domain(d: &str) -> bool {
+pub fn valid_domain(d: &str) -> bool {
     let (host, port) = match d.rsplit_once(':') {
         Some((h, p)) if !h.ends_with(']') || !p.is_empty() => (h, Some(p)),
         _ => (d, None),
@@ -368,12 +379,17 @@ pub struct Port {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HealthCheck {
-    pub http_path: String,
+    /// `None`: the check is a TCP accept on `port`.
+    pub http_path: Option<String>,
     pub port: u16,
     pub interval_s: u32,
     pub timeout_s: u32,
     pub failure_threshold: u32,
+    /// How long a new task may take to pass its first check (app instances).
+    pub start_timeout_s: u32,
 }
+
+pub const DEFAULT_START_TIMEOUT_S: u32 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Resources {
@@ -386,12 +402,22 @@ pub struct Resources {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ServiceIdentity {
     DbRouter,
+    HttpRouter,
 }
 
 impl ServiceIdentity {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DbRouter => "db-router",
+            Self::HttpRouter => "http-router",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "db-router" => Some(Self::DbRouter),
+            "http-router" => Some(Self::HttpRouter),
+            _ => None,
         }
     }
 }
@@ -427,7 +453,7 @@ pub struct HostPort {
 const MAX_HOST_PORTS: usize = 8;
 const MAX_ALLOW_FROM: usize = 16;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerSpec {
     pub image: ImageRef,
     pub command: Option<Vec<String>>,
@@ -440,6 +466,15 @@ pub struct ContainerSpec {
     pub identity: Option<ServiceIdentity>,
     pub network: NetworkMode,
     pub host_ports: Vec<HostPort>,
+    /// The iteration-4 fields; `Some` makes this an app instance
+    /// (supervised by [`crate::app`]).
+    pub app: Option<AppSpec>,
+}
+
+impl ContainerSpec {
+    pub fn is_app(&self) -> bool {
+        self.app.is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -465,6 +500,26 @@ struct RawContainerSpec {
     network: Option<String>,
     #[serde(default)]
     host_ports: Option<Vec<RawHostPort>>,
+    // Iteration 4 (app instances). The two secret-bearing fields stay
+    // untyped here: a typed parse error could quote their values.
+    #[serde(default)]
+    image_pull: Option<serde_json::Value>,
+    #[serde(default)]
+    secret_env: Option<serde_json::Value>,
+    #[serde(default)]
+    restart: Option<String>,
+    #[serde(default)]
+    stop_grace_s: Option<u64>,
+    #[serde(default)]
+    sleep_after_s: Option<u64>,
+    #[serde(default)]
+    service: Option<RawService>,
+    #[serde(default)]
+    isolation: Option<RawIsolation>,
+    #[serde(default)]
+    hosts: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    schedule: Option<RawSchedule>,
 }
 
 #[derive(Deserialize)]
@@ -530,7 +585,8 @@ struct RawPort {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawHealth {
-    http_path: String,
+    #[serde(default)]
+    http_path: Option<String>,
     port: u64,
     #[serde(default)]
     interval_s: Option<u64>,
@@ -538,6 +594,8 @@ struct RawHealth {
     timeout_s: Option<u64>,
     #[serde(default)]
     failure_threshold: Option<u64>,
+    #[serde(default)]
+    start_timeout_s: Option<u64>,
 }
 
 fn validate_argv(field: &str, list: Option<Vec<String>>) -> Result<Option<Vec<String>>, ValidationError> {
@@ -588,8 +646,22 @@ fn valid_http_path(path: &str) -> bool {
     path.starts_with('/') && path.len() <= 1024 && path.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// Secret-bearing members of a container spec: a parser error must never
+/// quote them, so they are taken out before the typed parse.
+const SECRET_MEMBERS: [&str; 2] = ["image_pull", "secret_env"];
+
 pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, ValidationError> {
-    let raw: RawContainerSpec = serde_json::from_value(value.clone()).map_err(|e| invalid(format!("spec: {e}")))?;
+    let mut plain = value.clone();
+    let mut secret_members = [None, None];
+    if let Some(object) = plain.as_object_mut() {
+        for (slot, name) in secret_members.iter_mut().zip(SECRET_MEMBERS) {
+            *slot = object.remove(name).filter(|v| !v.is_null());
+        }
+    }
+    let [image_pull, secret_env] = secret_members;
+    let mut raw: RawContainerSpec = serde_json::from_value(plain).map_err(|e| invalid(format!("spec: {e}")))?;
+    raw.image_pull = image_pull;
+    raw.secret_env = secret_env;
     let image: ImageRef = raw.image.parse()?;
     let command = validate_argv("command", raw.command)?;
     let args = validate_argv("args", raw.args)?;
@@ -650,11 +722,16 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         ports.push(Port { name: p.name, container_port, protocol });
     }
 
+    let health_is_app = raw.health.as_ref().is_some_and(|h| h.start_timeout_s.is_some());
     let health = match raw.health {
         None => None,
         Some(h) => {
-            if !valid_http_path(&h.http_path) {
+            if h.http_path.as_deref().is_some_and(|p| !valid_http_path(p)) {
                 return Err(invalid("health.http_path must start with '/' and contain only visible ASCII"));
+            }
+            let start_timeout_s = h.start_timeout_s.unwrap_or(u64::from(DEFAULT_START_TIMEOUT_S));
+            if !(1..=3600).contains(&start_timeout_s) {
+                return Err(invalid("health.start_timeout_s must be between 1 and 3600"));
             }
             let port = port_number("health.port", h.port)?;
             let interval_s = h.interval_s.unwrap_or(10);
@@ -675,14 +752,17 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
                 interval_s: interval_s as u32,
                 timeout_s: timeout_s as u32,
                 failure_threshold: failure_threshold as u32,
+                start_timeout_s: start_timeout_s as u32,
             })
         }
     };
 
     let identity = match raw.identity.as_deref() {
         None => None,
-        Some("db-router") => Some(ServiceIdentity::DbRouter),
-        Some(_) => return Err(invalid("identity must be null or \"db-router\"")),
+        Some(name) => Some(
+            ServiceIdentity::parse(name)
+                .ok_or_else(|| invalid("identity must be null, \"db-router\" or \"http-router\""))?,
+        ),
     };
     let network = match raw.network.as_deref() {
         None | Some("bridge") => NetworkMode::Bridge,
@@ -698,6 +778,33 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         return Err(invalid("network: host is not supported with the gvisor sandbox"));
     }
 
+    let app_fields = RawAppFields {
+        image_pull: raw.image_pull,
+        secret_env: raw.secret_env,
+        restart: raw.restart,
+        stop_grace_s: raw.stop_grace_s,
+        sleep_after_s: raw.sleep_after_s,
+        service: raw.service,
+        isolation: raw.isolation,
+        hosts: raw.hosts,
+        schedule: raw.schedule,
+    };
+    let app = if app_fields.any() || health_is_app {
+        if network == NetworkMode::Host || identity.is_some() {
+            return Err(invalid(
+                "app instance fields (image_pull, secret_env, restart, stop_grace_s, sleep_after_s, service, \
+                 isolation, hosts, schedule, health.start_timeout_s) need network: bridge and no identity",
+            ));
+        }
+        let app = parse_app_fields(app_fields, &env, image.registry())?;
+        if env.len() + app.secret_env.len() > MAX_ENV {
+            return Err(invalid(format!("env and secret_env have more than {MAX_ENV} entries together")));
+        }
+        Some(app)
+    } else {
+        None
+    };
+
     Ok(ContainerSpec {
         image,
         command,
@@ -710,6 +817,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         identity,
         network,
         host_ports,
+        app,
     })
 }
 
@@ -793,6 +901,14 @@ pub enum OperationKind {
     },
     VolumeDelete {
         volume_id: String,
+    },
+    /// Starts a run of a cron instance now.
+    InstanceRun {
+        instance_id: String,
+    },
+    /// Removes images whose digest is not in `keep` (and not in use here).
+    ImagePrune {
+        keep: Vec<String>,
     },
     /// Reported `failed` (`unsupported_operation`), never run.
     Unsupported(String),
@@ -1111,34 +1227,66 @@ fn parse_operation(value: &serde_json::Value) -> Result<Operation, ValidationErr
     };
     let params = value.get("params").cloned().unwrap_or(serde_json::Value::Null);
     let kind = match value.get("kind").and_then(|v| v.as_str()) {
-        Some(kind @ ("instance.restart" | "postgres.backup")) => match uuid_param(&params, "instance_id", &[]) {
-            Ok(instance_id) if kind == "instance.restart" => OperationKind::InstanceRestart { instance_id },
-            Ok(instance_id) => OperationKind::PostgresBackup { instance_id },
-            Err(e) => OperationKind::Invalid(e),
-        },
-        Some("postgres.system_migration") => match parse_system_migration(&params) {
-            Ok(kind) => kind,
-            Err(e) => OperationKind::Invalid(e),
-        },
-        Some("postgres.extension_drop") => {
-            let name = params.get("name").and_then(|v| v.as_str()).and_then(Extension::parse);
-            match (uuid_param(&params, "instance_id", &["name"]), name) {
-                (Ok(instance_id), Some(extension)) => OperationKind::PostgresExtensionDrop { instance_id, extension },
-                (Err(e), _) => OperationKind::Invalid(e),
-                (_, None) => OperationKind::Invalid("params.name must be an allowed extension".to_owned()),
-            }
-        }
-        Some("volume.delete") => match uuid_param(&params, "volume_id", &[]) {
-            Ok(volume_id) => OperationKind::VolumeDelete { volume_id },
-            Err(e) => OperationKind::Invalid(e),
-        },
-        Some(other) => OperationKind::Unsupported(truncate(other, 64)),
+        Some(kind) => parse_operation_kind(kind, &params),
         None => OperationKind::Unsupported(String::new()),
     };
     Ok(Operation { id, kind, deadline })
 }
 
+/// The typed operation of `kind` with `params`; unknown kinds and invalid
+/// parameters are reported as failed, never run.
+pub fn parse_operation_kind(kind: &str, params: &serde_json::Value) -> OperationKind {
+    match kind {
+        "instance.restart" | "postgres.backup" | "instance.run" => match uuid_param(params, "instance_id", &[]) {
+            Ok(instance_id) if kind == "instance.restart" => OperationKind::InstanceRestart { instance_id },
+            Ok(instance_id) if kind == "instance.run" => OperationKind::InstanceRun { instance_id },
+            Ok(instance_id) => OperationKind::PostgresBackup { instance_id },
+            Err(e) => OperationKind::Invalid(e),
+        },
+        "image.prune" => match parse_image_prune(params) {
+            Ok(keep) => OperationKind::ImagePrune { keep },
+            Err(e) => OperationKind::Invalid(e),
+        },
+        "postgres.system_migration" => match parse_system_migration(params) {
+            Ok(kind) => kind,
+            Err(e) => OperationKind::Invalid(e),
+        },
+        "postgres.extension_drop" => {
+            let name = params.get("name").and_then(|v| v.as_str()).and_then(Extension::parse);
+            match (uuid_param(params, "instance_id", &["name"]), name) {
+                (Ok(instance_id), Some(extension)) => OperationKind::PostgresExtensionDrop { instance_id, extension },
+                (Err(e), _) => OperationKind::Invalid(e),
+                (_, None) => OperationKind::Invalid("params.name must be an allowed extension".to_owned()),
+            }
+        }
+        "volume.delete" => match uuid_param(params, "volume_id", &[]) {
+            Ok(volume_id) => OperationKind::VolumeDelete { volume_id },
+            Err(e) => OperationKind::Invalid(e),
+        },
+        other => OperationKind::Unsupported(truncate(other, 64)),
+    }
+}
+
 const MAX_MIGRATION_SQL_BYTES: usize = 512 * 1024;
+const MAX_PRUNE_KEEP: usize = 10_000;
+
+/// `{ "keep": ["sha256:<64 hex>", …] }`.
+fn parse_image_prune(params: &serde_json::Value) -> Result<Vec<String>, String> {
+    let shape = || "params must be {\"keep\": [\"sha256:<64 hex>\", …]}".to_owned();
+    let object = params.as_object().filter(|o| o.keys().all(|k| k == "keep")).ok_or_else(shape)?;
+    let list = object.get("keep").and_then(|v| v.as_array()).ok_or_else(shape)?;
+    if list.len() > MAX_PRUNE_KEEP {
+        return Err(format!("params.keep has more than {MAX_PRUNE_KEEP} entries"));
+    }
+    let mut keep = Vec::with_capacity(list.len());
+    for item in list {
+        let digest = item.as_str().filter(|d| d.starts_with("sha256:") && valid_digest(d)).ok_or_else(shape)?;
+        keep.push(digest.to_owned());
+    }
+    keep.sort();
+    keep.dedup();
+    Ok(keep)
+}
 
 /// `params.<name>` as a UUID; `params` may only hold `name` and `other`.
 fn uuid_param(params: &serde_json::Value, name: &str, other: &[&str]) -> Result<String, String> {

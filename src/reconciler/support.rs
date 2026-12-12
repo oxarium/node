@@ -100,29 +100,43 @@ pub fn remove_etc_files(dir: &Path) {
 pub async fn http_check(address: Ipv4Addr, port: u16, path: &str, timeout: Duration) -> Result<(), String> {
     let check = async {
         let stream = tokio::net::TcpStream::connect((address, port)).await.map_err(|e| format!("connect: {e}"))?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
-            .await
-            .map_err(|e| format!("http: {e}"))?;
-        let driver = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let request = http::Request::get(path)
-            .header(HOST, format!("{address}:{port}"))
-            .header(USER_AGENT, concat!("oxarium-node-health/", env!("CARGO_PKG_VERSION")))
-            .body(Empty::<Bytes>::new())
-            .map_err(|e| format!("request: {e}"));
-        let result = match request {
-            Ok(request) => sender.send_request(request).await.map_err(|e| format!("http: {e}")),
-            Err(e) => Err(e),
-        };
-        driver.abort();
-        let status = result?.status();
-        if status.is_success() || status.is_redirection() { Ok(()) } else { Err(format!("HTTP {}", status.as_u16())) }
+        http_get(stream, address, port, path).await
     };
     match tokio::time::timeout(timeout, check).await {
         Ok(result) => result,
         Err(_) => Err(format!("no response within {}s", timeout.as_secs())),
     }
+}
+
+/// Healthy when `address:port` accepts a TCP connection within `timeout`.
+pub async fn tcp_check(address: Ipv4Addr, port: u16, timeout: Duration) -> Result<(), String> {
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((address, port))).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("connect: {e}")),
+        Err(_) => Err(format!("no connection within {}s", timeout.as_secs())),
+    }
+}
+
+/// The request of [`http_check`] on a connected stream.
+pub async fn http_get(stream: tokio::net::TcpStream, address: Ipv4Addr, port: u16, path: &str) -> Result<(), String> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
+        .await
+        .map_err(|e| format!("http: {e}"))?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::get(path)
+        .header(HOST, format!("{address}:{port}"))
+        .header(USER_AGENT, concat!("oxarium-node-health/", env!("CARGO_PKG_VERSION")))
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| format!("request: {e}"));
+    let result = match request {
+        Ok(request) => sender.send_request(request).await.map_err(|e| format!("http: {e}")),
+        Err(e) => Err(e),
+    };
+    driver.abort();
+    let status = result?.status();
+    if status.is_success() || status.is_redirection() { Ok(()) } else { Err(format!("HTTP {}", status.as_u16())) }
 }
 
 /// Truncates a container's log when it exceeds `max` bytes (the shim

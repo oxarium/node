@@ -158,6 +158,16 @@ pub fn environment(image: &ProcessConfig, overrides: &std::collections::BTreeMap
     env
 }
 
+/// `env` plus the `secret_env` of an app instance: the one place secret
+/// values go (the OCI spec, held by containerd).
+fn full_env(spec: &crate::validate::ContainerSpec) -> std::collections::BTreeMap<String, String> {
+    let mut env = spec.env.clone();
+    if let Some(app) = &spec.app {
+        env.extend(app.secret_env.iter().map(|(k, v)| (k.clone(), v.expose().to_owned())));
+    }
+    env
+}
+
 pub struct ProcessIdentity {
     pub uid: u32,
     pub gid: u32,
@@ -232,7 +242,7 @@ pub fn build(
             "terminal": false,
             "user": { "uid": user.uid, "gid": user.gid, "additionalGids": [user.gid] },
             "args": args,
-            "env": environment(image, &spec.env),
+            "env": environment(image, &full_env(spec)),
             "cwd": cwd,
             "capabilities": {
                 "bounding": capabilities,
@@ -334,6 +344,7 @@ mod tests {
                 identity: None,
                 network: NetworkMode::Bridge,
                 host_ports: vec![],
+                app: None,
             },
             spec_hash: String::new(),
             network: WorkloadNetwork::Bridge {

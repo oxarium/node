@@ -38,6 +38,7 @@ use super::spec::{InitSpec, PostgresSpec};
 use super::wire::{PgConn, PgError};
 use super::{OpResult, PgDesired, PgOp, PgView, Phase, sql, walg};
 use crate::backoff::Backoff;
+use crate::cgroup::StartBoost;
 use crate::network::NetworkDriver;
 use crate::protocol::types::{BackupReport, PostgresReport};
 use crate::reconciler::support;
@@ -111,63 +112,6 @@ pub fn restart_hash(spec: &PostgresSpec) -> String {
         h.update(format!("{k}={v}\0"));
     }
     data_encoding::HEXLOWER.encode(&h.finalize()[..16])
-}
-
-/// The CPU limit of a starting instance, lifted until [`START_SETTLE`] after
-/// it accepts connections ([`StartBoost::settle`]) and for [`START_BOOST`]
-/// at most. Works on the cgroup v2 file directly: the container keeps the
-/// limit of its specification, which is written back (at once when the
-/// value is dropped).
-struct StartBoost {
-    restore: Option<(PathBuf, String)>,
-    timer: Option<JoinHandle<()>>,
-}
-
-impl StartBoost {
-    fn begin(cgroup_dir: Option<PathBuf>) -> Self {
-        let none = Self { restore: None, timer: None };
-        let Some(file) = cgroup_dir.map(|d| d.join("cpu.max")) else { return none };
-        let Ok(limit) = std::fs::read_to_string(&file) else { return none };
-        let limit = limit.trim().to_owned();
-        // "<quota> <period>": nothing to lift when the quota is already "max".
-        let Some((quota, period)) = limit.split_once(' ') else { return none };
-        if quota == "max" || std::fs::write(&file, format!("max {period}")).is_err() {
-            return none;
-        }
-        let mut boost = Self { restore: Some((file, limit)), timer: None };
-        boost.restore_after(START_BOOST);
-        boost
-    }
-
-    /// The server accepts connections: the limit comes back after `grace`,
-    /// so that the first sessions (the client that woke it) are not
-    /// throttled either.
-    fn settle(&mut self, grace: Duration) {
-        self.restore_after(grace);
-    }
-
-    fn restore_after(&mut self, delay: Duration) {
-        if let Some(timer) = self.timer.take() {
-            timer.abort();
-        }
-        let Some((file, limit)) = self.restore.clone() else { return };
-        self.timer = Some(tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            // The cgroup is gone when the task died: nothing to restore then.
-            let _ = std::fs::write(&file, &limit);
-        }));
-    }
-}
-
-impl Drop for StartBoost {
-    fn drop(&mut self) {
-        if let Some(timer) = self.timer.take() {
-            timer.abort();
-        }
-        if let Some((file, limit)) = self.restore.take() {
-            let _ = std::fs::write(&file, &limit);
-        }
-    }
 }
 
 /// Deterministic per-instance jitter in `[0, max)`.
@@ -711,7 +655,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if !matches!(self.ctx.runtime.image_ready(&d.spec.image).await, Ok(true)) {
             self.set(Phase::Pulling, None);
             self.publish();
-            if let Err(e) = self.ctx.puller.ensure(&d.spec.image).await {
+            if let Err(e) = self.ctx.puller.ensure(&d.spec.image, None).await {
                 self.fail(format!("image pull failed: {e}"));
                 return false;
             }
@@ -740,6 +684,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 identity: None,
                 network: NetworkMode::Bridge,
                 host_ports: vec![],
+                app: None,
             },
             spec_hash: hash.clone(),
             network: WorkloadNetwork::Bridge {
@@ -805,7 +750,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // does its first backend. Under a small CFS quota that burst is
         // stretched over many periods and a waiting client pays for it: lift
         // the limit until shortly after the server accepts connections.
-        self.boost = Some(StartBoost::begin(self.ctx.runtime.cgroup_dir(&c.id)));
+        self.boost = Some(StartBoost::begin(self.ctx.runtime.cgroup_dir(&c.id), START_BOOST));
         // Waking from a clean sleep: the status line is enough, the first
         // connection is the client's.
         let trust_status = was_sleeping && !restoring;
@@ -1681,35 +1626,6 @@ mod tests {
         v = sample();
         v["resources"]["memory_bytes"] = serde_json::json!(536_870_912u64);
         assert_ne!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
-    }
-
-    #[test]
-    fn start_boost_lifts_the_cpu_limit_and_puts_it_back() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap_or_else(|e| panic!("{e}"));
-        rt.block_on(async {
-            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-            let file = dir.path().join("cpu.max");
-            let read = || std::fs::read_to_string(&file).unwrap_or_default();
-            std::fs::write(&file, "5000 100000\n").unwrap_or_else(|e| panic!("{e}"));
-            let mut boost = StartBoost::begin(Some(dir.path().to_path_buf()));
-            assert_eq!(read(), "max 100000");
-            // Ready: still lifted during the grace, restored after it.
-            boost.settle(Duration::from_millis(40));
-            assert_eq!(read(), "max 100000");
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            assert_eq!(read(), "5000 100000");
-            drop(boost);
-            assert_eq!(read(), "5000 100000");
-            // Dropped while lifted (failed start, next start): restored at once.
-            drop(StartBoost::begin(Some(dir.path().to_path_buf())));
-            assert_eq!(read(), "5000 100000");
-            // No limit, no cgroup: nothing happens.
-            std::fs::write(&file, "max 100000\n").unwrap_or_else(|e| panic!("{e}"));
-            drop(StartBoost::begin(Some(dir.path().to_path_buf())));
-            assert_eq!(read(), "max 100000\n");
-            drop(StartBoost::begin(Some(dir.path().join("missing"))));
-            drop(StartBoost::begin(None));
-        });
     }
 
     #[test]

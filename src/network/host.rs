@@ -2,13 +2,18 @@
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 
 use super::cni::{self, Cni};
 use super::firewall::{Firewall, Policy};
 use super::wireguard::Netlink;
-use super::{BRIDGE_INTERFACE, InstanceRules, MeshStatus, NetError, NetworkDriver, WIREGUARD_INTERFACE, netns};
+use super::{
+    BRIDGE_INTERFACE, Connections, InstanceRules, MeshStatus, NetError, NetworkDriver, WIREGUARD_INTERFACE, conntrack,
+    netns,
+};
 use crate::identity::WireguardKey;
 use crate::validate::NetworkConfig;
 
@@ -19,6 +24,8 @@ pub struct HostNetwork {
     netns_dir: PathBuf,
     key: WireguardKey,
     applied: Mutex<Applied>,
+    /// The last connection count (shared by every instance's idle check).
+    connections: Mutex<Option<(tokio::time::Instant, Arc<Connections>)>>,
 }
 
 #[derive(Default)]
@@ -44,6 +51,7 @@ impl Applied {
             tracing::info!(
                 subnet = %policy.instance_subnet,
                 postgres = policy.rules.postgres.len(),
+                apps = policy.rules.apps.len(),
                 host_ports = policy.rules.host_ports.len(),
                 "firewall policy applied"
             );
@@ -68,6 +76,7 @@ impl HostNetwork {
             netns_dir: run_dir.join("netns"),
             key,
             applied: Mutex::new(Applied::default()),
+            connections: Mutex::new(None),
         })
     }
 
@@ -186,6 +195,31 @@ impl NetworkDriver for HostNetwork {
             return Err(e);
         }
         Ok(())
+    }
+
+    async fn connections(&self, max_age: Duration) -> Result<Arc<Connections>, NetError> {
+        // Callers queue here, so concurrent idle checks share one dump.
+        let mut cached = self.connections.lock().await;
+        if let Some((at, counts)) = cached.as_ref()
+            && at.elapsed() <= max_age
+        {
+            return Ok(counts.clone());
+        }
+        let subnet = self
+            .applied
+            .lock()
+            .await
+            .config
+            .as_ref()
+            .map(|c| c.instance_subnet)
+            .ok_or_else(|| NetError("the node network is not configured yet".into()))?;
+        let counts = tokio::task::spawn_blocking(move || conntrack::open_connections(&subnet))
+            .await
+            .map_err(|e| NetError(e.to_string()))?
+            .map_err(|e| NetError(format!("cannot read the connection tracking table: {e}")))?;
+        let counts = Arc::new(counts);
+        *cached = Some((tokio::time::Instant::now(), counts.clone()));
+        Ok(counts)
     }
 
     async fn status(&self) -> MeshStatus {

@@ -10,11 +10,9 @@
 //! line or a report by accident.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fmt;
 
 use serde::Deserialize;
 use time::OffsetDateTime;
-use zeroize::Zeroizing;
 
 use crate::validate::{ImageRef, Ipv4Net, MAX_CPU_MILLIS, MIN_CPU_MILLIS, Resources, ValidationError, parse_uuid};
 
@@ -31,26 +29,7 @@ fn invalid(msg: impl Into<String>) -> ValidationError {
     ValidationError(msg.into())
 }
 
-/// A secret value from the desired state. Never printed, never serialised;
-/// zeroed when dropped.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret(Zeroizing<String>);
-
-impl Secret {
-    pub fn new(value: String) -> Self {
-        Self(Zeroizing::new(value))
-    }
-
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
+pub use crate::secret::Secret;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DbKind {

@@ -1,0 +1,125 @@
+//! The `/etc` files of an app instance. `resolv.conf` and `hostname` are
+//! written like every instance's; the hosts file also carries the `hosts`
+//! of the spec and is rewritten **in place** when they change: the file is
+//! bind-mounted into the running container as a single file, so a
+//! replacement by rename would never be seen there.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write as _};
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+/// The hosts file: loopback, the instance's own name, static entries of
+/// the agent configuration (dev only), then the names of the spec.
+pub fn render_hosts(
+    hostname: &str,
+    address: Ipv4Addr,
+    extra_hosts: &[(String, Ipv4Addr)],
+    hosts: &BTreeMap<String, Ipv4Addr>,
+) -> String {
+    let mut out = format!("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{address}\t{hostname}\n");
+    for (name, ip) in extra_hosts {
+        // A name of the spec wins over a static entry.
+        if !hosts.contains_key(name) {
+            out.push_str(&format!("{ip}\t{name}\n"));
+        }
+    }
+    for (name, ip) in hosts {
+        out.push_str(&format!("{ip}\t{name}\n"));
+    }
+    out
+}
+
+/// Writes `bytes` to `path`, keeping the inode of an existing file.
+fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o644).open(path)?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    Ok(())
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    if std::fs::read(path).is_ok_and(|current| current == bytes) {
+        return Ok(false);
+    }
+    write_in_place(path, bytes)?;
+    Ok(true)
+}
+
+/// Writes `resolv.conf`, `hosts` and `hostname` (checked before every
+/// start: `/run` is a tmpfs). Returns whether the hosts file changed.
+pub fn write_etc_files(
+    dir: &Path,
+    hostname: &str,
+    address: Ipv4Addr,
+    dns: &[Ipv4Addr],
+    extra_hosts: &[(String, Ipv4Addr)],
+    hosts: &BTreeMap<String, Ipv4Addr>,
+) -> io::Result<bool> {
+    std::fs::create_dir_all(dir)?;
+    let mut resolv = String::new();
+    for server in dns {
+        resolv.push_str(&format!("nameserver {server}\n"));
+    }
+    resolv.push_str("options ndots:1\n");
+    write_if_changed(&dir.join("resolv.conf"), resolv.as_bytes())?;
+    write_if_changed(&dir.join("hostname"), format!("{hostname}\n").as_bytes())?;
+    write_if_changed(&dir.join("hosts"), render_hosts(hostname, address, extra_hosts, hosts).as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    fn hosts(entries: &[(&str, [u8; 4])]) -> BTreeMap<String, Ipv4Addr> {
+        entries.iter().map(|(n, a)| ((*n).to_owned(), Ipv4Addr::from(*a))).collect()
+    }
+
+    #[test]
+    fn hosts_file_lists_the_spec_names_after_the_instance() {
+        let text = render_hosts(
+            "i-abc-g1",
+            Ipv4Addr::new(10, 96, 7, 5),
+            &[
+                ("oxarium-s3".to_owned(), Ipv4Addr::new(172, 18, 0, 9)),
+                ("api.internal".to_owned(), Ipv4Addr::LOCALHOST),
+            ],
+            &hosts(&[("db.oxarium.internal", [10, 90, 0, 3]), ("api.internal", [10, 90, 0, 4])]),
+        );
+        assert_eq!(
+            text,
+            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.96.7.5\ti-abc-g1\n\
+             172.18.0.9\toxarium-s3\n10.90.0.4\tapi.internal\n10.90.0.3\tdb.oxarium.internal\n"
+        );
+    }
+
+    #[test]
+    fn a_changed_hosts_file_keeps_its_inode() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = tmp.path().join("x");
+        let address = Ipv4Addr::new(10, 96, 7, 5);
+        let dns = [Ipv4Addr::new(1, 1, 1, 1)];
+        let first = hosts(&[("api.internal", [10, 90, 0, 3]), ("a-much-longer-name.internal", [10, 90, 0, 3])]);
+        let write = |h: &BTreeMap<String, Ipv4Addr>| {
+            write_etc_files(&dir, "i-abc-g1", address, &dns, &[], h).unwrap_or_else(|e| panic!("{e}"))
+        };
+        assert!(write(&first));
+        let path = dir.join("hosts");
+        let inode = std::fs::metadata(&path).map(|m| m.ino()).unwrap_or_default();
+        assert!(!write(&first), "unchanged: not written");
+        // Shorter content: nothing of the old file is left behind.
+        let second = hosts(&[("api.internal", [10, 90, 0, 9])]);
+        assert!(write(&second));
+        assert_eq!(std::fs::metadata(&path).map(|m| m.ino()).unwrap_or_default(), inode, "rewritten in place");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(text, render_hosts("i-abc-g1", address, &[], &second));
+        assert!(!text.contains("a-much-longer-name"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("resolv.conf")).unwrap_or_default(),
+            "nameserver 1.1.1.1\noptions ndots:1\n"
+        );
+    }
+}

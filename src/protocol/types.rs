@@ -95,9 +95,10 @@ pub struct RawDesiredState {
     pub operations: Vec<serde_json::Value>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum InstanceState {
+    #[default]
     Pending,
     Pulling,
     Starting,
@@ -105,7 +106,7 @@ pub enum InstanceState {
     Stopping,
     Stopped,
     Failed,
-    /// `postgres` only: stopped by the agent for idleness, wakeable.
+    /// Stopped by the agent for idleness, wakeable (postgres and apps).
     Sleeping,
 }
 
@@ -140,6 +141,78 @@ pub struct InstanceReport {
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgres: Option<PostgresReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<AppReport>,
+}
+
+impl InstanceReport {
+    /// Whether `other` differs in more than usage numbers (`connections`
+    /// other than to or from zero, `memory_bytes`, `cpu_millis`): only such
+    /// a change is worth a report of its own.
+    pub fn differs_beyond_usage(&self, other: &Self) -> bool {
+        fn blank(report: &InstanceReport) -> InstanceReport {
+            let mut report = report.clone();
+            if let Some(app) = &mut report.app {
+                app.connections = app.connections.min(1);
+                app.memory_bytes = 0;
+                app.cpu_millis = 0;
+                app.last_active_at = None;
+            }
+            report
+        }
+        blank(self) != blank(other)
+    }
+}
+
+/// Why an app instance's process last ended on its own.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LastExit {
+    /// Killed by the kernel for exceeding its memory limit.
+    Oom,
+    /// A non-zero exit code.
+    Error,
+    /// Ended by a signal.
+    Signal,
+}
+
+/// Report addition of an app instance (`fleet-protocol.md` "App instances").
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppReport {
+    /// Open inbound TCP connections at the last sample.
+    pub connections: u32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_active_at: Option<OffsetDateTime>,
+    pub last_exit: Option<LastExit>,
+    pub exit_code: Option<u32>,
+    pub memory_bytes: u64,
+    pub cpu_millis: u32,
+    /// Cron instances: runs since the last accepted report (at most 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Vec<RunReport>>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Running,
+    Succeeded,
+    Failed,
+    Timeout,
+    SkippedOverlap,
+}
+
+/// One run of a cron instance.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunReport {
+    #[serde(with = "time::serde::rfc3339")]
+    pub scheduled_for: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    pub state: RunState,
+    pub exit_code: Option<u32>,
 }
 
 /// Report addition of a `postgres` instance.

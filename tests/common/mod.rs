@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use oxarium_node::network::{InstanceRules, MeshStatus, NetError, NetworkDriver};
+use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, NetworkDriver};
 use oxarium_node::runtime::{
-    BindMount, CreateRequest, Created, ExecOutput, ExecRequest, ObservedWorkload, RuntimeDriver, RuntimeError,
-    TaskState, TaskStatus, WorkloadKey, WorkloadKind,
+    BindMount, CreateRequest, Created, ExecOutput, ExecRequest, ObservedWorkload, PullAuth, RuntimeDriver,
+    RuntimeError, TaskState, TaskStatus, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use tokio::sync::mpsc;
@@ -31,6 +31,9 @@ pub struct FakeContainer {
     pub starts: u32,
     pub kind: WorkloadKind,
     pub env: BTreeMap<String, String>,
+    /// What the container was given from `secret_env` (the real driver
+    /// puts it into the OCI spec only).
+    pub secret_env: BTreeMap<String, String>,
     pub mounts: Vec<BindMount>,
 }
 
@@ -40,6 +43,11 @@ struct RuntimeState {
     images: HashSet<String>,
     next_pid: u32,
     pulls: u32,
+    /// `(image, registry, token)` of every authenticated pull.
+    pull_auth: Vec<(String, String, String)>,
+    /// Images that need this bearer token.
+    private: HashMap<String, String>,
+    stops: Vec<String>,
     exit_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -70,6 +78,30 @@ impl FakeRuntime {
 
     pub fn pulls(&self) -> u32 {
         self.with(|s| s.pulls)
+    }
+
+    pub fn pull_auth(&self) -> Vec<(String, String, String)> {
+        self.with(|s| s.pull_auth.clone())
+    }
+
+    /// Pulls of `image` fail unless they carry `token`.
+    pub fn require_token(&self, image: &str, token: &str) {
+        self.with(|s| s.private.insert(image.to_owned(), token.to_owned()));
+    }
+
+    pub fn images(&self) -> HashSet<String> {
+        self.with(|s| s.images.clone())
+    }
+
+    /// Container ids in the order their tasks were stopped by the agent.
+    pub fn stops(&self) -> Vec<String> {
+        self.with(|s| s.stops.clone())
+    }
+
+    pub fn container(&self, instance_id: &str) -> Option<(String, FakeContainer)> {
+        self.with(|s| {
+            s.containers.iter().find(|(_, c)| c.key.instance_id == instance_id).map(|(id, c)| (id.clone(), c.clone()))
+        })
     }
 
     fn observed(id: &str, c: &FakeContainer) -> ObservedWorkload {
@@ -116,13 +148,22 @@ impl RuntimeDriver for FakeRuntime {
         Ok(self.with(|s| s.images.contains(image.as_str())))
     }
 
-    async fn pull(&self, image: &ImageRef) -> Result<(), RuntimeError> {
+    async fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
         self.with(|s| {
             s.pulls += 1;
+            let token = auth.map(|a| a.token.expose().to_owned());
+            if let Some(a) = auth {
+                s.pull_auth.push((image.as_str().to_owned(), a.registry.clone(), a.token.expose().to_owned()));
+            }
+            if let Some(required) = s.private.get(image.as_str())
+                && token.as_ref() != Some(required)
+            {
+                return Err(RuntimeError::Image(format!("pull {image}: 401 Unauthorized")));
+            }
             s.images.insert(image.as_str().to_owned());
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     async fn create(&self, r: &CreateRequest) -> Result<Created, RuntimeError> {
@@ -137,6 +178,12 @@ impl RuntimeDriver for FakeRuntime {
                 starts: 0,
                 kind: r.kind,
                 env: r.spec.env.clone(),
+                secret_env: r
+                    .spec
+                    .app
+                    .iter()
+                    .flat_map(|a| a.secret_env.iter().map(|(k, v)| (k.clone(), v.expose().to_owned())))
+                    .collect(),
                 mounts: r.mounts.clone(),
             });
         });
@@ -193,8 +240,10 @@ impl RuntimeDriver for FakeRuntime {
 
     async fn stop(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
         self.with(|s| {
-            if let Some(c) = s.containers.get_mut(container_id) {
-                c.task = None;
+            if let Some(c) = s.containers.get_mut(container_id)
+                && c.task.take().is_some()
+            {
+                s.stops.push(container_id.to_owned());
             }
         });
         Ok(())
@@ -210,6 +259,21 @@ impl RuntimeDriver for FakeRuntime {
             let before = s.images.len();
             s.images.retain(|i| keep.contains(i));
             before - s.images.len()
+        }))
+    }
+
+    async fn prune_images(
+        &self,
+        keep_digests: &HashSet<String>,
+        in_use: &HashSet<String>,
+    ) -> Result<u64, RuntimeError> {
+        Ok(self.with(|s| {
+            let before = s.images.len();
+            s.images.retain(|i| {
+                in_use.contains(i) || i.split_once('@').is_some_and(|(_, digest)| keep_digests.contains(digest))
+            });
+            // Every fake image "holds" one mebibyte.
+            (before - s.images.len()) as u64 * 1024 * 1024
         }))
     }
 
@@ -230,6 +294,8 @@ pub struct FakeNetwork {
     pub attached: Mutex<HashMap<String, Ipv4Addr>>,
     pub torn_down: Mutex<bool>,
     pub rules: Mutex<Option<InstanceRules>>,
+    /// Open connections by (address, port); `None` = cannot be counted.
+    pub connections: Mutex<Option<Connections>>,
 }
 
 impl FakeNetwork {
@@ -247,6 +313,13 @@ impl FakeNetwork {
 
     pub fn rules(&self) -> Option<InstanceRules> {
         self.rules.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Sets the number of open connections to `address:port`.
+    pub fn set_connections(&self, address: Ipv4Addr, port: u16, count: u32) {
+        if let Ok(mut g) = self.connections.lock() {
+            g.get_or_insert_with(Connections::new).insert((address, port), count);
+        }
     }
 }
 
@@ -281,6 +354,13 @@ impl NetworkDriver for FakeNetwork {
             *g = Some(rules.clone());
         }
         Ok(())
+    }
+
+    async fn connections(&self, _max_age: Duration) -> Result<Arc<Connections>, NetError> {
+        match self.connections.lock().ok().and_then(|g| g.clone()) {
+            Some(counts) => Ok(Arc::new(counts)),
+            None => Ok(Arc::new(Connections::new())),
+        }
     }
 
     async fn status(&self) -> MeshStatus {

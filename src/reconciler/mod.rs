@@ -226,6 +226,7 @@ impl Tracker {
             healthy: if self.state == InstanceState::Running { self.healthy } else { None },
             address: self.address.map(|a| a.to_string()),
             postgres: None,
+            app: None,
         }
     }
 }
@@ -1013,7 +1014,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let events = self.events_tx.clone();
         let image = image.clone();
         tokio::spawn(async move {
-            let result = runtime.pull(&image).await;
+            let result = runtime.pull(&image, None).await;
             let _ = events.send(Event::Pulled { image, result }).await;
         });
     }
@@ -1067,6 +1068,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                         Some(result) => result,
                         None => continue,
                     }
+                }
+                OperationKind::InstanceRun { .. } | OperationKind::ImagePrune { .. } => {
+                    Err("unsupported_operation".to_owned())
                 }
                 OperationKind::VolumeDelete { volume_id } => {
                     let attached = desired.postgres.iter().any(|p| p.spec.volume.id == *volume_id)
@@ -1401,7 +1405,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             let (port, path) = (health.port, health.http_path.clone());
             let timeout = Duration::from_secs(u64::from(health.timeout_s.max(1)));
             tokio::spawn(async move {
-                let result = support::http_check(address, port, &path, timeout).await;
+                let result = match &path {
+                    Some(path) => support::http_check(address, port, path, timeout).await,
+                    None => support::tcp_check(address, port, timeout).await,
+                };
                 let _ = events.send(Event::Health { instance_id, generation, epoch, result }).await;
             });
         }
@@ -1491,6 +1498,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                         healthy: None,
                         address: v.address.map(|a| a.to_string()),
                         postgres: Some(v.report.clone()),
+                        app: None,
                     }
                 }
                 None => InstanceReport {
@@ -1503,6 +1511,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     healthy: None,
                     address: None,
                     postgres: Some(Default::default()),
+                    app: None,
                 },
             };
             instances.push(report);

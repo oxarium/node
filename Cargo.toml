@@ -68,7 +68,9 @@ netlink-packet-route = "0.34.0"
 genetlink = { version = "0.3.1", default-features = false, features = ["tokio_socket"] }
 netlink-packet-generic = "0.5.0"
 netlink-packet-wireguard = "0.5.1"
-nix = { version = "0.31.4", default-features = false, features = ["mount", "sched", "fs", "feature", "signal"] }
+# Raw netlink socket for the conntrack dump (the idle rule of app instances).
+netlink-sys = { version = "0.9.0", default-features = false }
+nix = { version = "0.31.4", default-features = false, features = ["mount", "sched", "fs", "feature", "signal", "socket", "net"] }
 
 # Serialisation, config, observability.
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }

@@ -1,0 +1,128 @@
+//! Small cgroup v2 helpers shared by the instance supervisors: the start
+//! boost of a starting task and the OOM-kill counter.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+
+/// The CPU limit of a starting task, lifted until `grace` after it is ready
+/// ([`StartBoost::settle`]) and for `max` at most. Works on the cgroup v2
+/// file directly: the container keeps the limit of its specification, which
+/// is written back (at once when the value is dropped).
+///
+/// A start needs its CPU at once (a database about 80 ms, a Node.js server a
+/// few hundred); under a small CFS quota that burst is stretched over many
+/// periods and the client that woke the instance pays for it.
+pub struct StartBoost {
+    restore: Option<(PathBuf, String)>,
+    timer: Option<JoinHandle<()>>,
+}
+
+impl StartBoost {
+    pub fn begin(cgroup_dir: Option<PathBuf>, max: Duration) -> Self {
+        let none = Self { restore: None, timer: None };
+        let Some(file) = cgroup_dir.map(|d| d.join("cpu.max")) else { return none };
+        let Ok(limit) = std::fs::read_to_string(&file) else { return none };
+        let limit = limit.trim().to_owned();
+        // "<quota> <period>": nothing to lift when the quota is already "max".
+        let Some((quota, period)) = limit.split_once(' ') else { return none };
+        if quota == "max" || std::fs::write(&file, format!("max {period}")).is_err() {
+            return none;
+        }
+        let mut boost = Self { restore: Some((file, limit)), timer: None };
+        boost.restore_after(max);
+        boost
+    }
+
+    /// The workload is ready: the limit comes back after `grace`, so that
+    /// its first requests (the client that woke it) are not throttled either.
+    pub fn settle(&mut self, grace: Duration) {
+        self.restore_after(grace);
+    }
+
+    fn restore_after(&mut self, delay: Duration) {
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+        let Some((file, limit)) = self.restore.clone() else { return };
+        self.timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            // The cgroup is gone when the task died: nothing to restore then.
+            let _ = std::fs::write(&file, &limit);
+        }));
+    }
+}
+
+impl Drop for StartBoost {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+        if let Some((file, limit)) = self.restore.take() {
+            let _ = std::fs::write(&file, &limit);
+        }
+    }
+}
+
+/// `oom_kill` of the cgroup's `memory.events`: how many processes of the
+/// cgroup the kernel killed for memory. `None` when the cgroup is gone.
+pub fn oom_kills(cgroup_dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(cgroup_dir.join("memory.events")).ok()?;
+    parse_oom_kills(&text)
+}
+
+fn parse_oom_kills(events: &str) -> Option<u64> {
+    events.lines().find_map(|l| l.strip_prefix("oom_kill ").and_then(|v| v.trim().parse().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_boost_lifts_the_cpu_limit_and_puts_it_back() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap_or_else(|e| panic!("{e}"));
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+            let file = dir.path().join("cpu.max");
+            let read = || std::fs::read_to_string(&file).unwrap_or_default();
+            let max = Duration::from_secs(15);
+            std::fs::write(&file, "5000 100000\n").unwrap_or_else(|e| panic!("{e}"));
+            let mut boost = StartBoost::begin(Some(dir.path().to_path_buf()), max);
+            assert_eq!(read(), "max 100000");
+            // Ready: still lifted during the grace, restored after it.
+            boost.settle(Duration::from_millis(40));
+            assert_eq!(read(), "max 100000");
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert_eq!(read(), "5000 100000");
+            drop(boost);
+            assert_eq!(read(), "5000 100000");
+            // Dropped while lifted (failed start, next start): restored at once.
+            drop(StartBoost::begin(Some(dir.path().to_path_buf()), max));
+            assert_eq!(read(), "5000 100000");
+            // Never lifted for longer than `max`, ready or not.
+            let boost = StartBoost::begin(Some(dir.path().to_path_buf()), Duration::from_millis(40));
+            assert_eq!(read(), "max 100000");
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert_eq!(read(), "5000 100000");
+            drop(boost);
+            // No limit, no cgroup: nothing happens.
+            std::fs::write(&file, "max 100000\n").unwrap_or_else(|e| panic!("{e}"));
+            drop(StartBoost::begin(Some(dir.path().to_path_buf()), max));
+            assert_eq!(read(), "max 100000\n");
+            drop(StartBoost::begin(Some(dir.path().join("missing")), max));
+            drop(StartBoost::begin(None, max));
+        });
+    }
+
+    #[test]
+    fn oom_kill_counter() {
+        assert_eq!(parse_oom_kills("low 0\nhigh 0\nmax 12\noom 3\noom_kill 2\noom_group_kill 0\n"), Some(2));
+        assert_eq!(parse_oom_kills("low 0\n"), None);
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(oom_kills(dir.path()), None);
+        std::fs::write(dir.path().join("memory.events"), "oom 1\noom_kill 1\n").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(oom_kills(dir.path()), Some(1));
+    }
+}
