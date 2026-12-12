@@ -55,6 +55,8 @@ const FAST_STOP: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
 /// Longest time a starting instance runs without its CPU limit.
 const START_BOOST: Duration = Duration::from_secs(15);
+/// How long the limit stays lifted once the instance accepts connections.
+const START_SETTLE: Duration = Duration::from_secs(2);
 /// How long a start trusts `postmaster.pid` before it polls the socket.
 const PID_FILE_GRACE: Duration = Duration::from_secs(10);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
@@ -111,10 +113,11 @@ pub fn restart_hash(spec: &PostgresSpec) -> String {
     data_encoding::HEXLOWER.encode(&h.finalize()[..16])
 }
 
-/// The CPU limit of a starting instance, lifted until [`StartBoost::end`]
-/// or [`START_BOOST`], whichever comes first. Works on the cgroup v2 file
-/// directly: the container keeps the limit of its specification, which is
-/// written back.
+/// The CPU limit of a starting instance, lifted until [`START_SETTLE`] after
+/// it accepts connections ([`StartBoost::settle`]) and for [`START_BOOST`]
+/// at most. Works on the cgroup v2 file directly: the container keeps the
+/// limit of its specification, which is written back (at once when the
+/// value is dropped).
 struct StartBoost {
     restore: Option<(PathBuf, String)>,
     timer: Option<JoinHandle<()>>,
@@ -131,32 +134,39 @@ impl StartBoost {
         if quota == "max" || std::fs::write(&file, format!("max {period}")).is_err() {
             return none;
         }
-        let (path, value) = (file.clone(), limit.clone());
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(START_BOOST).await;
-            let _ = std::fs::write(&path, &value);
-        });
-        Self { restore: Some((file, limit)), timer: Some(timer) }
+        let mut boost = Self { restore: Some((file, limit)), timer: None };
+        boost.restore_after(START_BOOST);
+        boost
     }
 
-    fn end(mut self) {
-        self.finish();
+    /// The server accepts connections: the limit comes back after `grace`,
+    /// so that the first sessions (the client that woke it) are not
+    /// throttled either.
+    fn settle(&mut self, grace: Duration) {
+        self.restore_after(grace);
     }
 
-    fn finish(&mut self) {
+    fn restore_after(&mut self, delay: Duration) {
         if let Some(timer) = self.timer.take() {
             timer.abort();
         }
-        if let Some((file, limit)) = self.restore.take() {
+        let Some((file, limit)) = self.restore.clone() else { return };
+        self.timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
             // The cgroup is gone when the task died: nothing to restore then.
             let _ = std::fs::write(&file, &limit);
-        }
+        }));
     }
 }
 
 impl Drop for StartBoost {
     fn drop(&mut self) {
-        self.finish();
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+        if let Some((file, limit)) = self.restore.take() {
+            let _ = std::fs::write(&file, &limit);
+        }
     }
 }
 
@@ -238,6 +248,8 @@ struct Actor<R, N> {
     backup_job: Option<BackupJob>,
     /// A first base backup was started for this stop (tried once per stop).
     stop_backup_tried: bool,
+    /// The CPU limit of the running task is lifted while it starts.
+    boost: Option<StartBoost>,
 }
 
 /// Starts the task of one instance. `desired: None` retires whatever
@@ -299,6 +311,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         init_permit: None,
         backup_job: None,
         stop_backup_tried: false,
+        boost: None,
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, task }
@@ -761,6 +774,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let Some(c) = self.container.clone() else { return };
         let began = Instant::now();
         let was_sleeping = self.phase == Phase::Sleeping;
+        // A limit still lifted for the previous task is written back first.
+        self.boost = None;
         if let Err(e) = self.write_files(d, false) {
             self.fail(e);
             return;
@@ -786,19 +801,21 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
         let timeout = if restoring { RESTORE_TIMEOUT } else { READY_TIMEOUT };
         let task_ms = began.elapsed().as_millis() as u64;
-        // Starting Postgres needs a burst of CPU (100-200 ms of it). Under a
-        // small CFS quota that burst is stretched over many periods and a
-        // waiting client pays for it: lift the limit until the server
-        // accepts connections, for START_BOOST at most.
-        let boost = StartBoost::begin(self.ctx.runtime.cgroup_dir(&c.id));
+        // Starting Postgres needs a burst of CPU (100-200 ms of it), and so
+        // does its first backend. Under a small CFS quota that burst is
+        // stretched over many periods and a waiting client pays for it: lift
+        // the limit until shortly after the server accepts connections.
+        self.boost = Some(StartBoost::begin(self.ctx.runtime.cgroup_dir(&c.id)));
         // Waking from a clean sleep: the status line is enough, the first
         // connection is the client's.
         let trust_status = was_sleeping && !restoring;
-        let ready = self.wait_ready(&c.id, timeout, task_started, trust_status).await;
-        boost.end();
-        if let Err(e) = ready {
+        if let Err(e) = self.wait_ready(&c.id, timeout, task_started, trust_status).await {
+            self.boost = None;
             self.fail(e);
             return;
+        }
+        if let Some(boost) = &mut self.boost {
+            boost.settle(START_SETTLE);
         }
         let ready_ms = began.elapsed().as_millis() as u64;
         // A database that went to sleep was stopped cleanly while it served:
@@ -1674,19 +1691,24 @@ mod tests {
             let file = dir.path().join("cpu.max");
             let read = || std::fs::read_to_string(&file).unwrap_or_default();
             std::fs::write(&file, "5000 100000\n").unwrap_or_else(|e| panic!("{e}"));
-            let boost = StartBoost::begin(Some(dir.path().to_path_buf()));
+            let mut boost = StartBoost::begin(Some(dir.path().to_path_buf()));
             assert_eq!(read(), "max 100000");
-            boost.end();
+            // Ready: still lifted during the grace, restored after it.
+            boost.settle(Duration::from_millis(40));
+            assert_eq!(read(), "max 100000");
+            tokio::time::sleep(Duration::from_millis(120)).await;
             assert_eq!(read(), "5000 100000");
-            // Dropped on an early return: restored as well.
+            drop(boost);
+            assert_eq!(read(), "5000 100000");
+            // Dropped while lifted (failed start, next start): restored at once.
             drop(StartBoost::begin(Some(dir.path().to_path_buf())));
             assert_eq!(read(), "5000 100000");
             // No limit, no cgroup: nothing happens.
             std::fs::write(&file, "max 100000\n").unwrap_or_else(|e| panic!("{e}"));
-            StartBoost::begin(Some(dir.path().to_path_buf())).end();
+            drop(StartBoost::begin(Some(dir.path().to_path_buf())));
             assert_eq!(read(), "max 100000\n");
-            StartBoost::begin(Some(dir.path().join("missing"))).end();
-            StartBoost::begin(None).end();
+            drop(StartBoost::begin(Some(dir.path().join("missing"))));
+            drop(StartBoost::begin(None));
         });
     }
 
