@@ -221,8 +221,11 @@ run_build() {
   code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
   docker logs "$name" >"$work/log-$1.txt" 2>&1
   echo "$code" >"$work/code-$1"
-  printf '%s: exit %s, wall %.1f s, cgroup memory.peak %s MiB with page cache (limit %s MiB), highest anon+shmem sampled %s MiB, oom-killed %s\n' "$1" "$code" \
+  printf '%s: started %s, exit %s, wall %.1f s, cgroup memory.peak %s MiB with page cache (limit %s MiB), highest anon+shmem sampled %s MiB, oom-killed %s\n' "$1" "$(date -u -d "@${start%.*}" +%H:%M:%S)" "$code" \
     "$(echo "$end - $start" | bc)" "$((peak / 1024 / 1024))" "$2" "$((anon / 1024 / 1024))" "$(docker inspect -f '{{.State.OOMKilled}}' "$cid")" | tee -a "$results"
+  # The builder's own account of its time (the rest of the wall time is the container's start and end).
+  grep -E '^oxarium-build: (source unpacked|service .*: pushed|artefact archive uploaded|finished in)' "$work/log-$1.txt" | sed 's/^oxarium-build: /    /; s/pushed .* in /pushed in /' | tee -a "$results" || true
+  grep -E '^buildkitd: .*running server' "$work/log-$1.txt" | sed -E 's/^buildkitd: time="([^"]*)".*/    buildkitd ready at \1/' | tee -a "$results" || true
   docker rm -f "$name" >/dev/null; docker volume rm -f "$P-ws-$1" >/dev/null
 }
 status() { jq -c . "$work/run-$1/status.json"; }
