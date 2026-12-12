@@ -136,6 +136,8 @@ a1_cli_deploy() {
   out=$(cd "$shop_DIR" && oxa deploy --build local --no-wait 2>&1)
   code=$?
   set -e
+  # The CLI leaves the images it tagged for the push.
+  docker images --format '{{.Repository}}:{{.Tag}}' | grep -F "$REGISTRY_HOST/$shop_REF/" | xargs -r docker image rm >/dev/null 2>&1 || true
   if [ "$code" = 0 ] || [ "$code" = 10 ]; then
     note "A1b: 'oxa deploy --build local' unexpectedly worked against $REGISTRY_HOST (exit $code)"
   else
