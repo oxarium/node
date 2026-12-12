@@ -31,7 +31,7 @@ compose() { docker compose -f "$here/compose.apps.yaml" "$@"; }
 teardown() {
   docker rm -f "$P-static" >/dev/null 2>&1 || true
   compose down -v --remove-orphans >/dev/null 2>&1 || true
-  for image in apps/demo:dev apps/router:dev apps/site:dev oxarium/static:1; do
+  for image in apps/demo:dev apps/router:dev apps/site:dev apps/builder:dev oxarium/static:1; do
     docker image rm "$PUSH/$image" >/dev/null 2>&1 || true
   done
   rm -rf "$work"
@@ -148,6 +148,7 @@ A=$(uuid 1 1); B=$(uuid 1 2); C=$(uuid 1 3); W=$(uuid 1 4); R=$(uuid 1 5); T=$(u
 K1=$(uuid 2 1); K2=$(uuid 2 2); K3=$(uuid 2 3)
 O1=$(uuid 3 1); O2=$(uuid 3 2); X1=$(uuid 3 3); X2=$(uuid 3 4)
 L1=$(uuid 6 1); L2=$(uuid 6 2); G1=$(uuid 7 1); G2=$(uuid 7 2)
+BOK=$(uuid 9 1); BFAIL=$(uuid 9 2); BOOM=$(uuid 9 3); BTIME=$(uuid 9 4); BDISK=$(uuid 9 5)
 M1=$(uuid 4 1); M2=$(uuid 4 2)
 declare -A ON1=() ON2=() ONEDGE=()
 
@@ -171,6 +172,25 @@ app_json() { # id generation image token [filter]
                hosts: { "api.internal": $router, "db.oxarium.internal": $router },
                schedule: null } } | '"${5:-.}"
 }
+# A `build` instance of the stand-in builder image: mode [jq filter].
+BUILD_PUSH_TOKEN="push-$(head -c 18 /dev/urandom | base64 | tr -d '/+=\n')"
+BUILD_SOURCE_SIG="src-$(head -c 18 /dev/urandom | base64 | tr -d '/+=\n')"
+build_json() { # id mode [filter]
+  jq -cn --arg id "$1" --arg mode "$2" --arg image "$BUILDER" --arg token "$BUILD_PUSH_TOKEN" --arg sig "$BUILD_SOURCE_SIG" \
+    '{ id: $id, generation: 1, kind: "build", desired_state: "running",
+       spec: { image: $image, deployment_id: "0193e4e4-ffff-7000-8000-000000000004",
+               source: { type: "archive", url: ("http://fakecp:8491/source.tar.zst?sig=" + $sig), sha256: ("0" * 64) },
+               services: [ { name: "web", root: ".", builder: "auto", dockerfile: null, build: null, start: null,
+                             output: null, port: 8080, repository: "regauth:5000/apps/built" } ],
+               build_env: { E2E_MODE: $mode },
+               push: { registry: "regauth:5000", repository_prefix: "regauth:5000/apps", username: "oxa-build", token: $token },
+               cache: true, static_base: null, artifacts_url: ("http://fakecp:8491/artifacts?sig=" + $sig),
+               max_image_bytes: 1073741824,
+               resources: { cpu_millis: 500, memory_bytes: 100663296, disk_bytes: 67108864, pids: 128 },
+               weights: { cpu: 10, io: 10 }, timeout_s: 600 } } | '"${3:-.}"
+}
+build_of() { inst "$1" "$2" | jq -c .build; }
+build_failed_with() { [ "$(inst "$1" "$2" | jq -r '"\(.state) \(.build.failure)"')" = "stopped $3" ]; }
 # No port, no health check, a shell command: workers, one-offs, cron jobs.
 job() { printf '.spec.ports = [] | .spec.health = null | .spec.service.kind = "worker" | .spec.command = ["sh", "-c", %s]' "$(jq -cn --arg s "$1" '$s')"; }
 
@@ -215,9 +235,12 @@ docker build -q --pull=false -t "$PUSH/apps/demo:dev" "$ctx" >/dev/null
 docker build -q --pull=false --build-arg USER_ID=0 -t "$PUSH/apps/router:dev" "$ctx" >/dev/null
 rm -rf "$ctx"
 docker build -q --pull=false --build-arg STATIC_BASE="$PUSH/oxarium/static:1" -t "$PUSH/apps/site:dev" "$here/apps/site" >/dev/null
-for image in apps/demo:dev apps/router:dev apps/site:dev; do docker push -q "$PUSH/$image" >/dev/null; done
+docker build -q --pull=false -t "$PUSH/apps/builder:dev" "$here/apps/builder-standin" >/dev/null
+for image in apps/demo:dev apps/router:dev apps/site:dev apps/builder:dev; do docker push -q "$PUSH/$image" >/dev/null; done
 DEMO_DIGEST=$(digest_of apps/demo dev); SITE_DIGEST=$(digest_of apps/site dev); ROUTER_DIGEST=$(digest_of apps/router dev)
-[ -n "$DEMO_DIGEST" ] && [ -n "$SITE_DIGEST" ] && [ -n "$ROUTER_DIGEST" ] || fail "image digests"
+BUILDER_DIGEST=$(digest_of apps/builder dev)
+[ -n "$DEMO_DIGEST" ] && [ -n "$SITE_DIGEST" ] && [ -n "$ROUTER_DIGEST" ] && [ -n "$BUILDER_DIGEST" ] || fail "image digests"
+BUILDER="registry:5000/apps/builder@$BUILDER_DIGEST"
 DEMO="regauth:5000/apps/demo@$DEMO_DIGEST"
 SITE="regauth:5000/apps/site@$SITE_DIGEST"
 ROUTER="registry:5000/apps/router@$ROUTER_DIGEST"
@@ -261,6 +284,7 @@ environ=$(nx node1 sh -c "tr '\\0' '\\n' < /proc/$APID/environ")
 grep -qxF "DATABASE_URL=$SECRET" <<<"$environ" || fail "secret_env did not reach the process"
 grep -qx "PORT=8080" <<<"$environ" || fail "env did not reach the process"
 [ "$(nx node1 awk '/^Uid:/ {print $2}' "/proc/$APID/status")" = 65532 ] || fail "the app does not run as the image's user"
+echo "A capabilities (uid 65532): $(nx node1 awk '/^Cap(Eff|Prm|Bnd):/ {printf "%s %s  ", $1, $2}' "/proc/$APID/status")"
 hosts=$(in_ct node1 "$APID" cat /etc/hosts)
 grep -q "^$OVEDGE[[:space:]]api.internal" <<<"$hosts" || fail "hosts file lacks api.internal: $hosts"
 # The name resolves in the instance and the router behind it answers on 80.
@@ -695,6 +719,85 @@ if nx node1 test -x /usr/local/bin/containerd-shim-runsc-v1; then
 else
   skip "10: gVisor is not installed in the node image (WITH_GVISOR=0)"
 fi
+
+# ---------------------------------------------------------------------------
+say "11. build instances (stand-in builder image): profile, limits, report"
+unset "ON2[$K2]"
+ON2[$BOK]=$(build_json "$BOK" ok)
+ON2[$BFAIL]=$(build_json "$BFAIL" fail)
+push "$N2" ON2
+wait_for "the build runs" 180 state_is "$N2" "$BOK" running
+BPID=$(pid_of node2 "$BOK"); BCID=$(cid_of node2 "$BOK")
+[ -n "$BPID" ] || fail "the build has no task"
+wait_for "the builder's phase is reported" 30 bash -c "[ \"\$(curl -fsS $ADMIN/admin/nodes/$N2 | jq -r --arg id $BOK '.last_report.instances[] | select(.id == \$id) | .build.phase')\" = building ]"
+[ "$(nx node2 awk '/^Uid:/ {print $2}' "/proc/$BPID/status")" = 1000 ] || fail "the builder does not run as uid 1000"
+[ "$(nx node2 ctr -n oxarium containers info "$BCID" | jq -r .Runtime.Name)" = io.containerd.runc.v2 ] || fail "the build does not run under runc"
+bcg="/sys/fs/cgroup/oxarium/$BCID"
+[ "$(nx node2 cat "$bcg/memory.max")" = 100663296 ] || fail "build memory.max"
+[ "$(nx node2 cat "$bcg/memory.swap.max")" = 0 ] || fail "build memory.swap.max"
+[ "$(nx node2 cat "$bcg/memory.oom.group")" = 1 ] || fail "build memory.oom.group"
+[ "$(nx node2 cat "$bcg/pids.max")" = 128 ] || fail "build pids.max"
+[ "$(nx node2 cat "$bcg/cpu.max")" = "50000 100000" ] || fail "build cpu.max: $(nx node2 cat "$bcg/cpu.max")"
+[ "$(nx node2 cat "$bcg/cpu.weight")" = 10 ] || fail "build cpu.weight"
+io_weight=$(nx node2 sh -c "cat $bcg/io.weight 2>/dev/null | tr '\n' ' '" || true)
+echo "build cgroup: memory.max 100663296, swap 0, oom.group 1, pids.max 128, cpu.max 50000/100000, cpu.weight 10, io.weight '${io_weight:-not available}'"
+# Network: outside addresses yes; overlay, instances, nodes, metadata no; nothing inbound.
+tcp_from_instance node2 "$BPID" "$(fleet_ip registry)" 5000 || fail "build -> the registry"
+tcp_from_instance node2 "$BPID" "$(fleet_ip fakecp)" 8491 || fail "build -> the source host"
+must_fail "build -> an overlay address" tcp_from_instance node2 "$BPID" "$OV1" 8491
+must_fail "build -> its node's overlay address" tcp_from_instance node2 "$BPID" "$OV2" 8491
+must_fail "build -> an app instance" tcp_from_instance node2 "$BPID" "$AADDR" 8080
+must_fail "build -> 169.254.169.254" tcp_from_instance node2 "$BPID" 169.254.169.254 80
+# The files the builder gets.
+spec_file="/run/oxarium-node/build/$BCID/spec.json"
+[ "$(nx node2 stat -c '%a %u' "$spec_file")" = "400 1000" ] || fail "spec.json: $(nx node2 stat -c '%a %u' "$spec_file")"
+run_fs=$(nx node2 stat -f -c %T /run/oxarium-node)
+nx node2 cat "$spec_file" | jq -e --arg t "$BUILD_PUSH_TOKEN" '.push.token == $t and .build_env.E2E_MODE == "ok"' >/dev/null || fail "spec.json content"
+nx node2 test -e "/var/lib/oxarium-node/builds/$BOK/probe" || fail "the workspace is not the build directory"
+# The stand-in waits for this file before it finishes.
+nx node2 touch "/var/lib/oxarium-node/builds/$BOK/go"
+wait_for "the build ended" 60 state_is "$N2" "$BOK" stopped
+ok=$(inst "$N2" "$BOK"); echo "build ok: $(jq -c '{state, exit_code: .app.exit_code, build}' <<<"$ok")"
+jq -e '.app.exit_code == 0 and .build.phase == "done" and .build.failure == null and (.build.services[0].digest | startswith("sha256:")) and .build.services[0].image_bytes == 4242' <<<"$ok" >/dev/null || fail "report of the build"
+wait_for "the failed build ended" 60 build_failed_with "$N2" "$BFAIL" detection_failed
+jq -e '.app.exit_code == 2 and .build.failure_detail == "no known framework in the service root"' <<<"$(inst "$N2" "$BFAIL")" >/dev/null || fail "report of the failed build: $(inst "$N2" "$BFAIL")"
+# The builder's view of its confinement, from its log.
+wait_for "the build log in storage" 60 has_line "$BOK" stdout "builder: done"
+blog() { log_lines "$BOK" | jq -r --arg p "$1" '[.[] | select(.line | startswith($p))][0].line'; }
+echo "  $(blog 'builder: mode'); $(blog 'spec:'); $(blog 'caps:'); $(blog 'userns:'); $(blog 'workspace:')"
+echo "  $(blog 'cgroup:')"
+[ "$(blog 'builder: mode')" = "builder: mode ok uid 1000 gid 1000" ] || fail "builder identity"
+[ "$(blog 'spec:')" = "spec: mode 400 owner 1000 token 1" ] || fail "spec.json as the builder sees it"
+grep -q '^caps: 0000000000000000 bounding 0*[1-9a-f][0-9a-f]* seccomp 0$' <<<"$(blog 'caps:')" || fail "builder capabilities and seccomp: $(blog 'caps:')"
+[ "$(blog 'userns:')" = "userns: allowed" ] || fail "the builder cannot create a user namespace: $(blog 'userns:')"
+[ "$(blog 'workspace:')" = "workspace: writable exec allowed" ] || fail "workspace: $(blog 'workspace:')"
+has_line "$BFAIL" stderr "builder: detection failed" || fail "stderr of the failed build is not in its log"
+# Limits: memory, wall time, workspace size. The node's other instances stay.
+unset "ON2[$BOK]" "ON2[$BFAIL]"
+ON2[$BOOM]=$(build_json "$BOOM" oom)
+ON2[$BTIME]=$(build_json "$BTIME" timeout '.spec.timeout_s = 20')
+push "$N2" ON2
+wait_for "the finished builds removed" 60 bash -c "! docker exec $P-node2-1 test -e /var/lib/oxarium-node/builds/$BOK && ! docker exec $P-node2-1 test -e /run/oxarium-node/build/$BCID"
+t0=$SECONDS
+wait_for "build_out_of_memory" 180 build_failed_with "$N2" "$BOOM" build_out_of_memory
+echo "oom: $(inst "$N2" "$BOOM" | jq -c '{state, message, exit_code: .app.exit_code, last_exit: .app.last_exit, build}')"
+has_line "$BOOM" stdout "builder: survived" && fail "the OOM killed one process, not the build"
+[ -z "$(nx node2 sh -c "cat /sys/fs/cgroup/oxarium/$(cid_of node2 "$BOOM")/cgroup.procs 2>/dev/null")" ] || fail "processes of the OOM-killed build are left"
+wait_for "build_timeout" 120 build_failed_with "$N2" "$BTIME" build_timeout
+timeout_after=$((SECONDS - t0))
+echo "timeout: $(inst "$N2" "$BTIME" | jq -c '{state, message, build: {failure: .build.failure, phase: .build.phase}}') (about ${timeout_after}s after it was listed, limit 20 s)"
+ON2[$BDISK]=$(build_json "$BDISK" disk)
+push "$N2" ON2
+wait_for "the workspace limit" 180 build_failed_with "$N2" "$BDISK" build_failed
+disk=$(inst "$N2" "$BDISK"); echo "disk: $(jq -c '{state, message}' <<<"$disk")"
+jq -e '.build.failure_detail | startswith("no space left")' <<<"$disk" >/dev/null || fail "workspace limit: $disk"
+for n in node1 node2 edge; do
+  docker logs "$P-$n-1" 2>&1 | grep -qF -e "$BUILD_PUSH_TOKEN" -e "$BUILD_SOURCE_SIG" && fail "a build secret is in the log of $n"
+done
+grep -qF -e "$BUILD_PUSH_TOKEN" -e "$BUILD_SOURCE_SIG" <<<"$(node_json "$N2" | jq -c .last_report)" && fail "a build secret is in a report"
+pass "11: build instances run under runc as uid 1000 without capabilities or seccomp filter (user namespaces allowed), memory.max/swap 0/oom.group/pids.max/cpu.max/cpu.weight from the spec (io.weight '${io_weight:-not available}'); reach the registry and the source host, not overlay, instances or 169.254.0.0/16; spec.json 0400 for uid 1000 (run directory on $run_fs); status.json reported (done with digest; detection_failed); build_out_of_memory, build_timeout (${timeout_after}s, limit 20) and the workspace limit end the build; workspace and spec removed with the instance; no build secret in logs or reports"
+unset "ON2[$BOOM]" "ON2[$BTIME]" "ON2[$BDISK]"
+push "$N2" ON2
 
 # ---------------------------------------------------------------------------
 say "12. agent memory, secrets"

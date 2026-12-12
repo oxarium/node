@@ -95,6 +95,8 @@ pub struct AppSpec {
     pub isolation: Option<Isolation>,
     pub hosts: BTreeMap<String, Ipv4Addr>,
     pub cron: Option<CronSpec>,
+    /// Set for a `build` instance (see [`super::build`]).
+    pub build: Option<std::sync::Arc<super::build::BuildSpec>>,
 }
 
 impl AppSpec {
@@ -357,7 +359,18 @@ pub fn parse_app_fields(
         }
     };
 
-    Ok(AppSpec { image_pull, secret_env, restart, stop_grace_s, sleep_after_s, service, isolation, hosts, cron })
+    Ok(AppSpec {
+        image_pull,
+        secret_env,
+        restart,
+        stop_grace_s,
+        sleep_after_s,
+        service,
+        isolation,
+        hosts,
+        cron,
+        build: None,
+    })
 }
 
 /// TCP ports of the spec (the instance's inbound ports).
@@ -428,6 +441,9 @@ pub fn run_hash(spec: &ContainerSpec) -> String {
     put(&mut h, spec.sandbox.as_str().as_bytes());
     let restart = spec.app.as_ref().map_or(Restart::Always, |a| a.restart);
     h.update([u8::from(restart == Restart::Never)]);
+    if let Some(build) = spec.app.as_ref().and_then(|a| a.build.as_ref()) {
+        put(&mut h, build.document.expose().as_bytes());
+    }
     format!("{RUN_HASH_PREFIX}{}", data_encoding::HEXLOWER.encode(&h.finalize()[..16]))
 }
 

@@ -96,6 +96,10 @@ pub struct Settings {
     pub wake_port: Option<u16>,
     /// See [`crate::app::pressure`].
     pub wake_memory_reserve_bytes: u64,
+    /// Workspaces of `build` instances.
+    pub build_dir: PathBuf,
+    /// `build` instances that run at the same time.
+    pub max_builds: usize,
 }
 
 /// Collaborators of the reconciler beyond the runtime and the network.
@@ -308,6 +312,7 @@ impl Tracker {
             address: self.address.map(|a| a.to_string()),
             postgres: None,
             app: None,
+            build: None,
         }
     }
 }
@@ -383,6 +388,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             clock: Clock::system(),
             sample_interval: crate::app::idle::SAMPLE_INTERVAL,
             logs: services.logs.clone(),
+            build_dir: settings.build_dir.clone(),
+            build_slots: Arc::new(tokio::sync::Semaphore::new(settings.max_builds.max(1))),
         });
         let (acks_tx, acks_rx) = mpsc::unbounded_channel();
         let pg_ctx = Arc::new(PgContext {
@@ -1034,6 +1041,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             user: None,
             locked_down: false,
             volume: None,
+            builder: None,
         };
         tracing::info!(instance = %d.id, generation = d.generation, address = ?address, image = %d.spec.image, "creating instance");
         let created = match self.runtime.create(&request).await {
@@ -1856,6 +1864,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                             address: v.address.map(|a| a.to_string()),
                             postgres: None,
                             app: Some(v.report.clone()),
+                            build: v.build.clone(),
                         }
                     }
                     None => InstanceReport {
@@ -1869,6 +1878,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                         address: None,
                         postgres: None,
                         app: Some(Default::default()),
+                        build: None,
                     },
                 };
                 instances.push(report);
@@ -1893,6 +1903,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                         address: v.address.map(|a| a.to_string()),
                         postgres: Some(v.report.clone()),
                         app: None,
+                        build: None,
                     }
                 }
                 None => InstanceReport {
@@ -1906,6 +1917,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     address: None,
                     postgres: Some(Default::default()),
                     app: None,
+                    build: None,
                 },
             };
             instances.push(report);

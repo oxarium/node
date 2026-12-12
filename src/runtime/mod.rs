@@ -171,6 +171,17 @@ pub struct CreateRequest {
     /// `/tmp` (used for Postgres, which needs neither).
     pub locked_down: bool,
     pub volume: Option<String>,
+    /// The profile of a `build` instance instead of the usual hardening.
+    pub builder: Option<BuilderProfile>,
+}
+
+/// How the builder image (BuildKit rootless) runs: as an unprivileged user
+/// that may create user namespaces (no seccomp filter, setuid helpers
+/// allowed), with executable bind mounts, a cgroup that is killed as a
+/// whole on OOM, and the CPU weight of its spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuilderProfile {
+    pub cpu_weight: u32,
 }
 
 impl CreateRequest {

@@ -145,6 +145,9 @@ pub struct InstanceReport {
     pub postgres: Option<PostgresReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<AppReport>,
+    /// `build` instances: what the builder reports and how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<crate::app::build::BuildReport>,
 }
 
 impl InstanceReport {
@@ -166,6 +169,7 @@ impl InstanceReport {
             || self.healthy != new.healthy
             || self.address != new.address
             || self.postgres != new.postgres
+            || self.build != new.build
     }
 }
 

@@ -56,6 +56,10 @@ pub struct Config {
     pub max_log_bytes: u64,
     /// Age at which a log chunk is closed (contract: 60 s; shorter only
     /// for tests).
+    /// Workspaces of `build` instances.
+    pub build_dir: PathBuf,
+    /// `build` instances that run at the same time (1 to 16).
+    pub max_builds: usize,
     pub log_chunk_seconds: u64,
     /// Storage hosts (`host:port`) chunks may be uploaded to over plain
     /// HTTP. Dev only.
@@ -97,6 +101,8 @@ impl Default for Config {
             labels: BTreeMap::new(),
             resync_interval: Duration::from_secs(10),
             max_log_bytes: 16 * 1024 * 1024,
+            build_dir: PathBuf::from("/var/lib/oxarium-node/builds"),
+            max_builds: 2,
             log_chunk_seconds: 60,
             insecure_upload_hosts: Vec::new(),
             wake_memory_reserve_bytes: crate::app::pressure::DEFAULT_RESERVE_BYTES,
@@ -163,6 +169,8 @@ struct FileConfig {
     advertise_address: Option<String>,
     labels: Option<BTreeMap<String, String>>,
     max_log_bytes: Option<u64>,
+    build_dir: Option<PathBuf>,
+    max_builds: Option<usize>,
     log_chunk_seconds: Option<u64>,
     insecure_upload_hosts: Option<Vec<String>>,
     wake_memory_reserve_bytes: Option<u64>,
@@ -216,6 +224,15 @@ impl Config {
         set!(snapshotter, file.snapshotter, "OXARIUM_NODE_SNAPSHOTTER");
         set!(cni_bin_dir, file.cni_bin_dir, "OXARIUM_NODE_CNI_BIN_DIR");
         set!(nft_binary, file.nft_binary, "OXARIUM_NODE_NFT_BINARY");
+        set!(build_dir, file.build_dir, "OXARIUM_NODE_BUILD_DIR");
+        let max_builds = match env("OXARIUM_NODE_MAX_BUILDS") {
+            Some(v) => v.parse::<usize>().ok(),
+            None => Some(file.max_builds.unwrap_or(c.max_builds)),
+        };
+        match max_builds {
+            Some(n) if (1..=16).contains(&n) => c.max_builds = n,
+            _ => errors.push("max_builds must be between 1 and 16".to_owned()),
+        }
         let storage = file.storage.unwrap_or_default();
         set!(storage_dir, file.storage_dir.or(storage.dir), "OXARIUM_NODE_STORAGE_DIR");
         match env("OXARIUM_NODE_STORAGE_DRIVER").or(storage.driver).as_deref() {
@@ -370,6 +387,7 @@ impl Config {
             ("cni_bin_dir", &c.cni_bin_dir),
             ("nft_binary", &c.nft_binary),
             ("storage_dir", &c.storage_dir),
+            ("build_dir", &c.build_dir),
             ("disk_path", &c.disk_path),
         ] {
             if !path.is_absolute() {

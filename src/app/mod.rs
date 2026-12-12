@@ -15,6 +15,7 @@
 //! (readiness and health probes), [`pressure`] (who sleeps first when
 //! memory is short).
 
+pub mod build;
 pub mod crash;
 pub mod cron;
 pub mod files;
@@ -114,6 +115,8 @@ pub struct AppView {
     /// TCP port).
     pub port: Option<u16>,
     pub report: AppReport,
+    /// `build` instances only.
+    pub build: Option<build::BuildReport>,
 }
 
 impl AppView {
@@ -131,6 +134,7 @@ impl AppView {
             || self.address != new.address
             || self.container_id != new.container_id
             || self.port != new.port
+            || self.build != new.build
     }
 }
 

@@ -370,6 +370,50 @@ health port, else its first TCP port), `404 instance_not_found`,
 `409 instance_not_wakeable` (stopped, failed, a cron instance, being
 removed), `503 wake_timeout` (15 s for a database, 10 s for an app).
 
+### Build instances (`kind: build`)
+
+Contract: `fleet-protocol.md` "Build instances", `compute.md` "Limits of a
+`build` instance". A build is a one-off app instance of the builder image
+(`src/app/build.rs`, supervised by the app supervisor): it runs once per
+generation, is never started twice, and ends `stopped` with `exit_code` in
+the `app` block and the `build` block next to it.
+
+- **Spec.** Checked field by field by hand: no error quotes a value of a
+  secret field (`source.url`, a git `clone_url` and `token`, `push.token`,
+  `build_env` values, `artifacts_url`), the spec is held as a secret, and
+  it reaches the builder only as `spec.json`, never as environment or
+  arguments. An unknown field is refused (`unsupported_field`).
+- **Files.** `<run_dir>/build/<container>/` (0700, uid 1000) is mounted at
+  `/run/oxarium/build` with `spec.json` (0400, uid 1000); the builder
+  writes `status.json` there. `<build_dir>/<instance id>/` (0700, uid
+  1000) is mounted at `/workspace` (executable: build steps run from it).
+  Both are deleted with the instance. `run_dir` must be on a tmpfs
+  (`/run` is on every systemd host).
+- **Profile** (`BuilderProfile`): runc, uid/gid 1000, no capability held
+  (the default bounding set stays, for the setuid `newuidmap` of BuildKit
+  rootless), no seccomp filter and no AppArmor profile, `noNewPrivileges`
+  off, masked and read-only `/proc` paths as for every container.
+- **Limits.** `memory.max` = `memory_bytes`, no swap, `memory.oom.group`
+  = 1, `pids.max` = `resources.pids`, `cpu.max` from `cpu_millis`,
+  `cpu.weight` = `weights.cpu` (all in the OCI spec, set before the first
+  process runs); `io.weight` = `weights.io` is written after the start and
+  only logged when the I/O controller is not available. The CPU limit is
+  not lifted at start, unlike for apps. At most `max_builds` builds run at
+  a time; more stay `pending` with the message `queued: …`.
+- **Ended by the agent:** `build_timeout` after `timeout_s` of wall time,
+  `build_failed` (`no space left: …`) when the workspace holds more than
+  `disk_bytes`, `build_out_of_memory` when the cgroup counted an OOM kill.
+  The whole container is killed (SIGKILL to its PID 1).
+- **Network.** The firewall rules of an isolated app with no router and no
+  ingress: outside addresses only. No overlay, no instance or node
+  address, no `169.254.0.0/16`, nothing inbound.
+- **Report.** `status.json` is read every 2 s and at the end, as untrusted
+  input: at most 64 KiB, no symlink, only the contract's fields and
+  values, texts cut (detail 500 characters) and with the spec's secret
+  values replaced. The two verdicts above are the agent's own; a builder
+  that ends non-zero without a `failure` is reported as `build_failed`.
+  Build output is in the instance's log like any other.
+
 ### Logs
 
 Contract: `compute.md` "Logs". Nothing of an instance's output is kept in
@@ -497,6 +541,8 @@ together.
 | `wake_port` | — | `8491` (`0` disables the wake API) |
 | `wake_memory_reserve_bytes` | `OXARIUM_NODE_WAKE_MEMORY_RESERVE_BYTES` | 64 MiB (memory kept free when an instance wakes) |
 | `insecure_registries` (dev only) | `OXARIUM_NODE_INSECURE_REGISTRIES` (comma list) | — (`host:port` pulled over plain HTTP) |
+| `build_dir` | `OXARIUM_NODE_BUILD_DIR` | `/var/lib/oxarium-node/builds` (workspaces of `build` instances) |
+| `max_builds` | `OXARIUM_NODE_MAX_BUILDS` | `2` (1 to 16; `build` instances running at the same time) |
 | `log_chunk_seconds` | `OXARIUM_NODE_LOG_CHUNK_SECONDS` | `60` (1 to 60; age at which a log chunk is closed) |
 | `insecure_upload_hosts` (dev only) | `OXARIUM_NODE_INSECURE_UPLOAD_HOSTS` (comma list) | — (`host[:port]` log chunks may be uploaded to over plain HTTP) |
 | `instance_hosts` (dev only) | `OXARIUM_NODE_INSTANCE_HOSTS` (comma list of `name=IPv4`) | — (extra `/etc/hosts` entries for instances) |
@@ -662,7 +708,9 @@ The scheduler does not overcommit CPU, so the stack sets
 - `tests/apps.rs`: the app supervisor against the in-memory drivers
   (secrets and pull token, hosts in place, replacement, crash backoff and
   crash loop on a paused clock, OOM, one-offs, health checks, sleep and
-  wake, memory pressure, cron minutes, overlap, timeout, `instance.run`).
+  wake, memory pressure, cron minutes, overlap, timeout, `instance.run`;
+  build instances: profile and files, queueing, the builder's status, the
+  three limits, a secret in `status.json`).
 - `tests/logs.rs`: the log pipeline with the real agent against the fake
   control plane, whose admin listener stands in for the bucket: chunk
   request, upload and confirmation, a refused chunk, a storage outage, the
@@ -680,7 +728,10 @@ The scheduler does not overcommit CPU, so the stack sets
   and the timed wakes; 4 the memory-pressure rule; 5 one-offs, crash loop,
   OOM; 6 the static image; 7 cron and `instance.run`; 8 agent restart and
   `image.prune`; 9 logs (chunks, the 1 MiB/min limit, a storage outage, the
-  live tail); 10 gVisor; 12 agent memory and secrets.
+  live tail); 10 gVisor; 11 build instances with a stand-in builder image
+  (`dev/apps/builder-standin`, a shell script that follows the
+  spec.json/status.json contract and builds nothing); 12 agent memory and
+  secrets.
 
 ## Driver and crate choices
 
@@ -786,6 +837,22 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
      containerd stores (root only) like every container's environment.
    - The root filesystem of an app container is writable; the spec has no
      field to ask for a read-only one.
+   - Builds: the workspace is a directory, not a volume of the storage
+     driver; `disk_bytes` is enforced by measuring it every 5 s and ending
+     the build, so a build can overshoot by what it writes in 5 s. A hard
+     cap needs a filesystem quota (ZFS dataset, project quota).
+   - Builds: "concurrent builds per node" is enforced by the agent's
+     `max_builds` (default 2), not taken from the pool; the control plane
+     should not list more than the pool allows anyway. The "available
+     memory" check before a build starts is left to the control plane.
+   - Builds: a workspace whose instance disappeared from the desired state
+     while its container was already gone and the agent was down is not
+     found again (nothing lists `build_dir` at start).
+   - Builds: BuildKit rootless needs unprivileged user namespaces. Ubuntu
+     23.10 and later restrict them by default
+     (`kernel.apparmor_restrict_unprivileged_userns=1`); such a host needs
+     that sysctl set to 0 (or an AppArmor profile for the builder), which
+     the agent neither checks nor changes.
    - Logs: a line's `ts` is the time the agent read it (at most 1 s after
      it was written while the agent runs), not the time of the write: the
      shim's files carry no timestamps. Lines of the two streams read in the

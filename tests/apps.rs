@@ -19,7 +19,7 @@ use oxarium_node::app::{AppDesired, AppOp, AppView, OpResult, Phase};
 use oxarium_node::protocol::types::{InstanceState, LastExit, RunState as RunOutcome};
 use oxarium_node::runtime::{ObservedWorkload, Puller, RuntimeDriver, WorkloadKind};
 use oxarium_node::state::StateDir;
-use oxarium_node::validate::{ContainerSpec, RunState, parse_container_spec};
+use oxarium_node::validate::{ContainerSpec, RunState, Sandbox, parse_container_spec};
 use serde_json::{Value, json};
 use time::macros::datetime;
 use tokio::sync::{Notify, oneshot, watch};
@@ -67,6 +67,8 @@ impl World {
             clock,
             sample_interval: sample,
             logs,
+            build_dir: tmp.path().join("builds"),
+            build_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         });
         Self { _tmp: tmp, runtime, network, ctx, exits, log_events: std::sync::Mutex::new(log_events) }
     }
@@ -767,4 +769,194 @@ async fn a_schedule_is_followed_and_a_restart_operation_restarts_a_service() {
     assert_eq!(v.restarts, 1);
     let (_, c) = w.runtime.container(OTHER).unwrap_or_else(|| panic!("no container"));
     assert_eq!(c.starts, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Build instances
+
+const BUILD_ID: &str = "0193e2e0-0000-7000-8000-0000000000b1";
+const BUILD_ID_2: &str = "0193e2e0-0000-7000-8000-0000000000b2";
+const PUSH_TOKEN: &str = "push-token-3f9a7c1e5b";
+const ARTIFACTS_URL: &str = "https://bucket.example.com/artifacts?X-Amz-Signature=77aa01f3c2";
+
+fn build_spec(extra: Value) -> ContainerSpec {
+    let mut v = json!({
+        "image": IMAGE,
+        "deployment_id": "0193aaaa-bbbb-7ccc-8ddd-000000000003",
+        "source": { "type": "archive", "url": "https://bucket.example.com/src.tar.zst?sig=5ce1a9d04b77",
+                    "sha256": "c".repeat(64) },
+        "services": [ { "name": "web", "root": ".", "builder": "auto", "repository": "registry.example.com/p/web" } ],
+        "build_env": { "NEXT_PUBLIC_API_URL": "build-env-value-8821" },
+        "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p",
+                  "username": "oxa-build", "token": PUSH_TOKEN },
+        "cache": true,
+        "static_base": null,
+        "artifacts_url": ARTIFACTS_URL,
+        "max_image_bytes": 1_073_741_824u64,
+        "resources": { "cpu_millis": 1000, "memory_bytes": 402_653_184u64, "disk_bytes": 67_108_864u64, "pids": 512 },
+        "weights": { "cpu": 10, "io": 10 },
+        "timeout_s": 900
+    });
+    if let (Some(base), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, value) in extra {
+            base.insert(k.clone(), value.clone());
+        }
+    }
+    oxarium_node::app::build::parse_build_spec(&v).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn build_of(v: &AppView) -> oxarium_node::app::build::BuildReport {
+    v.build.clone().unwrap_or_else(|| panic!("no build block: {v:?}"))
+}
+
+#[tokio::test]
+async fn a_build_runs_once_with_its_profile_and_reports_the_builder_status() {
+    use oxarium_node::app::build::{BuildPhase, BuildReport};
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::plain();
+    let s = w.start(BUILD_ID, Ipv4Addr::new(10, 96, 7, 40), 1, &build_spec(json!({})));
+    let v = running(&s).await;
+    assert_eq!(build_of(&v), BuildReport::default(), "nothing from the builder yet");
+    let cid = container_id(&v);
+    let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
+    // The profile: runc, the build user, the limits of the spec.
+    assert_eq!((c.sandbox, c.user, c.pids_limit), (Sandbox::Runc, Some((1000, 1000)), 512));
+    assert_eq!(c.builder.map(|b| b.cpu_weight), Some(10));
+    assert!(c.env.is_empty() && c.secret_env.is_empty(), "the spec travels in a file, not in the environment");
+    let destinations: Vec<&str> = c.mounts.iter().map(|m| m.destination.as_str()).collect();
+    assert_eq!(destinations, ["/run/oxarium/build", "/workspace"]);
+    let (spec_dir, workspace) = (c.mounts[0].source.clone(), c.mounts[1].source.clone());
+    let spec_file = spec_dir.join("spec.json");
+    assert_eq!(std::fs::metadata(&spec_file).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0), 0o400);
+    let given: Value =
+        serde_json::from_slice(&std::fs::read(&spec_file).unwrap_or_default()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(given["push"]["token"], PUSH_TOKEN);
+    assert_eq!(given["artifacts_url"], ARTIFACTS_URL);
+    assert!(workspace.is_dir());
+    // Internet only.
+    let isolation = build_spec(json!({})).app.and_then(|a| a.isolation).unwrap_or_else(|| panic!("no isolation"));
+    assert!(isolation.ingress_from.is_empty() && isolation.egress_routers.is_empty());
+
+    // One build at a time on this node: the second one waits.
+    let second = w.start(BUILD_ID_2, Ipv4Addr::new(10, 96, 7, 41), 1, &build_spec(json!({})));
+    let queued = until(&second, "queued", |v| v.message.as_deref().is_some_and(|m| m.starts_with("queued"))).await;
+    assert_eq!(queued.state, InstanceState::Pending);
+    assert!(w.runtime.container(BUILD_ID_2).is_none());
+
+    // What the builder writes is reported while it runs.
+    std::fs::write(spec_dir.join("status.json"), r#"{"phase":"building","current_service":"web","services":[]}"#)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let v = until(&s, "status", |v| build_of(v).phase == Some(BuildPhase::Building)).await;
+    assert_eq!(build_of(&v).current_service.as_deref(), Some("web"));
+    std::fs::write(
+        spec_dir.join("status.json"),
+        json!({ "phase": "done", "current_service": null, "failure": null,
+                "services": [ { "name": "web", "state": "succeeded", "builder": "nextjs", "runtime": "container",
+                                "digest": format!("sha256:{}", "e".repeat(64)), "image_bytes": 81_234_567u64,
+                                "start": "next start -p $PORT", "duration_ms": 84_211 } ] })
+        .to_string(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    w.exit(&cid, 0);
+    let v = until(&s, "stopped", |v| v.phase == Phase::Stopped).await;
+    assert_eq!((v.state, v.report.exit_code, v.message.clone()), (InstanceState::Stopped, Some(0), None));
+    let report = build_of(&v);
+    assert_eq!((report.phase, report.failure), (Some(BuildPhase::Done), None));
+    assert_eq!(report.services[0].digest.as_deref(), Some(format!("sha256:{}", "e".repeat(64)).as_str()));
+    // Never started again, also by a new agent process; the report stays.
+    let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
+    assert_eq!(c.starts, 1);
+    s.task.abort();
+    let s = w.adopt(BUILD_ID, Ipv4Addr::new(10, 96, 7, 40), 1, &build_spec(json!({}))).await;
+    let v = until(&s, "stopped again", |v| v.phase == Phase::Stopped).await;
+    assert_eq!(build_of(&v), report);
+    assert_eq!(w.runtime.container(BUILD_ID).map(|(_, c)| c.starts), Some(1));
+
+    // Its slot is free: the queued build runs.
+    running(&second).await;
+
+    // No secret of the spec in the agent's state or log.
+    let state = std::fs::read_to_string(w.state_file(BUILD_ID)).unwrap_or_default();
+    let logged = common::captured_logs();
+    for secret in [PUSH_TOKEN, ARTIFACTS_URL, "build-env-value-8821", "5ce1a9d04b77"] {
+        assert!(!state.contains(secret) && !logged.contains(secret), "{secret} leaked");
+    }
+    // Removing the instance removes the workspace and the spec file.
+    s.desired.send_replace(None);
+    until(&s, "gone", |v| v.phase == Phase::Gone).await;
+    assert!(!workspace.exists() && !spec_dir.exists());
+    assert!(w.runtime.container(BUILD_ID).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_that_breaks_a_limit_ends_with_the_reason() {
+    use oxarium_node::app::build::{BuildFailure, BuildPhase};
+    let w = World::plain();
+    let address = Ipv4Addr::new(10, 96, 7, 42);
+
+    // Wall time.
+    let s = w.start(BUILD_ID, address, 1, &build_spec(json!({ "timeout_s": 30 })));
+    let v = running(&s).await;
+    let started = tokio::time::Instant::now();
+    let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
+    std::fs::write(c.mounts[0].source.join("status.json"), r#"{"phase":"building","current_service":"web"}"#)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(v.state, InstanceState::Running);
+    let v = within(&s, "timeout", Duration::from_secs(120), |v| v.phase == Phase::Stopped).await;
+    let ran = started.elapsed();
+    assert!(ran >= Duration::from_secs(30) && ran < Duration::from_secs(45), "{ran:?}");
+    let report = build_of(&v);
+    assert_eq!(report.failure, Some(BuildFailure::BuildTimeout));
+    assert_eq!(report.failure_detail.as_deref(), Some("the build did not finish within 30 s"));
+    assert_eq!(report.phase, Some(BuildPhase::Building), "where it was");
+    assert_eq!(v.message.as_deref(), Some("build_timeout: the build did not finish within 30 s"));
+    assert_eq!(v.state, InstanceState::Stopped);
+
+    // A new generation builds again. Memory: the cgroup's OOM counter decides.
+    s.desired.send_replace(Some(desired(2, &build_spec(json!({})))));
+    let v = until(&s, "generation 2", |v| v.phase == Phase::Running && v.generation == 2).await;
+    assert_eq!(build_of(&v).failure, None, "the previous result is gone");
+    let cid = container_id(&v);
+    assert_eq!(cid, format!("i-{BUILD_ID}-g2"));
+    std::fs::write(w.cgroup(&cid).join("memory.events"), "low 0\nhigh 0\nmax 3\noom 1\noom_kill 4\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    w.exit(&cid, 137);
+    let v = until(&s, "oom", |v| v.phase == Phase::Stopped).await;
+    assert_eq!(build_of(&v).failure, Some(BuildFailure::BuildOutOfMemory));
+    assert_eq!((v.report.exit_code, v.report.last_exit), (Some(137), Some(LastExit::Oom)));
+    assert!(v.message.unwrap_or_default().starts_with("build_out_of_memory: "));
+
+    // Disk: the workspace is measured while the build runs.
+    s.desired.send_replace(Some(desired(3, &build_spec(json!({})))));
+    let v = until(&s, "generation 3", |v| v.phase == Phase::Running && v.generation == 3).await;
+    let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
+    std::fs::write(c.mounts[1].source.join("layer.tar"), vec![7u8; 68 * 1024 * 1024]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(build_of(&v).failure, None);
+    let v = within(&s, "disk", Duration::from_secs(60), |v| v.phase == Phase::Stopped).await;
+    let report = build_of(&v);
+    assert_eq!(report.failure, Some(BuildFailure::BuildFailed));
+    assert_eq!(report.failure_detail.as_deref(), Some("no space left: the workspace holds more than 67108864 bytes"));
+
+    // The builder's own verdict is reported as it is; a silent failure is a build_failed.
+    s.desired.send_replace(Some(desired(4, &build_spec(json!({})))));
+    let v = until(&s, "generation 4", |v| v.phase == Phase::Running && v.generation == 4).await;
+    let cid = container_id(&v);
+    let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
+    std::fs::write(
+        c.mounts[0].source.join("status.json"),
+        format!(r#"{{"phase":"detecting","failure":"detection_failed","failure_detail":"no framework found, token {PUSH_TOKEN}"}}"#),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    w.exit(&cid, 3);
+    let v = until(&s, "failed detection", |v| v.phase == Phase::Stopped).await;
+    let report = build_of(&v);
+    assert_eq!(report.failure, Some(BuildFailure::DetectionFailed));
+    assert_eq!(report.failure_detail.as_deref(), Some("no framework found, token <redacted>"));
+    assert_eq!(v.report.exit_code, Some(3));
+    s.desired.send_replace(Some(desired(5, &build_spec(json!({})))));
+    let v = until(&s, "generation 5", |v| v.phase == Phase::Running && v.generation == 5).await;
+    w.exit(&container_id(&v), 1);
+    let v = until(&s, "silent failure", |v| v.phase == Phase::Stopped).await;
+    assert_eq!(build_of(&v).failure, Some(BuildFailure::BuildFailed));
+    assert_eq!(build_of(&v).failure_detail.as_deref(), Some("the builder exited with code 1"));
 }

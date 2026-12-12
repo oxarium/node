@@ -27,16 +27,17 @@
 //! 0600) holds no part of the spec.
 
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::build::{self, BuildFailure, BuildReport, BuildSpec};
 use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
 use super::cron::minute_of;
 use super::idle::IdleTracker;
@@ -50,8 +51,8 @@ use crate::network::{NetworkDriver, conntrack};
 use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunState as RunOutcome};
 use crate::reconciler::support;
 use crate::runtime::{
-    CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
-    WorkloadKind, WorkloadNetwork,
+    BindMount, BuilderProfile, CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError,
+    TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
 use crate::secret::redact;
 use crate::state::StateDir;
@@ -68,6 +69,9 @@ const PULL_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// How often a task's state is read when no exit event arrived.
 const INSPECT_STARTING: Duration = Duration::from_secs(1);
 const INSPECT_RUN: Duration = Duration::from_secs(5);
+const BUILD_POLL: Duration = Duration::from_secs(2);
+const BUILD_DISK_CHECK: Duration = Duration::from_secs(5);
+const BUILD_QUEUE_RETRY: Duration = Duration::from_secs(2);
 const INSPECT_RUNNING: Duration = Duration::from_secs(60);
 /// A shared connection count may be this old.
 const SAMPLE_MAX_AGE: Duration = Duration::from_secs(5);
@@ -120,6 +124,10 @@ pub struct AppContext<R, N> {
     pub sample_interval: Duration,
     /// `system` lines of the instance's log (started, slept, woke, exits).
     pub logs: crate::logs::LogSink,
+    /// Workspaces of `build` instances (`<build_dir>/<instance id>`).
+    pub build_dir: PathBuf,
+    /// One permit per `build` instance that runs.
+    pub build_slots: Arc<Semaphore>,
 }
 
 /// The reconciler's side of a running instance task.
@@ -174,6 +182,8 @@ struct Persisted {
     #[serde(with = "time::serde::rfc3339::option")]
     last_fired: Option<OffsetDateTime>,
     runs: Vec<RunReport>,
+    /// How the build of this generation ended.
+    build: Option<BuildReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +248,14 @@ struct Actor<R, N> {
     /// Image a cron instance is armed with.
     armed_image: Option<String>,
     run_deadline: Option<Instant>,
+    /// Held while this instance's build runs.
+    build_permit: Option<OwnedSemaphorePermit>,
+    /// A limit of the agent ended the build.
+    build_verdict: Option<(BuildFailure, String)>,
+    /// The builder's last `status.json`.
+    build_status: Option<BuildReport>,
+    next_build_poll: Instant,
+    next_disk_check: Instant,
 }
 
 fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
@@ -326,6 +344,11 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         count_warned: false,
         armed_image: None,
         run_deadline: None,
+        build_permit: None,
+        build_verdict: None,
+        build_status: None,
+        next_build_poll: now,
+        next_disk_check: now,
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, acks: acks_tx, task }
@@ -412,6 +435,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 if let Some(deadline) = self.run_deadline {
                     at = at.min(deadline);
                 }
+                if self.is_build() {
+                    at = at.min(self.next_build_poll).min(self.next_disk_check);
+                }
             }
             Phase::Stopping | Phase::Retiring => at = at.min(now + Duration::from_secs(1)),
             _ => {}
@@ -440,6 +466,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return None;
         }
         d.spec.app.as_ref()?.cron.clone()
+    }
+
+    fn is_build(&self) -> bool {
+        self.desired.as_ref().is_some_and(|d| d.spec.app.as_ref().is_some_and(|a| a.build.is_some()))
     }
 
     fn waiting(&self) -> bool {
@@ -506,6 +536,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             container_id: self.container.as_ref().map(|c| c.id.clone()),
             port,
             report,
+            build: self
+                .is_build()
+                .then(|| self.persisted.build.clone().or_else(|| self.build_status.clone()).unwrap_or_default()),
         };
         // Usage numbers alone are stored for the next report, not announced.
         let notable = self.view_tx.send_if_modified(|current| {
@@ -640,6 +673,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.persisted.generation = d.generation;
         self.persisted.restarts = 0;
+        self.persisted.build = None;
+        self.build_status = None;
+        self.build_verdict = None;
         self.persisted.failures.clear();
         self.crash.reset();
         self.crash_latched = None;
@@ -697,6 +733,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.next_health = None;
         self.health_failures = 0;
         self.boost = None;
+        self.build_permit = None;
         self.run_deadline = None;
         self.ctx.pressure.remove(&self.id);
     }
@@ -761,6 +798,22 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return false;
         }
         let hash = run_hash(&d.spec);
+        let (mut mounts, mut user, mut builder, mut pids_limit) = (Vec::new(), None, None, self.ctx.pids_limit);
+        if let Some(b) = &app.build {
+            let spec_dir = build::spec_dir(&self.ctx.run_dir, &container_id);
+            let workspace = build::workspace_dir(&self.ctx.build_dir, &self.id);
+            if let Err(e) = build::prepare_dirs(&spec_dir, &workspace, b) {
+                self.fail_setup(format!("cannot prepare the build directories: {e}"));
+                return false;
+            }
+            mounts = vec![
+                BindMount { source: spec_dir, destination: build::SPEC_MOUNT.to_owned(), read_only: false },
+                BindMount { source: workspace, destination: build::WORKSPACE_MOUNT.to_owned(), read_only: false },
+            ];
+            user = Some((build::BUILD_UID, build::BUILD_GID));
+            builder = Some(BuilderProfile { cpu_weight: b.cpu_weight });
+            pids_limit = b.pids;
+        }
         let request = CreateRequest {
             key,
             spec: (*d.spec).clone(),
@@ -771,12 +824,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             },
             hostname: container_id.clone(),
             etc_dir: support::etc_dir(&self.ctx.run_dir, &container_id),
-            pids_limit: self.ctx.pids_limit,
+            pids_limit,
             kind: WorkloadKind::App,
-            mounts: Vec::new(),
-            user: None,
+            mounts,
+            user,
             locked_down: false,
             volume: None,
+            builder,
         };
         tracing::info!(instance = %self.id, generation = d.generation, address = %self.address, image = %d.spec.image, "creating app instance");
         match self.ctx.runtime.create(&request).await {
@@ -823,7 +877,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Ok(pid) => {
                 let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
                 self.oom_baseline = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
-                self.boost = Some(StartBoost::begin(cgroup, START_BOOST));
+                match &app.build {
+                    // A build keeps its CPU limit from the first moment.
+                    Some(b) => {
+                        self.begin_build(b, cgroup.as_deref(), began);
+                    }
+                    None => self.boost = Some(StartBoost::begin(cgroup, START_BOOST)),
+                }
                 self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(self.ctx.clock.now()));
                 let restarted = std::mem::take(&mut self.restart_pending);
                 if restarted {
@@ -1205,14 +1265,20 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return;
         }
         if self.phase == Phase::Running {
+            if let Some(b) = &app.build {
+                self.watch_build(d, b).await;
+            }
             if self.inspect_due(INSPECT_RUN)
                 && let Some(code) = self.task_exit().await
             {
                 let last = self.record_exit(code).await;
                 tracing::info!(instance = %self.id, exit_code = ?code, "one-off instance ended");
                 self.persisted.oneoff_done = Some(d.generation);
+                let mut message = (code != Some(0)).then(|| describe_exit(last, code));
+                if let Some(b) = &app.build {
+                    message = self.finish_build(d, b, last, code);
+                }
                 self.clear_running();
-                let message = (code != Some(0)).then(|| describe_exit(last, code));
                 self.set(Phase::Stopped, message);
                 self.save().await;
             }
@@ -1229,11 +1295,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.persisted.oneoff_done = Some(d.generation);
             self.persisted.last_exit = Some(LastExit::Signal);
             self.persisted.exit_code = None;
+            if app.build.is_some() {
+                let verdict =
+                    (BuildFailure::BuildFailed, "interrupted: the build did not end under this agent".to_owned());
+                self.persisted.build = Some(build::conclude(self.build_status.take(), Some(verdict), None, ""));
+            }
             self.clear_running();
             self.set(Phase::Failed, Some("interrupted: the run did not end under this agent".to_owned()));
             self.save().await;
             return;
         }
+        // Builds beyond the node's limit wait for a running one to end.
+        let permit = match &app.build {
+            Some(_) => match self.ctx.build_slots.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    self.set(Phase::Pending, Some("queued: waiting for a running build to finish".to_owned()));
+                    self.retry_at = Some(Instant::now() + BUILD_QUEUE_RETRY);
+                    return;
+                }
+            },
+            None => None,
+        };
         if self.container.is_none() && !self.create(d, app).await {
             return;
         }
@@ -1241,11 +1324,125 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.persisted.oneoff_started = Some(d.generation);
         self.save().await;
         if self.start(d, app, false).await {
+            self.build_permit = permit;
             self.set(Phase::Running, None);
         } else {
             self.persisted.oneoff_started = None;
             self.save().await;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Builds
+
+    /// The limits that start with the task: wall time, I/O weight.
+    fn begin_build(&mut self, b: &BuildSpec, cgroup: Option<&Path>, began: Instant) {
+        self.run_deadline = Some(began + secs(b.timeout_s));
+        self.next_build_poll = began + BUILD_POLL;
+        self.next_disk_check = began + BUILD_DISK_CHECK;
+        self.build_status = None;
+        self.build_verdict = None;
+        // The I/O controller is not delegated everywhere; memory, processes
+        // and CPU are limited by the container's spec.
+        if let Some(dir) = cgroup
+            && let Err(e) = std::fs::write(dir.join("io.weight"), format!("default {}", b.io_weight.clamp(1, 10_000)))
+        {
+            tracing::warn!(instance = %self.id, error = %e, "cannot set the I/O weight of the build");
+        }
+    }
+
+    /// While a build runs: its wall time, its workspace size, its status.
+    async fn watch_build(&mut self, d: &AppDesired, b: &Arc<BuildSpec>) {
+        let Some(c) = self.container.clone() else { return };
+        let now = Instant::now();
+        if self.build_permit.is_none() {
+            // Adopted after an agent restart.
+            self.build_permit = self.ctx.build_slots.clone().try_acquire_owned().ok();
+        }
+        let deadline = match self.run_deadline {
+            Some(deadline) => deadline,
+            None => {
+                // Adopted: the wall time began with the task.
+                let ran =
+                    self.started_at.and_then(|s| Duration::try_from(self.ctx.clock.now() - s).ok()).unwrap_or_default();
+                let deadline = now + secs(b.timeout_s).saturating_sub(ran);
+                self.run_deadline = Some(deadline);
+                deadline
+            }
+        };
+        if self.build_verdict.is_none() {
+            if now >= deadline {
+                let detail = format!("the build did not finish within {} s", b.timeout_s);
+                self.end_build(&c.id, BuildFailure::BuildTimeout, detail).await;
+            } else if now >= self.next_disk_check {
+                self.next_disk_check = now + BUILD_DISK_CHECK;
+                let workspace = build::workspace_dir(&self.ctx.build_dir, &self.id);
+                let used = tokio::task::spawn_blocking(move || crate::storage::dir::usage(&workspace))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(0);
+                if used > b.disk_bytes {
+                    let detail = format!("no space left: the workspace holds more than {} bytes", b.disk_bytes);
+                    self.end_build(&c.id, BuildFailure::BuildFailed, detail).await;
+                }
+            }
+        }
+        if now >= self.next_build_poll {
+            self.next_build_poll = now + BUILD_POLL;
+            if let Some(status) = build::read_status(&build::spec_dir(&self.ctx.run_dir, &c.id), b) {
+                self.build_status = Some(status);
+            }
+        }
+        let _ = d;
+    }
+
+    /// Ends a build that broke a limit: every process of it is killed.
+    async fn end_build(&mut self, container_id: &str, failure: BuildFailure, detail: String) {
+        tracing::warn!(instance = %self.id, reason = ?failure, detail = %detail, "ending the build");
+        self.ctx.logs.system(&self.id, detail.clone());
+        self.build_verdict = Some((failure, detail));
+        // PID 1 of the container: the kernel takes the rest with it.
+        if let Err(e) = self.ctx.runtime.signal(container_id, 9).await {
+            tracing::warn!(instance = %self.id, error = %e, "cannot kill the build; stopping it");
+            if let Err(e) = self.ctx.runtime.stop(container_id, Duration::from_secs(1)).await {
+                tracing::warn!(instance = %self.id, error = %e, "cannot stop the build");
+            }
+        }
+        self.check_task = true;
+    }
+
+    /// Records how the build ended. Returns the instance message.
+    fn finish_build(
+        &mut self,
+        d: &AppDesired,
+        b: &BuildSpec,
+        last: Option<LastExit>,
+        code: Option<u32>,
+    ) -> Option<String> {
+        let status = self
+            .container
+            .as_ref()
+            .and_then(|c| build::read_status(&build::spec_dir(&self.ctx.run_dir, &c.id), b))
+            .or_else(|| self.build_status.take());
+        let verdict = if last == Some(LastExit::Oom) {
+            let limit = d.spec.resources.memory_bytes;
+            Some((BuildFailure::BuildOutOfMemory, format!("the build needed more than its {limit} bytes of memory")))
+        } else {
+            self.build_verdict.take()
+        };
+        let report = build::conclude(status, verdict, code, &describe_exit(last, code));
+        let message = report.failure.map(|f| {
+            let name = serde_json::to_value(f).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            match &report.failure_detail {
+                Some(detail) => format!("{name}: {detail}"),
+                None => name,
+            }
+        });
+        tracing::info!(instance = %self.id, failure = ?report.failure, exit_code = ?code, "build ended");
+        self.persisted.build = Some(report);
+        self.build_status = None;
+        message
     }
 
     // ------------------------------------------------------------------
@@ -1524,6 +1721,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             tracing::warn!(container = container_id, error = %e, "cannot detach the app network");
         }
         support::remove_etc_files(&support::etc_dir(&self.ctx.run_dir, container_id));
+        let spec_dir = build::spec_dir(&self.ctx.run_dir, container_id);
+        if std::fs::symlink_metadata(&spec_dir).is_ok()
+            && let Err(e) = std::fs::remove_dir_all(&spec_dir)
+        {
+            tracing::warn!(container = container_id, error = %e, "cannot remove the build spec directory");
+        }
         Ok(())
     }
 
@@ -1571,6 +1774,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.stale.clear();
         self.container = None;
+        // The workspace of a build goes with the instance.
+        let workspace = build::workspace_dir(&self.ctx.build_dir, &self.id);
+        if std::fs::symlink_metadata(&workspace).is_ok() {
+            let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&workspace))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            if let Err(e) = removed {
+                tracing::warn!(instance = %self.id, error = %e, "cannot remove the build workspace; retrying");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                return;
+            }
+        }
         let _ = std::fs::remove_file(persisted_path(&self.ctx.state, &self.id));
         self.set(Phase::Gone, None);
     }

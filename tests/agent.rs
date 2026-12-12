@@ -55,6 +55,7 @@ fn node_config(dir: &Path) -> Config {
         advertise_address: Some(Ipv4Addr::LOCALHOST.into()),
         resync_interval: Duration::from_millis(500),
         storage_dir: dir.join("volumes"),
+        build_dir: dir.join("builds"),
         wake_port: 0,
         ..Config::default()
     }
@@ -545,14 +546,38 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
     let job =
         app_instance(cron, 1, json!({ "schedule": { "cron": "17 3 1 1 *", "timeout_s": 60 }, "isolation": null }));
     let mut other_kind = app_instance(build, 1, json!({}));
-    other_kind["kind"] = json!("build");
+    other_kind["kind"] = json!("function");
     let invalid = app_instance(bad, 1, json!({ "secret_env": { "BAD KEY": "leaktest-invalid-app-marker" } }));
     // Two more images arrive with plain instances that are then removed.
     let mut first = instance(plain, 1);
     first["spec"]["image"] = json!(app_image('c'));
     let mut second = instance("0193ffff-0000-7000-8000-000000000006", 1);
     second["spec"]["image"] = json!(app_image('d'));
-    cp.set_instances(&node, vec![app_instance(worker, 1, json!({})), job.clone(), other_kind, invalid, first, second]);
+    // A build instance (the spec of the contract's example).
+    let building = "0193ffff-0000-7000-8000-000000000007";
+    let build_instance = json!({
+        "id": building, "generation": 1, "kind": "build", "desired_state": "running",
+        "spec": {
+            // An image the plain instance below brings too (pruned later).
+            "image": app_image('c'),
+            "deployment_id": "0193aaaa-bbbb-7ccc-8ddd-000000000003",
+            "source": { "type": "archive", "url": "https://bucket.example.com/src.tar.zst?sig=leaktest-source-url",
+                        "sha256": "c".repeat(64) },
+            "services": [ { "name": "web", "root": ".", "builder": "auto", "repository": "registry.example.com/p/web" } ],
+            "build_env": { "NEXT_PUBLIC_API_URL": "leaktest-build-env-value" },
+            "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p",
+                      "username": "oxa-build", "token": "leaktest-push-token" },
+            "cache": true, "static_base": null,
+            "artifacts_url": "https://bucket.example.com/artifacts?sig=leaktest-artifacts-url",
+            "max_image_bytes": 1_073_741_824u64,
+            "resources": { "cpu_millis": 1000, "memory_bytes": 402_653_184u64, "disk_bytes": 2_147_483_648u64, "pids": 512 },
+            "weights": { "cpu": 10, "io": 10 }, "timeout_s": 900
+        }
+    });
+    cp.set_instances(
+        &node,
+        vec![app_instance(worker, 1, json!({})), job.clone(), other_kind, invalid, first, second, build_instance],
+    );
 
     // The worker runs and reports the app block; its secret is in the
     // container's environment, its image was pulled with the token.
@@ -571,10 +596,11 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
 
     // Its isolation rules are applied with its address.
     let rules = network.rules().unwrap_or_else(|| panic!("no rules"));
-    assert_eq!(rules.apps.len(), 1, "the cron instance asked for none: {:?}", rules.apps);
-    assert_eq!(Some(rules.apps[0].address.to_string()), w["address"].as_str().map(str::to_owned));
-    assert_eq!(rules.apps[0].group, "0193aaaa-bbbb-7ccc-8ddd-000000000002");
-    assert_eq!(rules.apps[0].egress_routers, vec![Ipv4Addr::new(10, 90, 0, 3)]);
+    let of_apps: Vec<_> = rules.apps.iter().filter(|a| a.group != "build").collect();
+    assert_eq!(of_apps.len(), 1, "the cron instance asked for none: {:?}", rules.apps);
+    assert_eq!(Some(of_apps[0].address.to_string()), w["address"].as_str().map(str::to_owned));
+    assert_eq!(of_apps[0].group, "0193aaaa-bbbb-7ccc-8ddd-000000000002");
+    assert_eq!(of_apps[0].egress_routers, vec![Ipv4Addr::new(10, 90, 0, 3)]);
 
     // A cron instance between runs is `running` with no container; a kind
     // or a field the agent does not know fails alone.
@@ -584,6 +610,37 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
     assert!(runtime.container(cron).is_none());
     let b = reported_instance(&cp, &node, build).unwrap_or_default();
     assert_eq!((b["state"].as_str(), b["message"].as_str()), (Some("failed"), Some("unsupported_kind")));
+    // The build runs with its profile and reports the `build` block, then
+    // how it ended; none of its secret fields is logged or reported.
+    let b = eventually("build running", WAIT, || {
+        reported_instance(&cp, &node, building).filter(|i| i["state"] == "running")
+    })
+    .await;
+    assert_eq!(
+        b["build"],
+        json!({ "phase": null, "current_service": null, "services": [], "failure": null, "failure_detail": null })
+    );
+    let (build_cid, build_container) = runtime.container(building).unwrap_or_else(|| panic!("no build container"));
+    assert_eq!((build_container.user, build_container.pids_limit), (Some((1000, 1000)), 512));
+    assert!(build_container.builder.is_some());
+    std::fs::write(
+        build_container.mounts[0].source.join("status.json"),
+        r#"{"phase":"pushing","current_service":"web","services":[],"failure":null}"#,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    runtime.crash(&build_cid, 0);
+    let b = eventually("build stopped", WAIT, || {
+        reported_instance(&cp, &node, building).filter(|i| i["state"] == "stopped")
+    })
+    .await;
+    assert_eq!((b["app"]["exit_code"].as_u64(), b["build"]["phase"].as_str()), (Some(0), Some("done")));
+    assert!(b["build"]["failure"].is_null(), "{b}");
+    let rules = network.rules().unwrap_or_else(|| panic!("no rules"));
+    assert!(
+        rules.apps.iter().any(|a| a.group == "build" && a.egress_routers.is_empty() && a.ingress_from.is_empty()),
+        "{:?}",
+        rules.apps
+    );
     let i = reported_instance(&cp, &node, bad).unwrap_or_default();
     assert!(i["message"].as_str().is_some_and(|m| m.starts_with("invalid_spec")), "{i}");
 
@@ -667,6 +724,13 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
     for (name, text) in &haystacks {
         for secret in [APP_SECRET, "leaktest-app-Pa55w0rd", APP_TOKEN, "leaktest-invalid-app-marker"] {
             assert!(!text.contains(secret), "{name} contains a secret");
+        }
+        // The spec of a build is in the file the builder reads (0400, in
+        // the run directory) while the instance exists.
+        for secret in
+            ["leaktest-source-url", "leaktest-build-env-value", "leaktest-push-token", "leaktest-artifacts-url"]
+        {
+            assert!(name.ends_with("/spec.json") || !text.contains(secret), "{name} contains a build secret");
         }
     }
 }

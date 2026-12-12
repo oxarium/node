@@ -203,6 +203,9 @@ pub fn build(
     let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
     let capabilities: &[&str] = if request.locked_down { &[] } else { CAPABILITIES };
     let ambient = ambient_capabilities(request);
+    // A builder holds no capability itself; the bounding set stays so that
+    // the setuid helpers of its user namespace (newuidmap) work.
+    let held: &[&str] = if request.builder.is_some() { &[] } else { capabilities };
 
     let mut mounts = vec![
         json!({ "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] }),
@@ -221,7 +224,11 @@ pub fn build(
         mounts.push(json!({ "destination": "/run", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "noexec", "mode=755", "size=1024k"] }));
     }
     for m in &request.mounts {
-        let mut options = vec!["rbind", "nosuid", "nodev", "noexec"];
+        let mut options = vec!["rbind", "nosuid", "nodev"];
+        if request.builder.is_none() {
+            // Build steps run from the workspace.
+            options.push("noexec");
+        }
         options.push(if m.read_only { "ro" } else { "rw" });
         mounts.push(json!({
             "destination": m.destination,
@@ -258,7 +265,20 @@ pub fn build(
         crate::validate::Sandbox::Runc => json!({}),
     };
 
-    Ok(json!({
+    let mut resources = json!({
+        "devices": [ { "allow": false, "access": "rwm" } ],
+        // `swap` is memory plus swap: no swap at all.
+        "memory": { "limit": memory, "swap": memory },
+        "cpu": { "quota": quota, "period": CPU_PERIOD_US },
+        "pids": { "limit": request.pids_limit }
+    });
+    if let Some(profile) = &request.builder {
+        // An OOM ends the whole build, never one process of it.
+        resources["unified"] =
+            json!({ "memory.oom.group": "1", "cpu.weight": profile.cpu_weight.clamp(1, 10_000).to_string() });
+    }
+
+    let mut spec = json!({
         "ociVersion": "1.1.0",
         "annotations": annotations,
         "process": {
@@ -269,25 +289,20 @@ pub fn build(
             "cwd": cwd,
             "capabilities": {
                 "bounding": capabilities,
-                "effective": capabilities,
-                "permitted": capabilities,
+                "effective": held,
+                "permitted": held,
                 "inheritable": ambient,
                 "ambient": ambient
             },
             "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
-            "noNewPrivileges": true,
+            "noNewPrivileges": request.builder.is_none(),
             "oomScoreAdj": 500
         },
         "root": { "path": "rootfs", "readonly": request.locked_down },
         "hostname": request.hostname,
         "mounts": mounts,
         "linux": {
-            "resources": {
-                "devices": [ { "allow": false, "access": "rwm" } ],
-                "memory": { "limit": memory, "swap": memory },
-                "cpu": { "quota": quota, "period": CPU_PERIOD_US },
-                "pids": { "limit": request.pids_limit }
-            },
+            "resources": resources,
             "cgroupsPath": cgroups_path,
             "namespaces": namespaces,
             "sysctl": sysctl,
@@ -295,7 +310,15 @@ pub fn build(
             "readonlyPaths": READONLY_PATHS,
             "seccomp": seccomp_profile()
         }
-    }))
+    });
+    if request.builder.is_some()
+        && let Some(linux) = spec["linux"].as_object_mut()
+    {
+        // BuildKit rootless needs user namespaces and mounts inside them:
+        // no seccomp filter (and no AppArmor profile is ever set).
+        linux.remove("seccomp");
+    }
+    Ok(spec)
 }
 
 /// OCI `Process` of an exec inside a running container: same hardening as
@@ -384,6 +407,7 @@ mod tests {
             user: None,
             locked_down: false,
             volume: None,
+            builder: None,
         };
         let spec = build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));

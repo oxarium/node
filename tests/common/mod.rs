@@ -35,6 +35,9 @@ pub struct FakeContainer {
     /// puts it into the OCI spec only).
     pub secret_env: BTreeMap<String, String>,
     pub mounts: Vec<BindMount>,
+    pub user: Option<(u32, u32)>,
+    pub pids_limit: u32,
+    pub builder: Option<oxarium_node::runtime::BuilderProfile>,
 }
 
 #[derive(Default)]
@@ -187,6 +190,9 @@ impl RuntimeDriver for FakeRuntime {
                     .flat_map(|a| a.secret_env.iter().map(|(k, v)| (k.clone(), v.expose().to_owned())))
                     .collect(),
                 mounts: r.mounts.clone(),
+                user: r.user,
+                pids_limit: r.pids_limit,
+                builder: r.builder,
             });
         });
         // The workload "runs" as the test process (identity files are

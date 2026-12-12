@@ -1093,9 +1093,10 @@ fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> 
         },
         None => None,
     };
-    let postgres = match value.get("kind").and_then(|v| v.as_str()) {
-        Some("container") => false,
-        Some("postgres") => true,
+    let (postgres, build) = match value.get("kind").and_then(|v| v.as_str()) {
+        Some("container") => (false, false),
+        Some("postgres") => (true, false),
+        Some("build") => (false, true),
         _ => return reject("unsupported_kind".to_owned()),
     };
     let desired = match value.get("desired_state").and_then(|v| v.as_str()) {
@@ -1110,7 +1111,8 @@ fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> 
             Err(e) => reject(format!("invalid_spec: {e}")),
         };
     }
-    match parse_container_spec(spec) {
+    let parsed = if build { crate::app::build::parse_build_spec(spec) } else { parse_container_spec(spec) };
+    match parsed {
         Ok(spec) => Ok(Parsed::Valid(Box::new(DesiredInstance { id, workload_id, generation, desired, spec }))),
         Err(e) => reject(format!("invalid_spec: {e}")),
     }
@@ -1508,18 +1510,24 @@ mod tests {
     const ID: &str = "0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";
 
     /// Iteration-4 documents: members this agent does not act on
-    /// (`log_tails`) are ignored, a `build` instance fails alone, an app
-    /// instance next to them is accepted.
+    /// (`log_tails`) are ignored, an unknown kind fails alone, an app and
+    /// a `build` instance next to it are accepted.
     #[test]
     fn iteration_4_documents_are_read() {
         let app = "0193aaaa-bbbb-7ccc-8ddd-000000000021";
         let build = "0193aaaa-bbbb-7ccc-8ddd-000000000022";
+        let function = "0193aaaa-bbbb-7ccc-8ddd-000000000023";
+        let bad_build = "0193aaaa-bbbb-7ccc-8ddd-000000000024";
         let mut document: serde_json::Value = serde_json::from_slice(&doc(
             json!([
                 { "id": app, "generation": 3, "kind": "container", "desired_state": "running",
                   "spec": crate::app::spec::tests::sample() },
                 { "id": build, "generation": 1, "kind": "build", "desired_state": "running",
+                  "spec": crate::app::build::tests::sample() },
+                { "id": function, "generation": 1, "kind": "function", "desired_state": "running",
                   "spec": { "source_url": "https://example.com/source.tar.zst" } },
+                { "id": bad_build, "generation": 1, "kind": "build", "desired_state": "running",
+                  "spec": { "image": "x", "privileged": true } },
             ]),
             network(),
             json!([
@@ -1532,10 +1540,20 @@ mod tests {
         document["log_tails"] = json!([{ "instance_id": app, "until": "2026-12-12T18:00:00Z" }]);
         let body = serde_json::to_vec(&document).unwrap_or_default();
         let state = parse_desired_state(&body, None).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(state.instances.len(), 1);
+        assert_eq!(state.instances.len(), 2);
         assert!(state.instances[0].spec.is_app());
-        assert_eq!(state.rejected.len(), 1);
-        assert_eq!((state.rejected[0].id.as_str(), state.rejected[0].message.as_str()), (build, "unsupported_kind"));
+        // A build is run by the app supervisor, once.
+        let built = &state.instances[1];
+        assert_eq!(built.id, build);
+        assert!(built.spec.app.as_ref().is_some_and(|a| a.build.is_some() && a.runs_to_completion()));
+        assert_eq!(state.rejected.len(), 2);
+        assert_eq!((state.rejected[0].id.as_str(), state.rejected[0].message.as_str()), (function, "unsupported_kind"));
+        assert_eq!(state.rejected[1].id, bad_build);
+        assert!(
+            state.rejected[1].message.starts_with("invalid_spec: unsupported_field: "),
+            "{}",
+            state.rejected[1].message
+        );
         assert_eq!(state.operations[0].kind, OperationKind::InstanceRun { instance_id: app.to_owned() });
         assert!(matches!(&state.operations[1].kind, OperationKind::ImagePrune { keep } if keep.len() == 1));
     }

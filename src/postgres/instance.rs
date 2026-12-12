@@ -722,6 +722,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             user: Some((files::PG_UID, files::PG_GID)),
             locked_down: true,
             volume: Some(self.volume_id.clone()),
+            builder: None,
         };
         tracing::info!(instance = %self.id, container = %container_id, address = %self.address, image = %d.spec.image, "creating postgres");
         if let Err(e) = self.ctx.runtime.create(&request).await {
