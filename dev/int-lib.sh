@@ -202,7 +202,8 @@ stack_down() {
   docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker rm -fv >/dev/null 2>&1 || true
   docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker volume rm >/dev/null 2>&1 || true
   docker network rm "${PROJECT}_default" >/dev/null 2>&1 || true
-  docker image rm oxarium-postgres:int oxarium-router:int >/dev/null 2>&1 || true
+  # KEEP_IMAGES=1: leave the two images for the next SKIP_BUILD=1 run.
+  [ "${KEEP_IMAGES:-0}" = 1 ] || docker image rm oxarium-postgres:int oxarium-router:int >/dev/null 2>&1 || true
   # Images the apps scenarios built and tagged for the stack's registry.
   if [ -f "$STATE/apps/local-images" ]; then sort -u "$STATE/apps/local-images" | xargs -r docker image rm >/dev/null 2>&1 || true; fi
   rm -rf "$ENVFILE" "$CREDS" "$JAR" "$STATE/tls" "$STATE/regauth" "$STATE/apps"

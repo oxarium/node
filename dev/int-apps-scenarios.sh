@@ -53,7 +53,10 @@ build_push() {
       || { tail -5 "$APPS/docker-build.err"; fail "docker build of the template's $svc"; }
     echo "$local_ref" >>"$APPS/local-images"
     if [ ! -f "$APPS/token-push-broken" ] && out=$(DOCKER_CONFIG="$cfg" docker push "$local_ref" 2>&1); then
-      :
+      if [ -f "$APPS/shim-on" ] && [ ! -f "$APPS/shim-push-noted" ]; then
+        touch "$APPS/shim-push-noted"
+        note "A1d: with dev/int-token-shim.js (POST of the token endpoint answered 404) 'docker push' with the API token works: $ref/$svc:$tag pushed through the token-checking registry"
+      fi
     else
       if [ ! -f "$APPS/token-push-broken" ]; then
         touch "$APPS/token-push-broken"
@@ -151,14 +154,29 @@ a1_cli_deploy() {
 }
 
 # -----------------------------------------------------------------------------
-a2_build_deploy() {
-  local t t_build code web api peak b
+a2_build_deploy() { build_deploy A2 ""; }
+# After A2 failed on the token endpoint only: the same again with
+# dev/int-token-shim.js in front of it (see apps_token_shim), to learn whether
+# anything else stands between a source upload and a release.
+a2s_build_deploy_shim() {
+  local d
+  if [ -n "${built_DEP1:-}" ]; then echo "A2 passed: the token shim is not needed"; return 0; fi
+  [ -n "${built_ENV:-}" ] || { notrun "A2s: build path with the token shim: A2 did not get as far as a deployment"; return 0; }
+  d=$(deployment "$(latest_dep "$built_ENV")" | jq -r '.status_detail // ""')
+  grep -q 'registry/token: 403' <<<"$d" || { notrun "A2s: build path with the token shim: A2 failed for another reason than the token endpoint ($(cut -c1-160 <<<"$d"))"; return 0; }
+  apps_token_shim
+  rm -f "$APPS/token-push-broken"; touch "$APPS/shim-on"
+  build_deploy A2s " [WITH dev/int-token-shim.js answering the token endpoint's POST with 404; GET and the tokens are the control plane's]"
+}
+build_deploy() {
+  local label=$1 remark=$2 t t_build code web api peak b
   new_app built
   web=$(host_of web "$built_REF"); api=$(host_of api "$built_REF")
   set_version "$built_DIR" "built v1"
   # Highest memory.peak of any cgroup of the builder node while the build runs.
   nx node3 rm -f /tmp/int-stop-sampler
-  docker exec "$(cname node3)" sh -c 'while [ ! -f /tmp/int-stop-sampler ]; do for f in /sys/fs/cgroup/oxarium/*/memory.peak; do [ -f "$f" ] && echo "$f $(cat "$f" 2>/dev/null)"; done; sleep 1; done' >"$APPS/build-mem.txt" 2>/dev/null &
+  trap 'docker exec "$(cname node3)" touch /tmp/int-stop-sampler >/dev/null 2>&1 || true' EXIT
+  docker exec "$(cname node3)" sh -c 'while [ ! -f /tmp/int-stop-sampler ]; do for d in /sys/fs/cgroup/oxarium/*/; do [ -f "$d/memory.peak" ] && echo "$d $(cat "$d/memory.peak" 2>/dev/null) $(awk "\$1 == \"anon\" || \$1 == \"shmem\" { s += \$2 } END { print s + 0 }" "$d/memory.stat" 2>/dev/null)"; done; sleep 1; done' >"$APPS/build-mem.txt" 2>/dev/null &
   t=$(now)
   VITE_API_URL="https://$api" held_deploy "$built_DIR" "$built_ENV"
   t_build=$(since "$t")
@@ -166,7 +184,7 @@ a2_build_deploy() {
   wait || true
   b=$(deployment "$DEP" | jq -c '[.builds[] | {service: (.service_name // .service), state: (.state // .status), location, builder, duration_ms, image_bytes}]')
   echo "  builds: $b"
-  peak=$(awk '$2 > m { m = $2 } END { printf "%d", m / 1048576 }' "$APPS/build-mem.txt")
+  peak=$(awk '$2 > m { m = $2 } $3 > a { a = $3 } END { printf "%d MiB with page cache, highest anon+shmem sampled %d", m / 1048576, a / 1048576 }' "$APPS/build-mem.txt")
   t=$(now)
   approve_dep "$DEP"
   set +e
@@ -177,7 +195,7 @@ a2_build_deploy() {
   keep built_DEP1 "$DEP_N"; keep built_DEP1_ID "$DEP"; keep built_T_BUILD "$t_build"; keep built_PEAK_MIB "$peak"
   hget "$web" / | grep -qi '<!doctype html' || fail "https://$web/ is not the Vite page"
   [ "$(hello "$built_REF")" = "built v1" ] || fail "https://$api/hello answered $(hget "$api" /hello)"
-  pass "A2: vite-hono deployed by the on-platform build: source upload -> build instance (real builder image) on the builder node -> registry -> release. Upload + build + plan $t_build s (both services), release after the approval $(since "$t") s; cgroup memory.peak of the build $peak MiB (limit $(grep -E '^INT_BUILD_MEMORY_MB=' "$ENVFILE" | cut -d= -f2 || true)${INT_BUILD_MEMORY_MB:-512} MiB, page cache included); builds $b"
+  pass "$label: vite-hono deployed by the on-platform build$remark: source upload -> build instance (real builder image under the agent's build profile) on the builder node -> registry -> release. Upload + build + plan $t_build s (both services), release after the approval $(since "$t") s; cgroup memory.peak of the build $peak MiB (limit ${INT_BUILD_MEMORY_MB:-512} MiB); builds $b"
 }
 
 # -----------------------------------------------------------------------------
@@ -325,13 +343,16 @@ a7_logs() {
   done
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
-  n=""
-  if [ -n "${built_DEP1:-}" ]; then
-    out=$(cd "$built_DIR" && oxa deployments logs "$built_DEP1" 2>&1) || fail "oxa deployments logs $built_DEP1"
-    n=$(grep -c . <<<"$out")
-    grep -qiE 'npm|vite|#[0-9]+ ' <<<"$out" || fail "the build output of deployment $built_DEP1 has no build lines ($n lines: $(head -3 <<<"$out"))"
+  pass "A7: logs: 'oxa logs --service api' finds the instance's start line ($lines lines in the last hour); 'oxa logs --follow' received the start line of a restarted instance live (SSE)"
+  # Build output of the newest deployment of `built` that was built on the platform.
+  [ -n "${built_ENV:-}" ] || { notrun "A7b: build output in 'oxa deployments logs': no build ran (A2 failed before a deployment existed)"; return 0; }
+  n=$(deployment "$(latest_dep "$built_ENV")" | jq -r .number)
+  out=$(cd "$built_DIR" && oxa deployments logs "$n" 2>&1) || fail "oxa deployments logs $n"
+  if grep -qiE 'npm|vite|#[0-9]+ ' <<<"$out"; then
+    pass "A7b: 'oxa deployments logs $n' holds the build output ($(grep -c . <<<"$out") lines)"
+  else
+    echo "FAIL  A7b: 'oxa deployments logs $n' of a built deployment is empty ($(grep -c . <<<"$out" || true) lines); builder node log: $(docker logs "$(cname node3)" 2>&1 | grep -m1 'does not take this log chunk' | jq -r '.message + " (" + .reason + ")"' 2>/dev/null)" >>"$ARESULTS"
   fi
-  pass "A7: logs: 'oxa logs --service api' finds the instance's start line ($lines lines in the last hour); 'oxa logs --follow' received the start line of a restarted instance live (SSE)${n:+; 'oxa deployments logs' holds the build output ($n lines)}"
 }
 
 # -----------------------------------------------------------------------------
@@ -450,6 +471,7 @@ if [ "$a0" != 0 ]; then
 else
   scenario A1 "CLI path: docker build + push with a registry token, oxa deploy --image (held, approved, served)" a1_cli_deploy
   scenario A2 "build path: oxa deploy (source upload, build instance, registry, release)" a2_build_deploy
+  scenario A2s "build path again behind the token shim, if A2 failed on the token endpoint" a2s_build_deploy_shim
   scenario A10 "HTTPS through the router with the wildcard certificate" a10_https
   scenario A9 "isolation between two projects" a9_isolation
   scenario A4 "zero-downtime release (A5) and rollback with one command (A4)" a4_rollback_and_zero_downtime
