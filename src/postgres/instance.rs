@@ -183,6 +183,8 @@ struct Actor<R, N> {
     init_permit: Option<OwnedSemaphorePermit>,
     /// A base backup running next to the supervisor loop.
     backup_job: Option<BackupJob>,
+    /// A first base backup was started for this stop (tried once per stop).
+    stop_backup_tried: bool,
 }
 
 /// Starts the task of one instance. `desired: None` retires whatever
@@ -243,6 +245,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         check_task: false,
         init_permit: None,
         backup_job: None,
+        stop_backup_tried: false,
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, task }
@@ -521,7 +524,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         match d.run {
             RunState::Stopped => self.converge_stopped(&d).await,
             RunState::Running => match self.phase {
-                Phase::Running => self.converge_running(&d).await,
+                Phase::Running => {
+                    self.stop_backup_tried = false;
+                    self.converge_running(&d).await;
+                }
                 Phase::Sleeping => {
                     let due = self.backup_due_at().is_some_and(|at| at <= Instant::now());
                     if self.wake_requested || (due && self.backup_needed_while_sleeping()) {
@@ -1221,6 +1227,23 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.persisted.stopped = true;
             self.save().await;
             return;
+        }
+        // A stop is followed by a restore somewhere else (move, tier change,
+        // drain), and that needs a base backup: let the one in flight finish,
+        // and take the first one if the database never had any (a move right
+        // after its creation). Tried once; a failure does not block the stop.
+        if self.phase == Phase::Running && d.spec.backup.is_some() {
+            if self.backup_job.is_some() {
+                self.message = Some("waiting for the base backup in flight before stopping".into());
+                return;
+            }
+            if self.persisted.last_backup_at.is_none() && !self.stop_backup_tried {
+                tracing::info!(instance = %self.id, "no base backup yet: taking one before stopping");
+                self.stop_backup_tried = true;
+                self.start_backup(d, None);
+                self.message = Some("taking the first base backup before stopping".into());
+                return;
+            }
         }
         if self.phase != Phase::Stopping {
             tracing::info!(instance = %self.id, "stopping postgres (desired state: stopped): final WAL archive");
