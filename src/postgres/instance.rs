@@ -53,6 +53,8 @@ const TICK: Duration = Duration::from_secs(15);
 const SMART_STOP: Duration = Duration::from_secs(10);
 const FAST_STOP: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a start trusts `postmaster.pid` before it polls the socket.
+const PID_FILE_GRACE: Duration = Duration::from_secs(10);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
 const ARCHIVE_WAIT_SLEEP: Duration = Duration::from_secs(60);
 const CATALOGUE_INTERVAL: time::Duration = time::Duration::hours(1);
@@ -719,6 +721,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.set(Phase::Starting, None);
         self.publish();
+        // File times have coarser clocks than this one on some filesystems.
+        let task_started = std::time::SystemTime::now() - Duration::from_secs(1);
+        let prepare_ms = began.elapsed().as_millis() as u64;
         let pid = match self.ctx.runtime.start(&c.id).await {
             Ok(pid) => pid,
             Err(e) => {
@@ -729,11 +734,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(OffsetDateTime::now_utc()));
         let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
         let timeout = if restoring { RESTORE_TIMEOUT } else { READY_TIMEOUT };
-        if let Err(e) = self.wait_ready(&c.id, timeout).await {
+        let task_ms = began.elapsed().as_millis() as u64;
+        // Waking from a clean sleep: the status line is enough, the first
+        // connection is the client's.
+        let trust_status = was_sleeping && !restoring;
+        if let Err(e) = self.wait_ready(&c.id, timeout, task_started, trust_status).await {
             self.fail(e);
             return;
         }
-        if let Err(e) = self.finish_recovery(&c.id, d).await {
+        let ready_ms = began.elapsed().as_millis() as u64;
+        // A database that went to sleep was stopped cleanly while it served:
+        // there is no archive recovery to wait for.
+        if !trust_status && let Err(e) = self.finish_recovery(&c.id, d).await {
             self.fail(e);
             return;
         }
@@ -759,6 +771,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             instance = %self.id,
             woke = was_sleeping,
             duration_ms = began.elapsed().as_millis() as u64,
+            // Cumulative: files and network, task started, accepting connections.
+            prepare_ms,
+            task_ms,
+            ready_ms,
             "postgres running"
         );
         // A fresh database gets its first base backup right away (also the
@@ -797,18 +813,45 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         format!("postgres exited{code}{detail}")
     }
 
-    /// Polls the socket until the server accepts connections.
-    async fn wait_ready(&mut self, container_id: &str, timeout: Duration) -> Result<(), String> {
+    /// Waits until the server accepts connections.
+    ///
+    /// While `postmaster.pid` says the server is still starting, no
+    /// connection is tried: each attempt would cost the starting server a
+    /// forked backend that only answers "the database system is starting
+    /// up". After [`PID_FILE_GRACE`] without a usable status line (an image
+    /// that does not write one) the socket is polled as before.
+    ///
+    /// `trust_status`: return as soon as the status line says the server
+    /// accepts connections, without opening one (a wake: every backend
+    /// started here is time the waiting client does not get).
+    async fn wait_ready(
+        &mut self,
+        container_id: &str,
+        timeout: Duration,
+        task_started: std::time::SystemTime,
+        trust_status: bool,
+    ) -> Result<(), String> {
         let began = Instant::now();
         let mut last_check = Instant::now();
+        let pid_file = self.layout.as_ref().map(|l| l.postmaster_pid());
         loop {
-            match self.connect("postgres").await {
-                Ok(conn) => {
-                    conn.close().await;
-                    return Ok(());
+            let status = pid_file
+                .as_deref()
+                .filter(|_| began.elapsed() < PID_FILE_GRACE)
+                .map(|p| files::postmaster_status(p, task_started));
+            if trust_status && status == Some(files::PostmasterStatus::Accepting) {
+                return Ok(());
+            }
+            let starting = status == Some(files::PostmasterStatus::Starting);
+            if !starting {
+                match self.connect("postgres").await {
+                    Ok(conn) => {
+                        conn.close().await;
+                        return Ok(());
+                    }
+                    Err(e) if e.is_starting() || matches!(e, PgError::Timeout) => {}
+                    Err(e) => tracing::debug!(instance = %self.id, error = %e, "postgres not ready yet"),
                 }
-                Err(e) if e.is_starting() || matches!(e, PgError::Timeout) => {}
-                Err(e) => tracing::debug!(instance = %self.id, error = %e, "postgres not ready yet"),
             }
             if began.elapsed() > timeout {
                 return Err(format!("postgres did not accept connections within {}s", timeout.as_secs()));
@@ -822,7 +865,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     return Err("instance removed while starting".into());
                 }
             }
-            let pause = if began.elapsed() < Duration::from_secs(2) { 10 } else { 100 };
+            let pause = if starting {
+                5
+            } else if began.elapsed() < Duration::from_secs(2) {
+                10
+            } else {
+                100
+            };
             tokio::time::sleep(Duration::from_millis(pause)).await;
         }
     }

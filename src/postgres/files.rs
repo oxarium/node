@@ -47,6 +47,31 @@ pub struct Layout {
     pub root: PathBuf,
 }
 
+/// What `postmaster.pid` says about a server that was started at `since`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostmasterStatus {
+    /// No lock file of this start yet, or its status line says `starting`.
+    Starting,
+    /// `ready` or `standby`: connections are accepted.
+    Accepting,
+}
+
+/// Reads the status line of `postmaster.pid`. A file older than `since`
+/// is the leftover of an earlier run (a crash) and counts as `Starting`.
+pub fn postmaster_status(path: &Path, since: std::time::SystemTime) -> PostmasterStatus {
+    let fresh = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|m| m >= since);
+    if !fresh {
+        return PostmasterStatus::Starting;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => match text.lines().nth(7).map(str::trim) {
+            Some("ready" | "standby") => PostmasterStatus::Accepting,
+            _ => PostmasterStatus::Starting,
+        },
+        Err(_) => PostmasterStatus::Starting,
+    }
+}
+
 impl Layout {
     pub fn new(volume_dir: &Path) -> Self {
         Self { root: volume_dir.join("pg") }
@@ -54,6 +79,11 @@ impl Layout {
 
     pub fn socket(&self) -> PathBuf {
         self.root.join("run/.s.PGSQL.5432")
+    }
+
+    /// The postmaster's lock file; its eighth line is the server status.
+    pub fn postmaster_pid(&self) -> PathBuf {
+        self.root.join("data/postmaster.pid")
     }
 
     pub fn conf(&self, name: &str) -> PathBuf {
@@ -256,6 +286,33 @@ pub fn restore_conf(target: &RestoreTarget) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postmaster_status_reads_the_status_line_of_a_fresh_lock_file() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("postmaster.pid");
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        assert_eq!(postmaster_status(&path, before), PostmasterStatus::Starting, "no file yet");
+        let head =
+            "1\n/var/lib/postgresql/data\n1765526551\n5432\n/var/lib/postgresql/run\n10.96.2.16\n  5432001    0\n";
+        for (status, want) in [
+            ("starting", PostmasterStatus::Starting),
+            ("stopping", PostmasterStatus::Starting),
+            ("ready   ", PostmasterStatus::Accepting),
+            ("standby ", PostmasterStatus::Accepting),
+        ] {
+            std::fs::write(&path, format!("{head}{status}\n")).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(postmaster_status(&path, before), want, "{status}");
+        }
+        // Seven lines only: the status is not written yet.
+        std::fs::write(&path, head).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(postmaster_status(&path, before), PostmasterStatus::Starting);
+        // A leftover of an earlier run does not count.
+        std::fs::write(&path, format!("{head}ready\n")).unwrap_or_else(|e| panic!("{e}"));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(postmaster_status(&path, later), PostmasterStatus::Starting);
+    }
+
     use crate::postgres::spec::parse_postgres_spec;
     use crate::postgres::spec::tests::{ENC_KEY, S3_SECRET, sample};
 
