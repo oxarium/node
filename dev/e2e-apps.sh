@@ -332,14 +332,16 @@ for i in $(seq 1 "$SLEEPERS"); do
   id=$(uuid 5 "$i"); SLEEPER_IDS+=("$id")
   ON1[$id]=$(app_json "$id" 1 "$DEMO" "$DEMO_TOKEN" '.spec.sleep_after_s = 10')
 done
+# A client holds a connection (A has been idle for longer than the
+# sleep_after_s it is about to get): A stays awake and reports it.
+nx edge bash -c "exec 3<>/dev/tcp/$AADDR/8080; for i in 1 2 3 4 5 6 7; do printf 'GET /healthz HTTP/1.1\r\nHost: a\r\n\r\n' >&3; sleep 9; done" &
+HOLD=$!
+wait_for "A reports an open connection" 60 bash -c "[ \"\$(curl -fsS $ADMIN/admin/nodes/$N1 | jq -r --arg id $A '.last_report.instances[] | select(.id == \$id) | .app.connections')\" -ge 1 ]"
 push "$N1" ON1
 # sleep_after_s converges in place: generation 2, the same task.
 wait_for "A at generation 2" 60 bash -c "[ \"\$(curl -fsS $ADMIN/admin/nodes/$N1 | jq -r --arg id $A '.last_report.instances[] | select(.id == \$id) | .generation')\" = 2 ]"
 [ "$(pid_of node1 "$A")" = "$APID" ] || fail "A was restarted for a sleep_after_s change"
-# A client holds a connection: A stays awake past sleep_after_s and reports it.
-nx edge bash -c "exec 3<>/dev/tcp/$AADDR/8080; for i in 1 2 3 4; do printf 'GET /healthz HTTP/1.1\r\nHost: a\r\n\r\n' >&3; sleep 9; done" &
-HOLD=$!
-wait_for "A reports an open connection" 60 bash -c "[ \"\$(curl -fsS $ADMIN/admin/nodes/$N1 | jq -r --arg id $A '.last_report.instances[] | select(.id == \$id) | .app.connections')\" -ge 1 ]"
+nx node1 grep -F "$ACID/rootfs" /proc/mounts | grep -q volatile || fail "the writable layer of A is not mounted volatile"
 sleep 12
 state_is "$N1" "$A" running || fail "A slept while a client was connected"
 all_sleeping() { for id in "${SLEEPER_IDS[@]}"; do state_is "$N1" "$id" sleeping || return 1; done; }
@@ -417,8 +419,23 @@ echo "host pressure: cpu $(head -n1 /proc/pressure/cpu), io $(head -n1 /proc/pre
 [ "$WAKES" -ge 20 ] || fail "only $WAKES wakes measured"
 [ "$CLI_P95" -le 3000 ] || fail "wake p95 ${CLI_P95} ms at the wake API is above the 3 s target"
 pass "3b: $WAKES wakes of sleeping apps: p50 ${CLI_P50} ms, p95 ${CLI_P95} ms at the wake API (agent duration_ms p50 ${WAKE_P50}, p95 ${WAKE_P95}, max ${WAKE_MAX})"
+STOP_MS=$(docker logs "$P-node1-1" 2>&1 | grep -F '"app instance is asleep"' | jq -r .stop_ms | sort -n | tr '\n' ' ')
+echo "time to stop an instance for sleep, ms: $STOP_MS"
+STOP_MAX=$(pctl 100 $STOP_MS)
 for id in "${SLEEPER_IDS[@]:1}"; do unset "ON1[$id]"; done
 push "$N1" ON1
+
+# A node that went down with A's writable layer mounted: the kernel's mark
+# is left in the work directory. A wakes on an empty layer.
+wait_for "A asleep again" 120 state_is "$N1" "$A" sleeping
+layer_work=$(nx node1 ctr -n oxarium snapshots mounts /mnt "$ACID" | tr ', ' '\n\n' | sed -n 's/^workdir=//p' | head -n1)
+[ -n "$layer_work" ] || fail "cannot find the work directory of A's layer"
+nx node1 mkdir -p "$layer_work/work/incompat/volatile"
+r=$(wake "$ROUTER_CERT" "$OV1" "$A"); echo "wake on a layer left mounted at a crash: $r"
+[ "${r%% *}" = 200 ] || fail "A does not wake after an unclean shutdown: $r"
+[ "$(log_count node1 'writable layer was not unmounted cleanly' "$ACID")" = 1 ] || fail "the stale layer of A was not replaced"
+[ "$(http_code edge "http://$AADDR:8080/healthz")" = 200 ] || fail "A does not serve on its new layer"
+pass "3c: writable layers are mounted volatile (slowest stop for sleep ${STOP_MAX} ms); a layer left mounted at a crash is replaced and the instance wakes"
 
 # ---------------------------------------------------------------------------
 say "4. memory pressure: a wake puts the instance idle longest to sleep first"
@@ -601,7 +618,8 @@ for n in $NODES; do
   done
 done
 [ "$(docker logs "$P-node1-1" 2>&1 | grep -c "$A")" -gt 0 ] || fail "the agent log was not read"
-leaks=$(nx node1 grep -rlF "$secret_pw" /var/lib/oxarium-node /run/oxarium-node /var/log/oxarium-node /etc/oxarium-node 2>/dev/null | sort | tr '\n' ' ')
+# grep ends with 2 on the network namespace files under /run; the list is what counts.
+leaks=$({ nx node1 grep -rlF "$secret_pw" /var/lib/oxarium-node /run/oxarium-node /var/log/oxarium-node /etc/oxarium-node 2>/dev/null || true; } | sort | tr '\n' ' ')
 echo "files of the agent holding the secret: ${leaks:-none}"
 [ "$leaks" = "/var/lib/oxarium-node/desired.json " ] || fail "secret_env is written outside the cached desired state: $leaks"
 [ "$(nx node1 stat -c %a /var/lib/oxarium-node/desired.json)" = 600 ] || fail "desired.json mode"
