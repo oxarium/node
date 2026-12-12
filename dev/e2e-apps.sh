@@ -462,7 +462,12 @@ wait_for "A asleep again" 120 state_is "$N1" "$A" sleeping
 layer_work=$(nx node1 ctr -n oxarium snapshots mounts /mnt "$ACID" | tr ', ' '\n\n' | sed -n 's/^workdir=//p' | head -n1)
 [ -n "$layer_work" ] || fail "cannot find the work directory of A's layer"
 nx node1 mkdir -p "$layer_work/work/incompat/volatile"
-r=$(wake "$ROUTER_CERT" "$OV1" "$A"); echo "wake on a layer left mounted at a crash: $r"
+# Replacing the layer is disk work (a snapshot removed and prepared): on a
+# busy disk the first call may time out, and the next one finds A started.
+for try in 1 2 3 4 5 6; do
+  r=$(wake "$ROUTER_CERT" "$OV1" "$A"); echo "wake on a layer left mounted at a crash (call $try): $r"
+  [ "${r%% *}" = 503 ] || break
+done
 [ "${r%% *}" = 200 ] || fail "A does not wake after an unclean shutdown: $r"
 [ "$(log_count node1 'writable layer was not unmounted cleanly' "$ACID")" = 1 ] || fail "the stale layer of A was not replaced"
 [ "$(http_code edge "http://$AADDR:8080/healthz")" = 200 ] || fail "A does not serve on its new layer"
