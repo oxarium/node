@@ -53,6 +53,9 @@ pub struct Config {
     pub labels: BTreeMap<String, String>,
     pub resync_interval: Duration,
     pub max_log_bytes: u64,
+    /// Memory kept free when an instance wakes (`MemAvailable` below the
+    /// instance's need plus this puts the longest-idle instance to sleep).
+    pub wake_memory_reserve_bytes: u64,
 }
 
 impl Default for Config {
@@ -87,6 +90,7 @@ impl Default for Config {
             labels: BTreeMap::new(),
             resync_interval: Duration::from_secs(10),
             max_log_bytes: 16 * 1024 * 1024,
+            wake_memory_reserve_bytes: crate::app::pressure::DEFAULT_RESERVE_BYTES,
         }
     }
 }
@@ -150,6 +154,7 @@ struct FileConfig {
     advertise_address: Option<String>,
     labels: Option<BTreeMap<String, String>>,
     max_log_bytes: Option<u64>,
+    wake_memory_reserve_bytes: Option<u64>,
     storage: Option<FileStorage>,
     insecure_registries: Option<Vec<String>>,
     instance_hosts: Option<Vec<String>>,
@@ -277,6 +282,19 @@ impl Config {
             } else {
                 c.wireguard_listen_port = p;
             }
+        }
+        let reserve = match env("OXARIUM_NODE_WAKE_MEMORY_RESERVE_BYTES") {
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    errors.push("wake_memory_reserve_bytes must be a number of bytes".to_owned());
+                    None
+                }
+            },
+            None => file.wake_memory_reserve_bytes,
+        };
+        if let Some(n) = reserve {
+            c.wake_memory_reserve_bytes = n;
         }
         if let Some(m) = file.max_log_bytes {
             c.max_log_bytes = m.clamp(1024 * 1024, 1024 * 1024 * 1024);

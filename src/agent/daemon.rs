@@ -44,7 +44,7 @@ use crate::protocol::client::LONG_POLL_WAIT_S;
 use crate::protocol::types::{Report, ServiceCertificateResponse, WireguardReport};
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
 use crate::reconciler::identity::CertificateIssuer;
-use crate::reconciler::{self, NodeStatus, Reconciler, Services, Settings};
+use crate::reconciler::{self, NodeStatus, Reconciler, ReportAcks, Services, Settings};
 use crate::runtime::RuntimeDriver;
 use crate::runtime::containerd::{Containerd, ContainerdConfig};
 use crate::state::{NodeRecord, StateDir};
@@ -164,6 +164,7 @@ fn reconciler_settings(config: &Config, node: &NodeRecord) -> Settings {
         advertise_address: config.advertise_address.or(node.advertise_address),
         control_plane_url: node.server_url.clone(),
         wake_port: (config.wake_port != 0).then_some(config.wake_port),
+        wake_memory_reserve_bytes: config.wake_memory_reserve_bytes,
     }
 }
 
@@ -332,6 +333,7 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
         services,
     )
     .map_err(state_err("operation log"))?;
+    let acks = reconciler.acks();
 
     // Wake API: TLS 1.3 with the node certificate, router client certs only.
     let resolver = Arc::new(NodeCertResolver::new(&cert_pem, key.pem()).map_err(|e| AgentError::State(e.to_string()))?);
@@ -363,7 +365,7 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
     let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
         tokio::spawn(poll_loop(shared.clone(), state.clone(), desired_tx, wg_public)),
-        tokio::spawn(report_loop(shared.clone(), status_rx.clone(), network.clone(), config.disk_path.clone())),
+        tokio::spawn(report_loop(shared.clone(), status_rx.clone(), network.clone(), config.disk_path.clone(), acks)),
         tokio::spawn(renew_loop(
             shared.clone(),
             state.clone(),
@@ -503,6 +505,7 @@ async fn report_loop<N: NetworkDriver>(
     mut status_rx: watch::Receiver<NodeStatus>,
     network: Arc<N>,
     disk_path: std::path::PathBuf,
+    acks: ReportAcks,
 ) {
     let mut sampler = UsageSampler::new(disk_path);
     let mut interval = DEFAULT_REPORT_INTERVAL;
@@ -538,6 +541,8 @@ async fn report_loop<N: NetworkDriver>(
         last_attempt = Some(Instant::now());
         match shared.client().report(&report).await {
             Ok(response) => {
+                // Cron runs the control plane has now seen leave the report.
+                acks.accepted(&report.instances);
                 if let Some(s) = response.report_interval_seconds {
                     interval = Duration::from_secs(s.clamp(1, 300));
                 }

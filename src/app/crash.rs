@@ -49,7 +49,11 @@ impl CrashTracker {
     pub fn failure(&mut self, now: i64) -> Duration {
         self.prune(now);
         self.failures.push(now);
-        self.backoff.next_delay()
+        // Exactly 1, 2, 4, ... 60 seconds: no jitter, nothing here is a
+        // herd of clients.
+        let delay = self.backoff.ceiling();
+        self.backoff.next_delay();
+        delay
     }
 
     fn prune(&mut self, now: i64) {
@@ -97,12 +101,12 @@ mod tests {
         for i in 0..9 {
             let ceiling = crash.backoff.ceiling();
             let delay = crash.failure(1000 + i);
-            assert!(delay >= ceiling / 2 && delay <= ceiling, "{delay:?} for ceiling {ceiling:?}");
+            assert_eq!(delay, ceiling);
             ceilings.push(ceiling.as_secs());
         }
         assert_eq!(ceilings, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
         crash.stable();
-        assert!(crash.failure(2000) <= Duration::from_secs(1));
+        assert_eq!(crash.failure(2000), Duration::from_secs(1));
     }
 
     #[test]

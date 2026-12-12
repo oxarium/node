@@ -39,7 +39,7 @@ use tokio::time::Instant;
 
 use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
 use super::cron::minute_of;
-use super::idle::{IdleTracker, SAMPLE_INTERVAL};
+use super::idle::IdleTracker;
 use super::pressure::Pressure;
 use super::probe::{self, Target};
 use super::spec::{AppSpec, CronSpec, Restart, run_hash, run_hash_matches, tcp_ports};
@@ -115,6 +115,9 @@ pub struct AppContext<R, N> {
     pub changed: Arc<Notify>,
     pub pressure: Pressure,
     pub clock: Clock,
+    /// How often connections are counted ([`super::idle::SAMPLE_INTERVAL`]; tests
+    /// shorten it).
+    pub sample_interval: Duration,
 }
 
 /// The reconciler's side of a running instance task.
@@ -534,6 +537,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 tracing::info!(instance = %self.id, container = %current.container_id, "adopted running app instance");
                 self.started_at = crate::metrics::process_start_time(pid);
                 self.oom_baseline = 0;
+                self.persisted.sleeping = false;
                 self.set(Phase::Running, None);
                 self.running_since = Some(now);
                 self.idle = IdleTracker::new(now);
@@ -819,7 +823,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.oom_baseline = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
                 self.boost = Some(StartBoost::begin(cgroup, START_BOOST));
                 self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(self.ctx.clock.now()));
-                if std::mem::take(&mut self.restart_pending) {
+                let restarted = std::mem::take(&mut self.restart_pending);
+                if restarted {
                     self.persisted.restarts = self.persisted.restarts.saturating_add(1);
                 }
                 self.setup_backoff.reset();
@@ -832,6 +837,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.healthy = None;
                 self.set(Phase::Starting, None);
                 tracing::info!(instance = %self.id, container = %c.id, pid, wake, "app instance started");
+                if restarted {
+                    self.save().await;
+                }
                 true
             }
             Err(RuntimeError::NotFound(_)) => {
@@ -991,7 +999,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.running_since = Some(now);
         self.stable = false;
         self.idle.touch(now);
-        self.next_sample = now + SAMPLE_INTERVAL;
+        self.next_sample = now + self.ctx.sample_interval;
         self.wake_requested = false;
         self.persisted.last_active_at = Some(self.ctx.clock.now());
         tracing::info!(instance = %self.id, ready_ms = self.task_started.elapsed().as_millis() as u64, "app instance ready");
@@ -1051,7 +1059,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         if self.next_sample <= Instant::now() {
             self.sample(d, app, SAMPLE_MAX_AGE).await;
-            self.next_sample = Instant::now() + SAMPLE_INTERVAL;
+            self.next_sample = Instant::now() + self.ctx.sample_interval;
         }
         let sleep_after = self.sleep_after(d, app);
         let requested = std::mem::take(&mut self.sleep_requested);
@@ -1120,9 +1128,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Ok(()) => {
                 self.clear_running();
                 self.persisted.sleeping = true;
-                self.set(Phase::Sleeping, None);
-                self.publish();
+                // Written before it is announced: an agent restart must
+                // not take a sleeping instance for one to start.
                 self.save().await;
+                self.set(Phase::Sleeping, None);
             }
             Err(e) => {
                 tracing::warn!(instance = %self.id, error = %e, "cannot stop the idle instance; it stays awake");
@@ -1326,6 +1335,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         }
         let minute = minute_of(self.ctx.clock.now());
+        if self.persisted.last_fired.is_none() {
+            // A schedule starts with the first minute after the instance
+            // arrived, like a cron entry added mid-minute.
+            self.persisted.last_fired = Some(minute);
+            self.save().await;
+        }
         if cron.schedule.matches(minute) && self.persisted.last_fired.is_none_or(|fired| fired < minute) {
             // Recorded (durably) before anything starts: never two runs
             // for one minute.

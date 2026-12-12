@@ -55,6 +55,8 @@ struct RuntimeState {
 pub struct FakeRuntime {
     state: Mutex<RuntimeState>,
     pub gvisor: bool,
+    /// Parent of the fake cgroup directories (`<root>/<container id>`).
+    pub cgroup_root: Mutex<Option<PathBuf>>,
 }
 
 impl FakeRuntime {
@@ -277,8 +279,9 @@ impl RuntimeDriver for FakeRuntime {
         }))
     }
 
-    fn cgroup_dir(&self, _container_id: &str) -> Option<PathBuf> {
-        None
+    fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {
+        let root = self.cgroup_root.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+        Some(root.join(container_id))
     }
 
     fn watch_exits(&self) -> Option<mpsc::Receiver<()>> {

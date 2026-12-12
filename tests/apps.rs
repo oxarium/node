@@ -1,0 +1,734 @@
+//! App instance supervision against in-memory runtime and network
+//! drivers: start with secrets and pull credentials, hosts updated in
+//! place, replacement only for what needs a new container, crash backoff
+//! and crash loops, OOM, one-offs, health checks, sleep and wake, the
+//! memory-pressure rule, cron runs, stop and removal.
+
+mod common;
+
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{FakeNetwork, FakeRuntime, eventually};
+use oxarium_node::app::instance::{AppContext, Clock, Spawned, spawn};
+use oxarium_node::app::pressure::Pressure;
+use oxarium_node::app::{AppDesired, AppOp, AppView, OpResult, Phase};
+use oxarium_node::protocol::types::{InstanceState, LastExit, RunState as RunOutcome};
+use oxarium_node::runtime::{ObservedWorkload, Puller, RuntimeDriver, WorkloadKind};
+use oxarium_node::state::StateDir;
+use oxarium_node::validate::{ContainerSpec, RunState, parse_container_spec};
+use serde_json::{Value, json};
+use time::macros::datetime;
+use tokio::sync::{Notify, oneshot, watch};
+
+const WAIT: Duration = Duration::from_secs(20);
+const ID: &str = "0193cccc-0000-7000-8000-000000000001";
+const OTHER: &str = "0193cccc-0000-7000-8000-000000000002";
+const IMAGE: &str =
+    "registry.example.com/p4k9x2m7qa/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TOKEN: &str = "eyJhbGciOiJFUzI1NiJ9.cHVsbC10b2tlbi1sZWFrdGVzdA.c2ln";
+const SECRET: &str = "postgres://app:leaktest-s3cr3t@db.oxarium.internal/app";
+const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const MINUTES: Duration = Duration::from_secs(200);
+
+struct World {
+    _tmp: tempfile::TempDir,
+    runtime: Arc<FakeRuntime>,
+    network: Arc<FakeNetwork>,
+    ctx: Arc<AppContext<FakeRuntime, FakeNetwork>>,
+    exits: watch::Sender<u64>,
+}
+
+impl World {
+    fn new(clock: Clock, sample: Duration, reserve: u64) -> Self {
+        common::init_logs();
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let runtime = Arc::new(FakeRuntime::default());
+        *runtime.cgroup_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(tmp.path().join("cgroup"));
+        let network = Arc::new(FakeNetwork::default());
+        let (exits, exits_rx) = watch::channel(0u64);
+        let ctx = Arc::new(AppContext {
+            runtime: runtime.clone(),
+            network: network.clone(),
+            puller: Arc::new(Puller::new(runtime.clone())),
+            state: StateDir::open(tmp.path().join("state")).unwrap_or_else(|e| panic!("{e}")),
+            run_dir: tmp.path().join("run"),
+            instance_dns: vec![Ipv4Addr::new(1, 1, 1, 1)],
+            extra_hosts: Vec::new(),
+            pids_limit: 1024,
+            exits: exits_rx,
+            changed: Arc::new(Notify::new()),
+            pressure: Pressure::new(reserve),
+            clock,
+            sample_interval: sample,
+        });
+        Self { _tmp: tmp, runtime, network, ctx, exits }
+    }
+
+    fn plain() -> Self {
+        Self::new(Clock::system(), Duration::from_millis(50), 0)
+    }
+
+    fn start(&self, id: &str, address: Ipv4Addr, generation: u64, spec: &ContainerSpec) -> Spawned {
+        spawn(self.ctx.clone(), id.to_owned(), address, Some(desired(generation, spec)), Vec::new())
+    }
+
+    /// A new task for `id`, as after an agent restart.
+    async fn adopt(&self, id: &str, address: Ipv4Addr, generation: u64, spec: &ContainerSpec) -> Spawned {
+        let observed = self.observed(id).await;
+        spawn(self.ctx.clone(), id.to_owned(), address, Some(desired(generation, spec)), observed)
+    }
+
+    async fn observed(&self, id: &str) -> Vec<ObservedWorkload> {
+        let all = self.runtime.list().await.unwrap_or_else(|e| panic!("{e}"));
+        all.into_iter().filter(|w| w.key.instance_id == id).collect()
+    }
+
+    /// The task of `container` exits with `code`.
+    fn exit(&self, container: &str, code: u32) {
+        self.runtime.crash(container, code);
+        self.exits.send_modify(|n| *n += 1);
+    }
+
+    fn cgroup(&self, container: &str) -> std::path::PathBuf {
+        let dir = self.ctx.runtime.cgroup_dir(container).unwrap_or_else(|| panic!("no cgroup root"));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        dir
+    }
+
+    fn state_file(&self, id: &str) -> std::path::PathBuf {
+        self.ctx.state.root().join("apps").join(format!("{id}.json"))
+    }
+}
+
+fn desired(generation: u64, spec: &ContainerSpec) -> AppDesired {
+    AppDesired { generation, run: RunState::Running, spec: Arc::new(spec.clone()) }
+}
+
+/// A spec with the given members on top of a minimal service.
+fn spec(extra: Value) -> ContainerSpec {
+    let mut v = json!({
+        "image": IMAGE,
+        "command": null,
+        "args": null,
+        "env": { "PORT": "8080" },
+        "resources": { "cpu_millis": 100, "memory_bytes": 33554432 },
+        "ports": [],
+        "sandbox": "runc",
+        "health": null,
+        "restart": "always"
+    });
+    if let (Some(base), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, value) in extra {
+            base.insert(k.clone(), value.clone());
+        }
+    }
+    parse_container_spec(&v).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn view(s: &Spawned) -> AppView {
+    s.view.borrow().clone()
+}
+
+async fn until(s: &Spawned, what: &str, check: impl Fn(&AppView) -> bool) -> AppView {
+    eventually(what, WAIT, || Some(view(s)).filter(|v| check(v))).await
+}
+
+/// For waits across cron minutes (virtual time).
+async fn within(s: &Spawned, what: &str, timeout: Duration, check: impl Fn(&AppView) -> bool) -> AppView {
+    eventually(what, timeout, || Some(view(s)).filter(|v| check(v))).await
+}
+
+async fn running(s: &Spawned) -> AppView {
+    until(s, "running", |v| v.phase == Phase::Running).await
+}
+
+async fn op(s: &Spawned, op: AppOp) -> OpResult {
+    let (tx, rx) = oneshot::channel();
+    s.ops.send((op, tx)).await.unwrap_or_else(|e| panic!("{e}"));
+    rx.await.unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn container_id(v: &AppView) -> String {
+    v.container_id.clone().unwrap_or_else(|| panic!("no container: {v:?}"))
+}
+
+/// A local listener standing in for the instance's port.
+fn listener() -> (TcpListener, u16) {
+    let l = TcpListener::bind((LOCAL, 0)).unwrap_or_else(|e| panic!("{e}"));
+    let port = l.local_addr().map(|a| a.port()).unwrap_or_else(|e| panic!("{e}"));
+    (l, port)
+}
+
+fn web(port: u16, extra: Value) -> ContainerSpec {
+    let mut s = spec(json!({ "ports": [ { "name": "http", "container_port": port, "protocol": "tcp" } ] }));
+    let more = spec(extra);
+    s.app = more.app;
+    s.health = more.health;
+    s
+}
+
+#[tokio::test]
+async fn a_service_starts_with_secrets_and_hosts_and_is_replaced_only_when_needed() {
+    let w = World::plain();
+    w.runtime.require_token(IMAGE, TOKEN);
+    let address = Ipv4Addr::new(10, 96, 7, 20);
+    let first = spec(json!({
+        "image_pull": { "registry": "registry.example.com", "token": TOKEN },
+        "secret_env": { "DATABASE_URL": SECRET },
+        "hosts": { "db.oxarium.internal": "10.90.0.3" },
+        "isolation": { "group": "env-a", "ingress_from": ["10.90.0.3/32"], "egress_routers": ["10.90.0.3"] }
+    }));
+    let s = w.start(ID, address, 1, &first);
+    let v = running(&s).await;
+    assert_eq!((v.state, v.generation, v.restarts, v.address), (InstanceState::Running, 1, 0, Some(address)));
+    let cid = container_id(&v);
+    assert_eq!(cid, format!("i-{ID}-g1"));
+
+    // Pulled with the token of the spec; the secret is in the container's
+    // environment and nowhere else.
+    assert_eq!(w.runtime.pull_auth(), vec![(IMAGE.to_owned(), "registry.example.com".to_owned(), TOKEN.to_owned())]);
+    let (_, c) = w.runtime.container(ID).unwrap_or_else(|| panic!("no container"));
+    assert_eq!(c.kind, WorkloadKind::App);
+    assert_eq!(c.secret_env.get("DATABASE_URL").map(String::as_str), Some(SECRET));
+    assert_eq!(c.env.get("PORT").map(String::as_str), Some("8080"));
+    assert!(!c.env.values().any(|v| v == SECRET));
+    assert_eq!(w.network.attached().get(&cid), Some(&address));
+
+    let hosts = w.ctx.run_dir.join("instances").join(&cid).join("hosts");
+    let text = std::fs::read_to_string(&hosts).unwrap_or_default();
+    assert!(text.contains("10.90.0.3\tdb.oxarium.internal"), "{text}");
+    let inode = std::fs::metadata(&hosts).map(|m| m.ino()).unwrap_or(0);
+
+    // `hosts` converges in place (the container has the file bind-mounted):
+    // same file, same task, also when the generation moves with it.
+    let moved = spec(json!({
+        "image_pull": { "registry": "registry.example.com", "token": TOKEN },
+        "secret_env": { "DATABASE_URL": SECRET },
+        "hosts": { "db.oxarium.internal": "10.90.0.9", "api.internal": "10.90.0.3" },
+        "sleep_after_s": 600,
+        "isolation": { "group": "env-a", "ingress_from": [], "egress_routers": ["10.90.0.9"] }
+    }));
+    s.desired.send_replace(Some(desired(2, &moved)));
+    eventually("hosts updated", WAIT, || {
+        std::fs::read_to_string(&hosts).ok().filter(|t| t.contains("10.90.0.9\tdb.oxarium.internal"))
+    })
+    .await;
+    let text = std::fs::read_to_string(&hosts).unwrap_or_default();
+    assert!(text.contains("10.90.0.3\tapi.internal") && !text.contains("10.90.0.3\tdb."), "{text}");
+    assert_eq!(std::fs::metadata(&hosts).map(|m| m.ino()).unwrap_or(1), inode, "written in place");
+    let v = until(&s, "generation 2", |v| v.generation == 2 && v.phase == Phase::Running).await;
+    assert_eq!(container_id(&v), cid, "no new container for hosts, isolation or sleep_after_s");
+    assert_eq!(w.runtime.running().iter().map(|c| c.starts).collect::<Vec<_>>(), vec![1]);
+
+    // A new environment needs a new container: same address, new task.
+    let mut changed = moved.clone();
+    changed.env.insert("FEATURE".to_owned(), "on".to_owned());
+    s.desired.send_replace(Some(desired(3, &changed)));
+    let v = until(&s, "replaced", |v| v.generation == 3 && v.phase == Phase::Running).await;
+    assert_eq!(container_id(&v), format!("i-{ID}-g3"));
+    assert_eq!(v.address, Some(address));
+    let containers = w.runtime.containers();
+    assert_eq!(containers.len(), 1, "the previous container is gone");
+    assert_eq!(containers[0].env.get("FEATURE").map(String::as_str), Some("on"));
+    assert!(!w.ctx.run_dir.join("instances").join(&cid).exists(), "its files too");
+
+    // Desired `stopped`: the task stops, the container stays; and back.
+    let mut stopped = desired(3, &changed);
+    stopped.run = RunState::Stopped;
+    s.desired.send_replace(Some(stopped));
+    let v = until(&s, "stopped", |v| v.phase == Phase::Stopped).await;
+    assert_eq!((v.state, v.started_at), (InstanceState::Stopped, None));
+    assert!(w.runtime.running().is_empty());
+    assert_eq!(w.runtime.containers().len(), 1);
+    s.desired.send_replace(Some(desired(3, &changed)));
+    running(&s).await;
+
+    // No longer desired: container, files and state are removed.
+    assert!(w.state_file(ID).exists());
+    s.desired.send_replace(None);
+    until(&s, "gone", |v| v.phase == Phase::Gone).await;
+    assert!(w.runtime.containers().is_empty());
+    assert!(w.network.attached().is_empty());
+    assert!(!w.state_file(ID).exists());
+
+    // Nothing the agent logged or wrote holds the secret or the token.
+    let mut texts = vec![("logs".to_owned(), common::captured_logs())];
+    for path in walk(w._tmp.path()) {
+        texts.push((
+            path.display().to_string(),
+            String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into(),
+        ));
+    }
+    assert!(texts[0].1.contains(ID), "logs were captured");
+    for (name, text) in &texts {
+        assert!(!text.contains(SECRET) && !text.contains("leaktest-s3cr3t"), "{name} holds the secret");
+        assert!(!text.contains(TOKEN), "{name} holds the pull token");
+    }
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(entry.path()),
+                Ok(t) if t.is_file() => files.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn a_failed_pull_does_not_leak_the_token_and_gvisor_is_never_downgraded() {
+    let w = World::plain();
+    w.runtime.require_token(IMAGE, "another-token");
+    let s = w.start(
+        ID,
+        Ipv4Addr::new(10, 96, 7, 21),
+        1,
+        &spec(json!({ "image_pull": { "registry": "registry.example.com", "token": TOKEN } })),
+    );
+    let v = until(&s, "pull failed", |v| v.phase == Phase::Failed).await;
+    let message = v.message.unwrap_or_default();
+    assert!(message.starts_with("image_pull_failed"), "{message}");
+    assert!(!message.contains(TOKEN));
+    assert!(w.runtime.containers().is_empty());
+    assert!(!common::captured_logs().contains(TOKEN));
+
+    // gVisor asked for, not installed: failed, nothing created.
+    let s = w.start(OTHER, Ipv4Addr::new(10, 96, 7, 22), 1, &spec(json!({ "sandbox": "gvisor" })));
+    let v = until(&s, "sandbox unavailable", |v| v.phase == Phase::Failed).await;
+    assert_eq!(v.message.as_deref(), Some("sandbox_unavailable"));
+    assert!(w.runtime.containers().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn crashes_restart_with_backoff_and_five_in_ten_minutes_is_a_crash_loop() {
+    let w = World::plain();
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 23), 1, &spec(json!({})));
+    let v = running(&s).await;
+    let cid = container_id(&v);
+
+    // First crash: restarted after one second, reported `starting` with
+    // the reason meanwhile.
+    let began = tokio::time::Instant::now();
+    w.exit(&cid, 1);
+    let v = until(&s, "restarting", |v| v.phase == Phase::Restarting).await;
+    assert_eq!(v.state, InstanceState::Starting);
+    assert_eq!(v.message.as_deref(), Some("exited with code 1; restarting in 1s"));
+    assert_eq!((v.report.last_exit, v.report.exit_code), (Some(LastExit::Error), Some(1)));
+    let v = running(&s).await;
+    assert_eq!(v.restarts, 1);
+    let waited = began.elapsed();
+    assert!(waited >= Duration::from_secs(1) && waited < Duration::from_secs(2), "{waited:?}");
+    assert_eq!(v.state, InstanceState::Running);
+
+    // Backoff doubles: 2 s, 4 s, 8 s; the fifth failure makes it a loop.
+    for (n, backoff) in [(2u32, 2u64), (3, 4), (4, 8)] {
+        let began = tokio::time::Instant::now();
+        w.exit(&cid, 137);
+        let v = until(&s, "restarting", |v| v.phase == Phase::Restarting).await;
+        assert_eq!(v.report.last_exit, Some(LastExit::Signal), "killed, not out of memory");
+        let v = running(&s).await;
+        assert_eq!(v.restarts, n);
+        let waited = began.elapsed();
+        assert!(waited >= Duration::from_secs(backoff) && waited < Duration::from_secs(backoff + 1), "{n}: {waited:?}");
+    }
+    w.exit(&cid, 1);
+    let v = until(&s, "crash loop", |v| v.state == InstanceState::Failed).await;
+    let message = v.message.unwrap_or_default();
+    assert!(message.starts_with("crash_loop: exited with code 1 (5 failures in 10 minutes"), "{message}");
+
+    // It is still restarted (at the capped backoff) and stays `failed`
+    // until it has run for a minute.
+    let v = running(&s).await;
+    assert_eq!((v.state, v.restarts), (InstanceState::Failed, 5));
+    assert!(v.message.unwrap_or_default().starts_with("crash_loop"));
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert_eq!(view(&s).state, InstanceState::Failed);
+    let v = until(&s, "stable", |v| v.state == InstanceState::Running).await;
+    assert_eq!((v.message, v.restarts), (None, 5));
+
+    // The failure history survives an agent restart: the next crash within
+    // the window is a crash loop at once.
+    s.task.abort();
+    let s = w.adopt(ID, Ipv4Addr::new(10, 96, 7, 23), 1, &spec(json!({}))).await;
+    let v = running(&s).await;
+    assert_eq!(v.restarts, 5);
+    w.exit(&cid, 1);
+    until(&s, "crash loop again", |v| v.state == InstanceState::Failed && v.phase != Phase::Running).await;
+
+    // A new generation starts with a clean record.
+    let mut next = spec(json!({}));
+    next.env.insert("FIXED".to_owned(), "1".to_owned());
+    s.desired.send_replace(Some(desired(2, &next)));
+    let v = until(&s, "new generation", |v| v.generation == 2 && v.phase == Phase::Running).await;
+    assert_eq!((v.state, v.restarts), (InstanceState::Running, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_oom_kill_is_reported_and_restarted() {
+    let w = World::plain();
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 24), 1, &spec(json!({})));
+    let cid = container_id(&running(&s).await);
+    let cgroup = w.cgroup(&cid);
+    std::fs::write(cgroup.join("memory.events"), "low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    w.exit(&cid, 137);
+    let v = until(&s, "oom", |v| v.report.last_exit == Some(LastExit::Oom)).await;
+    assert_eq!(v.report.exit_code, Some(137));
+    assert!(v.message.unwrap_or_default().starts_with("out of memory (exit code 137)"));
+    let v = running(&s).await;
+    assert_eq!((v.restarts, v.report.last_exit), (1, Some(LastExit::Oom)), "restarted, the reason stays reported");
+    // The same counter value later is not a second OOM.
+    w.exit(&cid, 2);
+    let v = until(&s, "plain exit", |v| v.report.exit_code == Some(2)).await;
+    assert_eq!(v.report.last_exit, Some(LastExit::Error));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_off_reports_its_exit_code_and_runs_once_per_generation() {
+    let w = World::plain();
+    let address = Ipv4Addr::new(10, 96, 7, 25);
+    let once = spec(json!({ "restart": "never" }));
+    let s = w.start(ID, address, 1, &once);
+    let v = running(&s).await;
+    let cid = container_id(&v);
+    assert_eq!(v.state, InstanceState::Running);
+    w.exit(&cid, 3);
+    let v = until(&s, "stopped", |v| v.phase == Phase::Stopped).await;
+    assert_eq!(
+        (v.state, v.report.exit_code, v.report.last_exit),
+        (InstanceState::Stopped, Some(3), Some(LastExit::Error))
+    );
+    assert_eq!(v.message.as_deref(), Some("exited with code 3"));
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(w.runtime.containers().iter().map(|c| c.starts).collect::<Vec<_>>(), vec![1], "never restarted");
+
+    // Not after an agent restart either.
+    s.task.abort();
+    let s = w.adopt(ID, address, 1, &once).await;
+    let v = until(&s, "stopped again", |v| v.phase == Phase::Stopped).await;
+    assert_eq!(v.report.exit_code, Some(3));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(w.runtime.containers().iter().map(|c| c.starts).collect::<Vec<_>>(), vec![1]);
+
+    // A new generation runs again; exit 0 is `stopped` with code 0.
+    s.desired.send_replace(Some(desired(2, &once)));
+    let v = until(&s, "second run", |v| v.generation == 2 && v.phase == Phase::Running).await;
+    let cid = container_id(&v);
+    assert_eq!(cid, format!("i-{ID}-g2"));
+    w.exit(&cid, 0);
+    let v = until(&s, "succeeded", |v| v.phase == Phase::Stopped).await;
+    assert_eq!((v.report.exit_code, v.report.last_exit, v.message), (Some(0), None, None));
+
+    // A run the agent did not see end (node restart) is not repeated.
+    s.desired.send_replace(Some(desired(3, &once)));
+    let v = until(&s, "third run", |v| v.generation == 3 && v.phase == Phase::Running).await;
+    let cid = container_id(&v);
+    s.task.abort();
+    let _ = s.task.await;
+    w.runtime.delete_task(&cid).await.unwrap_or_else(|e| panic!("{e}"));
+    let s = w.adopt(ID, address, 3, &once).await;
+    let v = until(&s, "interrupted", |v| v.phase == Phase::Failed).await;
+    assert!(v.message.unwrap_or_default().starts_with("interrupted"));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let (_, c) = w.runtime.container(ID).unwrap_or_else(|| panic!("no container"));
+    assert_eq!(c.starts, 1);
+}
+
+#[tokio::test]
+async fn an_idle_service_sleeps_and_a_wake_starts_it_again() {
+    let w = World::plain();
+    let (_listener, port) = listener();
+    let mut sleepy = web(port, json!({ "sleep_after_s": 10 }));
+    if let Some(app) = sleepy.app.as_mut() {
+        app.sleep_after_s = Some(1);
+    }
+    // A client is connected: it stays awake however long.
+    w.network.set_connections(LOCAL, port, 2);
+    let s = w.start(ID, LOCAL, 1, &sleepy);
+    let v = running(&s).await;
+    let cid = container_id(&v);
+    assert_eq!(v.port, Some(port));
+    let v = until(&s, "connections counted", |v| v.report.connections == 2).await;
+    assert!(v.report.last_active_at.is_some());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(view(&s).phase, Phase::Running);
+
+    // Nothing connected for `sleep_after_s`: the task is stopped, the
+    // container, its address and its image stay.
+    w.network.set_connections(LOCAL, port, 0);
+    let idle_from = std::time::Instant::now();
+    let v = until(&s, "sleeping", |v| v.phase == Phase::Sleeping).await;
+    assert!(idle_from.elapsed() >= Duration::from_millis(950), "{:?}", idle_from.elapsed());
+    assert_eq!((v.state, v.started_at, v.healthy), (InstanceState::Sleeping, None, None));
+    assert_eq!(v.address, Some(LOCAL));
+    assert_eq!(w.runtime.stops(), vec![cid.clone()]);
+    let (id, c) = w.runtime.container(ID).unwrap_or_else(|| panic!("the container is kept"));
+    assert_eq!((id.as_str(), c.task.is_none(), c.starts), (cid.as_str(), true, 1));
+    assert!(w.runtime.images().contains(IMAGE));
+    assert!(w.network.attached().contains_key(&cid), "the address stays attached");
+
+    // It stays asleep (also over an agent restart) until it is woken.
+    s.task.abort();
+    let s = w.adopt(ID, LOCAL, 1, &sleepy).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(view(&s).phase, Phase::Sleeping);
+    assert!(w.runtime.running().is_empty());
+
+    // Wakes coalesce into one start.
+    s.wake.notify_one();
+    s.wake.notify_one();
+    let v = running(&s).await;
+    assert_eq!((v.state, container_id(&v)), (InstanceState::Running, cid.clone()));
+    assert_eq!(w.runtime.running().iter().map(|c| c.starts).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(v.restarts, 0, "a wake is not a restart");
+
+    // A wake of a running instance counts as activity: the idle clock
+    // starts again.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    s.wake.notify_one();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(view(&s).phase, Phase::Running);
+    until(&s, "sleeping again", |v| v.phase == Phase::Sleeping).await;
+}
+
+#[tokio::test]
+async fn a_wake_under_memory_pressure_puts_the_longest_idle_instance_to_sleep() {
+    // The reserve can never be met: every wake finds memory short.
+    let w = World::new(Clock::system(), Duration::from_millis(50), u64::MAX);
+    let (_l1, sleeper_port) = listener();
+    let (_l2, idle_port) = listener();
+    let (_l3, busy_port) = listener();
+    let short = |port: u16, sleep_after: u32| {
+        let mut s = web(port, json!({ "sleep_after_s": 3600 }));
+        if let Some(app) = s.app.as_mut() {
+            app.sleep_after_s = Some(sleep_after);
+        }
+        s
+    };
+    const BUSY: &str = "0193cccc-0000-7000-8000-000000000003";
+    w.network.set_connections(LOCAL, busy_port, 1);
+    let sleeper = w.start(ID, LOCAL, 1, &short(sleeper_port, 1));
+    let idle = w.start(OTHER, LOCAL, 1, &short(idle_port, 3600));
+    let busy = w.start(BUSY, LOCAL, 1, &short(busy_port, 3600));
+    running(&idle).await;
+    running(&busy).await;
+    until(&sleeper, "sleeping", |v| v.phase == Phase::Sleeping).await;
+    assert_eq!(view(&idle).phase, Phase::Running, "an hour of idle time allowed");
+
+    sleeper.wake.notify_one();
+    running(&sleeper).await;
+    let v = until(&idle, "put to sleep for memory", |v| v.phase == Phase::Sleeping).await;
+    assert_eq!(v.state, InstanceState::Sleeping);
+    assert_eq!(view(&busy).phase, Phase::Running, "an instance with clients is never put to sleep");
+}
+
+/// A local HTTP server answering 200 while `healthy` is set, else 500.
+fn http_server() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (listener, port) = listener();
+    let healthy = Arc::new(AtomicBool::new(true));
+    let flag = healthy.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer);
+            let status = if flag.load(Ordering::SeqCst) { "200 OK" } else { "500 Internal Server Error" };
+            let _ = stream
+                .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+        }
+    });
+    (port, healthy)
+}
+
+#[tokio::test]
+async fn failed_health_checks_and_start_timeouts_restart_the_instance() {
+    use std::sync::atomic::Ordering;
+    let w = World::plain();
+    let (port, healthy) = http_server();
+    let checked = web(
+        port,
+        json!({ "health": { "http_path": "/healthz", "port": port, "interval_s": 1, "timeout_s": 1, "failure_threshold": 2 } }),
+    );
+    let s = w.start(ID, LOCAL, 1, &checked);
+    let v = running(&s).await;
+    assert_eq!((v.healthy, v.port), (Some(true), Some(port)));
+    let cid = container_id(&v);
+    // The check starts failing: two failures later the task is stopped and
+    // started again, and stays `starting` until the check passes.
+    healthy.store(false, Ordering::SeqCst);
+    let failing_from = std::time::Instant::now();
+    let v = until(&s, "unhealthy", |v| v.phase == Phase::Restarting).await;
+    assert!(failing_from.elapsed() >= Duration::from_millis(1000), "one failure is not enough");
+    let message = v.message.unwrap_or_default();
+    assert!(message.starts_with("unhealthy: ") && message.contains("500"), "{message}");
+    assert_eq!(w.runtime.stops(), vec![cid]);
+    let v = until(&s, "starting again", |v| v.phase == Phase::Starting).await;
+    assert_eq!((v.state, v.healthy), (InstanceState::Starting, None));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(view(&s).phase, Phase::Starting);
+    healthy.store(true, Ordering::SeqCst);
+    let v = running(&s).await;
+    assert_eq!((v.restarts, v.healthy), (1, Some(true)));
+
+    // Not ready within `start_timeout_s` (the port accepts, nothing
+    // answers): a failure like a crash.
+    let (_silent, port) = listener();
+    let slow = web(
+        port,
+        json!({ "health": { "http_path": "/healthz", "port": port, "interval_s": 1, "timeout_s": 1,
+                            "failure_threshold": 1, "start_timeout_s": 1 } }),
+    );
+    let s = w.start(OTHER, LOCAL, 1, &slow);
+    let v = until(&s, "start timeout", |v| v.phase == Phase::Restarting).await;
+    assert_eq!(v.message.as_deref(), Some("start_timeout: not ready within 1s; restarting in 1s"));
+    assert!(w.runtime.stops().iter().any(|c| c.contains(OTHER)), "the task that never got ready is stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cron_instance_runs_once_per_due_minute() {
+    let start = datetime!(2026-03-01 10:00:20 UTC);
+    let w = World::new(Clock::starting_at(start), Duration::from_millis(50), 0);
+    let address = Ipv4Addr::new(10, 96, 7, 30);
+    let job = spec(json!({ "schedule": { "cron": "* * * * *", "timeout_s": 90 } }));
+    let s = w.start(ID, address, 1, &job);
+
+    // Between runs: image pulled, no container, reported `running`.
+    let v = within(&s, "armed", MINUTES, |v| v.phase == Phase::Armed).await;
+    assert_eq!((v.state, v.report.runs.as_ref().map(Vec::len)), (InstanceState::Running, Some(0)));
+    assert!(w.runtime.images().contains(IMAGE));
+    assert!(w.runtime.containers().is_empty());
+    assert_eq!(op(&s, AppOp::Restart).await, Err("instance_not_running".to_owned()));
+
+    // 10:01: the first run.
+    let v = within(&s, "first run", MINUTES, |v| v.phase == Phase::Running).await;
+    let runs = v.report.runs.clone().unwrap_or_default();
+    assert_eq!(runs.len(), 1);
+    assert_eq!((runs[0].scheduled_for, runs[0].state), (datetime!(2026-03-01 10:01:00 UTC), RunOutcome::Running));
+    assert!(
+        runs[0]
+            .started_at
+            .is_some_and(|t| t >= runs[0].scheduled_for && t < runs[0].scheduled_for + Duration::from_secs(2))
+    );
+    let cid = container_id(&v);
+    // A manual run while one is in progress starts nothing.
+    assert_eq!(op(&s, AppOp::Run).await, Ok(json!({ "started": false })));
+    w.exit(&cid, 0);
+    let v = within(&s, "first run ended", MINUTES, |v| v.phase == Phase::Armed).await;
+    let runs = v.report.runs.clone().unwrap_or_default();
+    assert_eq!((runs[0].state, runs[0].exit_code), (RunOutcome::Succeeded, Some(0)));
+    assert!(runs[0].finished_at.is_some());
+
+    // The same minute is never run twice, also not by a new agent process.
+    s.task.abort();
+    let _ = s.task.await;
+    let s = w.adopt(ID, address, 1, &job).await;
+    within(&s, "armed again", MINUTES, |v| v.phase == Phase::Armed).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(view(&s).report.runs.map(|r| r.len()), Some(1), "still the one run for 10:01");
+
+    // 10:02: second run; it fails with exit 4.
+    let v = within(&s, "second run", MINUTES, |v| v.phase == Phase::Running).await;
+    let cid = container_id(&v);
+    w.exit(&cid, 4);
+    let v = within(&s, "second run ended", MINUTES, |v| v.phase == Phase::Armed).await;
+    let runs = v.report.runs.clone().unwrap_or_default();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        (runs[1].scheduled_for, runs[1].state, runs[1].exit_code),
+        (datetime!(2026-03-01 10:02:00 UTC), RunOutcome::Failed, Some(4))
+    );
+    assert_eq!(v.message.as_deref(), Some("last run: exited with code 4"));
+    assert_eq!((v.report.last_exit, v.report.exit_code), (Some(LastExit::Error), Some(4)));
+
+    // Accepted runs leave the report.
+    s.acks.send(runs).unwrap_or_else(|e| panic!("{e}"));
+    within(&s, "acknowledged", MINUTES, |v| v.report.runs.as_ref().is_some_and(Vec::is_empty)).await;
+
+    // 10:03: a run that is still going at 10:04 makes 10:04 a skipped run,
+    // and is stopped at its timeout (90 s).
+    let v = within(&s, "third run", MINUTES, |v| v.phase == Phase::Running).await;
+    let cid = container_id(&v);
+    let v = within(&s, "third run ended", MINUTES, |v| v.phase == Phase::Armed).await;
+    let runs = v.report.runs.clone().unwrap_or_default();
+    let states: Vec<_> = runs.iter().map(|r| (r.scheduled_for, r.state)).collect();
+    assert_eq!(
+        states,
+        vec![
+            (datetime!(2026-03-01 10:03:00 UTC), RunOutcome::Timeout),
+            (datetime!(2026-03-01 10:04:00 UTC), RunOutcome::SkippedOverlap),
+        ]
+    );
+    assert!(w.runtime.stops().contains(&cid));
+    let took = runs[0].finished_at.zip(runs[0].started_at).map(|(end, begin)| (end - begin).whole_seconds());
+    assert!(took.is_some_and(|s| (90..=92).contains(&s)), "{took:?}");
+    assert_eq!(v.message.as_deref(), Some("last run: timeout after 90s"));
+
+    // `instance.run` between runs starts one now.
+    assert_eq!(op(&s, AppOp::Run).await, Ok(json!({ "started": true })));
+    let v = view(&s);
+    assert_eq!(v.phase, Phase::Running);
+    let cid = container_id(&v);
+    let manual = v.report.runs.clone().unwrap_or_default();
+    assert_eq!(manual.len(), 3);
+    w.exit(&cid, 0);
+    within(&s, "manual run ended", MINUTES, |v| v.phase == Phase::Armed).await;
+    assert_eq!(w.runtime.containers().len(), 1, "one container per run; the last is kept for its log");
+
+    // A new image is used from the next run on.
+    let next_image = IMAGE.replace(&"a".repeat(64), &"b".repeat(64));
+    let mut next = job.clone();
+    next.image = next_image.parse().unwrap_or_else(|e| panic!("{e}"));
+    s.desired.send_replace(Some(desired(2, &next)));
+    let v = within(&s, "run on the new image", MINUTES, |v| v.generation == 2 && v.phase == Phase::Running).await;
+    assert_eq!(container_id(&v), format!("i-{ID}-g2"));
+    assert_eq!(w.runtime.containers().iter().map(|c| c.image.clone()).collect::<Vec<_>>(), vec![next_image]);
+
+    // Stopped: the run is stopped, nothing fires any more.
+    let mut stopped = desired(2, &next);
+    stopped.run = RunState::Stopped;
+    s.desired.send_replace(Some(stopped));
+    let v = within(&s, "stopped", MINUTES, |v| v.phase == Phase::Stopped).await;
+    let count = v.report.runs.map(|r| r.len());
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(view(&s).report.runs.map(|r| r.len()), count);
+    assert!(w.runtime.running().is_empty());
+    assert_eq!(op(&s, AppOp::Run).await, Err("instance_not_running".to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_schedule_is_followed_and_a_restart_operation_restarts_a_service() {
+    // 03:30 every day; it is 03:28.
+    let w = World::new(Clock::starting_at(datetime!(2026-03-01 03:28:10 UTC)), Duration::from_millis(50), 0);
+    let job = spec(json!({ "schedule": { "cron": "30 3 * * *" } }));
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 31), 1, &job);
+    within(&s, "armed", MINUTES, |v| v.phase == Phase::Armed).await;
+    let began = tokio::time::Instant::now();
+    let v = within(&s, "the run", MINUTES, |v| v.phase == Phase::Running).await;
+    let waited = began.elapsed().as_secs();
+    assert!((109..=111).contains(&waited), "{waited}");
+    let runs = v.report.runs.unwrap_or_default();
+    assert_eq!(runs[0].scheduled_for, datetime!(2026-03-01 03:30:00 UTC));
+    assert_eq!(op(&s, AppOp::Run).await, Ok(json!({ "started": false })));
+
+    // `instance.restart` of a service: stopped and started, counted.
+    let service = w.start(OTHER, Ipv4Addr::new(10, 96, 7, 32), 1, &spec(json!({})));
+    running(&service).await;
+    assert_eq!(op(&service, AppOp::Run).await, Err("not_a_cron_instance".to_owned()));
+    let result = op(&service, AppOp::Restart).await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(result.get("started_at").is_some());
+    let v = running(&service).await;
+    assert_eq!(v.restarts, 1);
+    let (_, c) = w.runtime.container(OTHER).unwrap_or_else(|| panic!("no container"));
+    assert_eq!(c.starts, 2);
+}
