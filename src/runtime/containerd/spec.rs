@@ -468,6 +468,46 @@ mod tests {
         assert!(!namespaces.iter().any(|n| n["type"] == "network"));
         assert_eq!(spec.pointer("/linux/sysctl"), Some(&json!({})));
 
+        // A build: the unprivileged user of BuildKit rootless may create
+        // user namespaces (no seccomp filter, setuid helpers work), holds no
+        // capability, runs from its workspace; the OOM killer takes the
+        // whole cgroup, and the CPU weight is the one of the spec.
+        let mut builder = request.clone();
+        builder.builder = Some(crate::runtime::BuilderProfile { cpu_weight: 10 });
+        builder.pids_limit = 512;
+        builder.mounts.push(crate::runtime::BindMount {
+            source: PathBuf::from("/var/lib/oxarium-node/builds/x"),
+            destination: "/workspace".into(),
+            read_only: false,
+        });
+        let spec = build(&builder, &image(), &ProcessIdentity { uid: 1000, gid: 1000 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.pointer("/linux/seccomp"), None);
+        assert_eq!(spec.pointer("/process/noNewPrivileges"), Some(&json!(false)));
+        assert_eq!(spec.pointer("/process/user/uid"), Some(&json!(1000)));
+        for set in ["effective", "permitted", "inheritable", "ambient"] {
+            assert_eq!(spec.pointer(&format!("/process/capabilities/{set}")), Some(&json!([])), "{set}");
+        }
+        assert_eq!(spec.pointer("/process/capabilities/bounding"), Some(&json!(CAPABILITIES)));
+        assert_eq!(
+            spec.pointer("/linux/resources/unified"),
+            Some(&json!({ "memory.oom.group": "1", "cpu.weight": "10" }))
+        );
+        assert_eq!(
+            spec.pointer("/linux/resources/memory"),
+            Some(&json!({ "limit": 64u64 << 20, "swap": 64u64 << 20 }))
+        );
+        assert_eq!(spec.pointer("/linux/resources/pids/limit"), Some(&json!(512)));
+        assert_eq!(spec.pointer("/linux/resources/cpu/quota"), Some(&json!(25_000)));
+        assert!(spec.pointer("/linux/maskedPaths").is_some_and(|m| m.as_array().is_some_and(|m| !m.is_empty())));
+        let mounts = spec.pointer("/mounts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let workspace = mounts.iter().find(|m| m["destination"] == "/workspace").cloned().unwrap_or_default();
+        assert_eq!(workspace["options"], json!(["rbind", "nosuid", "nodev", "rw"]));
+        // Every other container keeps the filter and has no `unified` keys.
+        let plain = build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(plain.pointer("/linux/seccomp").is_some() && plain.pointer("/linux/resources/unified").is_none());
+
         // Locked down (Postgres): no capabilities, read-only root, volume mount.
         let mut pg = request;
         pg.locked_down = true;

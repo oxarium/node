@@ -7,9 +7,9 @@
 //!   the container with an OCI spec built by [`spec`].
 //! * Tasks use the runc shim (`io.containerd.runc.v2`) or, for `gvisor`,
 //!   the runsc shim (`io.containerd.runsc.v1`) when it is installed.
-//! * Stdout/stderr go to log files written by the shim itself (`file://`
-//!   for runc, a pre-created file for runsc), so the agent holds no pipes and
-//!   can restart without touching workloads.
+//! * Stdout/stderr go to two log files written by the shim itself (plain
+//!   paths of files the agent creates first), so the agent holds no pipes
+//!   and can restart without touching workloads.
 //! * Everything lives in a dedicated namespace (default `oxarium`) and carries
 //!   `oxarium.managed=true`; nothing else is ever listed or modified.
 
@@ -777,12 +777,11 @@ impl RuntimeDriver for Containerd {
         if gvisor {
             remove_stale_filestore(&mounts, container_id);
         }
-        // The runsc shim has no `file://` scheme: it appends to an existing
-        // regular file (or writes to a FIFO) at a plain path.
-        let uri = |path: &Path| match gvisor {
-            true => path.display().to_string(),
-            false => format!("file://{}", path.display()),
-        };
+        // Plain paths of existing regular files: both shims append to each
+        // one separately. The runc shim's `file://` scheme would send both
+        // streams to the stdout file (it reads only that URI), and the runsc
+        // shim has no such scheme.
+        let uri = |path: &Path| path.display().to_string();
         let request = tasks::CreateTaskRequest {
             container_id: container_id.to_owned(),
             rootfs: mounts,
