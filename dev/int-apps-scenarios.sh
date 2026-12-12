@@ -31,8 +31,16 @@ host_of() { echo "$1-$2.$APPS_DOMAIN"; } # SERVICE REF
 # port (same registry, same token service), and deployed by digest with
 # `oxa deploy --image`.
 # build_push DIR REF TAG -> sets IMAGES=(--image web=… --image api=…)
+#
+# The push with the token fails with Docker engines that fetch tokens the
+# OAuth2 way first (containerd image store, BuildKit): the control plane
+# answers that POST with 403 csrf_rejected, and those clients fall back to GET
+# only after 404/405/401. That is recorded once as a failure (A1c); the image
+# is then pushed through the stack's open registry front (same storage), so
+# that everything after the push is still tested. Nodes pull through the
+# token-checking front either way.
 build_push() {
-  local dir=$1 ref=$2 tag=$3 svc local_ref out digest cfg="$APPS/docker-config"
+  local dir=$1 ref=$2 tag=$3 svc local_ref open_ref out digest cfg="$APPS/docker-config" code tok
   IMAGES=()
   mkdir -p "$cfg" && chmod 0700 "$cfg"
   DOCKER_CONFIG="$cfg" docker login --username oxa --password-stdin "127.0.0.1:$REGAUTH_PORT" <"$APPS/token" >/dev/null 2>&1 \
@@ -40,10 +48,24 @@ build_push() {
   (umask 077 && printf 'VITE_API_URL=https://%s\n' "$(host_of api "$ref")" >"$APPS/build.env")
   for svc in web api; do
     local_ref="127.0.0.1:$REGAUTH_PORT/$ref/$svc:$tag"
+    open_ref="127.0.0.1:$REGISTRY_PORT/$ref/$svc:$tag"
     docker build -q --secret "id=oxarium_build_env,src=$APPS/build.env" -t "$local_ref" "$dir/$svc" >/dev/null 2>"$APPS/docker-build.err" \
       || { tail -5 "$APPS/docker-build.err"; fail "docker build of the template's $svc"; }
     echo "$local_ref" >>"$APPS/local-images"
-    out=$(DOCKER_CONFIG="$cfg" docker push "$local_ref" 2>&1) || { echo "$out" | tail -3; fail "docker push $ref/$svc:$tag with the token of the control plane's token service"; }
+    if [ ! -f "$APPS/token-push-broken" ] && out=$(DOCKER_CONFIG="$cfg" docker push "$local_ref" 2>&1); then
+      :
+    else
+      if [ ! -f "$APPS/token-push-broken" ]; then
+        touch "$APPS/token-push-broken"
+        # Is it the registry and its tokens, or only how this client asks for one?
+        tok=$(curl -fsS -m 10 -u "oxa:$(cat "$APPS/token")" "$API/v1/registry/token?service=$REGISTRY_HOST&scope=repository:$ref/$svc:pull,push" | jq -r .token)
+        code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 -X POST -H "Authorization: Bearer $tok" "http://127.0.0.1:$REGAUTH_PORT/v2/$ref/$svc/blobs/uploads/")
+        echo "FAIL  A1c: 'docker push' to the instance's registry with the API token: $(grep -m1 -oE 'unexpected status from POST request to [^ ]+: [0-9]+ [A-Za-z ]+' <<<"$out" || tail -1 <<<"$out" | cut -c1-200) (the control plane answers the OAuth2 POST of the token endpoint with 403 csrf_rejected; a token fetched with GET is accepted by the registry: upload start -> HTTP $code). Images were pushed through the open registry front instead." >>"$ARESULTS"
+        echo "  token push failed, falling back to the open registry front: $(tail -1 <<<"$out" | cut -c1-200)"
+      fi
+      docker tag "$local_ref" "$open_ref" && echo "$open_ref" >>"$APPS/local-images"
+      out=$(docker push "$open_ref" 2>&1) || { echo "$out" | tail -3; fail "docker push $ref/$svc:$tag through the open registry front"; }
+    fi
     digest=$(grep -oE 'digest: sha256:[0-9a-f]{64}' <<<"$out" | tail -1 | cut -d' ' -f2)
     [ -n "$digest" ] || fail "no digest in the output of docker push $ref/$svc:$tag"
     IMAGES+=(--image "$svc=$REGISTRY_HOST/$ref/$svc@$digest")
@@ -125,7 +147,7 @@ a1_cli_deploy() {
   [ "$(hget "$web" /healthz | head -c 2)" = ok ] || fail "https://$web/healthz"
   [ "$(hello "$shop_REF")" = "shop v1" ] || fail "https://$api/hello answered $(hget "$api" /hello)"
   [ "$(hget "$api" /hello | jq -r .environment)" = production ] || fail "OXARIUM_ENVIRONMENT is not production"
-  pass "A1: vite-hono deployed end to end by the CLI: docker build of both template Dockerfiles + docker login/push with the API token through the control plane's token service ($t_push s), 'oxa deploy --image web=…@sha256 --image api=…@sha256' held and planned ($t_build s in all), release after the approval $(since "$t") s ('oxa deployments wait' exit 0); https://$web/ and https://$api/hello answer through the router; nodes pulled with minted pull tokens ($(deployment "$DEP" | jq -r '[.builds[].image // empty | sub("@sha256:(?<d>.{8}).*"; "@\(.d)…")] | join(", ")'))"
+  pass "A1: vite-hono deployed end to end by the CLI: docker build of both template Dockerfiles and push ($t_push s; see A1c for the push with the token), 'oxa deploy --image web=…@sha256 --image api=…@sha256' held and planned ($t_build s in all), release after the approval $(since "$t") s ('oxa deployments wait' exit 0); https://$web/ and https://$api/hello answer through the router; nodes pulled with minted pull tokens ($(deployment "$DEP" | jq -r '[.builds[].image // empty | sub("@sha256:(?<d>.{8}).*"; "@\(.d)…")] | join(", ")'))"
 }
 
 # -----------------------------------------------------------------------------
@@ -292,7 +314,7 @@ a7_logs() {
   done
   lines=$(grep -c . <<<"$out")
   # Tail: follow, then make the service print (a restart starts a new instance).
-  (cd "$shop_DIR" && exec env HOME="$APPS/home" XDG_CONFIG_HOME="$APPS/home/.config" OXA_API_URL="$API" OXA_TOKEN="$(cat "$APPS/token")" NO_COLOR=1 "$OXA" logs --follow --service api >"$APPS/tail.out" 2>&1) &
+  (cd "$shop_DIR" && exec env HOME="$APPS/home" XDG_CONFIG_HOME="$APPS/home/.config" OXA_API_URL="$API" OXA_TOKEN="$(cat "$APPS/token")" OXA_ALLOW_INSECURE_HTTP=1 NO_COLOR=1 "$OXA" logs --follow --service api >"$APPS/tail.out" 2>&1) &
   pid=$!
   sleep 4
   (cd "$shop_DIR" && oxa services restart api >/dev/null 2>&1) || { kill "$pid" 2>/dev/null; fail "oxa services restart api"; }

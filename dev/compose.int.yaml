@@ -23,14 +23,17 @@ x-node: &node
     OXARIUM_NODE_LOG_FORMAT: json
     OXARIUM_NODE_LOG_LEVEL: ${OXARIUM_NODE_LOG_LEVEL:-info}
     OXARIUM_NODE_INSECURE_REGISTRIES: registry:5000,${INT_REGISTRY_HOST:-registry.localhost:5591}
+    # The S3 store of the stack is plain HTTP (log chunk uploads).
+    OXARIUM_NODE_INSECURE_UPLOAD_HOSTS: s3:8333,${INT_NET_PREFIX:-172.30.158}.11:8333
     # Instances do not use Docker's DNS: give them the S3 store's address (and
     # build instances the address of the token-checking registry).
     OXARIUM_NODE_INSTANCE_HOSTS: s3=${INT_S3_ADDRESS:-127.0.0.1},registry.localhost=${INT_NET_PREFIX:-172.30.158}.13
 
 # One subnet with fixed addresses for what must be named by address: build
 # instances and the host have no Docker DNS (backend .10: registry token realm;
-# s3 .11: presigned URLs; regauth .13). Everything else gets an address from the
-# upper half.
+# s3 .11: presigned URLs; regauth .13), and the nodes (.21-.26), whose advertise
+# address must survive a recreated container. Everything else gets an address
+# from the upper half.
 networks:
   default:
     ipam:
@@ -123,6 +126,24 @@ services:
       - registry-data:/var/lib/registry
       - ${INT_STATE_DIR:-../node/dev/.integration}/regauth:/etc/distribution:ro
 
+  # See dev/int-token-shim.js: answers the OAuth2 POST of the token endpoint
+  # with 404 so that Docker clients fall back to GET. Started only by
+  # `apps_token_shim`, after the attempt without it was recorded.
+  tokenshim:
+    image: node:22-alpine@${INT_NODE_IMAGE_DIGEST:-sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    profiles: [apps]
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    environment:
+      UPSTREAM: http://${INT_NET_PREFIX:-172.30.158}.10:8080
+    command: ["node", "/shim.js"]
+    networks:
+      default:
+        ipv4_address: ${INT_NET_PREFIX:-172.30.158}.14
+    volumes:
+      - ${INT_DEV_DIR:-../node/dev}/int-token-shim.js:/shim.js:ro
+
   s3:
     networks:
       default:
@@ -147,29 +168,35 @@ services:
   node1:
     <<: *node
     hostname: node1
+    networks: { default: { ipv4_address: '${INT_NET_PREFIX:-172.30.158}.21' } }
     volumes: [/lib/modules:/lib/modules:ro, node1-containerd:/var/lib/containerd, node1-state:/var/lib/oxarium-node]
   node2:
     <<: *node
     hostname: node2
+    networks: { default: { ipv4_address: '${INT_NET_PREFIX:-172.30.158}.22' } }
     volumes: [/lib/modules:/lib/modules:ro, node2-containerd:/var/lib/containerd, node2-state:/var/lib/oxarium-node]
   node3:
     <<: *node
     hostname: node3
+    networks: { default: { ipv4_address: '${INT_NET_PREFIX:-172.30.158}.23' } }
     volumes: [/lib/modules:/lib/modules:ro, node3-containerd:/var/lib/containerd, node3-state:/var/lib/oxarium-node]
   # db-free pool: free-tier databases (the 50 sleepers).
   db:
     <<: *node
     hostname: db
+    networks: { default: { ipv4_address: '${INT_NET_PREFIX:-172.30.158}.24' } }
     volumes: [/lib/modules:/lib/modules:ro, db-containerd:/var/lib/containerd, db-state:/var/lib/oxarium-node]
   # db-paid pool: PITR databases, target of tier changes and moves.
   dbp:
     <<: *node
     hostname: dbp
+    networks: { default: { ipv4_address: '${INT_NET_PREFIX:-172.30.158}.25' } }
     volumes: [/lib/modules:/lib/modules:ro, dbp-containerd:/var/lib/containerd, dbp-state:/var/lib/oxarium-node]
   # edge pool: the real oxarium-router (system workload db-router).
   edge:
     <<: *node
     hostname: edge
+    networks: { default: { ipv4_address: '${INT_NET_PREFIX:-172.30.158}.26' } }
     volumes: [/lib/modules:/lib/modules:ro, edge-containerd:/var/lib/containerd, edge-state:/var/lib/oxarium-node]
 
 volumes:

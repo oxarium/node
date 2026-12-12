@@ -123,6 +123,7 @@ expect() { # STATUS CODE METHOD PATH [JSON]
 stack_env() {
   mkdir -p "$STATE" && chmod 0700 "$STATE"
   rm -f "$CREDS" "$JAR"
+  (umask 077 && : >"$JAR")
   (umask 077 && cat >"$ENVFILE" <<ENV
 POSTGRES_PASSWORD=$(rand_hex 24)
 POSTGRES_OWNER_PASSWORD=$(rand_hex 24)
@@ -143,8 +144,7 @@ ENV
 }
 env_value() { grep -E "^$1=" "$ENVFILE" | cut -d= -f2-; }
 env_set() { # KEY VALUE
-  grep -vE "^$1=" "$ENVFILE" >"$ENVFILE.tmp" || true
-  echo "$1=$2" >>"$ENVFILE.tmp"
+  (umask 077 && { grep -vE "^$1=" "$ENVFILE" || true; echo "$1=$2"; } >"$ENVFILE.tmp")
   mv "$ENVFILE.tmp" "$ENVFILE"
 }
 
@@ -272,6 +272,11 @@ apps_registry_auth() {
   reg_token() { curl -fsS -m 10 -u "oxa:$1" "$API/v1/registry/token?service=$REGISTRY_HOST" | jq -r .token; }
   a=$(reg_token "$1") && b=$(reg_token "$1") || fail "GET /v1/registry/token"
   printf '%s\n%s\n' "$a" "$b" | python3 -I "$here/int-jwks.py" >"$dir/jwks.json" || fail "the registry signing key could not be recovered from two tokens"
+  apps_registry_config "http://$NET_PREFIX.10:8080/v1/registry/token"
+}
+# apps_registry_config REALM: (re)start `regauth` with this token realm.
+apps_registry_config() {
+  local dir="$STATE/regauth"
   cat >"$dir/config.yml" <<YML
 version: 0.1
 log:
@@ -285,7 +290,7 @@ http:
   addr: ":$REGAUTH_PORT"
 auth:
   token:
-    realm: http://$NET_PREFIX.10:8080/v1/registry/token
+    realm: $1
     service: $REGISTRY_HOST
     issuer: oxarium
     jwks: /etc/distribution/jwks.json
@@ -295,6 +300,20 @@ YML
   compose --profile apps up -d --force-recreate regauth >/dev/null 2>&1 || fail "docker compose up regauth"
   reg_up() { [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$REGAUTH_PORT/v2/")" = 401 ]; }
   wait_for "the token-checking registry (401 without a token)" 30 reg_up
+}
+# apps_token_shim: put dev/int-token-shim.js in front of the token endpoint
+# (the registry's realm then names the shim). node:22-alpine by the digest of
+# the local image, pulled when missing.
+apps_token_shim() {
+  local digest
+  docker image inspect node:22-alpine >/dev/null 2>&1 || docker pull -q node:22-alpine >/dev/null || fail "docker pull node:22-alpine"
+  digest=$(docker image inspect node:22-alpine --format '{{range .RepoDigests}}{{println .}}{{end}}' | sed -n 's/^node@//p' | head -1)
+  [ -n "$digest" ] || fail "node:22-alpine has no repository digest"
+  env_set INT_NODE_IMAGE_DIGEST "$digest"
+  compose --profile apps up -d tokenshim >/dev/null 2>&1 || fail "docker compose up tokenshim"
+  shim_up() { [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 -X POST "http://$NET_PREFIX.14:8080/v1/registry/token")" = 404 ]; }
+  wait_for "the token shim" 30 shim_up
+  apps_registry_config "http://$NET_PREFIX.14:8080/v1/registry/token"
 }
 
 node_ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname "$1")"; }

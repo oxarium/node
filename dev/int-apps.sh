@@ -58,9 +58,10 @@ pctl() { # percentile list... (nearest rank)
   printf '%s\n' "$@" | sort -n | awk -v p="$p" '{ a[NR] = $1 } END { i = int((p / 100) * NR + 0.999999); if (i < 1) i = 1; print a[i] }'
 }
 
-# -- the CLI: its own HOME, the API token only in its environment --------------
+# -- the CLI: its own HOME, the API token only in its environment. The stack's
+# object store is plain HTTP on the Docker network: OXA_ALLOW_INSECURE_HTTP (dev only).
 oxa() { # runs in the current directory
-  HOME="$APPS/home" XDG_CONFIG_HOME="$APPS/home/.config" OXA_API_URL="$API" OXA_TOKEN="$(cat "$APPS/token")" NO_COLOR=1 "$OXA" "$@"
+  HOME="$APPS/home" XDG_CONFIG_HOME="$APPS/home/.config" OXA_API_URL="$API" OXA_TOKEN="$(cat "$APPS/token")" OXA_ALLOW_INSECURE_HTTP=1 NO_COLOR=1 "$OXA" "$@"
 }
 # oxa_in DIR ARGS...
 oxa_in() { local d=$1; shift; (cd "$d" && oxa "$@"); }
@@ -80,7 +81,12 @@ hcode() {
 }
 
 # -- API helpers (operator session = the human) --------------------------------
-new_project() { ok POST "/v1/workspaces/$WS/projects" "{\"name\":\"$1\"}"; }
+# new_project NAME -> the project (an existing one of that name on a rerun)
+new_project() {
+  local have
+  have=$(ok GET "/v1/workspaces/$WS/projects?limit=100" | jq -c --arg n "$1" '.data[] | select(.name == $n)' | head -1)
+  if [ -n "$have" ]; then echo "$have"; else ok POST "/v1/workspaces/$WS/projects" "{\"name\":\"$1\"}"; fi
+}
 env_id() { ok GET "/v1/projects/$1/environments" | jq -r --arg n "$2" '.data[] | select(.name == $n) | .id'; }
 runtimes() { ok GET "/v1/environments/$1/services"; }
 runtime() { runtimes "$1" | jq -c --arg n "$2" '.data[] | select(.name == $n or .service_name == $n or .service.name == $n)'; }
