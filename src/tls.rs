@@ -34,7 +34,7 @@ use crate::identity::{self, IdentityError};
 /// musl without cmake. It has no post-quantum key exchange (rustls 0.23.48
 /// deprecates it for that reason); see SECURITY.md.
 #[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

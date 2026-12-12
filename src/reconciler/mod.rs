@@ -104,6 +104,8 @@ pub struct Services {
     pub usage: UsageMonitor,
     pub registry: Registry,
     pub issuer: Option<Arc<dyn CertificateIssuer>>,
+    /// Where instance supervisors leave `system` log lines.
+    pub logs: crate::logs::LogSink,
 }
 
 /// A `postgres` instance task.
@@ -380,6 +382,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             pressure: pressure.clone(),
             clock: Clock::system(),
             sample_interval: crate::app::idle::SAMPLE_INTERVAL,
+            logs: services.logs.clone(),
         });
         let (acks_tx, acks_rx) = mpsc::unbounded_channel();
         let pg_ctx = Arc::new(PgContext {

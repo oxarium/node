@@ -123,11 +123,14 @@ describes the agent side.
   denylist (user namespaces, setns/unshare, mount, bpf, io_uring, kexec, keyctl …),
   masked/readonly `/proc` paths, read-only `/sys` and cgroupfs, read-only
   `resolv.conf`/`hosts`/`hostname`.
-- Tasks: runc v2 shim or runsc shim; stdout/stderr written by the shim to
-  `/var/log/oxarium-node/<id>.log` (capped at 16 MiB, one rotated copy), so the
-  agent holds no pipes. runc gets a `file://` URI; the runsc shim has no
-  `file://` support, so the agent pre-creates the file (0600) and passes the
-  plain path. Before a runsc start the agent removes a stale
+- Tasks: runc v2 shim or runsc shim; stdout and stderr are written by the
+  shim to `/var/log/oxarium-node/<id>.stdout.log` and `<id>.stderr.log`, so
+  the agent holds no pipes and a workload never waits for the agent (see
+  "Logs"). runc gets a `file://` URI; the runsc shim has no `file://`
+  support, so the agent pre-creates the files (0600) and passes the plain
+  paths. Under gVisor the OCI spec carries the annotation
+  `io.kubernetes.cri.container-type: sandbox` (see "gVisor and the runsc
+  shim"). Before a runsc start the agent removes a stale
   `.gvisor.filestore.<id>` left in the writable layer by an interrupted
   sandbox (runsc refuses to start otherwise).
 - Unused owned images are garbage-collected every 10 minutes.
@@ -367,6 +370,64 @@ health port, else its first TCP port), `404 instance_not_found`,
 `409 instance_not_wakeable` (stopped, failed, a cron instance, being
 removed), `503 wake_timeout` (15 s for a database, 10 s for an app).
 
+### Logs
+
+Contract: `compute.md` "Logs". Nothing of an instance's output is kept in
+the agent's memory beyond one read buffer.
+
+- **Capture.** The shim appends to the two files above. Every second (twice
+  a second while an instance is tailed) one blocking task reads what is new,
+  cuts it into lines of at most 16 KiB and gives each line the time it was
+  read (RFC 3339, nanoseconds, strictly increasing per instance). What was
+  read is released at once with `fallocate(PUNCH_HOLE)`, so the file is the
+  queue of unread output and takes no disk once read; after an agent
+  restart reading resumes at the first data (`SEEK_DATA`), which neither
+  loses nor repeats a line. A filesystem without hole punching gets the
+  file truncated once it is read and larger than 1 MiB.
+- **Limits.** 1 MiB of output per instance per minute is kept; what comes
+  after is skipped unread and replaced by one `system` line
+  `logs_dropped: N lines dropped (...)`, counted in the chunk's
+  `dropped_lines`. A file that still holds 16 MiB of unread output (the
+  agent was down, `max_log_bytes`) is emptied.
+- **Chunks.** Lines go to a per-instance spool file as NDJSON
+  (`{ts, stream, line}`). At 4 MiB or after 60 s (`log_chunk_seconds`) the
+  spool is compressed (zstd, streaming, `ruzstd`) into
+  `<state_dir>/logs/chunks/`. At most 64 MiB of chunks wait there; the
+  oldest are dropped first.
+- **Upload.** One chunk at a time: `POST /agent/v1/logs/chunks` →
+  `{chunk_id, upload_url, headers}`, then `PUT` of the file to that URL
+  (TLS 1.3, web PKI roots; the URL and headers are never logged). The id of
+  an uploaded chunk is sent in `log_chunks` of every report until one is
+  accepted, then the file is deleted. A failed request or upload is retried
+  with a new grant (2 s to 5 min backoff); `400`, `404`, `410`, `413` and
+  `422` from the control plane drop the chunk with one warning.
+- **Live tail.** While `log_tails` of the desired state lists an instance
+  with `until` in the future, new lines are also posted to
+  `POST /agent/v1/logs/tail` (NDJSON with `instance_id`, one streamed
+  request of at most 55 s, a new one after it; flushed with every read,
+  i.e. at least twice a second). A full tail buffer drops tail lines, never
+  holds up chunks.
+- **`system` lines** come from the supervisors: `started`, `woke`,
+  `slept`, `exited with code N`, `oom_killed: …`, and the notices above.
+- The agent's own log never contains instance output.
+
+### gVisor and the runsc shim
+
+`containerd-shim-runsc-v1` (gVisor 20261130.0 and 20261207.3) connects the
+workload's stdout and stderr to the files containerd names only when the
+container is the *sandbox* container of the shim. It decides that from the
+CRI annotation `io.kubernetes.cri.container-type`; without it the container
+type is "unspecified", the shim starts the sandbox with its own temporary
+pipe as stdio, Go closes that pipe 5 s later, and the workload dies at its
+first write with `EPIPE` (exit 141). This is how the shim treats every
+client that is not the CRI plugin, on any host: it was reproduced with
+plain `ctr run --runtime io.containerd.runsc.v1` and is not a property of
+the dev containers. The agent therefore sets
+`io.kubernetes.cri.container-type: sandbox` in the OCI spec of every
+`sandbox: gvisor` container. `dev/e2e-apps.sh` step 10 runs two apps under
+gVisor (health, isolation, stdout and stderr in the log chunks, sleep and
+wake).
+
 ### The static server (`images/static/`)
 
 `oxarium-static` is the base image of static services: one static binary
@@ -436,6 +497,8 @@ together.
 | `wake_port` | — | `8491` (`0` disables the wake API) |
 | `wake_memory_reserve_bytes` | `OXARIUM_NODE_WAKE_MEMORY_RESERVE_BYTES` | 64 MiB (memory kept free when an instance wakes) |
 | `insecure_registries` (dev only) | `OXARIUM_NODE_INSECURE_REGISTRIES` (comma list) | — (`host:port` pulled over plain HTTP) |
+| `log_chunk_seconds` | `OXARIUM_NODE_LOG_CHUNK_SECONDS` | `60` (1 to 60; age at which a log chunk is closed) |
+| `insecure_upload_hosts` (dev only) | `OXARIUM_NODE_INSECURE_UPLOAD_HOSTS` (comma list) | — (`host[:port]` log chunks may be uploaded to over plain HTTP) |
 | `instance_hosts` (dev only) | `OXARIUM_NODE_INSTANCE_HOSTS` (comma list of `name=IPv4`) | — (extra `/etc/hosts` entries for instances) |
 | `disk_path` | `OXARIUM_NODE_DISK_PATH` | `/var/lib/containerd` |
 | `instance_dns` | `OXARIUM_NODE_INSTANCE_DNS` (comma list) | `1.1.1.1, 9.9.9.9` |
@@ -600,6 +663,11 @@ The scheduler does not overcommit CPU, so the stack sets
   (secrets and pull token, hosts in place, replacement, crash backoff and
   crash loop on a paused clock, OOM, one-offs, health checks, sleep and
   wake, memory pressure, cron minutes, overlap, timeout, `instance.run`).
+- `tests/logs.rs`: the log pipeline with the real agent against the fake
+  control plane, whose admin listener stands in for the bucket: chunk
+  request, upload and confirmation, a refused chunk, a storage outage, the
+  live tail inside one request, an agent restart without loss or repeats,
+  nothing of the output in the agent's own log.
 - `dev/e2e-apps.sh`: app instances on real containerd, in a compose
   project and network of its own (`oxarium-apps-e2e`; host ports
   127.0.0.1:18791 and 127.0.0.1:15790 only). Two compute nodes, an edge
@@ -611,7 +679,8 @@ The scheduler does not overcommit CPU, so the stack sets
   API with the router's certificate (other certificates 403), coalescing
   and the timed wakes; 4 the memory-pressure rule; 5 one-offs, crash loop,
   OOM; 6 the static image; 7 cron and `instance.run`; 8 agent restart and
-  `image.prune`; 9 agent memory and secrets.
+  `image.prune`; 9 logs (chunks, the 1 MiB/min limit, a storage outage, the
+  live tail); 10 gVisor; 12 agent memory and secrets.
 
 ## Driver and crate choices
 
@@ -717,6 +786,16 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
      containerd stores (root only) like every container's environment.
    - The root filesystem of an app container is writable; the spec has no
      field to ask for a read-only one.
+   - Logs: a line's `ts` is the time the agent read it (at most 1 s after
+     it was written while the agent runs), not the time of the write: the
+     shim's files carry no timestamps. Lines of the two streams read in the
+     same second are ordered stdout first.
+   - Logs: `bytes` of a chunk request is the size of the compressed object
+     (what the `PUT` sends); the contract does not say which size is meant.
+   - Logs: `dropped_lines` is exact for lines the agent read and
+     estimated (bytes / 128) for output skipped unread during a flood.
+   - Logs: chunks are not fsynced; a power loss can lose the last minute.
+     Uploads require TLS 1.3 and a certificate from the web PKI.
    - `image.prune` and the agent's own image collection (every 10 minutes,
      images no desired instance uses) both exist; `bytes_freed` counts only
      what the operation itself removed.
@@ -842,15 +921,3 @@ disk was still writing back the 50 clusters initialised just before; the
 other 34 took 133–352 ms. On this host an `O_DSYNC` 8 kB write took up
 to 1.5 s at the worst moments: wake latency here is the disk's, the agent
 adds a few milliseconds.
-
-## Known issue: gVisor in the dev cluster
-
-The agent's gVisor path works up to a running sandbox (runtime selection,
-log file, stale filestore cleanup, restart on exit), but in the dev nodes
-(privileged Docker containers) the runsc shim of gVisor 20261207.3 and
-20261130.0 hands the sentry a stdout/stderr pipe that has no reader. The
-workload's first write gets `EPIPE`/SIGPIPE (exit 141). This also happens with
-plain `ctr run --runtime io.containerd.runsc.v1` (FIFO, file or null stdio).
-`runsc do` works. It is a shim/environment issue, not an agent one, so the
-e2e script does not cover gVisor. Check it on a real host before offering
-`sandbox: gvisor`.

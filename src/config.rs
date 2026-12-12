@@ -19,7 +19,8 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// Volatile runtime files: netns pins, CNI config, resolv.conf (tmpfs).
     pub run_dir: PathBuf,
-    /// Instance stdout/stderr logs.
+    /// Where the shims write instance stdout/stderr (read by the log
+    /// collector).
     pub log_dir: PathBuf,
     pub containerd_socket: PathBuf,
     pub containerd_namespace: String,
@@ -53,6 +54,12 @@ pub struct Config {
     pub labels: BTreeMap<String, String>,
     pub resync_interval: Duration,
     pub max_log_bytes: u64,
+    /// Age at which a log chunk is closed (contract: 60 s; shorter only
+    /// for tests).
+    pub log_chunk_seconds: u64,
+    /// Storage hosts (`host:port`) chunks may be uploaded to over plain
+    /// HTTP. Dev only.
+    pub insecure_upload_hosts: Vec<String>,
     /// Memory kept free when an instance wakes (`MemAvailable` below the
     /// instance's need plus this puts the longest-idle instance to sleep).
     pub wake_memory_reserve_bytes: u64,
@@ -90,6 +97,8 @@ impl Default for Config {
             labels: BTreeMap::new(),
             resync_interval: Duration::from_secs(10),
             max_log_bytes: 16 * 1024 * 1024,
+            log_chunk_seconds: 60,
+            insecure_upload_hosts: Vec::new(),
             wake_memory_reserve_bytes: crate::app::pressure::DEFAULT_RESERVE_BYTES,
         }
     }
@@ -154,6 +163,8 @@ struct FileConfig {
     advertise_address: Option<String>,
     labels: Option<BTreeMap<String, String>>,
     max_log_bytes: Option<u64>,
+    log_chunk_seconds: Option<u64>,
+    insecure_upload_hosts: Option<Vec<String>>,
     wake_memory_reserve_bytes: Option<u64>,
     storage: Option<FileStorage>,
     insecure_registries: Option<Vec<String>>,
@@ -228,6 +239,25 @@ impl Config {
                 }
             }
             c.insecure_registries = registries;
+        }
+        if let Some(hosts) = env("OXARIUM_NODE_INSECURE_UPLOAD_HOSTS").map(list).or(file.insecure_upload_hosts) {
+            for h in &hosts {
+                if !valid_registry(h) {
+                    errors.push(format!("insecure upload host {h:?} must be host[:port]"));
+                }
+            }
+            c.insecure_upload_hosts = hosts;
+        }
+        let chunk_seconds = match env("OXARIUM_NODE_LOG_CHUNK_SECONDS") {
+            Some(v) => v.parse::<u64>().ok().or(Some(0)),
+            None => file.log_chunk_seconds,
+        };
+        if let Some(s) = chunk_seconds {
+            if (1..=60).contains(&s) {
+                c.log_chunk_seconds = s;
+            } else {
+                errors.push("log_chunk_seconds must be between 1 and 60".to_owned());
+            }
         }
         if let Some(hosts) = env("OXARIUM_NODE_INSTANCE_HOSTS").map(list).or(file.instance_hosts) {
             for h in hosts {

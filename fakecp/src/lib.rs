@@ -17,7 +17,18 @@
 //! (`GET /admin/nodes/{id}`) keeps what a control plane keeps from
 //! reports: final operation results and the finished runs of cron
 //! instances (`cron_runs`, iteration 4).
+//!
+//! Logs (iteration 4, module `logs`): `POST /agent/v1/logs/chunks` hands out an
+//! upload URL on the admin listener, which stands in for the bucket
+//! (`PUT /storage/logs/{id}?X-Fake-Signature=…`, refused without the
+//! signature, the signed content type and the announced length); reports
+//! confirm chunks (`log_chunks`); `POST /agent/v1/logs/tail` is read as it
+//! arrives. `PUT /admin/nodes/{id}/log-tails` sets `log_tails`,
+//! `GET /admin/logs/chunks`, `/admin/logs/lines/{instance}` and
+//! `/admin/logs/tail` show what arrived, `POST /admin/logs/storage`
+//! switches the bucket off and on.
 
+mod logs;
 pub mod pki;
 
 use std::collections::HashMap;
@@ -56,6 +67,12 @@ pub struct Options {
     /// Lifetime of service certificates (renewal tests use short ones).
     pub service_cert_ttl: Duration,
     pub report_interval_seconds: u64,
+    /// Base URL of log chunk uploads as nodes reach it. Default: the admin
+    /// listener's own address.
+    pub upload_base: Option<String>,
+    /// Hand out upload URLs for instances that are not in the node's
+    /// desired state (a real control plane answers `404`).
+    pub logs_of_unknown_instances: bool,
 }
 
 impl Default for Options {
@@ -68,6 +85,8 @@ impl Default for Options {
             cert_ttl: Duration::from_secs(24 * 3600),
             service_cert_ttl: Duration::from_secs(24 * 3600),
             report_interval_seconds: 10,
+            upload_base: None,
+            logs_of_unknown_instances: false,
         }
     }
 }
@@ -98,6 +117,9 @@ pub struct Node {
     pub generation: u64,
     pub instances: Vec<Value>,
     pub operations: Vec<Value>,
+    /// `log_tails` of the desired state.
+    #[serde(default)]
+    pub log_tails: Vec<Value>,
     pub last_report: Option<Value>,
     #[serde(with = "time::serde::rfc3339::option", default)]
     pub last_report_at: Option<OffsetDateTime>,
@@ -150,6 +172,8 @@ struct Inner {
     data: Mutex<Persisted>,
     wake: Mutex<HashMap<String, watch::Sender<u64>>>,
     options: Options,
+    logs: logs::LogState,
+    admin_addr: Mutex<Option<SocketAddr>>,
 }
 
 impl Inner {
@@ -277,6 +301,7 @@ fn desired_doc(data: &Persisted, node: &Node) -> Value {
             "peers": peers,
         },
         "operations": node.operations,
+        "log_tails": node.log_tails,
     })
 }
 
@@ -357,6 +382,7 @@ async fn join(State(inner): State<AppState>, body: axum::body::Bytes) -> Respons
             generation: 1,
             instances: vec![],
             operations: vec![],
+            log_tails: vec![],
             operation_results: HashMap::new(),
             cron_runs: HashMap::new(),
             last_report: None,
@@ -516,6 +542,7 @@ async fn report(State(inner): State<AppState>, Extension(peer): Extension<Peer>,
         })
         .unwrap_or_default();
     let runs = finished_runs(&body);
+    logs::confirm(&inner.logs, &node.id, &body);
     let changed = inner.with(|d| {
         let Some(n) = d.nodes.iter_mut().find(|n| n.id == node.id) else { return false };
         if n.status == "joining" {
@@ -612,6 +639,17 @@ async fn admin_instances(
     Json(list): Json<Vec<Value>>,
 ) -> Response {
     match set_list(&inner, &id, |n| n.instances = list) {
+        Some(g) => Json(json!({ "generation": g })).into_response(),
+        None => problem(StatusCode::NOT_FOUND, "not_found"),
+    }
+}
+
+async fn admin_log_tails(
+    State(inner): State<AppState>,
+    Path(id): Path<String>,
+    Json(list): Json<Vec<Value>>,
+) -> Response {
+    match set_list(&inner, &id, |n| n.log_tails = list) {
         Some(g) => Json(json!({ "generation": g })).into_response(),
         None => problem(StatusCode::NOT_FOUND, "not_found"),
     }
@@ -748,6 +786,35 @@ impl Handle {
         revoke(&self.inner, node_id)
     }
 
+    pub fn set_log_tails(&self, node_id: &str, tails: Vec<Value>) -> Option<u64> {
+        set_list(&self.inner, node_id, |n| n.log_tails = tails)
+    }
+
+    /// Chunk records: the agent's request plus `chunk_id`, `node_id`,
+    /// `state` (`requested`, `uploaded`, `confirmed`) and `stored_bytes`.
+    pub fn log_chunks(&self) -> Vec<Value> {
+        logs::chunks(&self.inner.logs)
+    }
+
+    /// Decoded lines of the stored chunks of an instance.
+    pub fn log_lines(&self, instance_id: &str) -> Result<Vec<Value>, String> {
+        logs::lines(&self.inner.logs, instance_id)
+    }
+
+    /// Lines received on the live tail, with `request` and `received_ms`.
+    pub fn log_tail_lines(&self) -> Vec<Value> {
+        logs::tail_lines(&self.inner.logs)
+    }
+
+    /// `{ chunk_requests, tail_requests, storage_available }`.
+    pub fn log_stats(&self) -> Value {
+        logs::stats(&self.inner.logs)
+    }
+
+    pub fn set_log_storage_available(&self, available: bool) {
+        logs::set_storage_available(&self.inner.logs, available);
+    }
+
     pub fn desired(&self, node_id: &str) -> Option<Value> {
         self.inner.read(|d| d.nodes.iter().find(|n| n.id == node_id).map(|n| desired_doc(d, n)))
     }
@@ -774,7 +841,10 @@ fn agent_router(inner: Arc<Inner>) -> Router {
         .route("/agent/v1/desired", get(desired))
         .route("/agent/v1/report", post(report))
         .route("/agent/v1/instances/{id}/certificate", post(instance_certificate))
+        .route("/agent/v1/logs/chunks", post(logs::chunk_request))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        // Streamed: its own handler bounds what it buffers.
+        .route("/agent/v1/logs/tail", post(logs::tail))
         .with_state(inner)
 }
 
@@ -788,6 +858,15 @@ fn admin_router(inner: Arc<Inner>) -> Router {
         .route("/admin/nodes/{id}/operations", put(admin_operations))
         .route("/admin/nodes/{id}/revoke", post(admin_revoke))
         .route("/admin/service-certificates", post(admin_service_certificate))
+        .route("/admin/nodes/{id}/log-tails", put(admin_log_tails))
+        .route("/admin/logs/chunks", get(logs::admin_chunks))
+        .route("/admin/logs/lines/{instance}", get(logs::admin_lines))
+        .route("/admin/logs/tail", get(logs::admin_tail))
+        .route("/admin/logs/storage", post(logs::admin_storage))
+        .route(
+            "/storage/logs/{id}",
+            put(logs::storage_put).layer(axum::extract::DefaultBodyLimit::max(logs::UPLOAD_LIMIT)),
+        )
         .with_state(inner)
 }
 
@@ -818,7 +897,13 @@ pub async fn start(options: Options) -> Result<Handle, String> {
     let ca = pki::Ca { cert_pem: data.ca_cert_pem.clone(), key_pem: data.ca_key_pem.clone() };
     let ca_pin = ca.pin()?;
     let tls = Arc::new(tls_config(&ca, &options.hosts)?);
-    let inner = Arc::new(Inner { data: Mutex::new(data), wake: Mutex::new(HashMap::new()), options: options.clone() });
+    let inner = Arc::new(Inner {
+        data: Mutex::new(data),
+        wake: Mutex::new(HashMap::new()),
+        options: options.clone(),
+        logs: logs::LogState::default(),
+        admin_addr: Mutex::new(None),
+    });
     inner.save();
 
     let listener = tokio::net::TcpListener::bind(options.agent_bind).await.map_err(|e| format!("agent bind: {e}"))?;
@@ -859,6 +944,7 @@ pub async fn start(options: Options) -> Result<Handle, String> {
     if let Some(bind) = options.admin_bind {
         let listener = tokio::net::TcpListener::bind(bind).await.map_err(|e| format!("admin bind: {e}"))?;
         admin_addr = Some(listener.local_addr().map_err(|e| e.to_string())?);
+        *inner.admin_addr.lock().unwrap_or_else(|p| p.into_inner()) = admin_addr;
         let router = admin_router(inner.clone());
         tasks.spawn(async move {
             let _ = axum::serve(listener, router).await;

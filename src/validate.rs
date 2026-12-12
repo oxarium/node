@@ -941,6 +941,24 @@ pub struct DesiredState {
     /// Why the network section was ignored (the previous one stays applied).
     pub network_error: Option<String>,
     pub operations: Vec<Operation>,
+    /// Instances whose new log lines are posted live, each until its time.
+    pub log_tails: Vec<LogTail>,
+}
+
+/// `log_tails[]`: a subscriber is following this instance's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogTail {
+    pub instance_id: String,
+    pub until: OffsetDateTime,
+}
+
+pub const MAX_LOG_TAILS: usize = 256;
+
+fn parse_log_tail(value: &serde_json::Value) -> Option<LogTail> {
+    let instance_id = parse_uuid(value.get("instance_id")?.as_str()?).ok()?;
+    let until = value.get("until")?.as_str().filter(|s| s.len() <= 40)?;
+    let until = OffsetDateTime::parse(until, &time::format_description::well_known::Rfc3339).ok()?;
+    Some(LogTail { instance_id, until })
 }
 
 impl DesiredState {
@@ -954,6 +972,7 @@ impl DesiredState {
             network: None,
             network_error: None,
             operations: vec![],
+            log_tails: vec![],
         }
     }
 }
@@ -1030,6 +1049,9 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
         }
     }
 
+    // A malformed entry only costs that one live view.
+    let log_tails = raw.log_tails.iter().take(MAX_LOG_TAILS).filter_map(parse_log_tail).collect();
+
     Ok(DesiredState {
         generation: raw.generation,
         node,
@@ -1039,6 +1061,7 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
         network,
         network_error,
         operations,
+        log_tails,
     })
 }
 

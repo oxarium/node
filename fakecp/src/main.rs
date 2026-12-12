@@ -41,6 +41,7 @@ fn parse(args: &[String]) -> Result<oxarium_fakecp::Options, String> {
             "--report-interval" => {
                 o.report_interval_seconds = value.parse().map_err(|e| format!("--report-interval: {e}"))?;
             }
+            "--upload-base" => o.upload_base = Some(value.trim_end_matches('/').to_owned()),
             other => return Err(format!("unknown argument {other}")),
         }
         i += 1;

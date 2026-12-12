@@ -18,6 +18,7 @@
 //! - [`app`]: app instances (tenant containers: health, crash handling,
 //!   sleep/wake, one-offs, cron).
 //! - [`wake`]: the wake API of sleeping databases and apps.
+//! - [`logs`]: instance output as chunks for storage and as a live tail.
 //! - [`secret`], [`cgroup`]: secret values; the start boost and OOM counter.
 //! - [`runtime`], [`network`], [`storage`]: driver traits and implementations.
 //! - [`metrics`]: usage numbers from `/proc` and cgroups.
@@ -29,6 +30,7 @@ pub mod cgroup;
 pub mod cli;
 pub mod config;
 pub mod identity;
+pub mod logs;
 pub mod metrics;
 pub mod network;
 pub mod postgres;

@@ -119,6 +119,12 @@ in_ct() { local n=$1 pid=$2; shift 2; nx "$n" nsenter -t "$pid" -a "$@"; }
 tcp_from_instance() { in_net "$1" "$2" timeout 3 bash -c "exec 3<>/dev/tcp/$3/$4"; }
 tcp_from_node() { nx "$1" timeout 3 bash -c "exec 3<>/dev/tcp/$2/$3"; }
 http_code() { nx "$1" curl -s -m 5 -o /dev/null -w '%{http_code}' "${@:2}"; }
+# Log lines of an instance that reached storage (decoded chunks), and the live tail.
+log_lines() { api "$ADMIN/admin/logs/lines/$1"; }
+has_line() { log_lines "$1" | jq -e --arg s "$2" --arg l "$3" 'any(.[]; .stream == $s and (.line | startswith($l)))' >/dev/null; }
+tail_lines() { api "$ADMIN/admin/logs/tail" | jq -c --arg id "$1" '[.[] | select(.instance_id == $id)]'; }
+put_tails() { api -X PUT -H 'content-type: application/json' -d "$2" "$ADMIN/admin/nodes/$1/log-tails" >/dev/null; }
+storage() { api -X POST -H 'content-type: application/json' -d "{\"available\":$1}" "$ADMIN/admin/logs/storage"; }
 log_count() { docker logs "$P-$1-1" 2>&1 | grep -F "$2" | grep -cF "$3" || true; }
 b64url() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
 # A pull token for one repository, as the platform registry accepts it.
@@ -141,6 +147,7 @@ SECRET="postgres://app:$(head -c 32 /dev/urandom | base64 | tr -d '/+=\n' | head
 A=$(uuid 1 1); B=$(uuid 1 2); C=$(uuid 1 3); W=$(uuid 1 4); R=$(uuid 1 5); T=$(uuid 1 6)
 K1=$(uuid 2 1); K2=$(uuid 2 2); K3=$(uuid 2 3)
 O1=$(uuid 3 1); O2=$(uuid 3 2); X1=$(uuid 3 3); X2=$(uuid 3 4)
+L1=$(uuid 6 1); L2=$(uuid 6 2); G1=$(uuid 7 1); G2=$(uuid 7 2)
 M1=$(uuid 4 1); M2=$(uuid 4 2)
 declare -A ON1=() ON2=() ONEDGE=()
 
@@ -467,6 +474,7 @@ jq -e '.app.exit_code == 7 and .app.last_exit == "error"' <<<"$(inst "$N2" "$O1"
 jq -e '.app.exit_code == 0 and .app.last_exit == null' <<<"$(inst "$N2" "$O2")" >/dev/null || fail "O2: $(inst "$N2" "$O2")"
 wait_for "OOM reported" 120 bash -c "[ \"\$(curl -fsS $ADMIN/admin/nodes/$N2 | jq -r --arg id $X2 '.last_report.instances[] | select(.id == \$id) | .app.last_exit')\" = oom ]"
 oom=$(inst "$N2" "$X2"); echo "OOM: $(jq -c '{state, message, restarts, app: {last_exit: .app.last_exit, exit_code: .app.exit_code}}' <<<"$oom")"
+wait_for "the OOM kill is in the instance's log" 60 has_line "$X2" system "oom_killed"
 wait_for "the OOM-killed instance restarted" 60 bash -c "[ \"\$(curl -fsS $ADMIN/admin/nodes/$N2 | jq -r --arg id $X2 '.last_report.instances[] | select(.id == \$id) | .restarts')\" -ge 1 ]"
 wait_for "crash loop reported" 120 state_is "$N2" "$X1" failed
 loop=$(inst "$N2" "$X1"); echo "crash loop: $(jq -c '{state, message, restarts}' <<<"$loop")"
@@ -598,7 +606,98 @@ pass "8: agent restart kept the running task (pid $tpid) and left A asleep, then
 put_operations "$N1" '[]'
 
 # ---------------------------------------------------------------------------
-say "9. agent memory, secrets"
+say "9. logs: chunks to storage, limits, storage outage, live tail"
+LOG_MARK="e2e-app-output-$RANDOM$RANDOM"
+ON1[$L1]=$(app_json "$L1" 1 "$DEMO" "$DEMO_TOKEN" "$(job "echo $LOG_MARK; echo to-stderr >&2; i=0; while true; do i=\$((i+1)); echo tick \$i; sleep 1; done")")
+# 3 MB at once, then a file that shows the writer was never held up.
+ON1[$L2]=$(app_json "$L2" 1 "$DEMO" "$DEMO_TOKEN" "$(job 'yes 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 | head -c 3000000; touch /tmp/flood-done; echo after-the-flood; sleep 3600')")
+push "$N1" ON1
+wait_for "L1 running" 120 state_is "$N1" "$L1" running
+wait_for "stdout of L1 in storage" 60 has_line "$L1" stdout "$LOG_MARK"
+wait_for "stderr of L1 in storage" 30 has_line "$L1" stderr "to-stderr"
+wait_for "the start of L1 in its log" 30 has_line "$L1" system "started"
+has_line "$A" system "slept" && has_line "$A" system "woke" || fail "A's log lacks its sleeps and wakes: $(log_lines "$A" | jq -c '[.[] | select(.stream == "system") | .line]')"
+log_lines "$L1" | jq -e 'all(.[]; (.ts | test("^[0-9-]{10}T[0-9:]{8}\\.[0-9]{9}Z$")) and (keys == ["line", "stream", "ts"]))' >/dev/null || fail "line objects of L1"
+chunk=$(api "$ADMIN/admin/logs/chunks" | jq -c --arg id "$L1" '[.chunks[] | select(.instance_id == $id)][0]')
+echo "first chunk of L1: $chunk"
+jq -e '.state == "confirmed" and .bytes == .stored_bytes and .lines >= 3' <<<"$chunk" >/dev/null || fail "chunk of L1: $chunk"
+# The flood: the writer finished at once, 1 MiB of it was kept, the rest counted.
+wait_for "L2 running" 120 state_is "$N1" "$L2" running
+L2PID=$(pid_of node1 "$L2")
+wait_for "the flood was written without waiting for the agent" 20 in_ct node1 "$L2PID" test -e /tmp/flood-done
+wait_for "the flood's chunk" 60 bash -c "curl -fsS $ADMIN/admin/logs/chunks | jq -e --arg id $L2 'any(.chunks[]; .instance_id == \$id and .dropped_lines > 0)'"
+flood=$(api "$ADMIN/admin/logs/chunks" | jq -c --arg id "$L2" '[.chunks[] | select(.instance_id == $id)] | { lines: (map(.lines) | add), dropped: (map(.dropped_lines) | add), bytes: (map(.bytes) | add) }')
+echo "flood of 3 000 000 bytes (29 703 lines): $flood"
+jq -e '.lines >= 10000 and .lines <= 10500 and .dropped >= 19000' <<<"$flood" >/dev/null || fail "flood limits: $flood"
+LOG_DISK=$(nx node1 sh -c "du -k /var/log/oxarium-node | tail -n1 | cut -f1")
+[ "$LOG_DISK" -lt 1024 ] || fail "consumed log files still hold $LOG_DISK kB"
+# Storage down: chunks wait on the node, then go.
+storage false
+wait_for "chunks waiting on node1" 60 bash -c "[ \$(docker exec $P-node1-1 sh -c 'ls /var/lib/oxarium-node/logs/chunks | grep -c zst') -ge 2 ]"
+before=$(log_lines "$L1" | jq length)
+storage true
+wait_for "waiting chunks uploaded" 120 bash -c "[ \$(docker exec $P-node1-1 sh -c 'ls /var/lib/oxarium-node/logs/chunks | grep -c zst || true') -le 1 ] && [ \$(curl -fsS $ADMIN/admin/logs/lines/$L1 | jq length) -gt $before ]"
+ticks=$(log_lines "$L1" | jq -r '[.[] | select(.line | startswith("tick ")) | .line[5:] | tonumber] | "\(length) \(max) \(unique | length)"')
+echo "ticks of L1 in storage: count, highest, distinct = $ticks"
+read -r tick_n tick_max tick_distinct <<<"$ticks"
+[ "$tick_n" = "$tick_distinct" ] || fail "lines were stored twice"
+[ "$((tick_max - tick_n))" -le 6 ] || fail "lines are missing: $ticks"
+# Live tail: lines arrive about once a second, inside one request.
+put_tails "$N1" "$(jq -cn --arg id "$L1" --arg until "$(date -u -d '+90 seconds' +%Y-%m-%dT%H:%M:%SZ)" '[ { instance_id: $id, until: $until } ]')"
+wait_for "tailed lines" 30 bash -c "[ \$(curl -fsS $ADMIN/admin/logs/tail | jq --arg id $L1 '[.[] | select(.instance_id == \$id)] | length') -ge 8 ]"
+tail_stats=$(tail_lines "$L1" | jq -c '{ lines: length, requests: (map(.request) | unique | length), span_ms: ((map(.received_ms) | max) - (map(.received_ms) | min)), arrivals: (map(.received_ms) | unique | length) }')
+echo "live tail of L1: $tail_stats"
+jq -e '.requests == 1 and .arrivals >= 5 and .span_ms >= 4000' <<<"$tail_stats" >/dev/null || fail "the tail is not streamed: $tail_stats"
+[ "$(api "$ADMIN/admin/logs/tail" | jq --arg id "$L1" '[.[] | select(.instance_id != $id)] | length')" = 0 ] || fail "an instance that is not tailed is in the tail"
+put_tails "$N1" '[]'
+sleep 3; tailed=$(tail_lines "$L1" | jq length); sleep 4
+[ "$(tail_lines "$L1" | jq length)" = "$tailed" ] || fail "lines are still posted after the tail ended"
+docker logs "$P-node1-1" 2>&1 | grep -qF "$LOG_MARK" && fail "the agent's own log quotes instance output"
+docker logs "$P-node1-1" 2>&1 | grep -qF "X-Fake-Signature" && fail "the agent's own log holds an upload URL"
+pass "9: stdout, stderr and system lines (started, slept, woke, oom_killed) reached storage as confirmed chunks; a 3 MB burst did not hold the writer, $(jq -r '"\(.lines) lines kept, \(.dropped) dropped"' <<<"$flood"), log files on the node $LOG_DISK kB; chunks waited while storage was down and arrived once; live tail $(jq -r '"\(.lines) lines in \(.arrivals) arrivals over \(.span_ms) ms, one request"' <<<"$tail_stats")"
+unset "ON1[$L2]"
+push "$N1" ON1
+
+# ---------------------------------------------------------------------------
+say "10. gVisor: an app under the runsc shim"
+if nx node1 test -x /usr/local/bin/containerd-shim-runsc-v1; then
+  ON1[$G1]=$(app_json "$G1" 1 "$DEMO" "$DEMO_TOKEN" '.spec.sandbox = "gvisor" | .spec.sleep_after_s = 10')
+  ON1[$G2]=$(app_json "$G2" 1 "$DEMO" "$DEMO_TOKEN" "$(job 'echo kernel: $(cat /proc/version); echo to-stderr >&2; sleep 3600') | .spec.sandbox = \"gvisor\"")
+  t0=$(date +%s.%N)
+  push "$N1" ON1
+  wait_for "gVisor app running" 120 state_is "$N1" "$G1" running
+  wait_for "gVisor app healthy" 60 bash -c "[ \"\$(curl -fsS $ADMIN/admin/nodes/$N1 | jq -r --arg id $G1 '.last_report.instances[] | select(.id == \$id) | .healthy')\" = true ]"
+  gv_start=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+  G1CID=$(cid_of node1 "$G1"); G1ADDR=$(field "$N1" "$G1" .address)
+  [ "$(nx node1 ctr -n oxarium containers info "$G1CID" | jq -r .Runtime.Name)" = io.containerd.runsc.v1 ] || fail "G1 does not use the runsc shim"
+  nx node1 pgrep -f "runsc-sandbox.*$G1CID" >/dev/null || fail "no gVisor sandbox process for G1"
+  [ "$(http_code edge "http://$G1ADDR:8080/healthz")" = 200 ] || fail "the gVisor app does not answer the router"
+  must_fail "node2 -> the gVisor app (isolation)" tcp_from_node node2 "$G1ADDR" 8080
+  # stdout and stderr of a sandboxed workload reach the log (the shim bug
+  # this guards against killed the workload at its first write).
+  wait_for "stdout of the gVisor job in storage" 60 has_line "$G2" stdout "kernel: "
+  wait_for "stderr of the gVisor job in storage" 30 has_line "$G2" stderr "to-stderr"
+  gv_kernel=$(log_lines "$G2" | jq -r '[.[] | select(.line | startswith("kernel: "))][0].line')
+  echo "inside the sandbox: $gv_kernel; host: $(nx node1 cat /proc/version | cut -c1-40)"
+  grep -qF "$(nx node1 uname -r)" <<<"$gv_kernel" && fail "the workload sees the host kernel: it is not sandboxed"
+  state_is "$N1" "$G2" running || fail "the gVisor job is not running: $(inst "$N1" "$G2")"
+  [ "$(field "$N1" "$G2" .restarts)" = 0 ] || fail "the gVisor job was restarted: $(inst "$N1" "$G2")"
+  # Sleep and wake work the same under the sandbox.
+  wait_for "gVisor app asleep" 120 state_is "$N1" "$G1" sleeping
+  r=$(wake "$ROUTER_CERT" "$OV1" "$G1"); echo "wake of the gVisor app: $r"
+  [ "${r%% *}" = 200 ] || fail "wake of the gVisor app: $r"
+  gv_wake=$(awk '{ printf "%d", $2 * 1000 }' <<<"$r")
+  [ "$(http_code edge "http://$G1ADDR:8080/healthz")" = 200 ] || fail "the woken gVisor app does not answer"
+  gv_mem=$(nx node1 sh -c "cat /sys/fs/cgroup/oxarium/$G1CID/memory.current")
+  pass "10: sandbox gvisor: app healthy ${gv_start}s after it was listed, answers through the bridge, isolated; workload kernel is gVisor's ($(cut -c9-40 <<<"$gv_kernel")); stdout and stderr in storage; slept and woke in ${gv_wake} ms; cgroup memory $((gv_mem / 1024)) kB"
+  unset "ON1[$G1]" "ON1[$G2]"
+  push "$N1" ON1
+else
+  skip "10: gVisor is not installed in the node image (WITH_GVISOR=0)"
+fi
+
+# ---------------------------------------------------------------------------
+say "12. agent memory, secrets"
 # Peak load of this test for the agent: bring the sleepers back.
 for i in $(seq 1 "$SLEEPERS"); do id=$(uuid 5 "$i"); ON1[$id]=$(app_json "$id" 1 "$DEMO" "$DEMO_TOKEN" '.spec.sleep_after_s = 10'); done
 push "$N1" ON1
@@ -625,7 +724,7 @@ echo "files of the agent holding the secret: ${leaks:-none}"
 [ "$(nx node1 stat -c %a /var/lib/oxarium-node/desired.json)" = 600 ] || fail "desired.json mode"
 report=$(node_json "$N1" | jq -c .last_report)
 grep -qF "$secret_pw" <<<"$report" && fail "the secret is in a report"
-pass "9: agent RSS node1 ${RSS1} kB ($n1 instances), node2 ${RSS2} kB (peak ${HWM2} kB), edge ${RSSE} kB; secret_env and pull tokens in no log, report or agent file but the 0600 desired-state cache"
+pass "12: agent RSS node1 ${RSS1} kB ($n1 instances), node2 ${RSS2} kB (peak ${HWM2} kB), edge ${RSSE} kB; secret_env and pull tokens in no log, report or agent file but the 0600 desired-state cache"
 
 summary
 echo

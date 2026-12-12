@@ -118,6 +118,8 @@ pub struct AppContext<R, N> {
     /// How often connections are counted ([`super::idle::SAMPLE_INTERVAL`]; tests
     /// shorten it).
     pub sample_interval: Duration,
+    /// `system` lines of the instance's log (started, slept, woke, exits).
+    pub logs: crate::logs::LogSink,
 }
 
 /// The reconciler's side of a running instance task.
@@ -837,6 +839,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.healthy = None;
                 self.set(Phase::Starting, None);
                 tracing::info!(instance = %self.id, container = %c.id, pid, wake, "app instance started");
+                self.ctx.logs.system(&self.id, if wake { "woke" } else { "started" });
                 if restarted {
                     self.save().await;
                 }
@@ -915,6 +918,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.persisted.last_exit = last;
         self.persisted.exit_code = code;
         self.boost = None;
+        let what = describe_exit(last, code);
+        self.ctx.logs.system(&self.id, if oom { format!("oom_killed: {what}") } else { what });
         last
     }
 
@@ -1137,6 +1142,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.set(Phase::Sleeping, None);
                 let stop_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
                 tracing::info!(instance = %self.id, stop_ms, "app instance is asleep");
+                self.ctx.logs.system(&self.id, "slept");
             }
             Err(e) => {
                 tracing::warn!(instance = %self.id, error = %e, "cannot stop the idle instance; it stays awake");

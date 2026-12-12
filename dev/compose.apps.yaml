@@ -24,6 +24,10 @@ x-node: &node
     OXARIUM_NODE_LOG_FORMAT: json
     OXARIUM_NODE_LOG_LEVEL: info
     OXARIUM_NODE_INSECURE_REGISTRIES: regauth:5000,registry:5000
+    # Log chunks: the fake control plane's admin listener stands in for the
+    # bucket (plain HTTP); chunks close after 5 s instead of 60.
+    OXARIUM_NODE_INSECURE_UPLOAD_HOSTS: fakecp:8491
+    OXARIUM_NODE_LOG_CHUNK_SECONDS: "5"
 
 services:
   fakecp:
@@ -34,6 +38,7 @@ services:
       - --state=/data/fakecp.json
       - --host=fakecp
       - --report-interval=5
+      - --upload-base=http://fakecp:8491
     volumes:
       - fakecp-data:/data
     ports:

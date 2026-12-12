@@ -324,8 +324,11 @@ impl Containerd {
         }
     }
 
-    fn log_path(&self, container_id: &str) -> PathBuf {
-        self.config.log_dir.join(format!("{container_id}.log"))
+    /// The files the shim appends the task's stdout and stderr to. The log
+    /// collector ([`crate::logs`]) follows them.
+    fn log_paths(&self, container_id: &str) -> [PathBuf; 2] {
+        [crate::logs::collect::STDOUT_SUFFIX, crate::logs::collect::STDERR_SUFFIX]
+            .map(|suffix| self.config.log_dir.join(format!("{container_id}{suffix}")))
     }
 
     /// The runtime (shim) name and the kind of a container.
@@ -766,23 +769,26 @@ impl RuntimeDriver for Containerd {
             }
             make_volatile(&mut mounts);
         }
-        let log = self.log_path(container_id);
-        rotate_log(&log);
-        let log_uri = if gvisor {
-            // The runsc shim has no `file://` scheme: it appends to an
-            // existing regular file (or writes to a FIFO) at a plain path.
-            create_log(&log)?;
+        // The files outlive the task: a restart appends, so the last lines
+        // before a crash are still there for the collector.
+        let [stdout, stderr] = self.log_paths(container_id);
+        create_log(&stdout)?;
+        create_log(&stderr)?;
+        if gvisor {
             remove_stale_filestore(&mounts, container_id);
-            log.display().to_string()
-        } else {
-            format!("file://{}", log.display())
+        }
+        // The runsc shim has no `file://` scheme: it appends to an existing
+        // regular file (or writes to a FIFO) at a plain path.
+        let uri = |path: &Path| match gvisor {
+            true => path.display().to_string(),
+            false => format!("file://{}", path.display()),
         };
         let request = tasks::CreateTaskRequest {
             container_id: container_id.to_owned(),
             rootfs: mounts,
             stdin: String::new(),
-            stdout: log_uri.clone(),
-            stderr: log_uri,
+            stdout: uri(&stdout),
+            stderr: uri(&stderr),
             terminal: false,
             ..Default::default()
         };
@@ -951,9 +957,16 @@ impl RuntimeDriver for Containerd {
             Ok(_) | Err(RuntimeError::NotFound(_)) => {}
             Err(e) => return Err(e),
         }
-        let log = self.log_path(container_id);
-        let _ = std::fs::remove_file(previous_log(&log));
-        let _ = std::fs::remove_file(log);
+        // The collector reads what is left and deletes the files.
+        for log in self.log_paths(container_id) {
+            let mut gone = log.clone().into_os_string();
+            gone.push(crate::logs::collect::GONE_SUFFIX);
+            let _ = std::fs::rename(&log, gone);
+        }
+        // Files of agents before the log collector.
+        let old = self.config.log_dir.join(format!("{container_id}.log"));
+        let _ = std::fs::remove_file(self.config.log_dir.join(format!("{container_id}.log.1")));
+        let _ = std::fs::remove_file(old);
         Ok(())
     }
 
@@ -1188,20 +1201,6 @@ fn kernel_at_least(release: &str, major: u32, minor: u32) -> bool {
         (Some(a), Some(b)) => (a, b) >= (major, minor),
         _ => false,
     }
-}
-
-/// Keeps the previous log (one generation) so a crash loop leaves evidence
-/// but disk use stays bounded.
-fn rotate_log(path: &Path) {
-    if path.exists() {
-        let _ = std::fs::rename(path, previous_log(path));
-    }
-}
-
-fn previous_log(path: &Path) -> PathBuf {
-    let mut previous = path.as_os_str().to_owned();
-    previous.push(".1");
-    PathBuf::from(previous)
 }
 
 #[cfg(test)]

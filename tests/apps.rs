@@ -40,6 +40,7 @@ struct World {
     network: Arc<FakeNetwork>,
     ctx: Arc<AppContext<FakeRuntime, FakeNetwork>>,
     exits: watch::Sender<u64>,
+    log_events: std::sync::Mutex<tokio::sync::mpsc::Receiver<oxarium_node::logs::LogEvent>>,
 }
 
 impl World {
@@ -50,6 +51,7 @@ impl World {
         *runtime.cgroup_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(tmp.path().join("cgroup"));
         let network = Arc::new(FakeNetwork::default());
         let (exits, exits_rx) = watch::channel(0u64);
+        let (logs, log_events) = oxarium_node::logs::LogSink::channel();
         let ctx = Arc::new(AppContext {
             runtime: runtime.clone(),
             network: network.clone(),
@@ -64,8 +66,20 @@ impl World {
             pressure: Pressure::new(reserve),
             clock,
             sample_interval: sample,
+            logs,
         });
-        Self { _tmp: tmp, runtime, network, ctx, exits }
+        Self { _tmp: tmp, runtime, network, ctx, exits, log_events: std::sync::Mutex::new(log_events) }
+    }
+
+    /// The `system` log lines the supervisors left so far.
+    fn system_lines(&self) -> Vec<String> {
+        let mut events = self.log_events.lock().unwrap_or_else(|p| p.into_inner());
+        let mut lines = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            assert_eq!(event.instance_id, ID);
+            lines.push(event.line);
+        }
+        lines
     }
 
     fn plain() -> Self {
@@ -407,6 +421,11 @@ async fn an_oom_kill_is_reported_and_restarted() {
     w.exit(&cid, 2);
     let v = until(&s, "plain exit", |v| v.report.exit_code == Some(2)).await;
     assert_eq!(v.report.last_exit, Some(LastExit::Error));
+    // The instance's log says what happened to it.
+    assert_eq!(
+        w.system_lines()[..4],
+        ["started", "oom_killed: out of memory (exit code 137)", "started", "exited with code 2"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -515,6 +534,7 @@ async fn an_idle_service_sleeps_and_a_wake_starts_it_again() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(view(&s).phase, Phase::Running);
     until(&s, "sleeping again", |v| v.phase == Phase::Sleeping).await;
+    assert_eq!(w.system_lines(), ["started", "slept", "woke", "slept"]);
 }
 
 #[tokio::test]

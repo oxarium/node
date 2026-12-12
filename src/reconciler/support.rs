@@ -139,17 +139,23 @@ pub async fn http_get(stream: tokio::net::TcpStream, address: Ipv4Addr, port: u1
     if status.is_success() || status.is_redirection() { Ok(()) } else { Err(format!("HTTP {}", status.as_u16())) }
 }
 
-/// Truncates a container's log when it exceeds `max` bytes (the shim
-/// appends with `O_APPEND`, so writing continues at the new end).
+/// Truncates a container's log files when one holds more than `max`
+/// bytes on disk (the shim appends with `O_APPEND`, so writing continues
+/// at the new end). The log collector normally gives the space back as it
+/// reads; this is the bound for when it does not keep up or does not run.
 pub fn cap_log(log_dir: &Path, container_id: &str, max: u64) {
-    let path = log_dir.join(format!("{container_id}.log"));
-    if let Ok(meta) = std::fs::symlink_metadata(&path)
-        && meta.is_file()
-        && meta.len() > max
-        && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path)
-    {
-        let _ = file.set_len(0);
-        tracing::info!(container = container_id, max, "instance log exceeded its cap and was truncated");
+    use std::os::unix::fs::MetadataExt;
+    for suffix in [crate::logs::collect::STDOUT_SUFFIX, crate::logs::collect::STDERR_SUFFIX] {
+        let path = log_dir.join(format!("{container_id}{suffix}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_file()
+            // Allocated size: the file is sparse where it was read.
+            && meta.blocks().saturating_mul(512) > max
+            && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path)
+        {
+            let _ = file.set_len(0);
+            tracing::info!(container = container_id, max, "instance log exceeded its cap and was truncated");
+        }
     }
 }
 

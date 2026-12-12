@@ -5,12 +5,17 @@
 //! request has a deadline. Non-2xx answers are decoded as RFC 9457 problems
 //! so the caller can react to the contract's `code` values.
 
+use std::convert::Infallible;
 use std::fmt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri, header};
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Frame, SizeHint};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -19,7 +24,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::types::{
-    JoinRequest, JoinResponse, Problem, RenewRequest, RenewResponse, Report, ReportResponse, ServiceCertificateResponse,
+    JoinRequest, JoinResponse, LogChunkGrant, LogChunkRequest, Problem, RenewRequest, RenewResponse, Report,
+    ReportResponse, ServiceCertificateResponse,
 };
 
 /// Contract: max body 1 MiB.
@@ -28,6 +34,50 @@ pub const MAX_BODY: usize = 1024 * 1024;
 pub const LONG_POLL_WAIT_S: u64 = 55;
 const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(75);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Contract: one live-tail request lasts at most 55 s.
+pub const TAIL_REQUEST_S: u64 = 55;
+const TAIL_TIMEOUT: Duration = Duration::from_secs(TAIL_REQUEST_S + 15);
+
+/// Request body of every client of the agent.
+pub type Body = BoxBody<Bytes, Infallible>;
+
+/// A request body fed through a bounded channel: it ends when the sender
+/// is dropped. Used for live-tail requests and chunk uploads, so neither
+/// is ever held in memory as a whole.
+pub struct ChannelBody {
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    /// Bytes still to come, when the length is known up front.
+    remaining: Option<u64>,
+}
+
+impl ChannelBody {
+    pub fn new(rx: tokio::sync::mpsc::Receiver<Bytes>, length: Option<u64>) -> Self {
+        Self { rx, remaining: length }
+    }
+}
+
+impl hyper::body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.rx.poll_recv(cx).map(|next| {
+            next.map(|bytes| {
+                if let Some(left) = &mut self.remaining {
+                    *left = left.saturating_sub(bytes.len() as u64);
+                }
+                Ok(Frame::data(bytes))
+            })
+        })
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self.remaining {
+            Some(left) => SizeHint::with_exact(left),
+            None => SizeHint::default(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -133,7 +183,7 @@ impl ServerUrl {
 #[derive(Clone)]
 pub struct ControlPlane {
     base: ServerUrl,
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector>, Body>,
 }
 
 impl fmt::Debug for ControlPlane {
@@ -173,18 +223,31 @@ impl ControlPlane {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> Result<(StatusCode, Bytes), ApiError> {
-        let uri = self.base.endpoint(path_and_query)?;
-        let mut builder = Request::builder().method(method).uri(uri).header(header::ACCEPT, "application/json");
-        let body = match body {
+        let (content_type, body) = match body {
             Some(bytes) => {
                 if bytes.len() > MAX_BODY {
                     return Err(ApiError::Decode("request body larger than 1 MiB".to_owned()));
                 }
-                builder = builder.header(header::CONTENT_TYPE, "application/json");
-                Full::new(Bytes::from(bytes))
+                (Some("application/json"), Full::new(Bytes::from(bytes)).boxed())
             }
-            None => Full::new(Bytes::new()),
+            None => (None, Full::new(Bytes::new()).boxed()),
         };
+        self.exchange(method, path_and_query, content_type, body, timeout).await
+    }
+
+    async fn exchange(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        content_type: Option<&'static str>,
+        body: Body,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Bytes), ApiError> {
+        let uri = self.base.endpoint(path_and_query)?;
+        let mut builder = Request::builder().method(method).uri(uri).header(header::ACCEPT, "application/json");
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
         let request = builder.body(body).map_err(|e| ApiError::Transport(e.to_string()))?;
         let exchange = async {
             let response = self.client.request(request).await.map_err(|e| ApiError::Transport(error_chain(&e)))?;
@@ -254,6 +317,20 @@ impl ControlPlane {
     /// `POST /agent/v1/report` (mTLS).
     pub async fn report(&self, report: &Report) -> Result<ReportResponse, ApiError> {
         self.post_json("/agent/v1/report", report).await
+    }
+
+    /// `POST /agent/v1/logs/chunks` (mTLS): where to upload a closed chunk.
+    pub async fn log_chunk(&self, chunk: &LogChunkRequest) -> Result<LogChunkGrant, ApiError> {
+        self.post_json("/agent/v1/logs/chunks", chunk).await
+    }
+
+    /// `POST /agent/v1/logs/tail` (mTLS): NDJSON lines as they are sent on
+    /// the channel; the request ends when the sender is dropped.
+    pub async fn log_tail(&self, lines: tokio::sync::mpsc::Receiver<Bytes>) -> Result<(), ApiError> {
+        let body = ChannelBody::new(lines, None).boxed();
+        self.exchange(Method::POST, "/agent/v1/logs/tail", Some("application/x-ndjson"), body, TAIL_TIMEOUT)
+            .await
+            .map(drop)
     }
 }
 

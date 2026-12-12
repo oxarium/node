@@ -20,6 +20,8 @@ hyper = { version = "1.13.1", default-features = false, features = ["server", "h
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server", "http1", "service"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 http = "1.6.0"
+http-body-util = "0.1.5"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }

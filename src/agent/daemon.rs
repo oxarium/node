@@ -37,6 +37,8 @@ use crate::backoff::Backoff;
 use crate::config::Config;
 use crate::config::StorageKind;
 use crate::identity::{self, NodeKey, WireguardKey};
+use crate::logs::chunk::ChunkStore;
+use crate::logs::{LogSettings, LogSink};
 use crate::metrics::UsageSampler;
 use crate::network::NetworkDriver;
 use crate::network::host::HostNetwork;
@@ -57,6 +59,8 @@ const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_DESIRED_BYTES: u64 = 1024 * 1024;
 const VOLUME_USAGE_INTERVAL: Duration = Duration::from_secs(60);
+/// Chunk ids in one report.
+const MAX_CONFIRMED_CHUNKS: usize = 256;
 
 /// How the daemon ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -126,6 +130,19 @@ impl Shared {
             c.last_error = Some(message);
         });
         false
+    }
+}
+
+/// The log tasks' way to the control plane.
+struct LogUpstream(Arc<Shared>);
+
+impl crate::logs::Upstream for LogUpstream {
+    fn client(&self) -> Arc<ControlPlane> {
+        self.0.client()
+    }
+
+    fn error(&self, call: &str, error: &ApiError) {
+        self.0.api_error(call, error);
     }
 }
 
@@ -313,6 +330,21 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
         tracing::info!(generation = d.generation, instances = d.instances.len(), "using cached desired state");
     }
     let (desired_tx, desired_rx) = watch::channel(cached);
+    let (log_sink, log_events) = LogSink::channel();
+    let log_settings = LogSettings {
+        log_dir: config.log_dir.clone(),
+        data_dir: state.root().join("logs"),
+        chunk_age: Duration::from_secs(config.log_chunk_seconds),
+        insecure_upload_hosts: config.insecure_upload_hosts.clone(),
+    };
+    let log_store = crate::logs::open_store(&log_settings).map_err(state_err("log chunks"))?;
+    let log_task = tokio::spawn(crate::logs::run(
+        log_settings,
+        log_store.clone(),
+        log_events,
+        desired_rx.clone(),
+        Arc::new(LogUpstream(shared.clone())),
+    ));
     let (status_tx, status_rx) = watch::channel(NodeStatus::default());
     let settings = reconciler_settings(&config, &node);
     let storage = Arc::new(storage(&config)?);
@@ -322,6 +354,7 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
         usage: UsageMonitor::spawn(storage, VOLUME_USAGE_INTERVAL),
         registry: registry.clone(),
         issuer: Some(Arc::new(ControlPlaneIssuer(shared.clone()))),
+        logs: log_sink,
     };
     let reconciler = Reconciler::new(
         runtime.clone(),
@@ -365,7 +398,15 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
     let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
         tokio::spawn(poll_loop(shared.clone(), state.clone(), desired_tx, wg_public)),
-        tokio::spawn(report_loop(shared.clone(), status_rx.clone(), network.clone(), config.disk_path.clone(), acks)),
+        tokio::spawn(report_loop(
+            shared.clone(),
+            status_rx.clone(),
+            network.clone(),
+            config.disk_path.clone(),
+            acks,
+            log_store,
+        )),
+        log_task,
         tokio::spawn(renew_loop(
             shared.clone(),
             state.clone(),
@@ -506,6 +547,7 @@ async fn report_loop<N: NetworkDriver>(
     network: Arc<N>,
     disk_path: std::path::PathBuf,
     acks: ReportAcks,
+    log_chunks: ChunkStore,
 ) {
     let mut sampler = UsageSampler::new(disk_path);
     let mut interval = DEFAULT_REPORT_INTERVAL;
@@ -537,12 +579,19 @@ async fn report_loop<N: NetworkDriver>(
             operations: status.operations,
             wireguard: WireguardReport { public_key: mesh.public_key, peers_up: mesh.peers_up },
             volumes: status.volumes,
+            // Uploaded chunks are confirmed here; they leave the node when
+            // this report is accepted.
+            log_chunks: log_chunks.uploaded(MAX_CONFIRMED_CHUNKS),
         };
         last_attempt = Some(Instant::now());
         match shared.client().report(&report).await {
             Ok(response) => {
                 // Cron runs the control plane has now seen leave the report.
                 acks.accepted(&report.instances);
+                if !report.log_chunks.is_empty() {
+                    let (store, ids) = (log_chunks.clone(), report.log_chunks);
+                    let _ = tokio::task::spawn_blocking(move || store.confirmed(&ids)).await;
+                }
                 if let Some(s) = response.report_interval_seconds {
                     interval = Duration::from_secs(s.clamp(1, 300));
                 }

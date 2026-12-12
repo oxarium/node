@@ -93,6 +93,8 @@ pub struct RawDesiredState {
     pub network: Option<serde_json::Value>,
     #[serde(default)]
     pub operations: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub log_tails: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -289,6 +291,36 @@ pub struct Report {
     pub operations: Vec<OperationReport>,
     pub wireguard: WireguardReport,
     pub volumes: Vec<VolumeReport>,
+    /// Ids of log chunks uploaded since the last accepted report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_chunks: Vec<String>,
+}
+
+/// `POST /agent/v1/logs/chunks`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LogChunkRequest {
+    pub instance_id: String,
+    pub first_ts: String,
+    pub last_ts: String,
+    pub lines: u64,
+    pub bytes: u64,
+    pub dropped_lines: u64,
+}
+
+/// Where a chunk goes. `upload_url` is a presigned URL: a credential, never
+/// logged.
+#[derive(Clone, Deserialize)]
+pub struct LogChunkGrant {
+    pub chunk_id: String,
+    pub upload_url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for LogChunkGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogChunkGrant").field("chunk_id", &self.chunk_id).finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
