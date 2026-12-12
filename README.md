@@ -126,9 +126,10 @@ describes the agent side.
 - Tasks: runc v2 shim or runsc shim; stdout and stderr are written by the
   shim to `/var/log/oxarium-node/<id>.stdout.log` and `<id>.stderr.log`, so
   the agent holds no pipes and a workload never waits for the agent (see
-  "Logs"). runc gets a `file://` URI; the runsc shim has no `file://`
-  support, so the agent pre-creates the files (0600) and passes the plain
-  paths. Under gVisor the OCI spec carries the annotation
+  "Logs"). The agent creates the files (0600) and passes their plain
+  paths: both shims then append to each file separately, while the runc
+  shim's `file://` scheme sends both streams to the stdout file and the
+  runsc shim has no such scheme. Under gVisor the OCI spec carries the annotation
   `io.kubernetes.cri.container-type: sandbox` (see "gVisor and the runsc
   shim"). Before a runsc start the agent removes a stale
   `.gvisor.filestore.<id>` left in the writable layer by an interrupted
@@ -468,9 +469,20 @@ client that is not the CRI plugin, on any host: it was reproduced with
 plain `ctr run --runtime io.containerd.runsc.v1` and is not a property of
 the dev containers. The agent therefore sets
 `io.kubernetes.cri.container-type: sandbox` in the OCI spec of every
-`sandbox: gvisor` container. `dev/e2e-apps.sh` step 10 runs two apps under
-gVisor (health, isolation, stdout and stderr in the log chunks, sleep and
-wake).
+`sandbox: gvisor` container.
+
+A second property of gVisor: when a sandbox starts, runsc moves the
+addresses and routes of the network namespace into its own network stack
+and deletes them from the kernel interface. A container that is started
+again (wake after sleep, restart after a crash, a cron run) would find the
+interface bare and have no network. The app supervisor therefore gives a
+gVisor container a new network namespace (CNI DEL and ADD, the same
+address) before every start but the first; a runc container keeps its
+namespace. Plain `kind: container` instances without any iteration-4 field
+(system workloads, which run under runc) do not do this.
+
+`dev/e2e-apps.sh` step 10 runs two apps under gVisor (health, isolation,
+stdout and stderr in the log chunks, sleep and wake).
 
 ### The static server (`images/static/`)
 

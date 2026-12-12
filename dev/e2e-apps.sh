@@ -642,6 +642,7 @@ wait_for "stderr of L1 in storage" 30 has_line "$L1" stderr "to-stderr"
 wait_for "the start of L1 in its log" 30 has_line "$L1" system "started"
 has_line "$A" system "slept" && has_line "$A" system "woke" || fail "A's log lacks its sleeps and wakes: $(log_lines "$A" | jq -c '[.[] | select(.stream == "system") | .line]')"
 log_lines "$L1" | jq -e 'all(.[]; (.ts | test("^[0-9-]{10}T[0-9:]{8}\\.[0-9]{9}Z$")) and (keys == ["line", "stream", "ts"]))' >/dev/null || fail "line objects of L1"
+wait_for "the first chunk of L1 confirmed by a report" 30 bash -c "curl -fsS $ADMIN/admin/logs/chunks | jq -e --arg id $L1 '[.chunks[] | select(.instance_id == \$id)][0].state == \"confirmed\"'"
 chunk=$(api "$ADMIN/admin/logs/chunks" | jq -c --arg id "$L1" '[.chunks[] | select(.instance_id == $id)][0]')
 echo "first chunk of L1: $chunk"
 jq -e '.state == "confirmed" and .bytes == .stored_bytes and .lines >= 3' <<<"$chunk" >/dev/null || fail "chunk of L1: $chunk"
@@ -712,7 +713,7 @@ if nx node1 test -x /usr/local/bin/containerd-shim-runsc-v1; then
   [ "${r%% *}" = 200 ] || fail "wake of the gVisor app: $r"
   gv_wake=$(awk '{ printf "%d", $2 * 1000 }' <<<"$r")
   [ "$(http_code edge "http://$G1ADDR:8080/healthz")" = 200 ] || fail "the woken gVisor app does not answer"
-  gv_mem=$(nx node1 sh -c "cat /sys/fs/cgroup/oxarium/$G1CID/memory.current")
+  gv_mem=$(nx node1 sh -c "cat /sys/fs/cgroup/oxarium/$G1CID/memory.current 2>/dev/null || echo 0")
   pass "10: sandbox gvisor: app healthy ${gv_start}s after it was listed, answers through the bridge, isolated; workload kernel is gVisor's ($(cut -c9-40 <<<"$gv_kernel")); stdout and stderr in storage; slept and woke in ${gv_wake} ms; cgroup memory $((gv_mem / 1024)) kB"
   unset "ON1[$G1]" "ON1[$G2]"
   push "$N1" ON1

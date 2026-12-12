@@ -45,9 +45,13 @@ struct World {
 
 impl World {
     fn new(clock: Clock, sample: Duration, reserve: u64) -> Self {
+        Self::with_runtime(clock, sample, reserve, FakeRuntime::default())
+    }
+
+    fn with_runtime(clock: Clock, sample: Duration, reserve: u64, runtime: FakeRuntime) -> Self {
         common::init_logs();
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let runtime = Arc::new(FakeRuntime::default());
+        let runtime = Arc::new(runtime);
         *runtime.cgroup_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(tmp.path().join("cgroup"));
         let network = Arc::new(FakeNetwork::default());
         let (exits, exits_rx) = watch::channel(0u64);
@@ -769,6 +773,33 @@ async fn a_schedule_is_followed_and_a_restart_operation_restarts_a_service() {
     assert_eq!(v.restarts, 1);
     let (_, c) = w.runtime.container(OTHER).unwrap_or_else(|| panic!("no container"));
     assert_eq!(c.starts, 2);
+}
+
+/// A gVisor sandbox empties its network namespace when it starts: every
+/// start after the first one gets a new namespace. runc keeps its own.
+#[tokio::test(start_paused = true)]
+async fn a_gvisor_instance_gets_a_new_network_namespace_for_every_later_start() {
+    let mut runtime = FakeRuntime::default();
+    runtime.gvisor = true;
+    let w = World::with_runtime(Clock::system(), Duration::from_millis(50), 0, runtime);
+    let detached = || w.network.detached.lock().map(|d| d.clone()).unwrap_or_default();
+    let address = Ipv4Addr::new(10, 96, 7, 50);
+    let s = w.start(ID, address, 1, &spec(json!({ "sandbox": "gvisor" })));
+    let cid = container_id(&running(&s).await);
+    assert!(detached().is_empty(), "the first start uses the namespace it was created with");
+    w.exit(&cid, 1);
+    until(&s, "restarted", |v| v.phase == Phase::Running && v.restarts == 1).await;
+    assert_eq!(detached(), std::slice::from_ref(&cid));
+    assert_eq!(w.network.attached().get(&cid), Some(&address), "attached again, with the same address");
+    w.exit(&cid, 1);
+    until(&s, "restarted again", |v| v.phase == Phase::Running && v.restarts == 2).await;
+    assert_eq!(detached().len(), 2);
+
+    let plain = w.start(OTHER, Ipv4Addr::new(10, 96, 7, 51), 1, &spec(json!({})));
+    let other = container_id(&running(&plain).await);
+    w.exit(&other, 1);
+    until(&plain, "runc restarted", |v| v.phase == Phase::Running && v.restarts == 1).await;
+    assert_eq!(detached().len(), 2, "a runc container keeps its namespace");
 }
 
 // ---------------------------------------------------------------------------

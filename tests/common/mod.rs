@@ -303,6 +303,8 @@ pub struct FakeNetwork {
     pub attached: Mutex<HashMap<String, Ipv4Addr>>,
     pub torn_down: Mutex<bool>,
     pub rules: Mutex<Option<InstanceRules>>,
+    /// Containers whose network was detached, in order.
+    pub detached: Mutex<Vec<String>>,
     /// Open connections by (address, port); `None` = cannot be counted.
     pub connections: Mutex<Option<Connections>>,
 }
@@ -354,6 +356,9 @@ impl NetworkDriver for FakeNetwork {
     async fn detach(&self, container_id: &str, _address: Option<Ipv4Addr>) -> Result<(), NetError> {
         if let Ok(mut g) = self.attached.lock() {
             g.remove(container_id);
+        }
+        if let Ok(mut g) = self.detached.lock() {
+            g.push(container_id.to_owned());
         }
         Ok(())
     }

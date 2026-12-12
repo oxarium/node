@@ -56,7 +56,7 @@ use crate::runtime::{
 };
 use crate::secret::redact;
 use crate::state::StateDir;
-use crate::validate::{DEFAULT_START_TIMEOUT_S, RunState};
+use crate::validate::{DEFAULT_START_TIMEOUT_S, RunState, Sandbox};
 
 /// The CPU limit of a starting task is lifted for this long at most.
 const START_BOOST: Duration = Duration::from_secs(15);
@@ -256,6 +256,9 @@ struct Actor<R, N> {
     build_status: Option<BuildReport>,
     next_build_poll: Instant,
     next_disk_check: Instant,
+    /// The network namespace was set up for the start that follows (see
+    /// [`Self::start`]).
+    netns_fresh: bool,
 }
 
 fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
@@ -349,6 +352,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         build_status: None,
         next_build_poll: now,
         next_disk_check: now,
+        netns_fresh: false,
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, acks: acks_tx, task }
@@ -797,6 +801,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.fail_setup(e);
             return false;
         }
+        self.netns_fresh = true;
         let hash = run_hash(&d.spec);
         let (mut mounts, mut user, mut builder, mut pids_limit) = (Vec::new(), None, None, self.ctx.pids_limit);
         if let Some(b) = &app.build {
@@ -867,6 +872,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let Some(c) = self.container.clone() else { return false };
         if wake {
             self.ctx.pressure.make_room(&self.id, self.memory_need(d)).await;
+        }
+        // A gVisor sandbox takes the addresses and routes out of its network
+        // namespace when it starts (its own network stack serves them). A
+        // later sandbox of the same container would find the interface
+        // bare, so every start but the first gets a new namespace.
+        let fresh = std::mem::take(&mut self.netns_fresh);
+        if d.spec.sandbox == Sandbox::Gvisor
+            && !fresh
+            && let Err(e) = self.ctx.network.detach(&c.id, Some(self.address)).await
+        {
+            self.fail_setup(format!("cannot reset the network namespace: {e}"));
+            return false;
         }
         if let Err(e) = self.prepare(app, &c.id).await {
             self.fail_setup(e);

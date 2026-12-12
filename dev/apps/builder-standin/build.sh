@@ -17,7 +17,7 @@ echo "caps: $(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status) bounding $(s
 echo "userns: $(unshare -U sh -c 'echo allowed' 2>&1 | head -n1)"
 cg=/sys/fs/cgroup
 echo "cgroup: memory.max $(cat $cg/memory.max) swap.max $(cat $cg/memory.swap.max) oom.group $(cat $cg/memory.oom.group) pids.max $(cat $cg/pids.max) cpu.max $(cat $cg/cpu.max) cpu.weight $(cat $cg/cpu.weight) io.weight $(cat $cg/io.weight 2>/dev/null | tr '\n' ' ')"
-echo "workspace: $(touch /workspace/probe 2>&1 && echo writable) exec $(cp /bin/busybox /workspace/bb && /workspace/bb true && echo allowed)"
+echo "workspace: $(touch /workspace/probe 2>&1 && echo writable) exec $(cp /bin/busybox /workspace/true && /workspace/true && echo allowed)"
 status '{"phase":"fetching","current_service":null,"services":[],"failure":null,"failure_detail":null}'
 sleep 1
 status '{"phase":"building","current_service":"web","services":[],"failure":null,"failure_detail":null}'
