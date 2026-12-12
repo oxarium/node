@@ -548,7 +548,7 @@ fi
 
 say "readings"
 cat "$results"
-echo "processes at the start of a build (RSS):"; grep -E '^(---|rss)' "$work/processes.txt" | grep -v 'sh -c' || true
+echo "processes at the start of a build (RSS):"; grep -E '^(---|rss)' "$work/processes.txt" 2>/dev/null | grep -v 'sh -c' || true
 echo "binary: $(docker run --rm --name "$P-size" --entrypoint stat "$BUILDER" -c %s /usr/local/bin/oxarium-build) bytes (oxarium-build, static)"
 echo "image: $(docker image inspect -f '{{.Size}}' "$BUILDER" | awk '{printf "%.1f MiB", $1/1048576}') ($BUILDER)"
 echo

@@ -597,6 +597,18 @@ templates; all end in a non-root user and listen on `$PORT`):
 | `python` | venv, `requirements.txt` or `pip install .`, then `build` | `python:3.14-slim`, uid 10001 | `start` (required) |
 | `dockerfile` | the user's Dockerfile, context the service root | its own | its `CMD` |
 
+Built and started by `dev/e2e-builder.sh` (2026-12-12; each image
+answers on `$PORT` as a non-root user): `static`; `node` (a package
+without dependencies, and the CLI's Hono template with `npm ci`); `vite`
+(the CLI's template); `go`, `rust`, `python` and `bun` (small programs
+without dependencies; `bun` with the builder named, because bun keeps no
+lockfile for such a package); `nextjs` (the CLI's template, `npm ci`
+and `next build` to the standalone server). The `dockerfile` builder ran
+in the timeout and probe cases. Not run: the pnpm and yarn branches of the
+install step, `pip install .` from a `pyproject.toml`, a Go or Rust
+program with dependencies, and `build`/`output` overrides other than in
+the unit tests.
+
 The start command is stored in the image (`OXARIUM_START`) and read by
 the shell at start (`eval "exec $OXARIUM_START"`), so quotes and `$PORT`
 in it work. `build`, `start`, `output` and `port` reach a template as
@@ -1197,6 +1209,20 @@ under Docker; two runs, the second on a quieter disk):
 | Node service (npm install, build script, prune), 384 MiB / 1 CPU: wall | 28.2–55.9 s, base images pulled from Docker Hub each time |
 | …`memory.peak` / highest anon+shmem sampled | 384 MiB (the limit: page cache fills it and is reclaimed) / 82 MiB |
 | Node build that allocates without end, limit 160 MiB | `build_out_of_memory` (exit 7) after 14–52 s; registry, file server and the two running services untouched |
+
+The six templates `go python bun node vite rust` in one instance (1 CPU,
+2048 MiB, an empty BuildKit state, every toolchain image pulled): 380.7 s
+in all; per service 10.7 s (bun), 131.7 s (go), 47.7 s (node, `npm ci`
+of Hono), 56.7 s (python), 87.0 s (rust), 45.1 s (vite); highest
+anon+shmem sampled 324 MiB. Compressed image sizes: go 6.3 MB, rust 4.1
+MB, vite 0.24 MB, bun 42.9 MB, node 54.2 MB, python 57.2 MB.
+
+`nextjs` alone (the CLI's template, 1 CPU, 2048 MiB): 371.7 s for the
+service, 659.5 s for the instance, while the workspace's tests compiled
+on the same disk (I/O pressure 60–90 %); `memory.peak` 1539 MiB with page
+cache, highest anon+shmem sampled 403 MiB (sampled every 0.3 s, so the
+true peak can be higher); image 65.1 MB compressed. It was not tried at
+the 384 MiB of a `system` node.
 
 The Node sample has no dependencies; a real `npm ci` or `next build`
 needs more than this shows. `memory.peak` at the limit is page cache, not
