@@ -1196,7 +1196,7 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
 ## Measurements
 
 Builder (`dev/e2e-builder.sh`, 2026-12-12, the shared 4-CPU dev host
-under Docker; two runs, the second on a quieter disk):
+under Docker; three runs, the disk's I/O pressure between 0 and 90 %):
 
 | | |
 | --- | --- |
@@ -1204,11 +1204,11 @@ under Docker; two runs, the second on a quieter disk):
 | `oxarium-builder:1` image (`docker image inspect`, unpacked) | 381.5 MiB, of which the BuildKit rootless base is all but 2.3 MiB |
 | `oxarium-build` RSS while a build runs | 1.9 MB |
 | BuildKit idle (rootlesskit ×2 + buildkitd), cgroup `memory.current` | 30 MiB (anon 27 MiB); RSS 21.6 + 20.2 + 48.1 MB with shared pages counted in each |
-| static site, limit 384 MiB / 1 CPU: wall | 1.6 s (37.0 s on the busy disk) |
+| static site, limit 384 MiB / 1 CPU: wall | 1.6 s on a quiet disk, 35.1 and 37.0 s on a busy one |
 | …`memory.peak` (page cache included) / highest anon+shmem sampled | 40–125 MiB / 34 MiB |
-| Node service (npm install, build script, prune), 384 MiB / 1 CPU: wall | 28.2–55.9 s, base images pulled from Docker Hub each time |
+| Node service (npm install, build script, prune), 384 MiB / 1 CPU: wall | 28.2, 55.9 and 79.5 s, base images pulled from Docker Hub each time |
 | …`memory.peak` / highest anon+shmem sampled | 384 MiB (the limit: page cache fills it and is reclaimed) / 82 MiB |
-| Node build that allocates without end, limit 160 MiB | `build_out_of_memory` (exit 7) after 14–52 s; registry, file server and the two running services untouched |
+| Node build that allocates without end, limit 160 MiB | `build_out_of_memory` (exit 7) after 14–56 s; registry, file server and the two running services untouched |
 
 The six templates `go python bun node vite rust` in one instance (1 CPU,
 2048 MiB, an empty BuildKit state, every toolchain image pulled): 380.7 s
@@ -1217,12 +1217,14 @@ of Hono), 56.7 s (python), 87.0 s (rust), 45.1 s (vite); highest
 anon+shmem sampled 324 MiB. Compressed image sizes: go 6.3 MB, rust 4.1
 MB, vite 0.24 MB, bun 42.9 MB, node 54.2 MB, python 57.2 MB.
 
-`nextjs` alone (the CLI's template, 1 CPU, 2048 MiB): 371.7 s for the
-service, 659.5 s for the instance, while the workspace's tests compiled
-on the same disk (I/O pressure 60–90 %); `memory.peak` 1539 MiB with page
-cache, highest anon+shmem sampled 403 MiB (sampled every 0.3 s, so the
-true peak can be higher); image 65.1 MB compressed. It was not tried at
-the 384 MiB of a `system` node.
+`nextjs` alone (the CLI's template, 1 CPU, 2048 MiB): 146.9 s for the
+service, 155.8 s for the instance; `memory.peak` 1823 MiB with page
+cache, highest anon+shmem sampled 413 MiB (sampled every 0.3 s, so the
+true peak can be higher); image 65.1 MB compressed. An earlier run, while
+the workspace's tests compiled on the same disk (I/O pressure 60–90 %),
+took 371.7 s for the service and 659.5 s for the instance; where the
+other 288 s went was not recorded (the script keeps the builder's own
+timing lines since). It was not tried at the 384 MiB of a `system` node.
 
 The Node sample has no dependencies; a real `npm ci` or `next build`
 needs more than this shows. `memory.peak` at the limit is page cache, not
