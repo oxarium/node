@@ -18,7 +18,7 @@ if rustup target list --installed 2>/dev/null | grep -qx "$target"; then
     export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-gcc}"
   fi
   (cd "$root" && cargo build --locked --release --target "$target" -p oxarium-node -p oxarium-fakecp -p oxarium-static --bins)
-  for bin in oxarium-node oxarium-fakecp oxarium-static; do cp "$root/target/$target/release/$bin" "$here/.bin/"; done
+  for bin in oxarium-node oxarium-fakecp oxarium-static; do cp "${CARGO_TARGET_DIR:-$root/target}/$target/release/$bin" "$here/.bin/"; done
 else
   docker run --rm -v "$root:/src:ro" -v oxarium-nodes-build-target:/target -v oxarium-nodes-build-cargo:/usr/local/cargo/registry \
     -e CARGO_TARGET_DIR=/target -w /src rust:1.100.1-alpine \

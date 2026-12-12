@@ -1,0 +1,5 @@
+.git
+.oxa
+.env*
+node_modules
+.next

@@ -13,6 +13,12 @@ ROUTER_DIR="${OXARIUM_ROUTER_DIR:-$root/../router}"
 PROJECT="${OXARIUM_INT_PROJECT:-oxarium-int}"
 API_PORT="${INT_API_PORT:-8580}"
 REGISTRY_PORT="${INT_REGISTRY_PORT:-5590}"
+HTTP_ROUTER_DIR="${OXARIUM_HTTP_ROUTER_DIR:-$root/../http-router}"
+# Compute (SCENARIOS=apps): see apps_prepare.
+REGAUTH_PORT="${INT_REGAUTH_PORT:-5591}"
+REGISTRY_HOST="registry.localhost:$REGAUTH_PORT"
+NET_PREFIX="${INT_NET_PREFIX:-172.30.158}"
+APPS_DOMAIN="${INT_APPS_DOMAIN:-apps.oxarium.test}"
 API="http://127.0.0.1:$API_PORT"
 ORIGIN="http://127.0.0.1:$API_PORT"
 SERVER="https://backend:8443"
@@ -117,6 +123,7 @@ expect() { # STATUS CODE METHOD PATH [JSON]
 stack_env() {
   mkdir -p "$STATE" && chmod 0700 "$STATE"
   rm -f "$CREDS" "$JAR"
+  (umask 077 && : >"$JAR")
   (umask 077 && cat >"$ENVFILE" <<ENV
 POSTGRES_PASSWORD=$(rand_hex 24)
 POSTGRES_OWNER_PASSWORD=$(rand_hex 24)
@@ -127,13 +134,17 @@ SETUP_TOKEN=$(rand_hex 24)
 REQUIRE_MFA=${REQUIRE_MFA:-true}
 LOG_LEVEL=${INT_BACKEND_LOG_LEVEL:-info}
 INT_BUCKET=$BUCKET
+INT_DEV_DIR=$here
+INT_STATE_DIR=$STATE
+INT_NET_PREFIX=$NET_PREFIX
+INT_REGAUTH_PORT=$REGAUTH_PORT
+INT_REGISTRY_HOST=$REGISTRY_HOST
 ENV
   )
 }
 env_value() { grep -E "^$1=" "$ENVFILE" | cut -d= -f2-; }
 env_set() { # KEY VALUE
-  grep -vE "^$1=" "$ENVFILE" >"$ENVFILE.tmp" || true
-  echo "$1=$2" >>"$ENVFILE.tmp"
+  (umask 077 && { grep -vE "^$1=" "$ENVFILE" || true; echo "$1=$2"; } >"$ENVFILE.tmp")
   mv "$ENVFILE.tmp" "$ENVFILE"
 }
 
@@ -176,6 +187,7 @@ stack_up() {
   ref=$(push_image oxarium-router:int oxarium/router:int) || fail "push of the router image"
   env_set INT_ROUTER_IMAGE "registry:5000/$ref"
   env_set INT_S3_ADDRESS "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname s3)")"
+  if [ "${INT_APPS:-0}" = 1 ]; then apps_prepare; fi
   compose up -d --wait postgres backend >/dev/null 2>&1 || { docker logs --tail 20 "$(cname backend)" >&2; fail "control plane did not start"; }
   compose up -d node1 node2 node3 db dbp edge >/dev/null 2>&1 || fail "docker compose up (nodes)"
   local n
@@ -184,9 +196,125 @@ stack_up() {
 }
 
 stack_down() {
-  compose down -v --remove-orphans >/dev/null 2>&1 || true
-  docker image rm oxarium-postgres:int oxarium-router:int >/dev/null 2>&1 || true
-  rm -f "$ENVFILE" "$CREDS" "$JAR"
+  [ -f "$ENVFILE" ] || { mkdir -p "$STATE"; : >"$ENVFILE"; }
+  compose --profile apps down -v --remove-orphans >/dev/null 2>&1 || true
+  # Whatever compose could not remove (e.g. without the env file): by label.
+  docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker rm -fv >/dev/null 2>&1 || true
+  docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker volume rm >/dev/null 2>&1 || true
+  docker network rm "${PROJECT}_default" >/dev/null 2>&1 || true
+  # KEEP_IMAGES=1: leave the two images for the next SKIP_BUILD=1 run.
+  [ "${KEEP_IMAGES:-0}" = 1 ] || docker image rm oxarium-postgres:int oxarium-router:int >/dev/null 2>&1 || true
+  # Images the apps scenarios built and tagged for the stack's registry.
+  if [ -f "$STATE/apps/local-images" ]; then sort -u "$STATE/apps/local-images" | xargs -r docker image rm >/dev/null 2>&1 || true; fi
+  rm -rf "$ENVFILE" "$CREDS" "$JAR" "$STATE/tls" "$STATE/regauth" "$STATE/apps"
+}
+
+# ---------------------------------------------------------------- compute (SCENARIOS=apps)
+
+# apps_prepare (inside stack_up, before the control plane starts): the images
+# compute needs, a self-signed wildcard certificate, and the settings that
+# switch compute on (compose.int.yaml reads them from the env file).
+#
+# Addresses. Build instances and the host have no Docker DNS, so three
+# containers have fixed addresses: the control plane (.10, realm of the
+# registry's token service), the S3 store (.11, host of presigned URLs) and
+# `regauth` (.13). REGISTRY_HOST is `registry.localhost:5591`: loopback on the
+# host (the host's Docker pushes there over plain HTTP), a network alias for
+# the nodes, a hosts entry for build instances.
+apps_prepare() {
+  local t ref tls="$STATE/tls" vol="${PROJECT}_apps-tls"
+  if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    t=$(now)
+    docker build -q -t oxarium-int-http-router:int "$HTTP_ROUTER_DIR" >/dev/null || fail "build of ../http-router"
+    HTTP_REGISTRIES="$REGISTRY_HOST" BUILDER_LOCAL_IMAGE=oxarium-int-builder:int "$root/images/builder/build.sh" >/dev/null || fail "images/builder/build.sh"
+    docker image inspect oxarium-static:1 >/dev/null 2>&1 || "$root/images/static/build.sh" >/dev/null || fail "images/static/build.sh"
+    echo "compute images built in $(since "$t") s"
+  fi
+  for image in oxarium-int-http-router:int oxarium-int-builder:int oxarium-static:1; do
+    docker image inspect "$image" >/dev/null 2>&1 || fail "image $image is missing (run without SKIP_BUILD=1)"
+  done
+  ref=$(push_image oxarium-int-http-router:int oxarium/http-router:int) || fail "push of the HTTP router image"
+  env_set INT_HTTP_ROUTER_IMAGE "registry:5000/$ref"
+  ref=$(push_image oxarium-int-builder:int oxarium/builder:1) || fail "push of the builder image"
+  env_set INT_BUILDER_IMAGE "registry:5000/$ref"
+  ref=$(push_image oxarium-static:1 oxarium/static:1) || fail "push of the static base image"
+  env_set INT_STATIC_BASE_IMAGE "$REGISTRY_HOST/$ref"
+  # CA and a certificate for *.<APPS_DOMAIN>; the keys stay in dev/.integration/tls (0600).
+  rm -rf "$tls" && mkdir -p "$tls" && chmod 0700 "$tls"
+  (
+    umask 077 && cd "$tls" &&
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 -subj "/CN=oxarium-int CA"         -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -keyout ca.key -out ca.pem 2>/dev/null &&
+      openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=*.$APPS_DOMAIN" -keyout key.pem -out req.pem 2>/dev/null &&
+      printf 'subjectAltName=DNS:*.%s\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' "$APPS_DOMAIN" >ext.cnf &&
+      openssl x509 -req -in req.pem -CA ca.pem -CAkey ca.key -CAcreateserial -days 7 -extfile ext.cnf -out cert.pem 2>/dev/null
+  ) || fail "openssl: certificate for *.$APPS_DOMAIN"
+  # The control plane runs as uid 65532 and cannot read a 0600 file of this
+  # user: it gets copies in a volume of its own (removed with the stack).
+  docker volume rm "$vol" >/dev/null 2>&1 || true
+  docker volume create --label "com.docker.compose.project=$PROJECT" --label com.docker.compose.volume=apps-tls "$vol" >/dev/null || fail "volume $vol"
+  tar -C "$tls" -cf - cert.pem key.pem | docker run --rm -i --name "$PROJECT-tlsinit" --entrypoint sh -v "$vol:/tls" oxarium-nodes/node:dev \
+    -c 'tar -C /tls -xf - && chown 65532:65532 /tls/cert.pem /tls/key.pem && chmod 0400 /tls/key.pem' || fail "copy of the certificate into $vol"
+  env_set INT_APPS_DOMAIN "$APPS_DOMAIN"
+  env_set INT_APPS_TLS_CERT_FILE /tls/cert.pem
+  env_set INT_APPS_TLS_KEY_FILE /tls/key.pem
+  env_set INT_REGISTRY_HOST_SET "$REGISTRY_HOST"
+  env_set INT_S3_ENDPOINT "http://$NET_PREFIX.11:8333"
+}
+
+# apps_registry_auth API_TOKEN: start `regauth`, the registry front that
+# checks the control plane's tokens. The registry needs the public key of the
+# token signer as a JWKS, and the control plane has no way to hand it out
+# (it only exists as `compute::registry::Signer::jwks()`), so the key is
+# recovered from the signatures of two tokens (dev/int-jwks.py) and checked
+# against the `kid` of their header (the key's RFC 7638 thumbprint).
+apps_registry_auth() {
+  local dir="$STATE/regauth" a b
+  mkdir -p "$dir"
+  reg_token() { curl -fsS -m 10 -u "oxa:$1" "$API/v1/registry/token?service=$REGISTRY_HOST" | jq -r .token; }
+  a=$(reg_token "$1") && b=$(reg_token "$1") || fail "GET /v1/registry/token"
+  printf '%s\n%s\n' "$a" "$b" | python3 -I "$here/int-jwks.py" >"$dir/jwks.json" || fail "the registry signing key could not be recovered from two tokens"
+  apps_registry_config "http://$NET_PREFIX.10:8080/v1/registry/token"
+}
+# apps_registry_config REALM: (re)start `regauth` with this token realm.
+apps_registry_config() {
+  local dir="$STATE/regauth"
+  cat >"$dir/config.yml" <<YML
+version: 0.1
+log:
+  level: warn
+storage:
+  delete:
+    enabled: true
+  filesystem:
+    rootdirectory: /var/lib/registry
+http:
+  addr: ":$REGAUTH_PORT"
+auth:
+  token:
+    realm: $1
+    service: $REGISTRY_HOST
+    issuer: oxarium
+    jwks: /etc/distribution/jwks.json
+    signingalgorithms: [ES256]
+YML
+  chmod 0644 "$dir/config.yml" "$dir/jwks.json"
+  compose --profile apps up -d --force-recreate regauth >/dev/null 2>&1 || fail "docker compose up regauth"
+  reg_up() { [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$REGAUTH_PORT/v2/")" = 401 ]; }
+  wait_for "the token-checking registry (401 without a token)" 30 reg_up
+}
+# apps_token_shim: put dev/int-token-shim.js in front of the token endpoint
+# (the registry's realm then names the shim). node:22-alpine by the digest of
+# the local image, pulled when missing.
+apps_token_shim() {
+  local digest
+  docker image inspect node:22-alpine >/dev/null 2>&1 || docker pull -q node:22-alpine >/dev/null || fail "docker pull node:22-alpine"
+  digest=$(docker image inspect node:22-alpine --format '{{range .RepoDigests}}{{println .}}{{end}}' | sed -n 's/^node@//p' | head -1)
+  [ -n "$digest" ] || fail "node:22-alpine has no repository digest"
+  env_set INT_NODE_IMAGE_DIGEST "$digest"
+  compose --profile apps up -d tokenshim >/dev/null 2>&1 || fail "docker compose up tokenshim"
+  shim_up() { [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 -X POST "http://$NET_PREFIX.14:8080/v1/registry/token")" = 404 ]; }
+  wait_for "the token shim" 30 shim_up
+  apps_registry_config "http://$NET_PREFIX.14:8080/v1/registry/token"
 }
 
 node_ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname "$1")"; }

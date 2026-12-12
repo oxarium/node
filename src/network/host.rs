@@ -64,7 +64,7 @@ impl Applied {
 impl HostNetwork {
     pub fn new(run_dir: &Path, cni_bin_dir: &Path, nft: &Path, key: WireguardKey) -> Result<Self, NetError> {
         let cni = Cni::new(cni_bin_dir);
-        for plugin in ["bridge", "static"] {
+        for plugin in ["bridge", "static", "loopback"] {
             if !cni.plugin_available(plugin) {
                 return Err(NetError(format!("CNI plugin {plugin} not found in {}", cni_bin_dir.display())));
             }
@@ -145,7 +145,12 @@ impl NetworkDriver for HostNetwork {
             .await
             .map_err(|e| NetError(e.to_string()))?
             .map_err(|e| NetError(format!("cannot create the network namespace: {e}")))?;
-        match self.cni.exec(cni::Command::Add, container_id, Some(&path), &config).await {
+        // `lo` first: a namespace made by the agent has it down.
+        let attached = match self.cni.loopback_up(container_id, &path).await {
+            Ok(()) => self.cni.exec(cni::Command::Add, container_id, Some(&path), &config).await,
+            Err(e) => Err(e),
+        };
+        match attached {
             Ok(_) => {
                 std::fs::write(&marker, address.to_string())?;
                 Ok(())

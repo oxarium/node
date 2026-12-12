@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "fakecp", "images/static"]
+members = [".", "fakecp", "images/static", "builder"]
 resolver = "3"
 
 [workspace.package]

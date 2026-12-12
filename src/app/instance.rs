@@ -222,6 +222,13 @@ struct Actor<R, N> {
     crash_latched: Option<String>,
     /// The next start is a restart after a failure.
     restart_pending: bool,
+    /// The task was started by a wake and is not ready yet. It is reported
+    /// as `sleeping` until it is: to the control plane and the routers
+    /// `sleeping` means "call the wake API, then send the request", which
+    /// is true until the first health check passes, while a `starting`
+    /// instance is no upstream at all (requests that arrive right after the
+    /// one that woke it would be refused).
+    waking: bool,
     setup_backoff: Backoff,
     pull_backoff: Backoff,
     idle: IdleTracker,
@@ -322,6 +329,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         crash,
         crash_latched: None,
         restart_pending: false,
+        waking: false,
         setup_backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(60)),
         pull_backoff: Backoff::new(PULL_BACKOFF_MIN, PULL_BACKOFF_MAX),
         idle: IdleTracker::new(now),
@@ -481,6 +489,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     fn set(&mut self, phase: Phase, message: Option<String>) {
+        if phase != Phase::Starting {
+            self.waking = false;
+        }
         self.phase = phase;
         self.message = message;
     }
@@ -524,6 +535,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             .filter(|_| matches!(self.phase, Phase::Starting | Phase::Running | Phase::Dozing | Phase::Restarting));
         let (state, message) = match latched {
             Some(message) => (InstanceState::Failed, Some(message.clone())),
+            None if self.waking && self.phase == Phase::Starting => (InstanceState::Sleeping, None),
             None => (self.phase.report_state(), self.message.clone()),
         };
         let running = matches!(self.phase, Phase::Running | Phase::Dozing) && !is_cron;
@@ -914,6 +926,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.start_deadline = began + secs(start_timeout);
                 self.next_probe = Instant::now();
                 self.healthy = None;
+                self.waking = wake;
                 self.set(Phase::Starting, None);
                 tracing::info!(instance = %self.id, container = %c.id, pid, wake, "app instance started");
                 self.ctx.logs.system(&self.id, if wake { "woke" } else { "started" });
