@@ -213,7 +213,7 @@ build_deploy() {
 # -----------------------------------------------------------------------------
 # One timed wake per sleeping public service and round, one after the other.
 a3_wake() {
-  local targets=() envs=() h e round=0 n=0 ms code out all=() web=() api=() t deadline
+  local targets=() envs=() h e round=0 n=0 ms code out all=() web=() api=() t deadline after=0 after_bad=0 after_codes=""
   [ -n "${shop_REF:-}" ] && { targets+=("$(host_of web "$shop_REF")" "$(host_of api "$shop_REF")"); envs+=("$shop_ENV"); }
   [ -n "${built_REF:-}" ] && [ -n "${built_DEP1:-}" ] && { targets+=("$(host_of web "$built_REF")" "$(host_of api "$built_REF")"); envs+=("$built_ENV"); }
   [ "${#targets[@]}" -gt 0 ] || { notrun "A3: wake through the router: no app was deployed (A1 and A2 failed)"; return 0; }
@@ -234,6 +234,12 @@ a3_wake() {
       [ "$code" = 200 ] || fail "wake of $h: HTTP $code after $ms ms (round $round, sample $((n + 1)))"
       all+=("$ms"); case "$h" in web-*) web+=("$ms") ;; *) api+=("$ms") ;; esac
       n=$((n + 1))
+      # The requests right behind the one that woke it (a page's assets).
+      for _ in 1 2 3 4 5 6 7 8; do
+        code=$(hcode "$h" /healthz); after=$((after + 1))
+        [ "$code" = 200 ] || { after_bad=$((after_bad + 1)); after_codes="$after_codes $code"; }
+        sleep 0.1
+      done
     done
     echo "  round $round: ${all[*]: -${#targets[@]}} ms"
   done
@@ -241,7 +247,12 @@ a3_wake() {
   p50=$(pctl 50 "${all[@]}"); p95=$(pctl 95 "${all[@]}"); max=$(pctl 100 "${all[@]}")
   keep WAKE_SUMMARY "n=$n p50=$p50 p95=$p95 max=$max"
   verdict="A3: sleeping apps wake through the HTTP router: $n wakes (first HTTPS request to a sleeping service until its 200; $round rounds), p50 $p50 ms, p95 $p95 ms, max $max ms (target p95 <= $WAKE_TARGET_MS ms); static web (busybox httpd) p95 $(pctl 95 "${web[@]}") ms, Hono API (node) p95 $(pctl 95 "${api[@]}") ms; host $(cut -d' ' -f1-3 /proc/loadavg), io pressure $(awk 'NR == 1 { print $2 }' /proc/pressure/io 2>/dev/null)"
-  if [ "$p95" -le "$WAKE_TARGET_MS" ]; then pass "$verdict"; else fail "$verdict"; fi
+  if [ "$p95" -le "$WAKE_TARGET_MS" ]; then pass "$verdict"; else echo "FAIL  $verdict" >>"$ARESULTS"; fi
+  if [ "$after_bad" = 0 ]; then
+    pass "A3b: the $after requests sent in the 1.5 s behind a waking request (8 per wake, 100 ms apart) all answered 200"
+  else
+    fail "A3b: $after_bad of $after requests sent in the 1.5 s behind a waking request failed (statuses:$(tr ' ' '\n' <<<"$after_codes" | sort | uniq -c | awk '{ printf " %s x%s", $2, $1 }')): the woken instance is no upstream for a moment"
+  fi
 }
 
 # -----------------------------------------------------------------------------
@@ -269,6 +280,8 @@ a4_rollback_and_zero_downtime() {
   held_deploy "$shop_DIR" "$shop_ENV" "${IMAGES[@]}"
   v2=$DEP_N
   EDGE_IP=$(edge_ip)
+  # Awake and known as running before the probes start: this measures the release, not a wake.
+  running_instance "$shop_ENV" "$shop_REF" api >/dev/null && running_instance "$shop_ENV" "$shop_REF" web >/dev/null || fail "shop is not running before the release: $(inst_states "$shop_ENV")"
   probe_start "$api" /hello "$APPS/probe-api.txt"
   probe_start "$web" /healthz "$APPS/probe-web.txt"
   sleep 3
@@ -276,8 +289,7 @@ a4_rollback_and_zero_downtime() {
   approve_dep "$DEP"
   wait_dep "$DEP" ready 300
   echo "  release of deployment $v2 took $(since "$t") s; probing through the drain"
-  sleep $(( $(grep -E '^INT_COMPUTE_DRAIN_S=' "$ENVFILE" | cut -d= -f2 || echo 10) + 0 )) 2>/dev/null || sleep 10
-  sleep 8
+  sleep "$(( ${INT_COMPUTE_DRAIN_S:-10} + 8 ))" # until the old instances are stopped and gone
   touch "$APPS/probe-api.txt.stop" "$APPS/probe-web.txt.stop"; wait || true
   total=$(( $(wc -l <"$APPS/probe-api.txt") + $(wc -l <"$APPS/probe-web.txt") ))
   bad=$(( $(probe_bad "$APPS/probe-api.txt") + $(probe_bad "$APPS/probe-web.txt") ))

@@ -525,10 +525,35 @@ async fn an_idle_service_sleeps_and_a_wake_starts_it_again() {
     assert_eq!(view(&s).phase, Phase::Sleeping);
     assert!(w.runtime.running().is_empty());
 
-    // Wakes coalesce into one start.
+    // Wakes coalesce into one start. Until the woken task is ready the
+    // instance still reports `sleeping` (never `starting`, which would take
+    // it out of the routers' upstreams while the wake call is answered).
+    let mut seen = s.view.clone();
+    let states = tokio::spawn(async move {
+        let mut states = Vec::new();
+        loop {
+            let (phase, state) = {
+                let v = seen.borrow_and_update();
+                (v.phase, v.state)
+            };
+            states.push((phase, state));
+            if phase == Phase::Running || seen.changed().await.is_err() {
+                return states;
+            }
+        }
+    });
     s.wake.notify_one();
     s.wake.notify_one();
     let v = running(&s).await;
+    let states = states.await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        states.iter().all(|(phase, state)| match phase {
+            Phase::Running => *state == InstanceState::Running,
+            _ => *state == InstanceState::Sleeping,
+        }),
+        "{states:?}"
+    );
+    assert!(states.contains(&(Phase::Starting, InstanceState::Sleeping)), "{states:?}");
     assert_eq!((v.state, container_id(&v)), (InstanceState::Running, cid.clone()));
     assert_eq!(w.runtime.running().iter().map(|c| c.starts).collect::<Vec<_>>(), vec![2]);
     assert_eq!(v.restarts, 0, "a wake is not a restart");
