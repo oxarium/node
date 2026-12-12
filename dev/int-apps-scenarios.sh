@@ -339,7 +339,7 @@ a6_preview() {
   [ "$(hget "$host" /hello | jq -r .message)" = "shop preview" ] || fail "$url/hello answered $(hget "$host" /hello)"
   [ "$(hget "$host" /hello | jq -r .environment)" != production ] || fail "the preview says it is production"
   [ "$(hello "$shop_REF")" = "$prod" ] || fail "production changed with the preview deployment"
-  pass "A6: preview environment: 'oxa deploy --preview feature-x' (token, not held) created environment '$(ok GET "/v1/environments/$penv" | jq -r .name)' (auto_created $(ok GET "/v1/environments/$penv" | jq -r .auto_created)) and released it in $(since "$t") s; $url/hello answers the preview's code, production still answers '$prod'"
+  pass "A6: preview environment: 'oxa deploy --preview feature-x' (token, not held) created environment $(ok GET "/v1/projects/$shop_PID/environments" | jq -r --arg e "$penv" '.data[] | select(.id == $e) | "\(.name) (kind \(.kind), auto_created \(.auto_created))"') and released it in $(since "$t") s; $url/hello answers the preview's code, production still answers '$prod'"
 }
 
 # -----------------------------------------------------------------------------
@@ -375,7 +375,7 @@ a7_logs() {
   if grep -qiE 'npm|vite|#[0-9]+ ' <<<"$out"; then
     pass "A7b: 'oxa deployments logs $n' holds the build output ($(grep -c . <<<"$out") lines)"
   else
-    echo "FAIL  A7b: 'oxa deployments logs $n' of a built deployment is empty ($(grep -c . <<<"$out" || true) lines); builder node log: $(docker logs "$(cname node3)" 2>&1 | grep -m1 'does not take this log chunk' | jq -r '.message + " (" + .reason + ")"' 2>/dev/null)" >>"$ARESULTS"
+    echo "FAIL  A7b: 'oxa deployments logs $n' of a built deployment is empty ($(grep -c . <<<"$out" || true) lines); GET /v1/deployments/{id}/logs answers $(ok GET "/v1/deployments/$(latest_dep "$built_ENV")/logs" | jq -c '{lines: (.data | length), next_cursor}'); builder node log: $(docker logs "$(cname node3)" 2>&1 | grep 'does not take this log chunk' | tail -1 | jq -r '.message + " (" + .reason + ")"' 2>/dev/null || true)" >>"$ARESULTS"
   fi
 }
 
@@ -472,6 +472,33 @@ a11_build_oom() {
 }
 
 # -----------------------------------------------------------------------------
+# Optional (NEXTJS=1): the nextjs template through the on-platform build. Its
+# build needs more memory than vite-hono (measured 413 MiB anon in
+# dev/e2e-builder.sh); the stack's build limit is INT_BUILD_MEMORY_MB (512).
+a13_nextjs() {
+  local dir="$APPS/work/nextapp" p pid ref env code out host t d
+  [ "${NEXTJS:-0}" = 1 ] || { notrun "A13: nextjs template through the build path: not asked for (NEXTJS=1 runs it; several minutes)"; return 0; }
+  rm -rf "$dir" && mkdir -p "$dir"
+  oxa init --template nextjs "$dir" >/dev/null || fail "oxa init --template nextjs"
+  p=$(new_project nextapp); pid=$(jq -r .id <<<"$p"); ref=$(jq -r .ref <<<"$p"); env=$(env_id "$pid" production)
+  oxa_in "$dir" link nextapp --env production >/dev/null || fail "oxa link nextapp"
+  t=$(now)
+  set +e
+  out=$(cd "$dir" && oxa deploy --wait 2>&1)
+  code=$?
+  set -e
+  d=$(deployment "$(latest_dep "$env")")
+  [ "$code" = 10 ] || { echo "$out" | tail -6; fail "nextjs: 'oxa deploy' ended with exit $code after $(since "$t") s: $(jq -c '{status, status_message, status_detail: (.status_detail // "" | .[0:300])}' <<<"$d")"; }
+  out="$(since "$t")"
+  approve_dep "$(jq -r .id <<<"$d")"
+  wait_dep "$(jq -r .id <<<"$d")" ready 300
+  host=$(host_of web "$ref")
+  [ "$(hcode "$host" /api/health)" = 200 ] || fail "https://$host/api/health answers $(hcode "$host" /api/health)"
+  hget "$host" / | grep -qi '<html' || fail "https://$host/ is not a page"
+  pass "A13: nextjs template deployed by the on-platform build (limit ${INT_BUILD_MEMORY_MB:-512} MiB): upload + build + plan $out s, builds $(deployment "$(jq -r .id <<<"$d")" | jq -c '[.builds[] | {service: .service_name, builder, duration_ms, image_bytes}]'); https://$host/ and /api/health answer through the router"
+}
+
+# -----------------------------------------------------------------------------
 a12_idle_rss() {
   local r a c
   r=$(nx edge sh -c 'grep VmRSS /proc/$(pgrep -f "^/oxarium-http-router" | head -1)/status' | awk '{print $2}')
@@ -501,6 +528,7 @@ else
   scenario A6 "preview environment" a6_preview
   scenario A7 "logs: query, live tail, build output" a7_logs
   scenario A11 "a build over its memory limit cannot take down its node" a11_build_oom
+  scenario A13 "nextjs template through the build path (optional)" a13_nextjs
   scenario A3 "wake through the HTTP router: $WAKES timed wakes" a3_wake
   scenario A12 "memory at rest" a12_idle_rss
 fi
