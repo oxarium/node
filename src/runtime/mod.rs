@@ -324,6 +324,8 @@ pub trait RuntimeDriver: Send + Sync + 'static {
 }
 
 type PullWaiter = watch::Receiver<Option<Result<(), RuntimeError>>>;
+/// An image and the digest of the credential it is pulled with.
+type PullKey = (ImageRef, Option<[u8; 32]>);
 
 /// Coalesces concurrent pulls of the same image with the same credential
 /// (many instances created at once share one pull). Pulls with different
@@ -331,7 +333,7 @@ type PullWaiter = watch::Receiver<Option<Result<(), RuntimeError>>>;
 /// pull.
 pub struct Puller<R> {
     runtime: Arc<R>,
-    inflight: Mutex<HashMap<(ImageRef, Option<[u8; 32]>), PullWaiter>>,
+    inflight: Mutex<HashMap<PullKey, PullWaiter>>,
 }
 
 impl<R: RuntimeDriver> Puller<R> {
