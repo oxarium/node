@@ -1,0 +1,21 @@
+[package]
+name = "oxarium-static"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Static file server of the oxarium-static image: serves /srv on $PORT"
+
+[[bin]]
+name = "oxarium-static"
+path = "src/main.rs"
+
+[dependencies]
+# Only for blocking and waiting on SIGTERM without unsafe code.
+nix = { version = "0.31.4", default-features = false, features = ["signal"] }
+
+[dev-dependencies]
+tempfile = "3.24.0"
+
+[lints]
+workspace = true
