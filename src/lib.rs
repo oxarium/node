@@ -17,6 +17,7 @@
 //!   backups, quota).
 //! - [`app`]: app instances (tenant containers: health, crash handling,
 //!   sleep/wake, one-offs, cron).
+//! - [`wake`]: the wake API of sleeping databases and apps.
 //! - [`secret`], [`cgroup`]: secret values; the start boost and OOM counter.
 //! - [`runtime`], [`network`], [`storage`]: driver traits and implementations.
 //! - [`metrics`]: usage numbers from `/proc` and cgroups.
@@ -40,6 +41,7 @@ pub mod storage;
 pub mod telemetry;
 pub mod tls;
 pub mod validate;
+pub mod wake;
 
 /// Agent version reported to the control plane.
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");

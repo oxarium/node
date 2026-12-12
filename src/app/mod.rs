@@ -19,6 +19,7 @@ pub mod crash;
 pub mod cron;
 pub mod files;
 pub mod idle;
+pub mod instance;
 pub mod pressure;
 pub mod probe;
 pub mod spec;
@@ -113,6 +114,24 @@ pub struct AppView {
     /// TCP port).
     pub port: Option<u16>,
     pub report: AppReport,
+}
+
+impl AppView {
+    /// Whether `new` differs in more than usage numbers (see
+    /// [`AppReport::notable_change`]).
+    pub fn notable_change(&self, new: &Self) -> bool {
+        self.report.notable_change(&new.report)
+            || self.generation != new.generation
+            || self.phase != new.phase
+            || self.state != new.state
+            || self.message != new.message
+            || self.restarts != new.restarts
+            || self.started_at != new.started_at
+            || self.healthy != new.healthy
+            || self.address != new.address
+            || self.container_id != new.container_id
+            || self.port != new.port
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

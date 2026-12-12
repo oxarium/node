@@ -46,7 +46,7 @@ use self::operations::OperationLog;
 use crate::backoff::Backoff;
 use crate::network::{InstanceRules, NetworkDriver, PostgresIngress};
 use crate::postgres::instance::{self as pg_instance, PgContext, Spawned};
-use crate::postgres::{OpResult, PgDesired, PgOp, Registry, WakeHandle};
+use crate::postgres::{OpResult, PgDesired, PgOp, WakeHandle};
 use crate::protocol::types::{InstanceReport, InstanceState, OperationReport, VolumeReport};
 use crate::runtime::{
     BindMount, CreateRequest, ObservedWorkload, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
@@ -57,6 +57,7 @@ use crate::storage::{AnyStorage, StorageDriver, UsageMonitor};
 use crate::validate::{
     DesiredInstance, DesiredState, ImageRef, Ipv4Net, NetworkConfig, NetworkMode, OperationKind, RunState,
 };
+use crate::wake::{Registry, Target};
 
 const STABLE_RUN: Duration = Duration::from_secs(60);
 const CRASH_BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -1253,7 +1254,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let spawned =
             pg_instance::spawn(self.pg_ctx.clone(), id.clone(), address, volume_id.clone(), desired, observed);
         if !retiring {
-            self.registry.insert(id.clone(), WakeHandle { view: spawned.view.clone(), wake: spawned.wake.clone() });
+            let handle = WakeHandle { view: spawned.view.clone(), wake: spawned.wake.clone() };
+            self.registry.insert(id.clone(), Target::Postgres(handle));
         }
         self.pg.insert(id, PgEntry { spawned, address, volume_id, retiring });
     }

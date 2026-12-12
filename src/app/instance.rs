@@ -1,0 +1,1551 @@
+//! The supervisor task of one app instance.
+//!
+//! One task per instance owns its container: it is the only writer, so
+//! every decision (start, restart, sleep, wake, run) is made in one place
+//! and in order. The task is level-triggered like the reconciler: every
+//! turn of its loop compares what is desired with where the instance is and
+//! takes the next step.
+//!
+//! * **Services** (`restart: always`): pulled, created, started; `starting`
+//!   until the health check passes once (or the port accepts), then
+//!   `running` with periodic health checks. An exit is a failure: restart
+//!   with backoff, `failed` (`crash_loop`) after 5 failures in 10 minutes
+//!   ([`super::crash`]). With `sleep_after_s`, the task is stopped when
+//!   nothing was connected for that long ([`super::idle`]) and started
+//!   again by a wake request.
+//! * **One-offs** (`restart: never`): run once per generation; the instance
+//!   reports `stopped` with the exit code and is never started again for
+//!   that generation, also not after an agent restart.
+//! * **Cron instances** (`schedule`): no container between runs; one run
+//!   per due minute ([`super::cron`]), recorded before it starts so that a
+//!   minute is never run twice; a due minute during a run is recorded as
+//!   `skipped_overlap`.
+//!
+//! What needs a new container (image, argv, environment, resources, ports,
+//! sandbox) is compared through [`super::spec::run_hash`]; everything else
+//! converges in place. The persisted state (`<state>/apps/<id>.json`, mode
+//! 0600) holds no part of the spec.
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
+use super::cron::minute_of;
+use super::idle::{IdleTracker, SAMPLE_INTERVAL};
+use super::pressure::Pressure;
+use super::probe::{self, Target};
+use super::spec::{AppSpec, CronSpec, Restart, run_hash, run_hash_matches, tcp_ports};
+use super::{AppDesired, AppOp, AppView, OpResult, Phase, files};
+use crate::backoff::Backoff;
+use crate::cgroup::{StartBoost, oom_kills};
+use crate::network::{NetworkDriver, conntrack};
+use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunState as RunOutcome};
+use crate::reconciler::support;
+use crate::runtime::{
+    CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
+    WorkloadKind, WorkloadNetwork,
+};
+use crate::secret::redact;
+use crate::state::StateDir;
+use crate::validate::{DEFAULT_START_TIMEOUT_S, RunState};
+
+/// The CPU limit of a starting task is lifted for this long at most.
+const START_BOOST: Duration = Duration::from_secs(15);
+/// ... and for this long after it became ready (its first requests).
+const START_SETTLE: Duration = Duration::from_secs(2);
+/// One readiness attempt's TCP handshake.
+const READY_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+const PULL_BACKOFF_MIN: Duration = Duration::from_secs(2);
+const PULL_BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// How often a task's state is read when no exit event arrived.
+const INSPECT_STARTING: Duration = Duration::from_secs(1);
+const INSPECT_RUN: Duration = Duration::from_secs(5);
+const INSPECT_RUNNING: Duration = Duration::from_secs(60);
+/// A shared connection count may be this old.
+const SAMPLE_MAX_AGE: Duration = Duration::from_secs(5);
+/// Runs kept for the report until the control plane accepted them.
+pub const RUNS_KEPT: usize = 20;
+
+/// Wall-clock time; tests pin it to tokio's (pausable) clock.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock {
+    base: Option<(OffsetDateTime, Instant)>,
+}
+
+impl Clock {
+    pub fn system() -> Self {
+        Self { base: None }
+    }
+
+    /// A clock that reads `at` now and advances with tokio's time.
+    pub fn starting_at(at: OffsetDateTime) -> Self {
+        Self { base: Some((at, Instant::now())) }
+    }
+
+    pub fn now(&self) -> OffsetDateTime {
+        match self.base {
+            Some((at, since)) => at + since.elapsed(),
+            None => OffsetDateTime::now_utc(),
+        }
+    }
+}
+
+/// Shared by every app instance task of the node.
+pub struct AppContext<R, N> {
+    pub runtime: Arc<R>,
+    pub network: Arc<N>,
+    pub puller: Arc<Puller<R>>,
+    pub state: StateDir,
+    pub run_dir: PathBuf,
+    pub instance_dns: Vec<Ipv4Addr>,
+    /// Extra `/etc/hosts` entries (dev only).
+    pub extra_hosts: Vec<(String, Ipv4Addr)>,
+    pub pids_limit: u32,
+    /// Bumped whenever a task on the node exits.
+    pub exits: watch::Receiver<u64>,
+    /// Notified whenever a view changes (the reconciler republishes).
+    pub changed: Arc<Notify>,
+    pub pressure: Pressure,
+    pub clock: Clock,
+}
+
+/// The reconciler's side of a running instance task.
+pub struct Spawned {
+    pub view: watch::Receiver<AppView>,
+    pub desired: watch::Sender<Option<AppDesired>>,
+    pub ops: mpsc::Sender<(AppOp, oneshot::Sender<OpResult>)>,
+    pub wake: Arc<Notify>,
+    /// Runs the control plane accepted in a report.
+    pub acks: mpsc::UnboundedSender<Vec<RunReport>>,
+    pub task: JoinHandle<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Service,
+    OneOff,
+    Cron,
+}
+
+impl Kind {
+    fn of(app: &AppSpec) -> Self {
+        if app.cron.is_some() {
+            Self::Cron
+        } else if app.restart == Restart::Never {
+            Self::OneOff
+        } else {
+            Self::Service
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Persisted {
+    generation: u64,
+    restarts: u32,
+    sleeping: bool,
+    /// Generation whose one-off was started / has ended.
+    oneoff_started: Option<u64>,
+    oneoff_done: Option<u64>,
+    last_exit: Option<LastExit>,
+    exit_code: Option<u32>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_active_at: Option<OffsetDateTime>,
+    /// Failure times (unix seconds) of the crash-loop window.
+    failures: Vec<i64>,
+    /// Memory the instance used when it was last sampled (what a wake is
+    /// expected to need).
+    memory_bytes: u64,
+    /// The last minute a cron run was started (or skipped) for.
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_fired: Option<OffsetDateTime>,
+    runs: Vec<RunReport>,
+}
+
+#[derive(Clone, Debug)]
+struct Current {
+    id: String,
+    hash: String,
+    generation: u64,
+}
+
+struct Actor<R, N> {
+    id: String,
+    ctx: Arc<AppContext<R, N>>,
+    address: Ipv4Addr,
+    desired_rx: watch::Receiver<Option<AppDesired>>,
+    desired: Option<AppDesired>,
+    ops: mpsc::Receiver<(AppOp, oneshot::Sender<OpResult>)>,
+    acks: mpsc::UnboundedReceiver<Vec<RunReport>>,
+    wake: Arc<Notify>,
+    /// Asked to sleep now by the memory-pressure rule.
+    sleep_now: Arc<Notify>,
+    view_tx: watch::Sender<AppView>,
+    exits: watch::Receiver<u64>,
+    kind: Option<Kind>,
+    container: Option<Current>,
+    stale: Vec<ObservedWorkload>,
+    phase: Phase,
+    message: Option<String>,
+    started_at: Option<OffsetDateTime>,
+    healthy: Option<bool>,
+    persisted: Persisted,
+    /// Failed in a way that cannot change until the generation does.
+    permanent: bool,
+    retry_at: Option<Instant>,
+    crash: CrashTracker,
+    /// Crash loop: reported `failed` until the task ran stably.
+    crash_latched: Option<String>,
+    /// The next start is a restart after a failure.
+    restart_pending: bool,
+    setup_backoff: Backoff,
+    pull_backoff: Backoff,
+    idle: IdleTracker,
+    next_sample: Instant,
+    next_health: Option<Instant>,
+    health_failures: u32,
+    running_since: Option<Instant>,
+    stable: bool,
+    task_started: Instant,
+    start_deadline: Instant,
+    next_probe: Instant,
+    last_inspect: Instant,
+    check_task: bool,
+    wake_requested: bool,
+    sleep_requested: bool,
+    files_dirty: bool,
+    boost: Option<StartBoost>,
+    oom_baseline: u64,
+    connections: u32,
+    memory_bytes: u64,
+    cpu_millis: u32,
+    last_cpu: Option<(Instant, u64)>,
+    count_warned: bool,
+    /// Image a cron instance is armed with.
+    armed_image: Option<String>,
+    run_deadline: Option<Instant>,
+}
+
+fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
+    state.root().join("apps").join(format!("{id}.json"))
+}
+
+fn secs(n: u32) -> Duration {
+    Duration::from_secs(u64::from(n))
+}
+
+/// Starts the task of one instance. `desired: None` retires whatever
+/// containers `observed` lists (an instance that is no longer desired).
+pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
+    ctx: Arc<AppContext<R, N>>,
+    id: String,
+    address: Ipv4Addr,
+    desired: Option<AppDesired>,
+    observed: Vec<ObservedWorkload>,
+) -> Spawned {
+    let (desired_tx, desired_rx) = watch::channel(desired.clone());
+    let (ops_tx, ops_rx) = mpsc::channel(16);
+    let (acks_tx, acks_rx) = mpsc::unbounded_channel();
+    let wake = Arc::new(Notify::new());
+    let view = AppView {
+        generation: desired.as_ref().map_or(0, |d| d.generation),
+        address: Some(address),
+        ..Default::default()
+    };
+    let (view_tx, view_rx) = watch::channel(view);
+    let persisted: Persisted = match ctx.state.read_json_opt(&persisted_path(&ctx.state, &id)) {
+        Ok(p) => p.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(instance = %id, error = %e, "ignoring unreadable app state");
+            Persisted::default()
+        }
+    };
+    let now = Instant::now();
+    let crash = CrashTracker::restore(persisted.failures.clone(), ctx.clock.now().unix_timestamp());
+    let actor = Actor {
+        id,
+        exits: ctx.exits.clone(),
+        ctx,
+        address,
+        desired_rx,
+        desired,
+        ops: ops_rx,
+        acks: acks_rx,
+        wake: wake.clone(),
+        sleep_now: Arc::new(Notify::new()),
+        view_tx,
+        kind: None,
+        container: None,
+        stale: Vec::new(),
+        phase: Phase::Pending,
+        message: None,
+        started_at: None,
+        healthy: None,
+        persisted,
+        permanent: false,
+        retry_at: None,
+        crash,
+        crash_latched: None,
+        restart_pending: false,
+        setup_backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(60)),
+        pull_backoff: Backoff::new(PULL_BACKOFF_MIN, PULL_BACKOFF_MAX),
+        idle: IdleTracker::new(now),
+        next_sample: now,
+        next_health: None,
+        health_failures: 0,
+        running_since: None,
+        stable: false,
+        task_started: now,
+        start_deadline: now,
+        next_probe: now,
+        last_inspect: now,
+        check_task: false,
+        wake_requested: false,
+        sleep_requested: false,
+        files_dirty: true,
+        boost: None,
+        oom_baseline: 0,
+        connections: 0,
+        memory_bytes: 0,
+        cpu_millis: 0,
+        last_cpu: None,
+        count_warned: false,
+        armed_image: None,
+        run_deadline: None,
+    };
+    let task = tokio::spawn(actor.run(observed));
+    Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, acks: acks_tx, task }
+}
+
+/// "exited with code 1", "out of memory (exit code 137)", ...
+fn describe_exit(last: Option<LastExit>, code: Option<u32>) -> String {
+    match (last, code) {
+        (Some(LastExit::Oom), Some(code)) => format!("out of memory (exit code {code})"),
+        (Some(LastExit::Oom), None) => "out of memory".to_owned(),
+        (Some(LastExit::Signal), Some(code)) if code > 128 => format!("killed by signal {}", code - 128),
+        (_, Some(code)) => format!("exited with code {code}"),
+        (_, None) => "its task disappeared".to_owned(),
+    }
+}
+
+impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
+    async fn run(mut self, observed: Vec<ObservedWorkload>) {
+        self.adopt(observed);
+        self.publish();
+        loop {
+            self.step().await;
+            self.publish();
+            if self.phase == Phase::Gone {
+                self.ctx.pressure.remove(&self.id);
+                return;
+            }
+            let deadline = self.next_deadline();
+            tokio::select! {
+                changed = self.desired_rx.changed() => {
+                    if changed.is_err() {
+                        // The reconciler is gone (agent shutdown): leave
+                        // everything as it is.
+                        return;
+                    }
+                    self.desired = self.desired_rx.borrow_and_update().clone();
+                    self.files_dirty = true;
+                }
+                Some((op, reply)) = self.ops.recv() => {
+                    let result = self.run_op(op).await;
+                    let _ = reply.send(result);
+                }
+                Some(acked) = self.acks.recv() => self.acknowledge(&acked).await,
+                () = self.wake.notified() => {
+                    if self.phase == Phase::Running {
+                        // A router is about to connect: not idle. (Also the
+                        // stored permit of wakes that came in while it started.)
+                        self.idle.touch(Instant::now());
+                        self.ctx.pressure.set_idle(&self.id, None, &self.sleep_now);
+                    } else {
+                        self.wake_requested = true;
+                    }
+                }
+                () = self.sleep_now.notified() => self.sleep_requested = true,
+                Ok(()) = self.exits.changed() => self.check_task = true,
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Instant {
+        let now = Instant::now();
+        let mut at = now + Duration::from_secs(3600);
+        if let Some(r) = self.retry_at {
+            at = at.min(r);
+        }
+        match self.phase {
+            Phase::Starting => {
+                at = at.min(self.next_probe).min(self.start_deadline).min(self.last_inspect + INSPECT_STARTING);
+            }
+            Phase::Running if self.kind == Some(Kind::Service) => {
+                at = at.min(self.next_sample).min(self.last_inspect + INSPECT_RUNNING);
+                if let Some(h) = self.next_health {
+                    at = at.min(h);
+                }
+                if !self.stable
+                    && let Some(since) = self.running_since
+                {
+                    at = at.min(since + STABLE_RUN);
+                }
+            }
+            Phase::Running => {
+                at = at.min(self.last_inspect + INSPECT_RUN);
+                if let Some(deadline) = self.run_deadline {
+                    at = at.min(deadline);
+                }
+            }
+            Phase::Stopping | Phase::Retiring => at = at.min(now + Duration::from_secs(1)),
+            _ => {}
+        }
+        if matches!(self.phase, Phase::Armed | Phase::Running)
+            && let Some(cron) = self.cron()
+        {
+            let wall = self.ctx.clock.now();
+            // Re-read the clock at least once a minute (it may be stepped).
+            let wait = cron
+                .schedule
+                .next_after(wall)
+                .and_then(|next| Duration::try_from(next - wall).ok())
+                .map_or(Duration::from_secs(60), |d| d.min(Duration::from_secs(60)));
+            at = at.min(now + wait);
+        }
+        if !self.stale.is_empty() {
+            at = at.min(now + Duration::from_secs(5));
+        }
+        at.max(now + Duration::from_millis(5))
+    }
+
+    fn cron(&self) -> Option<CronSpec> {
+        let d = self.desired.as_ref()?;
+        if d.run != RunState::Running {
+            return None;
+        }
+        d.spec.app.as_ref()?.cron.clone()
+    }
+
+    fn waiting(&self) -> bool {
+        self.retry_at.is_some_and(|at| at > Instant::now())
+    }
+
+    fn set(&mut self, phase: Phase, message: Option<String>) {
+        self.phase = phase;
+        self.message = message;
+    }
+
+    /// Persists the instance state on the blocking pool (the write fsyncs;
+    /// a slow disk must not stall the agent's only thread).
+    async fn save(&mut self) {
+        let path = persisted_path(&self.ctx.state, &self.id);
+        let state = self.ctx.state.clone();
+        let persisted = self.persisted.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+            }
+            state.write_json(&path, &persisted)
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = written {
+            tracing::warn!(instance = %self.id, error = %e, "cannot persist app state");
+        }
+    }
+
+    fn publish(&mut self) {
+        let is_cron = self.kind == Some(Kind::Cron);
+        let report = AppReport {
+            connections: self.connections,
+            last_active_at: self.persisted.last_active_at,
+            last_exit: self.persisted.last_exit,
+            exit_code: self.persisted.exit_code,
+            memory_bytes: self.memory_bytes,
+            cpu_millis: self.cpu_millis,
+            runs: is_cron.then(|| self.persisted.runs.clone()),
+        };
+        // A crash loop stays `failed` while the instance is being started
+        // again, until it ran stably.
+        let latched = self
+            .crash_latched
+            .as_ref()
+            .filter(|_| matches!(self.phase, Phase::Starting | Phase::Running | Phase::Dozing | Phase::Restarting));
+        let (state, message) = match latched {
+            Some(message) => (InstanceState::Failed, Some(message.clone())),
+            None => (self.phase.report_state(), self.message.clone()),
+        };
+        let running = matches!(self.phase, Phase::Running | Phase::Dozing) && !is_cron;
+        let port = self.desired.as_ref().and_then(|d| Target::of(&d.spec).port());
+        let view = AppView {
+            generation: self.desired.as_ref().map_or(self.persisted.generation, |d| d.generation),
+            phase: self.phase,
+            state,
+            message,
+            restarts: self.persisted.restarts,
+            started_at: if running { self.started_at } else { None },
+            healthy: if running { self.healthy } else { None },
+            address: Some(self.address),
+            container_id: self.container.as_ref().map(|c| c.id.clone()),
+            port,
+            report,
+        };
+        // Usage numbers alone are stored for the next report, not announced.
+        let notable = self.view_tx.send_if_modified(|current| {
+            let notable = current.notable_change(&view);
+            *current = view;
+            notable
+        });
+        if notable {
+            self.ctx.changed.notify_one();
+        }
+    }
+
+    /// Takes over containers left by a previous agent process.
+    fn adopt(&mut self, mut observed: Vec<ObservedWorkload>) {
+        observed.sort_by_key(|w| std::cmp::Reverse(w.key.generation));
+        let mut iter = observed.into_iter();
+        let Some(current) = iter.next() else { return };
+        self.stale = iter.collect();
+        if self.desired.is_none() {
+            self.stale.push(current);
+            return;
+        }
+        self.container = Some(Current {
+            id: current.container_id.clone(),
+            hash: current.spec_hash.clone(),
+            generation: current.key.generation,
+        });
+        let now = Instant::now();
+        match current.task.as_ref().map(|t| (t.status, t.pid)) {
+            Some((TaskStatus::Running | TaskStatus::Paused, pid)) => {
+                tracing::info!(instance = %self.id, container = %current.container_id, "adopted running app instance");
+                self.started_at = crate::metrics::process_start_time(pid);
+                self.oom_baseline = 0;
+                self.set(Phase::Running, None);
+                self.running_since = Some(now);
+                self.idle = IdleTracker::new(now);
+                self.next_sample = now + Duration::from_secs(1);
+                self.last_inspect = now;
+            }
+            Some((TaskStatus::Stopped { .. }, _)) => {
+                // Exited while no agent was watching: handled as an exit.
+                self.set(Phase::Running, None);
+                self.check_task = true;
+                self.last_inspect = now - INSPECT_RUNNING;
+            }
+            _ if self.persisted.sleeping => self.set(Phase::Sleeping, None),
+            _ => self.set(Phase::Pending, None),
+        }
+    }
+
+    async fn step(&mut self) {
+        if !self.stale.is_empty() {
+            self.remove_stale().await;
+        }
+        let Some(d) = self.desired.clone() else {
+            self.retire().await;
+            return;
+        };
+        let Some(app) = d.spec.app.clone() else {
+            // The reconciler only hands app specs to this task.
+            self.set(Phase::Failed, Some("invalid_spec: not an app instance".to_owned()));
+            return;
+        };
+        let kind = Kind::of(&app);
+        if self.persisted.generation != d.generation {
+            self.new_generation(&d).await;
+        }
+        // Service, one-off and cron instances treat a container differently:
+        // a change of kind starts from nothing.
+        let kind_changed = self.kind.is_some_and(|k| k != kind);
+        self.kind = Some(kind);
+        if let Some(c) = self.container.clone()
+            && (kind_changed || !self.is_current(&c, &d, &app))
+        {
+            tracing::info!(instance = %self.id, from = c.generation, to = d.generation, "replacing the container for the new generation");
+            self.set(Phase::Stopping, Some("replacing the container for the new generation".to_owned()));
+            self.publish();
+            if let Err(e) = self.remove_current(secs(app.stop_grace_s)).await {
+                tracing::warn!(instance = %self.id, error = %e, "cannot remove the previous container; retrying");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                return;
+            }
+            self.clear_running();
+            self.persisted.sleeping = false;
+            self.retry_at = None;
+            self.set(Phase::Pending, None);
+        }
+        if d.run == RunState::Stopped {
+            self.converge_stopped(&app).await;
+            self.check_task = false;
+            return;
+        }
+        if self.permanent {
+            self.check_task = false;
+            return;
+        }
+        if !self.ctx.runtime.sandbox_available(d.spec.sandbox) {
+            // Never downgraded to another sandbox.
+            tracing::warn!(instance = %self.id, sandbox = d.spec.sandbox.as_str(), "sandbox runtime is not installed");
+            if self.container.is_some() {
+                let _ = self.remove_current(secs(app.stop_grace_s)).await;
+            }
+            self.fail_permanent("sandbox_unavailable".to_owned());
+            return;
+        }
+        if self.files_dirty
+            && let Some(c) = self.container.clone()
+        {
+            // `hosts` converges in place, also while the instance runs.
+            match self.write_files(&app, &c.id) {
+                Ok(changed) => {
+                    self.files_dirty = false;
+                    if changed {
+                        tracing::info!(instance = %self.id, "hosts file updated in place");
+                    }
+                }
+                Err(e) => tracing::warn!(instance = %self.id, error = %e, "cannot update the hosts file"),
+            }
+        }
+        match kind {
+            Kind::Service => self.step_service(&d, &app).await,
+            Kind::OneOff => self.step_oneoff(&d, &app).await,
+            Kind::Cron => self.step_cron(&d, &app).await,
+        }
+        self.check_task = false;
+    }
+
+    async fn new_generation(&mut self, d: &AppDesired) {
+        if self.persisted.generation != 0 {
+            tracing::info!(instance = %self.id, from = self.persisted.generation, to = d.generation, "app generation changed");
+        }
+        self.persisted.generation = d.generation;
+        self.persisted.restarts = 0;
+        self.persisted.failures.clear();
+        self.crash.reset();
+        self.crash_latched = None;
+        self.restart_pending = false;
+        self.setup_backoff.reset();
+        self.pull_backoff.reset();
+        self.permanent = false;
+        self.files_dirty = true;
+        if self.phase == Phase::Failed || self.phase == Phase::Restarting {
+            // A new spec may fix what failed.
+            self.retry_at = None;
+            self.set(Phase::Pending, None);
+        }
+        self.save().await;
+    }
+
+    /// Whether the container runs what the desired generation asks for.
+    fn is_current(&self, c: &Current, d: &AppDesired, app: &AppSpec) -> bool {
+        match Kind::of(app) {
+            // A run ends on the spec it started with; the next run uses
+            // the new one.
+            Kind::Cron => true,
+            // A new generation of a one-off runs again, in a new container.
+            Kind::OneOff => c.generation == d.generation,
+            Kind::Service => c.generation == d.generation || run_hash_matches(&c.hash, &d.spec),
+        }
+    }
+
+    fn fail_permanent(&mut self, message: String) {
+        tracing::warn!(instance = %self.id, error = %message, "app instance failed");
+        self.permanent = true;
+        self.retry_at = None;
+        self.clear_running();
+        self.set(Phase::Failed, Some(message));
+    }
+
+    /// A failure of the agent's own steps (pull, create, start): retried
+    /// with backoff, not counted as a crash of the instance.
+    fn fail_setup(&mut self, message: String) {
+        let delay = self.setup_backoff.next_delay();
+        tracing::warn!(instance = %self.id, error = %message, retry_s = delay.as_secs(), "app instance step failed");
+        self.retry_at = Some(Instant::now() + delay);
+        self.clear_running();
+        self.set(Phase::Failed, Some(message));
+    }
+
+    fn clear_running(&mut self) {
+        self.started_at = None;
+        self.healthy = None;
+        self.connections = 0;
+        self.memory_bytes = 0;
+        self.cpu_millis = 0;
+        self.last_cpu = None;
+        self.running_since = None;
+        self.next_health = None;
+        self.health_failures = 0;
+        self.boost = None;
+        self.run_deadline = None;
+        self.ctx.pressure.remove(&self.id);
+    }
+
+    fn write_files(&self, app: &AppSpec, container_id: &str) -> std::io::Result<bool> {
+        files::write_etc_files(
+            &support::etc_dir(&self.ctx.run_dir, container_id),
+            container_id,
+            self.address,
+            &self.ctx.instance_dns,
+            &self.ctx.extra_hosts,
+            &app.hosts,
+        )
+    }
+
+    async fn prepare(&mut self, app: &AppSpec, container_id: &str) -> Result<(), String> {
+        self.ctx.network.attach(container_id, self.address).await.map_err(|e| format!("network attach failed: {e}"))?;
+        self.write_files(app, container_id).map_err(|e| format!("cannot write instance files: {e}"))?;
+        self.files_dirty = false;
+        Ok(())
+    }
+
+    /// Ensures the image is present. `false` on failure (retried later).
+    async fn ensure_image(&mut self, d: &AppDesired, app: &AppSpec) -> bool {
+        match self.ctx.runtime.image_ready(&d.spec.image).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(e) => {
+                self.fail_setup(format!("image: {e}"));
+                return false;
+            }
+        }
+        self.set(Phase::Pulling, None);
+        self.publish();
+        let auth = app.image_pull.as_ref().map(|p| PullAuth { registry: p.registry.clone(), token: p.token.clone() });
+        match self.ctx.puller.ensure(&d.spec.image, auth.as_ref()).await {
+            Ok(()) => {
+                self.pull_backoff.reset();
+                true
+            }
+            Err(e) => {
+                let secrets: Vec<&str> = auth.iter().map(|a| a.token.expose()).collect();
+                let message = format!("image_pull_failed: {}", redact(&e.to_string(), &secrets));
+                let delay = self.pull_backoff.next_delay();
+                tracing::warn!(instance = %self.id, error = %message, retry_s = delay.as_secs(), "image pull failed");
+                self.retry_at = Some(Instant::now() + delay);
+                self.set(Phase::Failed, Some(message));
+                false
+            }
+        }
+    }
+
+    /// Pulls the image and creates the container. `false` on failure.
+    async fn create(&mut self, d: &AppDesired, app: &AppSpec) -> bool {
+        if !self.ensure_image(d, app).await {
+            return false;
+        }
+        let key = WorkloadKey::new(self.id.clone(), d.generation);
+        let container_id = key.container_id();
+        if let Err(e) = self.prepare(app, &container_id).await {
+            self.fail_setup(e);
+            return false;
+        }
+        let hash = run_hash(&d.spec);
+        let request = CreateRequest {
+            key,
+            spec: (*d.spec).clone(),
+            spec_hash: hash.clone(),
+            network: WorkloadNetwork::Bridge {
+                address: self.address,
+                netns_path: self.ctx.network.netns_path(&container_id),
+            },
+            hostname: container_id.clone(),
+            etc_dir: support::etc_dir(&self.ctx.run_dir, &container_id),
+            pids_limit: self.ctx.pids_limit,
+            kind: WorkloadKind::App,
+            mounts: Vec::new(),
+            user: None,
+            locked_down: false,
+            volume: None,
+        };
+        tracing::info!(instance = %self.id, generation = d.generation, address = %self.address, image = %d.spec.image, "creating app instance");
+        match self.ctx.runtime.create(&request).await {
+            Ok(_) => {
+                self.container = Some(Current { id: container_id, hash, generation: d.generation });
+                true
+            }
+            Err(e) => {
+                let message = format!("create failed: {e}");
+                let permanent = e.is_permanent();
+                if let Err(e) = self.remove_container(&container_id, Duration::from_secs(1)).await {
+                    tracing::warn!(container = %container_id, error = %e, "cleanup of a failed create");
+                }
+                if permanent {
+                    self.fail_permanent(message)
+                } else {
+                    self.fail_setup(message)
+                }
+                false
+            }
+        }
+    }
+
+    /// What a wake of this instance is expected to need.
+    fn memory_need(&self, d: &AppDesired) -> u64 {
+        match self.persisted.memory_bytes {
+            0 => d.spec.resources.memory_bytes / 2,
+            observed => observed,
+        }
+    }
+
+    /// Starts the task of the current container. `true` when it runs.
+    async fn start(&mut self, d: &AppDesired, app: &AppSpec, wake: bool) -> bool {
+        let Some(c) = self.container.clone() else { return false };
+        if wake {
+            self.ctx.pressure.make_room(&self.id, self.memory_need(d)).await;
+        }
+        if let Err(e) = self.prepare(app, &c.id).await {
+            self.fail_setup(e);
+            return false;
+        }
+        let began = Instant::now();
+        match self.ctx.runtime.start(&c.id).await {
+            Ok(pid) => {
+                let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
+                self.oom_baseline = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
+                self.boost = Some(StartBoost::begin(cgroup, START_BOOST));
+                self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(self.ctx.clock.now()));
+                if std::mem::take(&mut self.restart_pending) {
+                    self.persisted.restarts = self.persisted.restarts.saturating_add(1);
+                }
+                self.setup_backoff.reset();
+                self.task_started = began;
+                self.last_inspect = Instant::now();
+                self.check_task = false;
+                let start_timeout = d.spec.health.as_ref().map_or(DEFAULT_START_TIMEOUT_S, |h| h.start_timeout_s);
+                self.start_deadline = began + secs(start_timeout);
+                self.next_probe = Instant::now();
+                self.healthy = None;
+                self.set(Phase::Starting, None);
+                tracing::info!(instance = %self.id, container = %c.id, pid, wake, "app instance started");
+                true
+            }
+            Err(RuntimeError::NotFound(_)) => {
+                // Removed behind the agent's back: created again next time.
+                self.container = None;
+                self.persisted.sleeping = false;
+                self.fail_setup("start failed: the container is gone".to_owned());
+                false
+            }
+            Err(e) if e.is_permanent() => {
+                self.fail_permanent(format!("start failed: {e}"));
+                false
+            }
+            Err(e) => {
+                self.fail_setup(format!("start failed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Whether the task should be looked at now (an exit event arrived, or
+    /// nothing was heard for `interval`).
+    fn inspect_due(&self, interval: Duration) -> bool {
+        self.check_task || self.last_inspect.elapsed() >= interval
+    }
+
+    /// `Some` when the task of the current container is not running any
+    /// more, with its exit code if it is known.
+    async fn task_exit(&mut self) -> Option<Option<u32>> {
+        let id = self.container.as_ref()?.id.clone();
+        self.last_inspect = Instant::now();
+        match self.ctx.runtime.inspect(&id).await {
+            Ok(Some(w)) => match w.task.map(|t| t.status) {
+                Some(TaskStatus::Stopped { exit_code }) => Some(Some(exit_code)),
+                Some(_) => None,
+                None => Some(None),
+            },
+            Ok(None) => {
+                self.container = None;
+                Some(None)
+            }
+            Err(e) => {
+                tracing::debug!(instance = %self.id, error = %e, "cannot inspect the task");
+                None
+            }
+        }
+    }
+
+    /// Classifies an exit, records it and frees the task. The kernel's OOM
+    /// counter of the cgroup is read before the task (and with it the
+    /// cgroup) is deleted.
+    async fn record_exit(&mut self, code: Option<u32>) -> Option<LastExit> {
+        let mut oom = false;
+        if let Some(c) = &self.container {
+            oom = self
+                .ctx
+                .runtime
+                .cgroup_dir(&c.id)
+                .as_deref()
+                .and_then(oom_kills)
+                .is_some_and(|n| n > self.oom_baseline);
+            if let Err(e) = self.ctx.runtime.delete_task(&c.id).await {
+                tracing::debug!(instance = %self.id, error = %e, "cannot delete the exited task");
+            }
+        }
+        let last = match code {
+            _ if oom => Some(LastExit::Oom),
+            Some(0) => None,
+            Some(code) if code > 128 => Some(LastExit::Signal),
+            Some(_) => Some(LastExit::Error),
+            None => Some(LastExit::Signal),
+        };
+        self.persisted.last_exit = last;
+        self.persisted.exit_code = code;
+        self.boost = None;
+        last
+    }
+
+    // ------------------------------------------------------------------
+    // Services
+
+    async fn step_service(&mut self, d: &AppDesired, app: &AppSpec) {
+        match self.phase {
+            Phase::Running => self.supervise(d, app).await,
+            Phase::Starting => self.await_ready(d, app).await,
+            Phase::Sleeping => {
+                if self.container.is_none() {
+                    self.persisted.sleeping = false;
+                    self.set(Phase::Pending, None);
+                } else if self.wake_requested {
+                    self.wake_requested = false;
+                    self.start(d, app, true).await;
+                }
+            }
+            Phase::Dozing | Phase::Stopping | Phase::Retiring | Phase::Gone | Phase::Armed => {
+                self.set(Phase::Pending, None);
+            }
+            Phase::Pending | Phase::Pulling | Phase::Restarting | Phase::Failed | Phase::Stopped => {
+                if self.waiting() {
+                    return;
+                }
+                self.retry_at = None;
+                if self.container.is_some() || self.create(d, app).await {
+                    self.start(d, app, false).await;
+                }
+            }
+        }
+    }
+
+    /// `starting`: polls readiness tightly until the health check passes
+    /// once (or the port accepts), the task exits or the start times out.
+    async fn await_ready(&mut self, d: &AppDesired, app: &AppSpec) {
+        if self.inspect_due(INSPECT_STARTING)
+            && let Some(code) = self.task_exit().await
+        {
+            self.service_exited(code).await;
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.start_deadline {
+            let timeout = self.start_deadline.saturating_duration_since(self.task_started).as_secs();
+            self.stop_task(app).await;
+            self.failure(format!("start_timeout: not ready within {timeout}s")).await;
+            return;
+        }
+        if now < self.next_probe {
+            return;
+        }
+        let target = Target::of(&d.spec);
+        let timeout = d.spec.health.as_ref().map_or(Duration::from_secs(2), |h| secs(h.timeout_s.max(1)));
+        match probe::check(&target, self.address, READY_CONNECT_TIMEOUT, timeout).await {
+            Ok(()) => self.ready(d).await,
+            Err(_) => {
+                // Tight at first (a wake is waiting), relaxed for slow starts.
+                let elapsed = self.task_started.elapsed();
+                let pause = if elapsed < Duration::from_secs(3) {
+                    Duration::from_millis(10)
+                } else if elapsed < Duration::from_secs(15) {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_millis(250)
+                };
+                self.next_probe = Instant::now() + pause;
+            }
+        }
+    }
+
+    async fn ready(&mut self, d: &AppDesired) {
+        let now = Instant::now();
+        if let Some(boost) = &mut self.boost {
+            boost.settle(START_SETTLE);
+        }
+        self.set(Phase::Running, None);
+        self.healthy = d.spec.health.as_ref().map(|_| true);
+        self.health_failures = 0;
+        self.next_health = d.spec.health.as_ref().map(|h| now + secs(h.interval_s));
+        self.running_since = Some(now);
+        self.stable = false;
+        self.idle.touch(now);
+        self.next_sample = now + SAMPLE_INTERVAL;
+        self.wake_requested = false;
+        self.persisted.last_active_at = Some(self.ctx.clock.now());
+        tracing::info!(instance = %self.id, ready_ms = self.task_started.elapsed().as_millis() as u64, "app instance ready");
+        // Announced before the state is written: a wake is waiting for it.
+        self.publish();
+        if self.persisted.sleeping {
+            self.persisted.sleeping = false;
+            self.save().await;
+        }
+    }
+
+    /// `running`: exit detection, health checks, the idle rule.
+    async fn supervise(&mut self, d: &AppDesired, app: &AppSpec) {
+        if self.inspect_due(INSPECT_RUNNING)
+            && let Some(code) = self.task_exit().await
+        {
+            self.service_exited(code).await;
+            return;
+        }
+        let now = Instant::now();
+        if !self.stable && self.running_since.is_some_and(|since| now.duration_since(since) >= STABLE_RUN) {
+            self.stable = true;
+            self.crash.stable();
+            if self.crash_latched.take().is_some() {
+                tracing::info!(instance = %self.id, "app instance ran stably: no longer a crash loop");
+            }
+        }
+        match &d.spec.health {
+            Some(health) => {
+                let due = *self.next_health.get_or_insert(now + secs(health.interval_s));
+                if due <= now {
+                    let timeout = secs(health.timeout_s.max(1));
+                    let result = probe::check(&Target::of(&d.spec), self.address, timeout, timeout).await;
+                    self.next_health = Some(Instant::now() + secs(health.interval_s));
+                    match result {
+                        Ok(()) => {
+                            self.health_failures = 0;
+                            self.healthy = Some(true);
+                        }
+                        Err(e) => {
+                            self.health_failures += 1;
+                            tracing::info!(instance = %self.id, failures = self.health_failures, error = %e, "health check failed");
+                            if self.health_failures >= health.failure_threshold.max(1) {
+                                tracing::warn!(instance = %self.id, reason = %e, "restarting app instance after failed health checks");
+                                self.stop_task(app).await;
+                                self.failure(format!("unhealthy: {e}")).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                self.next_health = None;
+                self.healthy = None;
+            }
+        }
+        if self.next_sample <= Instant::now() {
+            self.sample(d, app, SAMPLE_MAX_AGE).await;
+            self.next_sample = Instant::now() + SAMPLE_INTERVAL;
+        }
+        let sleep_after = self.sleep_after(d, app);
+        let requested = std::mem::take(&mut self.sleep_requested);
+        if sleep_after.is_some() && (requested || self.idle.should_sleep(sleep_after, Instant::now())) {
+            // Decided on a fresh count, never on a shared older one.
+            self.sample(d, app, Duration::ZERO).await;
+            let idle = self.idle.idle_since().is_some();
+            if idle && (requested || self.idle.should_sleep(sleep_after, Instant::now())) {
+                self.go_to_sleep(app, requested).await;
+            }
+        }
+    }
+
+    /// `sleep_after_s`, for instances something can wake: one without a
+    /// TCP port has no router in front of it and never sleeps.
+    fn sleep_after(&self, d: &AppDesired, app: &AppSpec) -> Option<Duration> {
+        app.sleep_after_s.filter(|_| !tcp_ports(&d.spec).is_empty()).map(secs)
+    }
+
+    /// Counts the open connections and reads the usage numbers.
+    async fn sample(&mut self, d: &AppDesired, app: &AppSpec, max_age: Duration) {
+        let ports = tcp_ports(&d.spec);
+        let count = if ports.is_empty() {
+            Some(0)
+        } else {
+            match self.ctx.network.connections(max_age).await {
+                Ok(all) => Some(conntrack::count_for(&all, self.address, &ports)),
+                Err(e) => {
+                    if !std::mem::replace(&mut self.count_warned, true) {
+                        tracing::warn!(instance = %self.id, error = %e, "cannot count connections; the instance will not sleep");
+                    }
+                    None
+                }
+            }
+        };
+        let now = Instant::now();
+        self.idle.observe(count, now);
+        self.connections = count.unwrap_or(0);
+        if count != Some(0) {
+            self.persisted.last_active_at = Some(self.ctx.clock.now());
+        }
+        if let Some(c) = &self.container
+            && let Some(usage) = self.ctx.runtime.cgroup_dir(&c.id).as_deref().and_then(crate::metrics::cgroup_usage)
+        {
+            self.memory_bytes = usage.memory_bytes;
+            self.persisted.memory_bytes = usage.memory_bytes;
+            if let Some((at, before)) = self.last_cpu {
+                let wall = now.duration_since(at).as_micros().max(1) as u64;
+                let used = usage.cpu_usage_usec.saturating_sub(before);
+                self.cpu_millis = u32::try_from(used.saturating_mul(1000) / wall).unwrap_or(u32::MAX);
+            }
+            self.last_cpu = Some((now, usage.cpu_usage_usec));
+        }
+        // Idle and able to sleep: a candidate when memory runs short.
+        let candidate = self.sleep_after(d, app).and_then(|_| self.idle.idle_since());
+        self.ctx.pressure.set_idle(&self.id, candidate, &self.sleep_now);
+    }
+
+    async fn go_to_sleep(&mut self, app: &AppSpec, for_memory: bool) {
+        let Some(c) = self.container.clone() else { return };
+        tracing::info!(instance = %self.id, for_memory, "putting idle app instance to sleep");
+        self.set(Phase::Dozing, None);
+        self.publish();
+        self.ctx.pressure.remove(&self.id);
+        match self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await {
+            Ok(()) => {
+                self.clear_running();
+                self.persisted.sleeping = true;
+                self.set(Phase::Sleeping, None);
+                self.publish();
+                self.save().await;
+            }
+            Err(e) => {
+                tracing::warn!(instance = %self.id, error = %e, "cannot stop the idle instance; it stays awake");
+                self.set(Phase::Running, None);
+                self.check_task = true;
+                self.idle.touch(Instant::now());
+            }
+        }
+    }
+
+    /// Stops the task (SIGTERM, SIGKILL after `stop_grace_s`).
+    async fn stop_task(&mut self, app: &AppSpec) {
+        if let Some(c) = &self.container
+            && let Err(e) = self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await
+        {
+            tracing::warn!(instance = %self.id, error = %e, "cannot stop the task");
+        }
+    }
+
+    async fn service_exited(&mut self, code: Option<u32>) {
+        let last = self.record_exit(code).await;
+        if last == Some(LastExit::Oom) {
+            tracing::warn!(instance = %self.id, "app instance was killed for exceeding its memory limit");
+        }
+        self.failure(describe_exit(last, code)).await;
+    }
+
+    /// Records a failure of the instance and schedules the restart.
+    async fn failure(&mut self, what: String) {
+        let now = self.ctx.clock.now().unix_timestamp();
+        let delay = self.crash.failure(now);
+        self.persisted.failures = self.crash.failures().to_vec();
+        self.clear_running();
+        self.retry_at = Some(Instant::now() + delay);
+        self.restart_pending = true;
+        let wait = delay.as_secs().max(1);
+        if self.crash.looping(now) {
+            let message = format!(
+                "crash_loop: {what} ({} failures in 10 minutes, threshold {THRESHOLD}); restarting in {wait}s",
+                self.crash.recent(now)
+            );
+            tracing::warn!(instance = %self.id, error = %message, "app instance is in a crash loop");
+            self.crash_latched = Some(message.clone());
+            self.set(Phase::Failed, Some(message));
+        } else {
+            tracing::warn!(instance = %self.id, error = %what, restart_s = wait, "app instance failed; restarting with backoff");
+            self.set(Phase::Restarting, Some(format!("{what}; restarting in {wait}s")));
+        }
+        self.save().await;
+    }
+
+    // ------------------------------------------------------------------
+    // One-offs
+
+    async fn step_oneoff(&mut self, d: &AppDesired, app: &AppSpec) {
+        if self.persisted.oneoff_done == Some(d.generation) {
+            if !matches!(self.phase, Phase::Stopped | Phase::Failed) {
+                self.set(Phase::Stopped, None);
+            }
+            return;
+        }
+        if self.phase == Phase::Running {
+            if self.inspect_due(INSPECT_RUN)
+                && let Some(code) = self.task_exit().await
+            {
+                let last = self.record_exit(code).await;
+                tracing::info!(instance = %self.id, exit_code = ?code, "one-off instance ended");
+                self.persisted.oneoff_done = Some(d.generation);
+                self.clear_running();
+                let message = (code != Some(0)).then(|| describe_exit(last, code));
+                self.set(Phase::Stopped, message);
+                self.save().await;
+            }
+            return;
+        }
+        if self.waiting() {
+            return;
+        }
+        self.retry_at = None;
+        if self.persisted.oneoff_started == Some(d.generation) {
+            // Started before and no longer running (the node or the agent
+            // restarted in between): never run twice.
+            tracing::warn!(instance = %self.id, "one-off instance was interrupted; it is not started again");
+            self.persisted.oneoff_done = Some(d.generation);
+            self.persisted.last_exit = Some(LastExit::Signal);
+            self.persisted.exit_code = None;
+            self.clear_running();
+            self.set(Phase::Failed, Some("interrupted: the run did not end under this agent".to_owned()));
+            self.save().await;
+            return;
+        }
+        if self.container.is_none() && !self.create(d, app).await {
+            return;
+        }
+        // Recorded before the start: a crash in between never runs it twice.
+        self.persisted.oneoff_started = Some(d.generation);
+        self.save().await;
+        if self.start(d, app, false).await {
+            self.set(Phase::Running, None);
+        } else {
+            self.persisted.oneoff_started = None;
+            self.save().await;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Cron
+
+    fn push_run(&mut self, run: RunReport) {
+        self.persisted.runs.push(run);
+        while self.persisted.runs.len() > RUNS_KEPT {
+            // The oldest finished run goes first; the running one stays.
+            let oldest = self.persisted.runs.iter().position(|r| r.state != RunOutcome::Running).unwrap_or(0);
+            self.persisted.runs.remove(oldest);
+        }
+    }
+
+    fn finish_run(&mut self, state: RunOutcome, exit_code: Option<u32>) {
+        let now = self.ctx.clock.now();
+        if let Some(run) = self.persisted.runs.iter_mut().rev().find(|r| r.state == RunOutcome::Running) {
+            run.state = state;
+            run.exit_code = exit_code;
+            run.finished_at = Some(now);
+        }
+        self.run_deadline = None;
+    }
+
+    /// Runs the control plane has seen (finished ones) leave the report.
+    async fn acknowledge(&mut self, acked: &[RunReport]) {
+        let before = self.persisted.runs.len();
+        self.persisted.runs.retain(|r| r.state == RunOutcome::Running || !acked.contains(r));
+        if self.persisted.runs.len() != before {
+            self.save().await;
+        }
+    }
+
+    async fn step_cron(&mut self, d: &AppDesired, app: &AppSpec) {
+        let Some(cron) = app.cron.clone() else { return };
+        if self.phase == Phase::Running {
+            if self.run_deadline.is_none() {
+                // Adopted mid-run: the timeout counts from the run's start.
+                let now = self.ctx.clock.now();
+                let started = self
+                    .persisted
+                    .runs
+                    .iter()
+                    .rev()
+                    .find(|r| r.state == RunOutcome::Running)
+                    .and_then(|r| r.started_at);
+                if started.is_none() {
+                    self.push_run(RunReport {
+                        scheduled_for: minute_of(self.started_at.unwrap_or(now)),
+                        started_at: self.started_at.or(Some(now)),
+                        finished_at: None,
+                        state: RunOutcome::Running,
+                        exit_code: None,
+                    });
+                }
+                let elapsed = Duration::try_from(now - started.or(self.started_at).unwrap_or(now)).unwrap_or_default();
+                self.run_deadline = Some(Instant::now() + secs(cron.timeout_s).saturating_sub(elapsed));
+            }
+            if self.inspect_due(INSPECT_RUN)
+                && let Some(code) = self.task_exit().await
+            {
+                let last = self.record_exit(code).await;
+                let state = if code == Some(0) { RunOutcome::Succeeded } else { RunOutcome::Failed };
+                tracing::info!(instance = %self.id, exit_code = ?code, "cron run ended");
+                self.finish_run(state, code);
+                self.clear_running();
+                self.set(Phase::Armed, (code != Some(0)).then(|| format!("last run: {}", describe_exit(last, code))));
+                self.save().await;
+            } else if self.run_deadline.is_some_and(|at| at <= Instant::now()) {
+                tracing::warn!(instance = %self.id, timeout_s = cron.timeout_s, "cron run timed out; stopping it");
+                self.stop_task(app).await;
+                self.persisted.last_exit = Some(LastExit::Signal);
+                self.persisted.exit_code = None;
+                self.finish_run(RunOutcome::Timeout, None);
+                self.clear_running();
+                self.set(Phase::Armed, Some(format!("last run: timeout after {}s", cron.timeout_s)));
+                self.save().await;
+            }
+        } else {
+            // Not running: a run record left open by a previous process.
+            if self.persisted.runs.iter().any(|r| r.state == RunOutcome::Running) {
+                self.finish_run(RunOutcome::Failed, None);
+                self.save().await;
+            }
+            // Armed once the image is here, so that a run starts at its minute.
+            if self.armed_image.as_deref() != Some(d.spec.image.as_str()) {
+                if self.waiting() {
+                    return;
+                }
+                self.retry_at = None;
+                if !self.ensure_image(d, app).await {
+                    return;
+                }
+                self.armed_image = Some(d.spec.image.as_str().to_owned());
+            }
+            if self.phase != Phase::Armed {
+                self.set(Phase::Armed, None);
+            }
+        }
+        let minute = minute_of(self.ctx.clock.now());
+        if cron.schedule.matches(minute) && self.persisted.last_fired.is_none_or(|fired| fired < minute) {
+            // Recorded (durably) before anything starts: never two runs
+            // for one minute.
+            self.persisted.last_fired = Some(minute);
+            if self.phase == Phase::Running {
+                tracing::info!(instance = %self.id, "cron run skipped: the previous run is still in progress");
+                self.push_run(RunReport {
+                    scheduled_for: minute,
+                    started_at: None,
+                    finished_at: None,
+                    state: RunOutcome::SkippedOverlap,
+                    exit_code: None,
+                });
+                self.save().await;
+            } else {
+                self.save().await;
+                // A run that cannot start is recorded as failed.
+                let _ = self.start_run(d, app, &cron, minute).await;
+            }
+        }
+    }
+
+    /// Starts a run in a fresh container. `Err` when it could not start.
+    async fn start_run(
+        &mut self,
+        d: &AppDesired,
+        app: &AppSpec,
+        cron: &CronSpec,
+        scheduled_for: OffsetDateTime,
+    ) -> Result<(), String> {
+        // The container (and log) of the previous run is kept until now.
+        if self.container.is_some()
+            && let Err(e) = self.remove_current(secs(app.stop_grace_s)).await
+        {
+            self.set(Phase::Armed, Some(format!("run failed to start: {e}")));
+            return Err(e);
+        }
+        tracing::info!(instance = %self.id, scheduled_for = %scheduled_for, "starting cron run");
+        let started = self.create(d, app).await && self.start(d, app, false).await;
+        let now = self.ctx.clock.now();
+        if started {
+            self.push_run(RunReport {
+                scheduled_for,
+                started_at: Some(now),
+                finished_at: None,
+                state: RunOutcome::Running,
+                exit_code: None,
+            });
+            self.run_deadline = Some(Instant::now() + secs(cron.timeout_s));
+            self.set(Phase::Running, None);
+            self.save().await;
+            Ok(())
+        } else {
+            // Not retried: the next due minute is the next attempt.
+            let reason = self.message.clone().unwrap_or_default();
+            self.push_run(RunReport {
+                scheduled_for,
+                started_at: None,
+                finished_at: Some(now),
+                state: RunOutcome::Failed,
+                exit_code: None,
+            });
+            if !self.permanent {
+                self.retry_at = None;
+                self.armed_image = None;
+                self.set(Phase::Armed, Some(format!("run failed to start: {reason}")));
+            }
+            self.save().await;
+            Err(reason)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Operations
+
+    async fn run_op(&mut self, op: AppOp) -> OpResult {
+        let Some(d) = self.desired.clone() else { return Err("instance_not_found".to_owned()) };
+        let Some(app) = d.spec.app.clone() else { return Err("instance_not_found".to_owned()) };
+        match op {
+            AppOp::Restart => {
+                if Kind::of(&app) != Kind::Service
+                    || d.run != RunState::Running
+                    || !matches!(self.phase, Phase::Running | Phase::Starting)
+                {
+                    return Err("instance_not_running".to_owned());
+                }
+                let Some(c) = self.container.clone() else { return Err("instance_not_running".to_owned()) };
+                tracing::info!(instance = %self.id, "restarting app instance (operation)");
+                self.ctx
+                    .runtime
+                    .stop(&c.id, secs(app.stop_grace_s))
+                    .await
+                    .map_err(|e| format!("restart_failed: {e}"))?;
+                self.clear_running();
+                self.crash.reset();
+                self.crash_latched = None;
+                self.persisted.failures.clear();
+                self.persisted.restarts = self.persisted.restarts.saturating_add(1);
+                self.restart_pending = false;
+                let started = self.start(&d, &app, false).await;
+                self.save().await;
+                if started {
+                    let started_at =
+                        self.started_at.and_then(|s| s.format(&time::format_description::well_known::Rfc3339).ok());
+                    Ok(serde_json::json!({ "started_at": started_at }))
+                } else {
+                    Err(format!("restart_failed: {}", self.message.clone().unwrap_or_default()))
+                }
+            }
+            AppOp::Run => {
+                let Some(cron) = app.cron.clone() else { return Err("not_a_cron_instance".to_owned()) };
+                if d.run != RunState::Running {
+                    return Err("instance_not_running".to_owned());
+                }
+                match self.phase {
+                    Phase::Running => Ok(serde_json::json!({ "started": false })),
+                    Phase::Armed => {
+                        let now = self.ctx.clock.now();
+                        let at = now.replace_nanosecond(0).unwrap_or(now);
+                        match self.start_run(&d, &app, &cron, at).await {
+                            Ok(()) => Ok(serde_json::json!({ "started": true })),
+                            Err(e) => Err(format!("run_failed: {e}")),
+                        }
+                    }
+                    _ => Err("instance_not_ready".to_owned()),
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Stopping and removal
+
+    /// Desired `stopped`: the task is stopped, the container kept.
+    async fn converge_stopped(&mut self, app: &AppSpec) {
+        if self.phase == Phase::Stopped {
+            return;
+        }
+        if self.waiting() && self.phase == Phase::Stopping {
+            return;
+        }
+        if let Some(c) = self.container.clone()
+            && self.phase != Phase::Sleeping
+        {
+            self.set(Phase::Stopping, None);
+            self.publish();
+            tracing::info!(instance = %self.id, "stopping app instance (desired state: stopped)");
+            if let Err(e) = self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await {
+                tracing::warn!(instance = %self.id, error = %e, "cannot stop the instance; retrying");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                return;
+            }
+        }
+        if self.persisted.runs.iter().any(|r| r.state == RunOutcome::Running) {
+            self.finish_run(RunOutcome::Failed, None);
+        }
+        self.clear_running();
+        self.retry_at = None;
+        self.crash_latched = None;
+        self.restart_pending = false;
+        self.wake_requested = false;
+        self.persisted.sleeping = false;
+        self.set(Phase::Stopped, None);
+        self.save().await;
+    }
+
+    async fn remove_container(&self, container_id: &str, grace: Duration) -> Result<(), String> {
+        self.ctx.runtime.remove(container_id, grace).await.map_err(|e| format!("remove failed: {e}"))?;
+        if let Err(e) = self.ctx.network.detach(container_id, Some(self.address)).await {
+            tracing::warn!(container = container_id, error = %e, "cannot detach the app network");
+        }
+        support::remove_etc_files(&support::etc_dir(&self.ctx.run_dir, container_id));
+        Ok(())
+    }
+
+    async fn remove_current(&mut self, grace: Duration) -> Result<(), String> {
+        if let Some(c) = self.container.clone() {
+            self.remove_container(&c.id, grace).await?;
+            self.container = None;
+            self.files_dirty = true;
+        }
+        Ok(())
+    }
+
+    async fn remove_stale(&mut self) {
+        let stale = std::mem::take(&mut self.stale);
+        for w in stale {
+            tracing::info!(instance = %self.id, container = %w.container_id, "removing previous app container");
+            if let Err(e) = self.remove_container(&w.container_id, Duration::from_secs(10)).await {
+                tracing::warn!(container = %w.container_id, error = %e, "cannot remove previous container; retrying");
+                self.stale.push(w);
+            }
+        }
+    }
+
+    async fn retire(&mut self) {
+        if self.waiting() && self.phase == Phase::Retiring {
+            return;
+        }
+        if self.phase != Phase::Retiring {
+            tracing::info!(instance = %self.id, "removing app instance");
+            self.set(Phase::Retiring, None);
+            self.publish();
+        }
+        self.ctx.pressure.remove(&self.id);
+        self.boost = None;
+        let mut containers: Vec<String> = self.stale.iter().map(|w| w.container_id.clone()).collect();
+        if let Some(c) = &self.container {
+            containers.push(c.id.clone());
+        }
+        for id in containers {
+            if let Err(e) = self.remove_container(&id, Duration::from_secs(10)).await {
+                tracing::warn!(container = %id, error = %e, "cannot remove app container; retrying");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                return;
+            }
+        }
+        self.stale.clear();
+        self.container = None;
+        let _ = std::fs::remove_file(persisted_path(&self.ctx.state, &self.id));
+        self.set(Phase::Gone, None);
+    }
+}

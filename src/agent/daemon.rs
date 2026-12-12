@@ -12,7 +12,7 @@
 //!   when the control plane answers `401`;
 //! * **status writer**: keeps `status.json` current for `oxarium-node status`;
 //! * **wake API**: `POST https://<overlay>:8491/node/v1/instances/{id}/wake`
-//!   for the DB router ([`crate::postgres::wake`]);
+//!   for the DB router ([`crate::wake`]);
 //! * **volume usage**: measures volumes every minute.
 //!
 //! `403 node_revoked` from any call fences the node: every managed
@@ -40,7 +40,6 @@ use crate::identity::{self, NodeKey, WireguardKey};
 use crate::metrics::UsageSampler;
 use crate::network::NetworkDriver;
 use crate::network::host::HostNetwork;
-use crate::postgres::Registry;
 use crate::protocol::client::LONG_POLL_WAIT_S;
 use crate::protocol::types::{Report, ServiceCertificateResponse, WireguardReport};
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
@@ -52,6 +51,7 @@ use crate::state::{NodeRecord, StateDir};
 use crate::storage::{AnyStorage, UsageMonitor, dir::DirStorage, zfs};
 use crate::tls::NodeCertResolver;
 use crate::validate::{self, DesiredState};
+use crate::wake::Registry;
 
 const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
@@ -340,7 +340,7 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
             let tls = crate::tls::wake_server_config(&ca_pem, resolver.clone())
                 .map_err(|e| AgentError::State(e.to_string()))?;
             let addr = SocketAddr::new(IpAddr::V4(ip), port);
-            Some(tokio::spawn(crate::postgres::wake::serve(addr, Arc::new(tls), registry)))
+            Some(tokio::spawn(crate::wake::serve(addr, Arc::new(tls), registry)))
         }
         _ => None,
     };

@@ -7,8 +7,8 @@
 //! puts it to sleep when idle, wakes it on request, takes base backups and
 //! enforces the `dir` quota. The reconciler allocates its address, applies
 //! the firewall rules before it starts, merges its view into the report and
-//! dispatches operations to it. The wake API ([`wake`]) reaches the tasks
-//! through a shared [`Registry`].
+//! dispatches operations to it. The wake API ([`crate::wake`]) reaches the
+//! tasks through its registry.
 //!
 //! Modules: [`spec`] (validation), [`sql`] and [`files`] (what is written),
 //! [`wire`] (the protocol client), [`walg`] (backup tool commands).
@@ -17,13 +17,11 @@ pub mod files;
 pub mod instance;
 pub mod spec;
 pub mod sql;
-pub mod wake;
 pub mod walg;
 pub mod wire;
 
-use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use time::OffsetDateTime;
 use tokio::sync::{Notify, watch};
@@ -112,33 +110,4 @@ pub type OpResult = Result<serde_json::Value, String>;
 pub struct WakeHandle {
     pub view: watch::Receiver<PgView>,
     pub wake: Arc<Notify>,
-}
-
-/// Instances on this node by id (written by the reconciler, read by the
-/// wake API).
-#[derive(Clone, Default)]
-pub struct Registry {
-    inner: Arc<RwLock<HashMap<String, WakeHandle>>>,
-}
-
-impl Registry {
-    pub fn insert(&self, id: String, handle: WakeHandle) {
-        self.inner.write().unwrap_or_else(|p| p.into_inner()).insert(id, handle);
-    }
-
-    pub fn remove(&self, id: &str) {
-        self.inner.write().unwrap_or_else(|p| p.into_inner()).remove(id);
-    }
-
-    pub fn get(&self, id: &str) -> Option<WakeHandle> {
-        self.inner.read().unwrap_or_else(|p| p.into_inner()).get(id).cloned()
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.read().unwrap_or_else(|p| p.into_inner()).len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }

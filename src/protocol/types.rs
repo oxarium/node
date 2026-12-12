@@ -146,21 +146,24 @@ pub struct InstanceReport {
 }
 
 impl InstanceReport {
-    /// Whether `other` differs in more than usage numbers (`connections`
-    /// other than to or from zero, `memory_bytes`, `cpu_millis`): only such
-    /// a change is worth a report of its own.
-    pub fn differs_beyond_usage(&self, other: &Self) -> bool {
-        fn blank(report: &InstanceReport) -> InstanceReport {
-            let mut report = report.clone();
-            if let Some(app) = &mut report.app {
-                app.connections = app.connections.min(1);
-                app.memory_bytes = 0;
-                app.cpu_millis = 0;
-                app.last_active_at = None;
-            }
-            report
-        }
-        blank(self) != blank(other)
+    /// Whether `new` differs from this report in more than the usage
+    /// numbers of an app instance: only such a change is worth a report of
+    /// its own (the numbers travel with the next periodic one).
+    pub fn notable_change(&self, new: &Self) -> bool {
+        let app = match (&self.app, &new.app) {
+            (Some(old), Some(new)) => old.notable_change(new),
+            (None, None) => false,
+            _ => true,
+        };
+        app || self.id != new.id
+            || self.generation != new.generation
+            || self.state != new.state
+            || self.message != new.message
+            || self.restarts != new.restarts
+            || self.started_at != new.started_at
+            || self.healthy != new.healthy
+            || self.address != new.address
+            || self.postgres != new.postgres
     }
 }
 
@@ -200,6 +203,20 @@ pub enum RunState {
     Failed,
     Timeout,
     SkippedOverlap,
+}
+
+impl AppReport {
+    /// An exit or a run the control plane has not seen. Connection counts,
+    /// activity times and usage numbers are not; neither is a run leaving
+    /// the list once it was accepted.
+    pub fn notable_change(&self, new: &Self) -> bool {
+        let runs = match (&self.runs, &new.runs) {
+            (Some(old), Some(new)) => new.iter().any(|run| !old.contains(run)),
+            (None, None) => false,
+            _ => true,
+        };
+        runs || self.last_exit != new.last_exit || self.exit_code != new.exit_code
+    }
 }
 
 /// One run of a cron instance.
