@@ -1,0 +1,19 @@
+# The registry as the nodes see it: read-only, bearer tokens only.
+version: 0.1
+log:
+  level: info
+storage:
+  filesystem:
+    rootdirectory: /var/lib/registry
+  maintenance:
+    readonly:
+      enabled: true
+http:
+  addr: ":5000"
+auth:
+  token:
+    realm: http://regauth:5000/token
+    service: oxarium-registry
+    issuer: oxarium-apps-e2e
+    jwks: /auth/jwks.json
+    signingalgorithms: [RS256]

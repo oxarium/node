@@ -1,3 +1,4 @@
 target
 tools/protogen/target
 .git
+dev/.apps-e2e

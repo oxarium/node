@@ -2,3 +2,4 @@
 /tools/protogen/target
 /dev/.bin
 /dev/.integration
+/dev/.apps-e2e

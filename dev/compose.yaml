@@ -12,7 +12,7 @@ networks:
     name: oxarium-fleet
 
 x-node: &node
-  image: oxarium-nodes/node:dev
+  image: ${OXARIUM_DEV_IMAGE_PREFIX:-oxarium-nodes}/node:dev
   privileged: true
   cgroup: private
   init: true
@@ -27,7 +27,7 @@ x-node: &node
 
 services:
   fakecp:
-    image: oxarium-nodes/fakecp:dev
+    image: ${OXARIUM_DEV_IMAGE_PREFIX:-oxarium-nodes}/fakecp:dev
     command:
       - --agent-bind=0.0.0.0:8443
       - --admin-bind=0.0.0.0:8491

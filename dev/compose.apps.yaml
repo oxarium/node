@@ -1,0 +1,98 @@
+# Fleet for dev/e2e-apps.sh (app instances, iteration 4): a fake control
+# plane, two compute "servers", an edge "server" and a registry of its own.
+# Everything lives in the compose project and the network `oxarium-apps-e2e`;
+# nothing is shared with the other dev stacks.
+#
+# The registry runs twice on one storage volume: `registry` accepts pushes
+# from the host without credentials (loopback only), `regauth` serves the
+# nodes and demands a bearer token signed by the key the e2e generates
+# (dev/.apps-e2e/), as the platform registry does.
+name: oxarium-apps-e2e
+
+networks:
+  apps:
+    name: oxarium-apps-e2e
+
+x-node: &node
+  image: ${APPS_IMAGE_PREFIX:-oxarium-apps-e2e}/node:dev
+  privileged: true
+  cgroup: private
+  init: true
+  networks: [apps]
+  environment: &node-env
+    OXARIUM_NODE_SERVER: https://fakecp:8443
+    OXARIUM_NODE_LOG_FORMAT: json
+    OXARIUM_NODE_LOG_LEVEL: info
+    OXARIUM_NODE_INSECURE_REGISTRIES: regauth:5000,registry:5000
+
+services:
+  fakecp:
+    image: ${APPS_IMAGE_PREFIX:-oxarium-apps-e2e}/fakecp:dev
+    command:
+      - --agent-bind=0.0.0.0:8443
+      - --admin-bind=0.0.0.0:8491
+      - --state=/data/fakecp.json
+      - --host=fakecp
+      - --report-interval=5
+    volumes:
+      - fakecp-data:/data
+    ports:
+      - "127.0.0.1:${APPS_FAKECP_ADMIN_PORT:-18791}:8491"
+    networks: [apps]
+
+  registry:
+    image: registry:3.1.4
+    environment:
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - registry-data:/var/lib/registry
+    ports:
+      - "127.0.0.1:${APPS_REGISTRY_PORT:-15790}:5000"
+    networks: [apps]
+
+  regauth:
+    image: registry:3.1.4
+    volumes:
+      - registry-data:/var/lib/registry
+      - ./apps/regauth.yml:/etc/distribution/config.yml:ro
+      - ./.apps-e2e/jwks.json:/auth/jwks.json:ro
+    networks: [apps]
+
+  node1:
+    <<: *node
+    hostname: node1
+    volumes:
+      - /lib/modules:/lib/modules:ro
+      - node1-containerd:/var/lib/containerd
+      - node1-state:/var/lib/oxarium-node
+
+  # Every wake on node2 finds memory short (the reserve can never be met):
+  # the memory-pressure rule is exercised there.
+  node2:
+    <<: *node
+    hostname: node2
+    environment:
+      <<: *node-env
+      OXARIUM_NODE_WAKE_MEMORY_RESERVE_BYTES: "4611686018427387904"
+    volumes:
+      - /lib/modules:/lib/modules:ro
+      - node2-containerd:/var/lib/containerd
+      - node2-state:/var/lib/oxarium-node
+
+  edge:
+    <<: *node
+    hostname: edge
+    volumes:
+      - /lib/modules:/lib/modules:ro
+      - edge-containerd:/var/lib/containerd
+      - edge-state:/var/lib/oxarium-node
+
+volumes:
+  fakecp-data:
+  registry-data:
+  node1-containerd:
+  node1-state:
+  node2-containerd:
+  node2-state:
+  edge-containerd:
+  edge-state:
