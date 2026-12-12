@@ -137,6 +137,7 @@ pub async fn join(config: &Config, args: JoinArgs) -> Result<NodeRecord, AgentEr
         pool: response.pool,
         overlay_address: response.overlay_address,
         instance_subnet: response.instance_subnet,
+        advertise_address: Some(advertise),
         joined_at: OffsetDateTime::now_utc(),
         renew_after: response.renew_after,
     };

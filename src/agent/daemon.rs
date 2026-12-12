@@ -160,7 +160,8 @@ fn reconciler_settings(config: &Config, node: &NodeRecord) -> Settings {
         extra_hosts: config.instance_hosts.clone(),
         node_id: node.node_id.clone(),
         overlay_address: overlay_ip(node),
-        advertise_address: config.advertise_address,
+        // Configuration wins; otherwise the address the node joined with.
+        advertise_address: config.advertise_address.or(node.advertise_address),
         control_plane_url: node.server_url.clone(),
         wake_port: (config.wake_port != 0).then_some(config.wake_port),
     }

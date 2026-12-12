@@ -38,6 +38,10 @@ pub struct NodeRecord {
     pub pool: String,
     pub overlay_address: String,
     pub instance_subnet: String,
+    /// The address the node joined with (given or detected). Absent in
+    /// records written before it was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_address: Option<std::net::IpAddr>,
     #[serde(with = "time::serde::rfc3339")]
     pub joined_at: time::OffsetDateTime,
     /// Server's hint for the next renewal (the agent also applies the 2/3
@@ -241,6 +245,18 @@ mod tests {
         // No temporary files left behind.
         let leftovers = fs::read_dir(&root).map(|d| d.count()).unwrap_or(0);
         assert_eq!(leftovers, 1);
+    }
+
+    #[test]
+    fn node_record_keeps_the_advertise_address_and_reads_older_records() {
+        let old = r#"{"node_id":"n","server_url":"https://cp:8443","ca_pin":"sha256:00","pool":"edge",
+            "overlay_address":"10.90.0.1","instance_subnet":"10.96.1.0/24","joined_at":"2026-01-01T00:00:00Z"}"#;
+        let mut record: NodeRecord = serde_json::from_str(old).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(record.advertise_address, None);
+        record.advertise_address = Some("172.26.0.9".parse().unwrap_or_else(|e| panic!("{e}")));
+        let json = serde_json::to_string(&record).unwrap_or_else(|e| panic!("{e}"));
+        assert!(json.contains(r#""advertise_address":"172.26.0.9""#), "{json}");
+        assert_eq!(serde_json::from_str::<NodeRecord>(&json).ok(), Some(record));
     }
 
     #[test]
