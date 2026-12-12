@@ -197,14 +197,26 @@ starts, merges its view into the report and hands it operations.
   wakes coalesce into one start. `200 {address, port, woke, duration_ms}`,
   `404 instance_not_found`, `409 instance_not_wakeable` (stopped, failed,
   retiring), `503 wake_timeout` (15 s).
+- **Start:** readiness is read from line 8 of `postmaster.pid`
+  (`starting` / `ready`); the agent opens no connection while Postgres is
+  starting (each attempt would fork a backend that answers "the database
+  system is starting up"). A wake from a clean sleep returns as soon as the
+  line says `ready`; a first start or a restore also converges over the
+  socket. While the instance starts, its cgroup `cpu.max` is lifted to
+  `max` and written back 2 s after it accepts connections, 15 s after the
+  task started at the latest: a start needs about 80 ms of CPU at once and
+  the first backend some more, which a 50 m quota stretched to 1.3-2.2 s
+  for the start and about 0.4 s for the first session. The "postgres
+  running" log line carries `prepare_ms`, `task_ms` and `ready_ms`.
 - **Backups:** `archive_command` = `wal-g wal-push` when `backup` is set;
   base backups every `backup.full_every_s` (and with the `postgres.backup`
   operation) in a task of their own, retention by count, at most two
   concurrent base backups per node. Reported: `backups`, `last_archived_wal`, `archive_failing` (from
   `pg_stat_archiver`). `restore` (`latest`, a backup name or a time) runs
   only on an empty volume.
-- **Stopped** (`run: stopped`): WAL switch + archive flush, clean shutdown,
-  `last_archived_wal` reported; removal keeps the volume (deleted only by
+- **Stopped** (`run: stopped`): a first base backup if the instance has
+  none yet (a move restores `latest` on the target, which needs one), WAL
+  switch + archive flush, clean shutdown, `last_archived_wal` reported; removal keeps the volume (deleted only by
   `volume.delete`, refused with `volume_attached` while in use).
 - **Quota (`dir` driver):** usage measured every 60 s; over the quota the
   database becomes read-only (`default_transaction_read_only`, tenant
@@ -356,21 +368,56 @@ OXARIUM_NODE_CA_PIN=sha256:<pin> NODE1_TOKEN=oxj_… NODE2_TOKEN=oxj_… NODE3_T
 
 `OXARIUM_NODE_SERVER` and `OXARIUM_BACKEND_NETWORK` override the URL and network name.
 
-`dev/integration.sh` does all of that against the real backend and runs the
-iteration-2 scenarios with assertions and timings: first-run setup with TOTP
-(or sign-in with the operator it saved in `dev/.integration/`, git-ignored),
-join tokens from the admin API (reused token and wrong CA pin rejected, the
-token not sent), mesh = desired-state peers, a digest-pinned system workload
-spread over two nodes and reached over WireGuard, `instance.restart` exactly
-once, certificate renewal, node failure (agent frozen: `suspect` → `down` →
-rescheduled; on return the stale instance is stopped), cordon/uncordon, drain
-(make-before-break, `drained: true`) and removal (fenced, exit code 3, peers
-drop it). It removes its workload, nodes and tokens again at the end.
+**Integration against the real control plane.** `dev/integration.sh` runs
+everything in a compose project of its own, `oxarium-int`
+(`dev/compose.int.yaml` layered over `../backend/compose.yaml`): the real
+backend with its own Postgres and fresh random secrets, the real
+`oxarium-router` (built from `../router`), the `oxarium-postgres` image, an
+OCI registry, an S3 store and six "server" containers (`node1`-`node3`
+compute, `db` db-free, `dbp` db-paid, `edge`). No fake control plane. Host
+ports: `127.0.0.1:8580` (API), `8590` (agents), `5580` (Postgres), `5590`
+(registry). The development stack (compose project `oxarium`, ports
+8480/8490/5480) is never touched.
 
 ```sh
-dev/integration.sh                    # backend stack must be up
-RESET_BACKEND=1 dev/integration.sh    # recreate it with an empty database first
+dev/integration.sh                  # build, every scenario, tear down
+SCENARIOS=fleet dev/integration.sh  # iteration 2 only
+SCENARIOS=db dev/integration.sh     # iteration 3 only
+KEEP=1 dev/integration.sh           # leave the stack; dev/int-stack.sh down removes it
+REUSE=1 SCENARIOS=db SKIP="D3 D4 D5" dev/integration.sh   # rerun parts on a kept stack
 ```
+
+- *Fleet (iteration 2):* first-run setup with TOTP, join tokens from the admin
+  API (reused token and wrong CA pin rejected, the token not sent), mesh =
+  desired-state peers, a digest-pinned system workload spread over two nodes
+  and reached over WireGuard, `instance.restart` exactly once, certificate
+  renewal, node failure (agent frozen: `suspect` → `down` → rescheduled; on
+  return the stale instance is stopped), cordon/uncordon, drain
+  (make-before-break) and removal (fenced, exit code 3, peers drop it).
+- *Databases (iteration 3, `dev/int-db.sh`):*
+  - D1 the router runs on `edge` with its three listeners and loads routes;
+  - D2 create a database, log in through the router with temporary
+    `app` / `migration` / `readonly` logins, console, schema, extension;
+  - D3 no public endpoint: Postgres reachable from the router's node only, a
+    full TCP scan of the nodes from outside the overlay finds only the
+    router's `control` listener, which demands a client certificate;
+  - D4 sleep after idle, wake by a client connection and by a console query;
+  - D5 PITR drill for a project database and the Workspace DB: free → paid
+    (move to `db-paid`), base backup, rows before and after T, restore to T
+    in place, exactly the rows before T, same ref and logins;
+  - D6 `SLEEPERS` (50) sleeping databases on one node woken one by one
+    through the router, p95 against the 1.5 s target (`WAKE_ENFORCE=0`
+    reports without failing), with the host's CPU and I/O pressure;
+  - D7 no secrets in logs or listings.
+
+`dev/int-stack.sh up|join|info|down` starts the same stack on its own, for
+the test suites of other repositories: `STACK=int ../cli/scripts/e2e.sh` and
+`STACK=int ../dashboard/scripts/integration.sh` run their database scenarios
+against it.
+
+The scheduler does not overcommit CPU, so the stack sets
+`DB_FREE_CPU_MILLIS=50` to let 50 free databases share one 4-core dev node
+(the default 250 m allows 16).
 
 ## Tests
 

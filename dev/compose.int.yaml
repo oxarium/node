@@ -1,0 +1,133 @@
+# Integration stack: the REAL control plane (../backend), its own Postgres, the
+# data plane services (OCI registry, S3 store) and six dev "server" containers,
+# all in ONE compose project on one network. Nothing is shared with the
+# development stack (project `oxarium`, ports 8480/8490/5480) or with the
+# fakecp cluster (project `oxarium-nodes`).
+#
+# Layered over ../backend/compose.yaml by dev/int-lib.sh (paths below are
+# relative to ../backend, the project directory):
+#
+#   docker compose -p oxarium-int --project-directory ../backend \
+#     -f ../backend/compose.yaml -f dev/compose.int.yaml --env-file dev/.integration/stack.env up -d
+#
+# Host ports (loopback): API 8580, agent listener 8590, control-plane Postgres
+# 5580, registry 5590. Use dev/int-stack.sh instead of calling compose yourself.
+
+x-node: &node
+  image: oxarium-nodes/node:dev
+  privileged: true
+  cgroup: private
+  init: true
+  environment:
+    OXARIUM_NODE_SERVER: https://backend:8443
+    OXARIUM_NODE_LOG_FORMAT: json
+    OXARIUM_NODE_LOG_LEVEL: ${OXARIUM_NODE_LOG_LEVEL:-info}
+    OXARIUM_NODE_INSECURE_REGISTRIES: registry:5000
+    # Instances do not use Docker's DNS: give them the S3 store's address.
+    OXARIUM_NODE_INSTANCE_HOSTS: s3=${INT_S3_ADDRESS:-127.0.0.1}
+
+services:
+  postgres:
+    ports: !override
+      - "127.0.0.1:${INT_PG_PORT:-5580}:5432"
+
+  backend:
+    image: oxarium-backend:int
+    ports: !override
+      - "127.0.0.1:${INT_API_PORT:-8580}:8080"
+      - "127.0.0.1:${INT_AGENT_PORT:-8590}:8443"
+    environment:
+      ALLOWED_ORIGINS: ${INT_ORIGINS:-http://localhost:8580,http://127.0.0.1:8580,http://127.0.0.1:5182}
+      PUBLIC_DASHBOARD_URL: http://localhost:${INT_API_PORT:-8580}
+      COOKIE_SECURE: "false"
+      ACCESS_LOG: "false"
+      AGENT_PUBLIC_HOSTS: backend,localhost,127.0.0.1
+      AGENT_PUBLIC_URL: https://backend:8443
+      AGENT_JOIN_RATE_PER_MINUTE: 600
+      POSTGRES_IMAGE: ${INT_POSTGRES_IMAGE:-}
+      ROUTER_IMAGE: ${INT_ROUTER_IMAGE:-}
+      BACKUP_S3_ENDPOINT: http://s3:8333
+      BACKUP_S3_REGION: us-east-1
+      BACKUP_S3_BUCKET: ${INT_BUCKET:-oxarium-int}
+      BACKUP_S3_ACCESS_KEY_ID: oxarium-dev
+      BACKUP_S3_SECRET_ACCESS_KEY: oxarium-dev-secret-key
+      BACKUP_S3_FORCE_PATH_STYLE: "true"
+      # Shortest idle time the API accepts, so the sleep scenarios are quick.
+      DB_FREE_SLEEP_AFTER_S: ${INT_DB_FREE_SLEEP_AFTER_S:-60}
+      # The scheduler does not overcommit CPU: with the default 250 m a 4-core
+      # node takes 16 free databases. 50 m lets the 50 sleepers share one dev node.
+      DB_FREE_CPU_MILLIS: ${INT_DB_FREE_CPU_MILLIS:-50}
+      DB_PAID_CPU_MILLIS: ${INT_DB_PAID_CPU_MILLIS:-250}
+      DB_PAID_MEMORY_MB: ${INT_DB_PAID_MEMORY_MB:-512}
+
+  registry:
+    image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
+    environment:
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      REGISTRY_LOG_LEVEL: warn
+    ports:
+      - "127.0.0.1:${INT_REGISTRY_PORT:-5590}:5000"
+    volumes:
+      - registry-data:/var/lib/registry
+
+  s3:
+    image: chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    environment:
+      WEED_MASTER_VOLUME_GROWTH_COPY_1: "1"
+    command:
+      - server
+      - -dir=/data
+      - -ip.bind=0.0.0.0
+      - -master.volumeSizeLimitMB=256
+      - -volume.max=0
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/etc/seaweedfs/s3.json
+    volumes:
+      - s3-data:/data
+      - ../node/dev/dataplane/s3.json:/etc/seaweedfs/s3.json:ro
+
+  # compute pool: the iteration-2 scenarios (join, mesh, workload, failure, drain).
+  node1:
+    <<: *node
+    hostname: node1
+    volumes: [/lib/modules:/lib/modules:ro, node1-containerd:/var/lib/containerd, node1-state:/var/lib/oxarium-node]
+  node2:
+    <<: *node
+    hostname: node2
+    volumes: [/lib/modules:/lib/modules:ro, node2-containerd:/var/lib/containerd, node2-state:/var/lib/oxarium-node]
+  node3:
+    <<: *node
+    hostname: node3
+    volumes: [/lib/modules:/lib/modules:ro, node3-containerd:/var/lib/containerd, node3-state:/var/lib/oxarium-node]
+  # db-free pool: free-tier databases (the 50 sleepers).
+  db:
+    <<: *node
+    hostname: db
+    volumes: [/lib/modules:/lib/modules:ro, db-containerd:/var/lib/containerd, db-state:/var/lib/oxarium-node]
+  # db-paid pool: PITR databases, target of tier changes and moves.
+  dbp:
+    <<: *node
+    hostname: dbp
+    volumes: [/lib/modules:/lib/modules:ro, dbp-containerd:/var/lib/containerd, dbp-state:/var/lib/oxarium-node]
+  # edge pool: the real oxarium-router (system workload db-router).
+  edge:
+    <<: *node
+    hostname: edge
+    volumes: [/lib/modules:/lib/modules:ro, edge-containerd:/var/lib/containerd, edge-state:/var/lib/oxarium-node]
+
+volumes:
+  registry-data:
+  s3-data:
+  node1-containerd:
+  node1-state:
+  node2-containerd:
+  node2-state:
+  node3-containerd:
+  node3-state:
+  db-containerd:
+  db-state:
+  dbp-containerd:
+  dbp-state:
+  edge-containerd:
+  edge-state:

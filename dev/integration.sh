@@ -1,242 +1,83 @@
 #!/usr/bin/env bash
-# Integration test of oxarium-node against the REAL control plane (../backend,
-# compose project `oxarium`): the three dev "server" containers join with
-# tokens created through the admin API, run a system workload, survive a
-# node failure, and are cordoned, drained and removed (fenced).
+# Integration test of the whole fleet against the REAL control plane: backend
+# (../backend), oxarium-router (../router), oxarium-node agents, the
+# oxarium-postgres image, an OCI registry and an S3 store. No fake control plane.
 #
-#   dev/integration.sh                   build, run every scenario, tear down
-#   RESET_BACKEND=1 dev/integration.sh   first recreate the backend stack with an
-#                                        empty database (docker compose down -v)
-#   KEEP=1 ...                           leave the nodes running (and joined)
-#   SKIP_BUILD=1 ...                     reuse dev/.bin and the images
+#   dev/integration.sh                 build, run every scenario, tear down
+#   SCENARIOS=fleet dev/integration.sh only iteration 2 (join, mesh, workloads, failure, drain)
+#   SCENARIOS=db dev/integration.sh    only iteration 3 (managed databases)
+#   KEEP=1 ...                         leave the stack running afterwards
+#   REUSE=1 SCENARIOS=db ...           run against the stack a KEEP=1 run left
+#   SKIP_BUILD=1 ...                   reuse dev/.bin and the images of the last run
+#   SLEEPERS=50 ...                    sleeping databases in the wake benchmark
 #
-# Needs the backend stack (`cd ../backend && scripts/dev-env.sh`). On a fresh
-# database the script runs first-run setup with SETUP_TOKEN from ../backend/.env
-# and enrols TOTP (codes computed here, RFC 6238); the generated operator
-# credentials are kept in dev/.integration/admin.json (0600, git-ignored) so a
-# later run against the same database can sign in again. Secrets are never
-# printed.
+# Everything runs in its own compose project `oxarium-int` (dev/compose.int.yaml
+# over ../backend/compose.yaml): control plane with its own Postgres and fresh
+# random secrets, registry, S3 store, six "server" containers. Host ports:
+# 127.0.0.1:8580 (API), 8590 (agents), 5580 (Postgres), 5590 (registry). The
+# development stack (project `oxarium`, 8480/8490/5480) is never touched.
 #
-# Touches only: compose project `oxarium-nodes` (node1-3, network
-# `oxarium-fleet`, their volumes), images oxarium-nodes/*, the backend stack
-# when RESET_BACKEND=1, and the fleet objects it creates through the admin API
-# (join tokens, nodes, the workload `int-whoami`), which it removes again.
+# First-run setup uses the stack's generated SETUP_TOKEN and enrols TOTP (codes
+# computed here, RFC 6238); operator credentials stay in dev/.integration/
+# (0600, git-ignored). Secrets are never printed.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-export COMPOSE_PROJECT_NAME=oxarium-nodes
-API="${OXARIUM_API:-http://127.0.0.1:8480}"
-ORIGIN="${OXARIUM_ORIGIN:-http://localhost:5180}"
-BACKEND_DIR="${OXARIUM_BACKEND_DIR:-$here/../../backend}"
-export OXARIUM_NODE_SERVER="${OXARIUM_NODE_SERVER:-https://oxarium-backend-1:8443}"
-SERVER="$OXARIUM_NODE_SERVER"
+# shellcheck source=dev/int-lib.sh
+. "$here/int-lib.sh"
+SCENARIOS="${SCENARIOS:-all}"
+FAIL_LOGS="backend"
 # whoami v1.11.0, pinned by its multi-arch index digest.
 IMAGE="docker.io/traefik/whoami:v1.11.0@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab"
 WORKLOAD=int-whoami
-STATE="$here/.integration"
-CREDS="$STATE/admin.json"
-TMP="$(mktemp -d)"
-JAR="$TMP/cookies"
-RESULTS=()
 declare -A NID IP PUB   # by node number: node id, advertise address, WireGuard key
 WID=""
 
-compose() { docker compose -f "$here/compose.yaml" -f "$here/compose.backend.yaml" "$@"; }
-say() { printf '\n=== %s\n' "$*"; }
-pass() { echo "PASS: $*"; RESULTS+=("PASS  $*"); }
-summary() { printf '\n=== summary\n'; printf '%s\n' "${RESULTS[@]}"; }
-fail() {
-  echo "FAIL: $*" >&2
-  RESULTS+=("FAIL  $*")
-  summary >&2
-  for n in 1 2 3; do echo "--- node$n log (tail)" >&2; docker logs --tail 25 "oxarium-nodes-node$n-1" >&2 2>&1 || true; done
-  exit 1
-}
-now() { date +%s.%N; }
-since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
 diff_s() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
-# wait_for DESCRIPTION SECONDS COMMAND...
-wait_for() {
-  local what=$1 timeout=$2
-  shift 2
-  local end=$((SECONDS + timeout))
-  until "$@" >/dev/null 2>&1; do
-    [ "$SECONDS" -ge "$end" ] && fail "timed out ($timeout s) waiting for: $what"
-    sleep 0.5
-  done
-}
-nx() { local n=$1; shift; docker exec "oxarium-nodes-node$n-1" "$@"; }
-
-# RFC 6238 (SHA-1, 6 digits, 30 s), the backend's profile.
-totp() {
-  python3 -I -c '
-import base64, hashlib, hmac, struct, sys, time
-s = sys.stdin.read().strip().upper()
-key = base64.b32decode(s + "=" * (-len(s) % 8))
-h = hmac.new(key, struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest()
-o = h[-1] & 15
-print("%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7fffffff) % 1000000))' <<<"$1"
-}
-
-# call METHOD PATH [JSON] -> STATUS, BODY. The body goes through stdin (no
-# secrets in argv); cookie session + allowed Origin (CSRF).
-call() {
-  local out
-  out=$(printf '%s' "${3:-}" | curl -sS -m 30 -b "$JAR" -c "$JAR" -H "Origin: $ORIGIN" -H 'Accept: application/json' \
-    ${3:+-H 'Content-Type: application/json' --data-binary @-} -X "$1" -w '\n%{http_code}' "$API$2") || {
-    if [ "$IN_TEARDOWN" = 1 ]; then STATUS=000 BODY=""; return 0; fi
-    fail "curl $1 $2"
-  }
-  STATUS=${out##*$'\n'}
-  BODY=${out%$'\n'*}
-}
-# ok METHOD PATH [JSON]: prints the body, fails unless 2xx.
-ok() {
-  call "$@"
-  [[ $STATUS == 2* ]] || fail "$1 $2 -> HTTP $STATUS $(jq -c '{code, detail, errors}' <<<"$BODY" 2>/dev/null || true)"
-  printf '%s' "$BODY"
-}
-expect() { # STATUS CODE METHOD PATH [JSON]
-  local want=$1 code=$2
-  shift 2
-  call "$@"
-  [ "$STATUS" = "$want" ] || fail "$1 $2: expected HTTP $want, got $STATUS ($BODY)"
-  [ "$(jq -r .code <<<"$BODY")" = "$code" ] || fail "$1 $2: expected code $code, got $BODY"
-}
-
-node_json() { ok GET "/v1/admin/nodes/$1"; }
-node_field() { node_json "$1" | jq -r ".$2"; }
 workload() { ok GET "/v1/admin/workloads/$WID"; }
 # instances of the workload as "id node_id state address" lines
 instances() { workload | jq -r '.instances[] | "\(.id) \(.node_id) \(.state) \(.address // "-")"'; }
 running_on() { workload | jq -r --arg n "$1" '[.instances[] | select(.node_id == $n and .state == "running")] | length'; }
 num_of() { local n; for n in 1 2 3; do [ "${NID[$n]:-}" = "$1" ] && { echo "$n"; return; }; done; echo "?"; }
-containers() { nx "$1" ctr -n oxarium containers ls -q 2>/dev/null | sort | tr '\n' ' '; }
-task_pid() { nx "$1" ctr -n oxarium tasks ls 2>/dev/null | awk -v c="$2" '$1 == c && $3 == "RUNNING" { print $2 }'; }
 cid() { workload | jq -r --arg i "$1" '.instances[] | select(.id == $i) | "i-\(.id)-g\(.generation)"'; }
-agent_pid() { nx "$1" pgrep -x oxarium-node; }
-wg_peers() { nx "$1" wg show oxarium0 peers | sort; }
-# audit_has ACTION NODE_ID [jq condition on the event]: instance-level audit log
-audit_has() {
-  ok GET "/v1/admin/audit?action=$1&limit=100" |
-    jq -e --arg id "$2" "[.data[] | select(.resource.id == \$id) | select(${3:-true})] | length > 0" >/dev/null
-}
 desired_peers() { nx "$1" cat /var/lib/oxarium-node/desired.json | jq -r '.network.peers[].public_key' | sort; }
 
-IN_TEARDOWN=0
 teardown() {
   local code=$?
   set +e
   IN_TEARDOWN=1
   if [ "${KEEP:-0}" = "1" ]; then
-    echo "KEEP=1: nodes left running (docker compose -p oxarium-nodes -f dev/compose.yaml -f dev/compose.backend.yaml down -v)"
+    echo "KEEP=1: stack $PROJECT left running (dev/int-stack.sh down removes it)"
   else
     say "teardown"
-    if [ -s "$JAR" ]; then
-      if [ -n "$WID" ]; then call DELETE "/v1/admin/workloads/$WID" "{\"confirm_name\":\"$WORKLOAD\"}"; echo "workload delete: $STATUS"; fi
-      # Drain and remove every node this run joined (they fence themselves).
-      local n id host st
-      for n in 1 2 3; do
-        id=${NID[$n]:-}
-        [ -n "$id" ] || continue
-        call GET "/v1/admin/nodes/$id"
-        st=$(jq -r .status <<<"$BODY" 2>/dev/null)
-        [ "$STATUS" = 200 ] && [ "$st" != removed ] || continue
-        host=$(jq -r .hostname <<<"$BODY")
-        call POST "/v1/admin/nodes/$id/drain"
-        for _ in $(seq 1 60); do
-          call GET "/v1/admin/nodes/$id"
-          [ "$(jq -r '.drained or .health == "down"' <<<"$BODY")" = true ] && break
-          sleep 1
-        done
-        call DELETE "/v1/admin/nodes/$id" "{\"confirm_name\":\"$host\"}"
-        echo "remove node$n ($id): $STATUS"
-      done
-      call GET /v1/admin/join-tokens
-      for t in $(jq -r '.data[]?.id' <<<"$BODY" 2>/dev/null); do call DELETE "/v1/admin/join-tokens/$t"; done
-    fi
-    compose down -v --remove-orphans >/dev/null 2>&1
+    stack_down
+    [ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")" ] \
+      || echo "WARN: compose project $PROJECT not fully removed" >&2
   fi
-  rm -rf "$TMP"
   exit "$code"
 }
 trap teardown EXIT
 
 # ---------------------------------------------------------------------------
-say "backend and operator session"
-compose down -v --remove-orphans >/dev/null 2>&1 || true # nodes of an earlier run (KEEP=1)
-if [ "${RESET_BACKEND:-0}" = "1" ]; then
-  echo "RESET_BACKEND=1: recreating the backend stack with an empty database"
-  (cd "$BACKEND_DIR" && docker compose -p oxarium down -v >/dev/null 2>&1 && docker compose -p oxarium up -d --wait >/dev/null) \
-    || fail "could not recreate the backend stack"
-  rm -f "$CREDS"
-fi
-docker network inspect "${OXARIUM_BACKEND_NETWORK:-oxarium_default}" >/dev/null 2>&1 \
-  || fail "backend network ${OXARIUM_BACKEND_NETWORK:-oxarium_default} missing: start the backend (cd ../backend && scripts/dev-env.sh)"
-meta=$(curl -fsS -m 5 "$API/v1/meta") || fail "backend API $API not reachable"
-jq -e '.features | index("fleet")' <<<"$meta" >/dev/null || fail "backend does not offer fleet: $meta"
-mkdir -p "$STATE" && chmod 0700 "$STATE"
-if [ "$(jq -r .setup_required <<<"$meta")" = true ]; then
-  setup_token="${SETUP_TOKEN:-$(grep -E '^SETUP_TOKEN=' "$BACKEND_DIR/.env" 2>/dev/null | cut -d= -f2- || true)}"
-  [ -n "$setup_token" ] || fail "SETUP_TOKEN not set and not found in $BACKEND_DIR/.env"
-  email="int-operator-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')@example.com"
-  password=$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')
-  ok POST /v1/auth/setup "$(jq -cn --arg t "$setup_token" --arg e "$email" --arg p "$password" \
-    '{setup_token: $t, email: $e, name: "Integration Operator", password: $p, workspace_name: "Integration"}')" >/dev/null
-  secret=$(ok POST /v1/me/mfa/totp | jq -r .secret)
-  ok POST /v1/me/mfa/totp/enable "{\"code\":\"$(totp "$secret")\"}" >/dev/null
-  (umask 077 && jq -n --arg e "$email" --arg p "$password" --arg s "$secret" '{email: $e, password: $p, totp_secret: $s}' >"$CREDS")
-  echo "first-run setup done, TOTP enrolled; operator credentials saved to dev/.integration/admin.json"
+say "stack: control plane, registry, S3 store, nodes (compose project $PROJECT)"
+if [ "${REUSE:-0}" = "1" ]; then
+  [ -f "$ENVFILE" ] || fail "REUSE=1 but there is no stack (dev/.integration/stack.env is missing)"
 else
-  [ -f "$CREDS" ] || fail "backend already set up and no saved credentials ($CREDS): rerun with RESET_BACKEND=1"
-  call POST /v1/auth/login "$(jq -c '{email, password}' "$CREDS")"
-  [ "$STATUS" != 401 ] || fail "the saved operator credentials do not match this backend (its database was reset elsewhere?): rerun with RESET_BACKEND=1"
-  [ "${STATUS:0:1}" = 2 ] || fail "POST /v1/auth/login: HTTP $STATUS $BODY"
-  login=$BODY
-  if [ "$(jq -r .status <<<"$login")" = mfa_required ]; then
-    ticket=$(jq -r .mfa_ticket <<<"$login")
-    secret=$(jq -r .totp_secret "$CREDS")
-    call POST /v1/auth/login/mfa "{\"mfa_ticket\":\"$ticket\",\"code\":\"$(totp "$secret")\"}"
-    if [ "$STATUS" = 401 ]; then # code of this step already used: wait for the next one
-      sleep $((31 - $(date +%s) % 30))
-      ok POST /v1/auth/login "$(jq -c '{email, password}' "$CREDS")" >/dev/null
-      ticket=$(jq -r .mfa_ticket <<<"$BODY")
-      ok POST /v1/auth/login/mfa "{\"mfa_ticket\":\"$ticket\",\"code\":\"$(totp "$secret")\"}" >/dev/null
-    fi
-  fi
-  echo "signed in with the saved operator credentials"
+  stack_up
 fi
-me=$(ok GET /v1/me)
-[ "$(jq -r '.account.operator' <<<"$me")" = true ] && [ "$(jq -r '.account.mfa_required' <<<"$me")" = false ] \
-  || fail "the session is not an operator with MFA: $(jq -c '.account | {operator, mfa_enabled, mfa_required}' <<<"$me")"
-leftover=$(ok GET /v1/admin/nodes | jq '[.data[] | select(.hostname | test("^node[123]$"))] | length')
-[ "$leftover" = 0 ] || fail "the backend still has $leftover node(s) named node1-3 from an earlier run; remove them or use RESET_BACKEND=1"
-call GET /v1/admin/workloads
-[ "$(jq --arg w "$WORKLOAD" '[.data[] | select(.name == $w)] | length' <<<"$BODY")" = 0 ] || fail "workload $WORKLOAD already exists"
 T0=$(date -u +%Y-%m-%dT%H:%M:%SZ) # backend log window checked at the end
-pass "0: operator session (setup or login with TOTP), fleet feature on, backend clean"
+operator_session
+meta=$(curl -fsS -m 5 "$API/v1/meta")
+jq -e '.features | index("fleet")' <<<"$meta" >/dev/null || fail "backend does not offer fleet: $meta"
+[ "$(jq -r '.account.mfa_required' <<<"$ME")" = false ] || fail "the operator still has to enrol MFA"
+for n in 1 2 3; do IP[$n]=$(node_ip "$n"); done
+pass "0: stack up; operator session (setup or login with TOTP); features: $(jq -c .features <<<"$meta")"
 
-# ---------------------------------------------------------------------------
-say "build and start the nodes (no token yet: the entrypoint waits)"
-if [ "${SKIP_BUILD:-0}" != "1" ]; then "$here/build.sh"; fi
-compose down -v --remove-orphans >/dev/null 2>&1 || true
-NODE1_TOKEN="" NODE2_TOKEN="" NODE3_TOKEN="" OXARIUM_NODE_CA_PIN="" compose up -d node1 node2 node3 >/dev/null 2>&1 \
-  || fail "docker compose up (dev/compose.yaml + dev/compose.backend.yaml)"
-for n in 1 2 3; do
-  wait_for "containerd on node$n" 60 nx "$n" ctr version
-  IP[$n]=$(docker inspect -f '{{(index .NetworkSettings.Networks "oxarium-fleet").IPAddress}}' "oxarium-nodes-node$n-1")
-done
-echo "advertise addresses (oxarium-fleet): node1=${IP[1]} node2=${IP[2]} node3=${IP[3]}"
-
+if [ "$SCENARIOS" != db ]; then
 # ---------------------------------------------------------------------------
 say "1. join with admin-API tokens; reused token and wrong CA pin rejected; ready/healthy; mesh"
 new_token() { ok POST /v1/admin/join-tokens '{"pool":"compute"}'; }
-join() { # node token pin [extra args]
-  local n=$1 token=$2 pin=$3
-  shift 3
-  docker exec -e OXARIUM_NODE_JOIN_TOKEN="$token" "oxarium-nodes-node$n-1" \
-    oxarium-node join --server "$SERVER" --ca-pin "$pin" "$@" 2>&1
-}
+join() { join_exec "$@"; } # node token pin [extra args]
 created=$(new_token)
 cmd=$(jq -r .command <<<"$created")
 PIN=$(grep -oE 'sha256:[0-9a-f]{64}' <<<"$cmd")
@@ -378,7 +219,7 @@ say "6. certificate renewal against the real backend; an agent restart keeps wor
 # 10 s after the join, then restart the agent: its renewer is due at once.
 nodejson=$(nx "$RN" cat /var/lib/oxarium-node/node.json)
 jq -c '.renew_after = (.joined_at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 + 10 | todateiso8601)' <<<"$nodejson" |
-  docker exec -i "oxarium-nodes-node$RN-1" sh -c 'cat > /var/lib/oxarium-node/node.json'
+  docker exec -i "$(cname "$RN")" sh -c 'cat > /var/lib/oxarium-node/node.json'
 serial0=$(nx "$RN" openssl x509 -in /var/lib/oxarium-node/node.crt -noout -serial)
 apid0=$(agent_pid "$RN")
 last0=$(node_field "$RNODE" last_report_at)
@@ -487,7 +328,7 @@ pass "4b: drain make-before-break (replacement running at ${t_new_run} s, old re
 expect 422 confirmation_mismatch DELETE "/v1/admin/nodes/${NID[$D]}" '{"confirm_name":"not-the-hostname"}'
 ok DELETE "/v1/admin/nodes/${NID[$D]}" "{\"confirm_name\":\"$host_d\"}" >/dev/null
 t_rm=$(now)
-fenced() { docker logs "oxarium-nodes-node$D-1" 2>&1 | grep -q "exited with code 3"; }
+fenced() { docker logs "$(cname "$D")" 2>&1 | grep -q "exited with code 3"; }
 wait_for "node$D fenced (exit code 3)" 60 fenced
 t_fence=$(since "$t_rm")
 [ -z "$(containers "$D" | tr -d ' ')" ] || fail "node$D still has containers"
@@ -496,7 +337,7 @@ for f in node.json node.key node.crt ca.crt wireguard.key desired.json; do
 done
 nx "$D" ip link show oxarium0 >/dev/null 2>&1 && fail "node$D still has oxarium0"
 nx "$D" nft list table inet oxarium_node >/dev/null 2>&1 && fail "node$D still has its firewall table"
-docker logs "oxarium-nodes-node$D-1" 2>&1 | grep -E "node_revoked|fenc" | tail -2 | cut -c1-240
+docker logs "$(cname "$D")" 2>&1 | grep -E "node_revoked|fenc" | tail -2 | cut -c1-240
 dropped() { local n; for n in 1 2 3; do [ "$n" = "$D" ] && continue; wg_peers "$n" | grep -q "${PUB[$D]}" && return 1; [ "$(wg_peers "$n" | wc -l)" = 1 ] || return 1; done; }
 wait_for "peers drop node$D" 30 dropped
 t_peers=$(since "$t_rm")
@@ -514,11 +355,17 @@ for n in 1 2 3; do
 done
 pass "4c: remove -> node$D fenced (exit 3, containers/credentials/oxarium0/nft gone) ${t_fence} s after the DELETE; peers dropped it within ${t_peers} s; audit has cordoned/uncordoned/draining/removed; both replicas still reachable"
 NID[$D]=""
+ok DELETE "/v1/admin/workloads/$WID" "{\"confirm_name\":\"$WORKLOAD\"}" >/dev/null
+fi # SCENARIOS != db
+
+if [ "$SCENARIOS" != fleet ]; then
+  # shellcheck source=dev/int-db.sh
+  . "$here/int-db.sh"
+fi
 
 # ---------------------------------------------------------------------------
 say "backend log: no internal errors (e.g. deadlocks) or failed scheduler passes"
-BACKEND_CONTAINER="${OXARIUM_BACKEND_CONTAINER:-oxarium-backend-1}"
-errors=$(docker logs --since "$T0" "$BACKEND_CONTAINER" 2>&1 | grep -E 'ERROR|scheduler pass failed|deadlock' || true)
+errors=$(docker logs --since "$T0" "$(cname backend)" 2>&1 | grep -E 'ERROR|scheduler pass failed|deadlock' || true)
 [ -z "$errors" ] || fail "backend logged errors during the run:
 $errors"
 pass "backend: no ERROR, deadlock or failed scheduler pass in its log since the run started"
