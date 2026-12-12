@@ -18,7 +18,9 @@ use hyper_util::rt::TokioExecutor;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::types::{JoinRequest, JoinResponse, Problem, RenewRequest, RenewResponse, Report, ReportResponse};
+use super::types::{
+    JoinRequest, JoinResponse, Problem, RenewRequest, RenewResponse, Report, ReportResponse, ServiceCertificateResponse,
+};
 
 /// Contract: max body 1 MiB.
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -223,6 +225,17 @@ impl ControlPlane {
     /// `POST /agent/v1/certificate` (mTLS).
     pub async fn renew(&self, csr_pem: String) -> Result<RenewResponse, ApiError> {
         self.post_json("/agent/v1/certificate", &RenewRequest { csr_pem }).await
+    }
+
+    /// `POST /agent/v1/instances/{instance_id}/certificate` (mTLS): a
+    /// service certificate for a system workload with an identity. The
+    /// instance id is a validated UUID.
+    pub async fn instance_certificate(
+        &self,
+        instance_id: &str,
+        csr_pem: String,
+    ) -> Result<ServiceCertificateResponse, ApiError> {
+        self.post_json(&format!("/agent/v1/instances/{instance_id}/certificate"), &RenewRequest { csr_pem }).await
     }
 
     /// `GET /agent/v1/desired?since=&wait=`: `Some(body)` on 200, `None` on

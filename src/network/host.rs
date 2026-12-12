@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 use super::cni::{self, Cni};
 use super::firewall::{Firewall, Policy};
 use super::wireguard::Netlink;
-use super::{BRIDGE_INTERFACE, MeshStatus, NetError, NetworkDriver, WIREGUARD_INTERFACE, netns};
+use super::{BRIDGE_INTERFACE, InstanceRules, MeshStatus, NetError, NetworkDriver, WIREGUARD_INTERFACE, netns};
 use crate::identity::WireguardKey;
 use crate::validate::NetworkConfig;
 
@@ -25,6 +25,32 @@ pub struct HostNetwork {
 struct Applied {
     config: Option<NetworkConfig>,
     policy: Option<Policy>,
+    rules: InstanceRules,
+}
+
+impl Applied {
+    /// Applies the firewall if the policy changed.
+    async fn converge_firewall(&mut self, firewall: &Firewall) -> Result<(), NetError> {
+        let Some(config) = self.config.as_ref() else { return Ok(()) };
+        let policy = Policy {
+            overlay_cidr: config.overlay_cidr,
+            instance_cidr: config.instance_cidr,
+            instance_subnet: config.instance_subnet,
+            overlay_address: config.overlay_address,
+            rules: self.rules.clone(),
+        };
+        if self.policy.as_ref() != Some(&policy) {
+            firewall.apply(&policy).await?;
+            tracing::info!(
+                subnet = %policy.instance_subnet,
+                postgres = policy.rules.postgres.len(),
+                host_ports = policy.rules.host_ports.len(),
+                "firewall policy applied"
+            );
+            self.policy = Some(policy);
+        }
+        Ok(())
+    }
 }
 
 impl HostNetwork {
@@ -72,19 +98,13 @@ impl NetworkDriver for HostNetwork {
         // Firewall first: no instance is attached before the default-deny
         // policy is in place. Then the bridge configuration (local
         // instances can run even if the mesh is broken), then the mesh.
-        let policy = Policy {
-            overlay_cidr: config.overlay_cidr,
-            instance_cidr: config.instance_cidr,
-            instance_subnet: config.instance_subnet,
-        };
         {
             let mut applied = self.applied.lock().await;
-            if applied.policy.as_ref() != Some(&policy) {
-                self.firewall.apply(&policy).await?;
-                tracing::info!(subnet = %policy.instance_subnet, "firewall policy applied");
-                applied.policy = Some(policy);
+            let previous = applied.config.replace(config.clone());
+            if let Err(e) = applied.converge_firewall(&self.firewall).await {
+                applied.config = previous;
+                return Err(e);
             }
-            applied.config = Some(config.clone());
         }
         enable_forwarding()?;
         let index = self.netlink.ensure_wireguard_link(WIREGUARD_INTERFACE).await?;
@@ -150,6 +170,22 @@ impl NetworkDriver for HostNetwork {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    async fn set_rules(&self, rules: &InstanceRules) -> Result<(), NetError> {
+        let mut applied = self.applied.lock().await;
+        if applied.rules == *rules && applied.policy.is_some() {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut applied.rules, rules.clone());
+        if applied.config.is_none() {
+            return Err(NetError("the node network is not configured yet".into()));
+        }
+        if let Err(e) = applied.converge_firewall(&self.firewall).await {
+            applied.rules = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     async fn status(&self) -> MeshStatus {

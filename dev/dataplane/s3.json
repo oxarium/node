@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "oxarium-dev",
+      "credentials": [{ "accessKey": "oxarium-dev", "secretKey": "oxarium-dev-secret-key" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

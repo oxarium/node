@@ -1,0 +1,98 @@
+#!/bin/sh
+# Entry point (PID 1) of an oxarium `postgres` instance; runs as the postgres
+# user with no capabilities. On the first start it initialises the data
+# directory as conf/bootstrap.env says (initdb, or a WAL-G restore), then it
+# execs postgres with the configuration the node agent wrote. Roles, schemas,
+# extensions, sleep, backups and quotas are done by the agent over the
+# superuser's Unix socket, not here.
+#
+# Volume layout (mounted at /var/lib/postgresql, prepared by the agent):
+#   data/     PGDATA                         postgres 0700
+#   run/      Unix socket directory          postgres 0700
+#   state/    initialisation markers         postgres 0700
+#   secrets/  WAL-G JSON configurations      postgres 0700 (files 0600)
+#   conf/     postgresql.conf, pg_hba.conf,  root 0755 (read-only for
+#             pg_ident.conf, bootstrap.env,  postgres)
+#             restore.conf
+set -eu
+
+VOL=/var/lib/postgresql
+PGDATA=$VOL/data
+STATE=$VOL/state
+CONF=$VOL/conf
+WALG="/usr/local/bin/wal-g --config $VOL/secrets/walg-restore.json"
+export PGDATA
+umask 077
+
+log() { echo "oxarium-pg-entry: $*" >&2; }
+# The first line of state/init-failed is reported by the agent.
+die() {
+  log "$*"
+  echo "$*" >"$STATE/init-failed" 2>/dev/null || true
+  exit 1
+}
+start() { exec postgres -D "$PGDATA" -c "config_file=$CONF/postgresql.conf"; }
+
+[ -f "$CONF/postgresql.conf" ] || die "$CONF/postgresql.conf is missing"
+[ -f "$STATE/initialized" ] && start
+
+# Not initialised yet. A marker from an interrupted attempt allows wiping
+# what it left; anything else in PGDATA is never touched.
+if [ -f "$STATE/init-started" ]; then
+  log "an earlier initialisation did not finish; starting over"
+  find "$PGDATA" -mindepth 1 -delete
+elif [ -n "$(ls -A "$PGDATA")" ]; then
+  die "$PGDATA is not empty and was not initialised by oxarium; refusing to touch it"
+fi
+
+[ -f "$CONF/bootstrap.env" ] || die "$CONF/bootstrap.env is missing"
+OXARIUM_INIT_MODE=""
+OXARIUM_RESTORE_TARGET=""
+OXARIUM_RESTORE_BACKUP=""
+OXARIUM_RESTORE_BEFORE=""
+. "$CONF/bootstrap.env"
+rm -f "$STATE/init-failed"
+: >"$STATE/init-started"
+
+case "$OXARIUM_INIT_MODE" in
+  new)
+    log "initialising a new cluster"
+    # builtin C.UTF-8: collation does not depend on the node's glibc, so a
+    # restore or move to another node never invalidates text indexes.
+    # syncfs: one flush of the volume's filesystem instead of an fsync per
+    # file (~1000 files), which dominates initdb on a busy disk.
+    initdb --pgdata="$PGDATA" --username=postgres --auth-local=peer --auth-host=reject \
+      --encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8 --sync-method=syncfs >/dev/null \
+      || die "initdb_failed: initdb did not complete"
+    ;;
+  restore)
+    [ -f "$CONF/restore.conf" ] || die "$CONF/restore.conf is missing"
+    case "$OXARIUM_RESTORE_TARGET" in
+      latest) backup=LATEST ;;
+      backup) backup="$OXARIUM_RESTORE_BACKUP" ;;
+      time)
+        # Newest base backup that finished strictly before the target (whole
+        # seconds, UTC): recovery can only stop after the backup's
+        # consistency point.
+        list="$($WALG backup-list --json --detail 2>/dev/null)" || die "backup_list_failed: the backup storage cannot be read"
+        backup="$(printf '%s' "$list" | jq -r --argjson before "$OXARIUM_RESTORE_BEFORE" '
+          [ .[]? | select(.finish_time != null)
+                 | . + { finished: (.finish_time | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) }
+                 | select(.finished < $before) ]
+          | max_by(.finished) | .backup_name // empty')" || die "backup_list_failed: unexpected backup list"
+        [ -n "$backup" ] || die "restore_target_out_of_range: no base backup finished before the target"
+        ;;
+      *) die "unknown OXARIUM_RESTORE_TARGET '$OXARIUM_RESTORE_TARGET'" ;;
+    esac
+    log "restoring base backup $backup"
+    $WALG backup-fetch "$PGDATA" "$backup" || die "backup_fetch_failed: base backup $backup cannot be fetched"
+    : >"$PGDATA/recovery.signal"
+    ;;
+  *)
+    die "unknown OXARIUM_INIT_MODE '$OXARIUM_INIT_MODE'"
+    ;;
+esac
+chmod 0700 "$PGDATA"
+: >"$STATE/initialized"
+log "initialised"
+start

@@ -10,7 +10,10 @@
 //!   and, debounced to one per second, whenever the status changes;
 //! * **renewer**: renews the node certificate at 2/3 of its lifetime, or
 //!   when the control plane answers `401`;
-//! * **status writer**: keeps `status.json` current for `oxarium-node status`.
+//! * **status writer**: keeps `status.json` current for `oxarium-node status`;
+//! * **wake API**: `POST https://<overlay>:8491/node/v1/instances/{id}/wake`
+//!   for the DB router ([`crate::postgres::wake`]);
+//! * **volume usage**: measures volumes every minute.
 //!
 //! `403 node_revoked` from any call fences the node: every managed
 //! instance is stopped and removed, the mesh is torn down, credentials and
@@ -18,6 +21,8 @@
 //! SIGINT stop only the agent; workloads keep running.
 
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -30,22 +35,28 @@ use super::AgentError;
 use super::status::{self, LocalStatus};
 use crate::backoff::Backoff;
 use crate::config::Config;
+use crate::config::StorageKind;
 use crate::identity::{self, NodeKey, WireguardKey};
 use crate::metrics::UsageSampler;
 use crate::network::NetworkDriver;
 use crate::network::host::HostNetwork;
+use crate::postgres::Registry;
 use crate::protocol::client::LONG_POLL_WAIT_S;
-use crate::protocol::types::{Report, WireguardReport};
+use crate::protocol::types::{Report, ServiceCertificateResponse, WireguardReport};
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
-use crate::reconciler::{self, NodeStatus, Reconciler, Settings};
+use crate::reconciler::identity::CertificateIssuer;
+use crate::reconciler::{self, NodeStatus, Reconciler, Services, Settings};
 use crate::runtime::RuntimeDriver;
 use crate::runtime::containerd::{Containerd, ContainerdConfig};
 use crate::state::{NodeRecord, StateDir};
+use crate::storage::{AnyStorage, UsageMonitor, dir::DirStorage, zfs};
+use crate::tls::NodeCertResolver;
 use crate::validate::{self, DesiredState};
 
 const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_DESIRED_BYTES: u64 = 1024 * 1024;
+const VOLUME_USAGE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How the daemon ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -118,7 +129,26 @@ impl Shared {
     }
 }
 
-fn reconciler_settings(config: &Config) -> Settings {
+/// Issues service certificates through the control plane client.
+struct ControlPlaneIssuer(Arc<Shared>);
+
+impl CertificateIssuer for ControlPlaneIssuer {
+    fn issue<'a>(
+        &'a self,
+        instance_id: &'a str,
+        csr_pem: String,
+    ) -> Pin<Box<dyn Future<Output = Result<ServiceCertificateResponse, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.0.client();
+            client.instance_certificate(instance_id, csr_pem).await.map_err(|e| {
+                self.0.api_error("instance certificate", &e);
+                e.to_string()
+            })
+        })
+    }
+}
+
+fn reconciler_settings(config: &Config, node: &NodeRecord) -> Settings {
     Settings {
         run_dir: config.run_dir.clone(),
         log_dir: config.log_dir.clone(),
@@ -127,6 +157,29 @@ fn reconciler_settings(config: &Config) -> Settings {
         instance_dns: config.instance_dns.clone(),
         max_log_bytes: config.max_log_bytes,
         resync_interval: config.resync_interval,
+        extra_hosts: config.instance_hosts.clone(),
+        node_id: node.node_id.clone(),
+        overlay_address: overlay_ip(node),
+        advertise_address: config.advertise_address,
+        control_plane_url: node.server_url.clone(),
+        wake_port: (config.wake_port != 0).then_some(config.wake_port),
+    }
+}
+
+/// The node's overlay address (`node.json` holds it as `a.b.c.d[/len]`).
+fn overlay_ip(node: &NodeRecord) -> Option<Ipv4Addr> {
+    node.overlay_address.split('/').next().and_then(|a| a.parse().ok())
+}
+
+fn storage(config: &Config) -> Result<AnyStorage, AgentError> {
+    match config.storage_driver {
+        StorageKind::Dir => Ok(AnyStorage::Dir(DirStorage::new(&config.storage_dir))),
+        StorageKind::Zfs => {
+            let parent = config.zfs_parent.clone().unwrap_or_default();
+            zfs::ZfsStorage::new(zfs::SystemZfs::new("zfs"), parent, &config.storage_dir)
+                .map(AnyStorage::Zfs)
+                .map_err(|e| AgentError::Usage(format!("storage: {e}")))
+        }
     }
 }
 
@@ -184,6 +237,7 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         run_dir: config.run_dir.clone(),
         shim_search_path: config.shim_search_path.clone(),
         cgroup_root: "/sys/fs/cgroup".into(),
+        insecure_registries: config.insecure_registries.clone(),
     })
     .map_err(|e| AgentError::Runtime(e.to_string()))?;
 
@@ -258,10 +312,37 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
     }
     let (desired_tx, desired_rx) = watch::channel(cached);
     let (status_tx, status_rx) = watch::channel(NodeStatus::default());
-    let settings = reconciler_settings(&config);
-    let reconciler =
-        Reconciler::new(runtime.clone(), network.clone(), settings.clone(), state.clone(), desired_rx, status_tx)
-            .map_err(state_err("operation log"))?;
+    let settings = reconciler_settings(&config, &node);
+    let storage = Arc::new(storage(&config)?);
+    let registry = Registry::default();
+    let services = Services {
+        storage: storage.clone(),
+        usage: UsageMonitor::spawn(storage, VOLUME_USAGE_INTERVAL),
+        registry: registry.clone(),
+        issuer: Some(Arc::new(ControlPlaneIssuer(shared.clone()))),
+    };
+    let reconciler = Reconciler::new(
+        runtime.clone(),
+        network.clone(),
+        settings.clone(),
+        state.clone(),
+        desired_rx,
+        status_tx,
+        services,
+    )
+    .map_err(state_err("operation log"))?;
+
+    // Wake API: TLS 1.3 with the node certificate, router client certs only.
+    let resolver = Arc::new(NodeCertResolver::new(&cert_pem, key.pem()).map_err(|e| AgentError::State(e.to_string()))?);
+    let wake_task = match (settings.wake_port, settings.overlay_address) {
+        (Some(port), Some(ip)) => {
+            let tls = crate::tls::wake_server_config(&ca_pem, resolver.clone())
+                .map_err(|e| AgentError::State(e.to_string()))?;
+            let addr = SocketAddr::new(IpAddr::V4(ip), port);
+            Some(tokio::spawn(crate::postgres::wake::serve(addr, Arc::new(tls), registry)))
+        }
+        _ => None,
+    };
 
     let base = LocalStatus {
         agent_version: crate::AGENT_VERSION.to_owned(),
@@ -278,13 +359,18 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
     };
     tracing::info!(node = %node.node_id, server = %node.server_url, version = crate::AGENT_VERSION, "agent started");
 
-    let tasks: Vec<JoinHandle<()>> = vec![
+    let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
         tokio::spawn(poll_loop(shared.clone(), state.clone(), desired_tx, wg_public)),
         tokio::spawn(report_loop(shared.clone(), status_rx.clone(), network.clone(), config.disk_path.clone())),
-        tokio::spawn(renew_loop(shared.clone(), state.clone(), key, server, ca_pem, cert_pem, node)),
+        tokio::spawn(renew_loop(
+            shared.clone(),
+            state.clone(),
+            Credentials { key, server, ca_pem, cert_pem, node, resolver },
+        )),
         tokio::spawn(status_loop(shared.clone(), state.clone(), status_rx, base.clone())),
     ];
+    tasks.extend(wake_task);
 
     tokio::pin!(shutdown);
     let fenced = tokio::select! {
@@ -364,6 +450,7 @@ async fn poll_loop(
                     tracing::info!(
                         generation = desired.generation,
                         instances = desired.instances.len(),
+                        postgres = desired.postgres.len(),
                         rejected = desired.rejected.len(),
                         operations = desired.operations.len(),
                         "desired state received"
@@ -445,6 +532,7 @@ async fn report_loop<N: NetworkDriver>(
             instances: status.instances,
             operations: status.operations,
             wireguard: WireguardReport { public_key: mesh.public_key, peers_up: mesh.peers_up },
+            volumes: status.volumes,
         };
         last_attempt = Some(Instant::now());
         match shared.client().report(&report).await {
@@ -474,15 +562,19 @@ async fn report_loop<N: NetworkDriver>(
     }
 }
 
-async fn renew_loop(
-    shared: Arc<Shared>,
-    state: StateDir,
+/// What the renewer owns: the node's credentials and their consumers.
+struct Credentials {
     key: NodeKey,
     server: ServerUrl,
     ca_pem: String,
-    mut cert_pem: String,
-    mut node: NodeRecord,
-) {
+    cert_pem: String,
+    node: NodeRecord,
+    /// Server certificate of the wake API (swapped on renewal).
+    resolver: Arc<NodeCertResolver>,
+}
+
+async fn renew_loop(shared: Arc<Shared>, state: StateDir, credentials: Credentials) {
+    let Credentials { key, server, ca_pem, mut cert_pem, mut node, resolver } = credentials;
     let hostname = super::join::hostname();
     let mut backoff = Backoff::control_plane();
     let mut failed_last = false;
@@ -519,6 +611,9 @@ async fn renew_loop(
                 if let Ok((_, new_info)) = identity::parse_cert_pem(&new_pem) {
                     tracing::info!(not_after = %new_info.not_after, "node certificate renewed");
                     shared.update(|c| c.certificate_not_after = Some(new_info.not_after));
+                }
+                if let Err(e) = resolver.set(&new_pem, key.pem()) {
+                    tracing::warn!(error = %e, "the wake API keeps the previous certificate");
                 }
                 cert_pem = new_pem;
                 backoff.reset();
@@ -600,7 +695,9 @@ async fn status_loop(
         if last_written.as_ref() != Some(&snapshot) {
             let mut stamped = snapshot.clone();
             stamped.updated_at = Some(OffsetDateTime::now_utc());
-            status::write(&state, &stamped);
+            // Off the runtime thread: the fsyncs can take seconds on a busy disk.
+            let dir = state.clone();
+            let _ = tokio::task::spawn_blocking(move || status::write(&dir, &stamped)).await;
             last_written = Some(snapshot);
         }
         tokio::select! {

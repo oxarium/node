@@ -2,8 +2,8 @@
 
 `oxarium-node` runs on every server of the fleet. It dials out to the control
 plane over mTLS, long-polls the desired state of its node, converges the host
-to it (containers, WireGuard mesh, instance network, firewall) and reports
-what it observes. The protocol is `contract/fleet-protocol.md`; this README
+to it (containers, managed Postgres databases, volumes, WireGuard mesh,
+instance network, firewall) and reports what it observes. The protocol is `contract/fleet-protocol.md`; this README
 describes the agent side.
 
 - Single static binary (musl, `x86_64-unknown-linux-musl`): **≈ 5.1 MB**,
@@ -25,9 +25,11 @@ describes the agent side.
 │  renewer (2/3 of lifetime, or on 401)        status ◄────────────┘ │     │
 │  reporter (interval from server, debounced 1/s on change)          │     │
 │  status writer (status.json for `oxarium-node status`)                 │     │
+│  wake API (overlay:8491, TLS 1.3, db-router certs) ──► postgres tasks ◄┘ │
+│  volume usage (every 60 s)                         (one per database)    │
 │                                                                    ▼     │
 │        RuntimeDriver              NetworkDriver           StorageDriver  │
-│   containerd gRPC (unix sock)  WireGuard + CNI + nftables   dir (ZFS: it.3)│
+│   containerd gRPC (unix sock)  WireGuard + CNI + nftables     dir | zfs  │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -38,10 +40,11 @@ describes the agent side.
 | `identity`, `tls` | P-256 key + CSR (rcgen), certificate inspection, the CA-pin verifier, WireGuard keys |
 | `state` | state dir (0700) with atomic 0600 writes: `node.json`, `node.key`, `node.crt`, `ca.crt`, `wireguard.key`, `desired.json`, `operations.json`, `runtime.json`, `status.json` |
 | `agent` | `join`, the daemon tasks, fencing, local status |
-| `reconciler` | level-triggered convergence loop, health checks, at-most-once operations |
+| `reconciler` | level-triggered convergence loop, health checks, at-most-once operations, service identities of system workloads |
+| `postgres` | one supervisor task per `postgres` instance (`instance.rs`), the spec (`spec.rs`), rendered files (`files.rs`), idempotent SQL (`sql.rs`), a minimal wire-protocol client over the Unix socket (`wire.rs`), WAL-G commands (`walg.rs`), the wake API (`wake.rs`) |
 | `runtime::containerd` | containerd 2.x driver (gRPC over the unix socket) |
 | `network` | WireGuard (`oxarium0`) via netlink, per-container netns + CNI bridge (`oxarium-br0`), nftables table `inet oxarium_node` |
-| `storage` | storage driver trait + `dir` implementation (ZFS comes with iteration 3) |
+| `storage` | storage driver trait, `dir` (directories, usage measured) and `zfs` (one dataset per volume, `zfs` CLI behind a trait) |
 | `metrics` | usage from `/proc` and cgroup v2 |
 
 ### Join
@@ -148,6 +151,97 @@ describes the agent side.
   (bridge input, overlay addresses). Outbound traffic to non-fleet addresses is
   masqueraded; fleet traffic keeps its source address.
 
+### Postgres instances (`kind: postgres`)
+
+One supervisor task per database (`src/postgres/instance.rs`); the
+reconciler allocates its address, opens the firewall for it before it
+starts, merges its view into the report and hands it operations.
+
+- **Image:** `images/postgres/` builds `oxarium/postgres:18.7-1` from the
+  digest-pinned `postgres:18-trixie` (18.7), WAL-G 3.0.10 (SHA-256 checked),
+  pgvector 1.0.0 (PGDG). Only `plpgsql`, `vector`, `pg_stat_statements`,
+  `pgcrypto`, `citext` and `pg_trgm` are installable; `gosu` is removed; the
+  container runs as uid 999 with a read-only root, no capabilities and the
+  agent's seccomp profile. `oxarium-pg-entry` initialises a new cluster or
+  restores one (`backup-fetch` + `recovery.signal` with the restore target)
+  and then `exec`s `postgres`.
+- **Volume** (storage driver, quota from `storage.size_bytes`) mounted at
+  `/var/lib/postgresql`: `data/` (PGDATA), `conf/` (rendered by the agent:
+  `postgresql.conf` from `settings` and `resources`, `pg_hba.conf`,
+  `pg_ident.conf`), `secrets/` (0700, uid 999: WAL-G JSON configs with the
+  S3 keys and the libsodium key), `run/` (the Unix socket, 0700), `state/`.
+- **Network:** `listen_addresses` is the instance address only. `pg_hba`:
+  `scram-sha-256` from each `ingress_from` CIDR and the node (bridge
+  gateway), `reject` otherwise; the superuser `postgres` is reachable only
+  over the local socket (peer auth, mapped). nftables: TCP 5432 only from
+  `ingress_from` and the node (routed and bridged traffic), nothing else.
+- **Convergence** over the socket (minimal wire-protocol client, no libpq):
+  roles `app`/`migration`/`readonly` get the given SCRAM verifiers (never
+  a password), database `main`, schemas `public`, `_platform` and
+  `extensions`, grants, the migration tables, the event trigger that grants
+  usage on new schemas, the `extensions` list (created in schema
+  `extensions`; dropped only by `postgres.extension_drop`), settings with
+  `pg_reload_conf()`.
+  Restart only when a restart-only setting, the resources or the image change.
+- **Sleep and wake:** with `sleep_after_s`, the task checks
+  `pg_stat_activity` for client sessions; idle for that long →
+  `pg_switch_wal()`, wait for the archiver, `CHECKPOINT` (so the shutdown
+  checkpoint is small and never outlasts the stop grace on a slow disk,
+  which would end in an immediate shutdown and a crash recovery on the
+  next wake), smart then fast shutdown, task deleted, state `sleeping`
+  (container, address and volume kept). A wake before the shutdown starts
+  cancels the sleep. The wake API
+  (`POST https://<overlay>:8491/node/v1/instances/{id}/wake`, TLS 1.3, node
+  certificate as server certificate, client certificate from the fleet CA
+  with SAN `urn:oxarium:service:db-router:<id>`) starts it; concurrent
+  wakes coalesce into one start. `200 {address, port, woke, duration_ms}`,
+  `404 instance_not_found`, `409 instance_not_wakeable` (stopped, failed,
+  retiring), `503 wake_timeout` (15 s).
+- **Backups:** `archive_command` = `wal-g wal-push` when `backup` is set;
+  base backups every `backup.full_every_s` (and with the `postgres.backup`
+  operation) in a task of their own, retention by count, at most two
+  concurrent base backups per node. Reported: `backups`, `last_archived_wal`, `archive_failing` (from
+  `pg_stat_archiver`). `restore` (`latest`, a backup name or a time) runs
+  only on an empty volume.
+- **Stopped** (`run: stopped`): WAL switch + archive flush, clean shutdown,
+  `last_archived_wal` reported; removal keeps the volume (deleted only by
+  `volume.delete`, refused with `volume_attached` while in use).
+- **Quota (`dir` driver):** usage measured every 60 s; over the quota the
+  database becomes read-only (`default_transaction_read_only`, tenant
+  sessions terminated) and the report says `over_quota`; it becomes
+  writable again once usage is below the quota (raised quota, or data
+  removed by the platform). ZFS enforces `quota` itself.
+- **Operations:** `postgres.backup`, `postgres.system_migration` (runs the
+  given statements once in a transaction, records the name in
+  `_platform.system_migrations`, result `{applied}`), `postgres.extension_drop`
+  (no `CASCADE`; fails with the dependency error).
+
+### Storage drivers
+
+- `dir` (default): one directory per volume under `storage.dir`, owned by
+  the workload's user; usage from a directory walk (no symlinks, one
+  filesystem) every 60 s.
+- `zfs`: one dataset per volume under `zfs_parent` (`quota`, `compression=zstd`,
+  `atime=off`, `recordsize=16k`), destroyed only by
+  `volume.delete`. The `zfs` CLI sits behind a trait; the unit tests mock it.
+  It has not run against a real pool yet.
+- Volumes are reported in `volumes[]` (`id`, `instance_id`, `used_bytes`,
+  `quota_bytes`); `volume.delete` refuses a volume that is attached.
+
+### System workloads (`network: host`, `identity`)
+
+A container instance with `network: host` shares the node's network
+namespace (no address; its own UTS namespace, hostname = container id);
+its `host_ports` are opened in nftables on the
+given interface (`overlay`, `advertise`, `loopback`) for `allow_from` only.
+With `identity` (e.g. `db-router`) the agent generates a P-256 key, gets a
+service certificate from `POST /agent/v1/instances/{id}/certificate`,
+renews it at `renew_after` (same key) and mounts
+`/run/oxarium/identity/{key,cert,ca}.pem` read-only; the workload gets
+`OXARIUM_NODE_ID`, `OXARIUM_INSTANCE_ID`, `OXARIUM_OVERLAY_ADDRESS`,
+`OXARIUM_ADVERTISE_ADDRESS`, `OXARIUM_CONTROL_PLANE_URL` and
+`OXARIUM_IDENTITY_DIR`.
+
 ## Configuration
 
 Precedence: defaults < `/etc/oxarium-node/config.toml` < `OXARIUM_NODE_*`
@@ -165,7 +259,12 @@ together.
 | `cni_bin_dir` | `OXARIUM_NODE_CNI_BIN_DIR` | `/opt/cni/bin` |
 | `nft_binary` | `OXARIUM_NODE_NFT_BINARY` | `/usr/sbin/nft` |
 | `shim_search_path` | — | `/usr/local/bin`, `/usr/bin`, `/usr/local/sbin`, `/usr/sbin` |
-| `storage_dir` | `OXARIUM_NODE_STORAGE_DIR` | `/var/lib/oxarium-node/volumes` |
+| `[storage] driver` | `OXARIUM_NODE_STORAGE_DRIVER` | `dir` (`dir` or `zfs`) |
+| `[storage] zfs_parent` | `OXARIUM_NODE_STORAGE_ZFS_PARENT` | — (required for `zfs`, e.g. `tank/oxarium`) |
+| `[storage] dir` (alias `storage_dir`) | `OXARIUM_NODE_STORAGE_DIR` | `/var/lib/oxarium-node/volumes` (`zfs`: mount root of the datasets) |
+| `wake_port` | — | `8491` (`0` disables the wake API) |
+| `insecure_registries` (dev only) | `OXARIUM_NODE_INSECURE_REGISTRIES` (comma list) | — (`host:port` pulled over plain HTTP) |
+| `instance_hosts` (dev only) | `OXARIUM_NODE_INSTANCE_HOSTS` (comma list of `name=IPv4`) | — (extra `/etc/hosts` entries for instances) |
 | `disk_path` | `OXARIUM_NODE_DISK_PATH` | `/var/lib/containerd` |
 | `instance_dns` | `OXARIUM_NODE_INSTANCE_DNS` (comma list) | `1.1.1.1, 9.9.9.9` |
 | `advertise_address` | `OXARIUM_NODE_ADVERTISE_ADDRESS` | detected (route to the server) |
@@ -214,7 +313,30 @@ admin API on `127.0.0.1:8491`).
 ```sh
 dev/build.sh          # static binaries -> dev/.bin, images oxarium-nodes/{node,fakecp}:dev
 dev/e2e.sh            # build, run the 8 scenarios, tear down (KEEP=1 keeps it running)
+dev/e2e-postgres.sh   # managed Postgres: data plane, 5 nodes, 12 scenarios + measurements
 ```
+
+**Managed Postgres (iteration 3).** `dev/compose.dataplane.yaml` (project
+`oxarium-dataplane`, network `oxarium_default`) runs the dev registry
+`oxarium-registry` (`127.0.0.1:5490`) and the S3 store `oxarium-s3`
+(SeaweedFS, `127.0.0.1:9490`, dev credentials in `dev/dataplane/s3.json`).
+`images/postgres/build.sh` builds the Postgres image and pushes it to the dev
+registry (prints `oxarium/postgres:18.7-1@sha256:…`). `dev/compose.postgres.yaml`
+adds the `db` (pool `db-free`) and `edge` (pool `edge`) nodes, attaches
+every node to `oxarium_default`, lets nodes pull from the dev registry over
+HTTP (`OXARIUM_NODE_INSECURE_REGISTRIES`) and gives instances an
+`/etc/hosts` entry for `oxarium-s3` (`OXARIUM_NODE_INSTANCE_HOSTS`).
+`dev/e2e-postgres.sh` starts the data plane if it is not running (and
+removes it afterwards only then), uses a fresh bucket per run, and covers
+create, isolation, extensions, sleep/wake (50 sleeping databases), PITR,
+move, volumes, quota, the db-router system workload, system migrations,
+agent restart and secret leaks. `SKIP_BUILD=1`, `SLEEPERS=n`, `KEEP=1` and
+`KEEP_ON_FAIL=1` adjust it. The wake benchmark waits (up to 5 minutes) for
+the disk to settle after the 50 initialisations. A `503 wake_timeout` is
+retried like a router would (every database must wake); wake latency
+against the 1.5 s target and timeouts are reported as warnings with the
+host's I/O pressure, since the target is for production disks, not a shared
+dev host.
 
 The node entrypoint moves itself into a child cgroup (cgroup v2 delegation),
 starts containerd, joins when `OXARIUM_NODE_JOIN_TOKEN` is set, and supervises
@@ -261,6 +383,9 @@ RESET_BACKEND=1 dev/integration.sh    # recreate it with an empty database first
   generations with long-poll wake-up, report intake, revocation) with
   in-memory runtime/network drivers.
 - `dev/e2e.sh`: the eight scenarios on real containerd/WireGuard/nftables.
+- `dev/e2e-postgres.sh`: managed Postgres on the same dev fleet (see "Dev
+  cluster"). The ZFS driver is covered by unit tests with a mocked `zfs`
+  command only.
 - `dev/integration.sh`: the same dev nodes against the real control plane
   (`../backend`), see "Dev cluster".
 
@@ -294,22 +419,51 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
 2. **Firewall additions:** besides the contract's default policy, instances
    cannot reach link-local/metadata addresses or any node's own services
    (overlay addresses, bridge input), and fleet source addresses are accepted
-   only on `oxarium0`/`oxarium-br0` (anti-spoofing). The iteration-3 wake API on the
-   overlay will need an explicit exception for routers.
+   only on `oxarium0`/`oxarium-br0` (anti-spoofing). On `oxarium0` the node
+   accepts only ICMP, the wake API (from the overlay range) and listed
+   `host_ports`; everything else arriving over the overlay is dropped. A
+   listed host port is also closed on every interface it is not listed for
+   (`lo` excepted), so a workload bound to all addresses is not exposed on
+   the public interface. The agent does not close the host's other ports
+   on the advertise interface (SSH and the like are the operator's).
 3. **Peer validation:** a peer's `allowed_ips` must lie inside the overlay or
    instance ranges, may not overlap other peers or cover this node's own
    addresses; such peers are dropped (others kept).
 4. **Certificate renewal keeps the key** (rotation is allowed, not required).
-5. **Instance kinds other than `container`** are reported `failed`
-   `unsupported_kind`; malformed specs `failed` `invalid_spec: …`.
+5. **Instance kinds other than `container` and `postgres`** are reported
+   `failed` `unsupported_kind`; malformed specs `failed` `invalid_spec: …`.
+6. **Postgres (iteration 3):**
+   - `sleep_after_s` is accepted from 10 s (the admin API's minimum is 60;
+     the e2e test uses 10 s). `null` never sleeps.
+   - `backup: null` sets `archive_command = '/bin/true'` (WAL recycled, no
+     PITR, `backups: []`).
+   - Over quota the agent terminates **all** tenant sessions (`app`,
+     `migration`, `readonly`, project roles), not only `app`; the read-only
+     state is a default a session can override, so the `dir` quota is soft
+     (see SECURITY.md).
+   - Extensions are created in schema `extensions`, which is on the
+     database's `search_path` (`"$user", public, extensions`).
+   - WAL-G reads a JSON config file in the volume's `secrets/` (0600, uid
+     999) instead of environment variables, so no secret is in the
+     container spec stored by containerd.
+   - A restore from another database's prefix (`init.from_prefix`) decrypts
+     with this spec's `backup.encryption_key`: source and target must share
+     the key (the spec has no separate source key).
+   - Operations of one database run in its supervisor task, in order with
+     its convergence. Base backups are the exception: they run as their own
+     task, so convergence and other operations go on meanwhile; a
+     `postgres.backup` while one runs is answered when it ends.
+   - At most four new clusters initialise at once per node; the others
+     report `pending` ("waiting for an initialisation slot"). Wakes and
+     restarts are not limited.
 
 ## What the backend must match
 
 - The agent listener must send the **fleet CA in its certificate chain**
   (leaf + CA); the pin is checked against a certificate in the presented chain.
 - Node certificates: `CN=<node_id>`, SAN URI `urn:oxarium:node:<node_id>`,
-  issued for the CSR's key, EKU clientAuth. `ca_pem` in the join answer must
-  be the pinned CA.
+  issued for the CSR's key, EKU clientAuth and serverAuth (the wake API
+  serves it). `ca_pem` in the join answer must be the pinned CA.
 - Problem documents need the `code` field (`node_revoked`,
   `client_certificate_required`, `certificate_expired`, `join_token_invalid`).
   An **expired client certificate**: the Oxarium backend accepts it during
@@ -325,17 +479,56 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
   when listed again; stop listing ids with a final result.
 - Instance ids and operation ids must be UUIDs; `generation` ≥ 1.
 - `report_interval_seconds` is honoured within 1–300 s.
+- Service certificates (`POST /agent/v1/instances/{id}/certificate`, body
+  `{csr_pem}`, answer `{certificate_pem, ca_pem, renew_after}`): issued for
+  the CSR's key, SAN URI `urn:oxarium:service:<identity>:<instance id>`,
+  no DNS name, EKU clientAuth and serverAuth, only for instances of the
+  calling node whose spec has `identity`. The agent checks SAN and key
+  before installing it.
+- The db-router calls the wake API with `POST {}` and a client certificate
+  with SAN `urn:oxarium:service:db-router:<id>`; it must verify the server
+  certificate against the fleet CA and SAN `urn:oxarium:node:<node_id>`
+  (the router in `../router` does).
+- Postgres operation params: `postgres.backup {instance_id}` → result
+  `{backup}`; `postgres.system_migration {instance_id, name, sql}` →
+  `{applied}`; `postgres.extension_drop {instance_id, name}` (fails with
+  `extension_in_use` when objects depend on it); `volume.delete
+  {volume_id}` (fails `volume_attached` while an instance uses it).
+- The agent creates `_platform.migrations` (`id`, `name` unique,
+  `checksum`, `applied_at`; `migration` may `SELECT, INSERT`) for tenant
+  migrations, and records system migrations by `name` in
+  `_platform.system_migrations` (superuser only).
 
 ## Measurements
 
+Binary (static-pie, stripped, musl): 5,657,296 bytes (iteration 2:
+5,115,120; the growth is the Postgres supervisor, the wake API server and
+the storage drivers).
+
 From `dev/e2e.sh` (section "idle footprint"), agent on node1 with one
 instance, health check every 5 s, reports every 5 s, long-poll open:
+RSS 5,548 kB (iteration 2: 5,064–5,084 kB), CPU over 60 s 0.18 %
+(0.05–0.08 % on a quiet host; this run shared the host with other
+builds).
+
+From `dev/e2e-postgres.sh` (50 sleeping databases plus 2 running on one
+node, nested containerd on a shared disk whose I/O pressure sat at
+30–50 %):
 
 | | |
 | --- | --- |
-| binary (static-pie, stripped, musl) | 5,115,120 bytes |
-| RSS (`VmRSS`) | 5,064–5,084 kB (two runs) |
-| CPU over 60 s (`utime+stime`) | 0.05–0.08 % |
+| agent RSS, 52 databases | 7,052 kB (50 asleep) – 7,196 kB |
+| agent CPU, 52 databases | 1.4 % |
+| running instance (Postgres 18, idle) | 50–60 MB |
+| create (first image pull) / cold start | 37 s / 14 s |
+| wake, agent `duration_ms` | p50 183 ms, p95 6.4 s, no timeouts |
+| restore to a point in time | 22 s |
+
+The 16 slow wakes (1.3–8.1 s) were the first 16 of the round, while the
+disk was still writing back the 50 clusters initialised just before; the
+other 34 took 133–352 ms. On this host an `O_DSYNC` 8 kB write took up
+to 1.5 s at the worst moments: wake latency here is the disk's, the agent
+adds a few milliseconds.
 
 ## Known issue: gVisor in the dev cluster
 

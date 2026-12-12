@@ -886,6 +886,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tonic",
  "tonic-prost",

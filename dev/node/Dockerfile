@@ -7,10 +7,13 @@ FROM debian:trixie-slim
 ARG NFTABLES_VERSION=1.1.3-1
 ARG IPROUTE2_VERSION=6.15.0-1
 ARG WIREGUARD_TOOLS_VERSION=1.0.20210914-3
+# psql and openssl are test tooling for dev/e2e-postgres.sh.
+ARG PSQL_VERSION=17.12-0+deb13u1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl zstd procps kmod iputils-ping \
+      ca-certificates curl zstd procps kmod iputils-ping openssl \
       nftables=${NFTABLES_VERSION} iproute2=${IPROUTE2_VERSION} wireguard-tools=${WIREGUARD_TOOLS_VERSION} \
+      postgresql-client-17=${PSQL_VERSION} \
  && rm -rf /var/lib/apt/lists/*
 
 # containerd 2.3 LTS, static build (includes ctr and the runc v2 shim).

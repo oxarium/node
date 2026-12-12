@@ -9,7 +9,11 @@
 //! `urn:oxarium:node:<id>`, configurable lifetime), mTLS identification,
 //! per-node generations with long-poll wake-up, report intake (final
 //! operation results drop the operation), WireGuard peer lists, overlay and
-//! instance subnet allocation, revocation (`403 node_revoked`).
+//! instance subnet allocation, revocation (`403 node_revoked`), service
+//! certificates of instances with an `identity` (iteration 3).
+//!
+//! Admin extras for tests: `POST /admin/service-certificates` mints a key
+//! and service certificate (a stand-in DB router client).
 
 pub mod pki;
 
@@ -46,6 +50,8 @@ pub struct Options {
     /// Names/IPs in the server certificate.
     pub hosts: Vec<String>,
     pub cert_ttl: Duration,
+    /// Lifetime of service certificates (renewal tests use short ones).
+    pub service_cert_ttl: Duration,
     pub report_interval_seconds: u64,
 }
 
@@ -57,6 +63,7 @@ impl Default for Options {
             state_path: None,
             hosts: vec!["localhost".into(), "127.0.0.1".into()],
             cert_ttl: Duration::from_secs(24 * 3600),
+            service_cert_ttl: Duration::from_secs(24 * 3600),
             report_interval_seconds: 10,
         }
     }
@@ -93,7 +100,17 @@ pub struct Node {
     pub last_report_at: Option<OffsetDateTime>,
     pub reports: u64,
     pub certificates_issued: u32,
+    /// Service certificates issued, per instance id.
+    #[serde(default)]
+    pub service_certificates: HashMap<String, u32>,
+    /// Final operation results as first reported, per operation id (the
+    /// agent stops reporting an operation once it is no longer listed).
+    #[serde(default)]
+    pub operation_results: HashMap<String, Value>,
 }
+
+/// Bound on `operation_results` per node (a test tool, but never unbounded).
+const MAX_OPERATION_RESULTS: usize = 10_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Persisted {
@@ -315,10 +332,12 @@ async fn join(State(inner): State<AppState>, body: axum::body::Bytes) -> Respons
             generation: 1,
             instances: vec![],
             operations: vec![],
+            operation_results: HashMap::new(),
             last_report: None,
             last_report_at: None,
             reports: 0,
             certificates_issued: 1,
+            service_certificates: HashMap::new(),
         };
         // Every other node gets a new peer.
         let others: Vec<String> = d.nodes.iter().map(|n| n.id.clone()).collect();
@@ -383,6 +402,44 @@ async fn renew(
     .into_response()
 }
 
+/// `POST /agent/v1/instances/{id}/certificate`: only for an instance of
+/// the calling node whose spec has an `identity`.
+async fn instance_certificate(
+    State(inner): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Path(instance_id): Path<String>,
+    Json(body): Json<RenewBody>,
+) -> Response {
+    let node = match authenticate(&inner, &peer) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let identity = node
+        .instances
+        .iter()
+        .find(|i| i["id"].as_str() == Some(instance_id.as_str()))
+        .and_then(|i| i["spec"]["identity"].as_str().map(str::to_owned));
+    let Some(identity) = identity else { return problem(StatusCode::NOT_FOUND, "instance_not_found") };
+    let ca = inner.read(|d| pki::Ca { cert_pem: d.ca_cert_pem.clone(), key_pem: d.ca_key_pem.clone() });
+    let ttl = time::Duration::try_from(inner.options.service_cert_ttl).unwrap_or(time::Duration::hours(24));
+    let Ok(cert_pem) = ca.service_cert(&body.csr_pem, &identity, &instance_id, ttl) else {
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    };
+    inner.with(|d| {
+        if let Some(n) = d.nodes.iter_mut().find(|n| n.id == node.id) {
+            *n.service_certificates.entry(instance_id.clone()).or_default() += 1;
+        }
+    });
+    tracing::info!(node = %node.id, instance = %instance_id, %identity, "service certificate issued");
+    let renew_after: OffsetDateTime = OffsetDateTime::now_utc() + ttl * 2 / 3;
+    Json(json!({
+        "certificate_pem": cert_pem,
+        "ca_pem": ca.cert_pem,
+        "renew_after": renew_after.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
+    }))
+    .into_response()
+}
+
 #[derive(Deserialize)]
 struct DesiredQuery {
     #[serde(default)]
@@ -422,13 +479,13 @@ async fn report(State(inner): State<AppState>, Extension(peer): Extension<Peer>,
         Ok(n) => n,
         Err(r) => return r,
     };
-    let finished: Vec<String> = body
+    let finished: Vec<(String, Value)> = body
         .get("operations")
         .and_then(Value::as_array)
         .map(|ops| {
             ops.iter()
                 .filter(|o| matches!(o.get("state").and_then(Value::as_str), Some("succeeded" | "failed")))
-                .filter_map(|o| o.get("id").and_then(Value::as_str).map(str::to_owned))
+                .filter_map(|o| o.get("id").and_then(Value::as_str).map(|id| (id.to_owned(), o.clone())))
                 .collect()
         })
         .unwrap_or_default();
@@ -440,9 +497,14 @@ async fn report(State(inner): State<AppState>, Extension(peer): Extension<Peer>,
         n.reports += 1;
         n.last_report = Some(body.clone());
         n.last_report_at = Some(OffsetDateTime::now_utc());
+        for (id, op) in &finished {
+            if n.operation_results.len() < MAX_OPERATION_RESULTS || n.operation_results.contains_key(id) {
+                n.operation_results.entry(id.clone()).or_insert_with(|| op.clone());
+            }
+        }
         let before = n.operations.len();
         n.operations
-            .retain(|o| !o.get("id").and_then(Value::as_str).is_some_and(|id| finished.iter().any(|f| f == id)));
+            .retain(|o| !o.get("id").and_then(Value::as_str).is_some_and(|id| finished.iter().any(|(f, _)| f == id)));
         if n.operations.len() != before {
             n.generation += 1;
             true
@@ -492,6 +554,7 @@ async fn admin_nodes(State(inner): State<AppState>) -> Response {
                     "overlay_address": n.overlay_address, "instance_subnet": n.instance_subnet,
                     "advertise_address": n.advertise_address, "generation": n.generation, "reports": n.reports,
                     "certificates_issued": n.certificates_issued,
+                    "service_certificates": n.service_certificates,
                     "last_report_at": n.last_report_at.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok()),
                 })
             })
@@ -529,6 +592,29 @@ async fn admin_operations(
     match set_list(&inner, &id, |n| n.operations = list) {
         Some(g) => Json(json!({ "generation": g })).into_response(),
         None => problem(StatusCode::NOT_FOUND, "not_found"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ServiceCertRequest {
+    identity: String,
+    instance_id: String,
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
+}
+
+/// Test helper: a key and a service certificate for any identity.
+async fn admin_service_certificate(State(inner): State<AppState>, Json(req): Json<ServiceCertRequest>) -> Response {
+    let ca = inner.read(|d| pki::Ca { cert_pem: d.ca_cert_pem.clone(), key_pem: d.ca_key_pem.clone() });
+    let ttl = time::Duration::seconds(req.ttl_seconds.unwrap_or(3600).clamp(60, 30 * 86400));
+    match ca.service_keypair(&req.identity, &req.instance_id, ttl) {
+        Ok((cert_pem, key_pem)) => {
+            Json(json!({ "certificate_pem": cert_pem, "key_pem": key_pem, "ca_pem": ca.cert_pem })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot mint a service certificate");
+            problem(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+        }
     }
 }
 
@@ -654,6 +740,7 @@ fn agent_router(inner: Arc<Inner>) -> Router {
         .route("/agent/v1/certificate", post(renew))
         .route("/agent/v1/desired", get(desired))
         .route("/agent/v1/report", post(report))
+        .route("/agent/v1/instances/{id}/certificate", post(instance_certificate))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(inner)
 }
@@ -667,6 +754,7 @@ fn admin_router(inner: Arc<Inner>) -> Router {
         .route("/admin/nodes/{id}/instances", put(admin_instances))
         .route("/admin/nodes/{id}/operations", put(admin_operations))
         .route("/admin/nodes/{id}/revoke", post(admin_revoke))
+        .route("/admin/service-certificates", post(admin_service_certificate))
         .with_state(inner)
 }
 

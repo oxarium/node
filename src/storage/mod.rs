@@ -1,16 +1,28 @@
-//! Storage driver: per-instance persistent volumes.
+//! Storage drivers: persistent volumes of `postgres` instances.
 //!
-//! Iteration 2 ships the interface and the `dir` implementation (plain
-//! directories, for self-host without ZFS). The ZFS driver (datasets with
-//! quotas, snapshots, clones, `zfs send/recv`) plugs in here in iteration 3;
-//! container instances of iteration 2 have no volumes, so the reconciler
-//! does not call it yet.
+//! * [`dir::DirStorage`]: one directory per volume; usage is measured by
+//!   walking the tree and the quota is enforced by the Postgres supervisor
+//!   (read-only database when over quota, see `database.md`).
+//! * [`zfs::ZfsStorage`]: one dataset per volume (`compression=zstd`,
+//!   `recordsize=16k`, `quota`), mounted at the same path a `dir` volume
+//!   would have, so everything above the driver is identical.
+//!
+//! A volume directory belongs to the agent (root, 0700). Workloads only ever
+//! see a subdirectory of it (`pg/` for Postgres); `volume.json` next to it
+//! records the quota and the owning instance and is out of their reach.
 
 pub mod dir;
+pub mod zfs;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageError(pub String);
@@ -28,31 +40,168 @@ pub struct VolumeInfo {
     pub id: String,
     pub path: PathBuf,
     pub used_bytes: u64,
-    /// `None` when the driver cannot enforce a quota (`dir`).
     pub quota_bytes: Option<u64>,
+    /// Instance the volume was prepared for (from `volume.json`).
+    pub instance_id: Option<String>,
 }
+
+/// `volume.json` in the volume directory.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VolumeMeta {
+    pub quota_bytes: Option<u64>,
+    pub instance_id: Option<String>,
+}
+
+pub const META_FILE: &str = "volume.json";
 
 pub trait StorageDriver: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
-    /// Creates the volume if missing and returns its mount source.
+    /// Whether the filesystem itself enforces the quota (`zfs`).
+    fn enforces_quota(&self) -> bool;
+
+    /// Creates the volume if missing (or updates its quota) and returns
+    /// its directory.
     fn prepare(
         &self,
         volume_id: &str,
-        size_bytes: u64,
+        quota_bytes: u64,
+        instance_id: &str,
     ) -> impl Future<Output = Result<VolumeInfo, StorageError>> + Send;
 
     /// Deletes the volume and its data. Idempotent.
     fn remove(&self, volume_id: &str) -> impl Future<Output = Result<(), StorageError>> + Send;
 
+    /// Every volume with its usage.
     fn list(&self) -> impl Future<Output = Result<Vec<VolumeInfo>, StorageError>> + Send;
+
+    /// Where the volume is (or would be) mounted.
+    fn path(&self, volume_id: &str) -> PathBuf;
 }
 
-/// Volume ids become path components: `[a-z0-9][a-z0-9-]{0,62}`.
+/// Volume ids become path components and dataset names:
+/// `[a-z0-9][a-z0-9-]{0,62}`.
 pub fn valid_volume_id(id: &str) -> bool {
     let b = id.as_bytes();
     !b.is_empty()
         && b.len() <= 63
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+pub(crate) fn read_meta(dir: &Path) -> VolumeMeta {
+    std::fs::read(dir.join(META_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub(crate) fn write_meta(dir: &Path, meta: &VolumeMeta) -> Result<(), StorageError> {
+    if read_meta(dir) == *meta {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(meta).map_err(|e| StorageError(e.to_string()))?;
+    crate::state::write_atomic(&dir.join(META_FILE), &bytes).map_err(|e| StorageError(format!("volume.json: {e}")))
+}
+
+/// The configured driver (chosen at start-up).
+pub enum AnyStorage {
+    Dir(dir::DirStorage),
+    Zfs(zfs::ZfsStorage<zfs::SystemZfs>),
+}
+
+impl StorageDriver for AnyStorage {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Dir(d) => d.name(),
+            Self::Zfs(z) => z.name(),
+        }
+    }
+
+    fn enforces_quota(&self) -> bool {
+        match self {
+            Self::Dir(d) => d.enforces_quota(),
+            Self::Zfs(z) => z.enforces_quota(),
+        }
+    }
+
+    async fn prepare(&self, volume_id: &str, quota_bytes: u64, instance_id: &str) -> Result<VolumeInfo, StorageError> {
+        match self {
+            Self::Dir(d) => d.prepare(volume_id, quota_bytes, instance_id).await,
+            Self::Zfs(z) => z.prepare(volume_id, quota_bytes, instance_id).await,
+        }
+    }
+
+    async fn remove(&self, volume_id: &str) -> Result<(), StorageError> {
+        match self {
+            Self::Dir(d) => d.remove(volume_id).await,
+            Self::Zfs(z) => z.remove(volume_id).await,
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<VolumeInfo>, StorageError> {
+        match self {
+            Self::Dir(d) => d.list().await,
+            Self::Zfs(z) => z.list().await,
+        }
+    }
+
+    fn path(&self, volume_id: &str) -> PathBuf {
+        match self {
+            Self::Dir(d) => d.path(volume_id),
+            Self::Zfs(z) => z.path(volume_id),
+        }
+    }
+}
+
+/// Usage of every volume, refreshed every `interval` (and on demand).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeUsage {
+    pub volumes: HashMap<String, VolumeInfo>,
+    /// Last listing error, if the last refresh failed.
+    pub error: Option<String>,
+}
+
+pub struct UsageMonitor {
+    pub rx: watch::Receiver<Arc<VolumeUsage>>,
+    refresh: Arc<tokio::sync::Notify>,
+}
+
+impl UsageMonitor {
+    /// Starts the measuring task.
+    pub fn spawn<S: StorageDriver>(storage: Arc<S>, interval: Duration) -> Self {
+        let (tx, rx) = watch::channel(Arc::new(VolumeUsage::default()));
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let notify = refresh.clone();
+        tokio::spawn(async move {
+            loop {
+                let usage = match storage.list().await {
+                    Ok(list) => {
+                        VolumeUsage { volumes: list.into_iter().map(|v| (v.id.clone(), v)).collect(), error: None }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot measure volumes");
+                        VolumeUsage { volumes: tx.borrow().volumes.clone(), error: Some(e.0) }
+                    }
+                };
+                tx.send_if_modified(|current| {
+                    if **current == usage {
+                        false
+                    } else {
+                        *current = Arc::new(usage);
+                        true
+                    }
+                });
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    () = notify.notified() => {}
+                }
+            }
+        });
+        Self { rx, refresh }
+    }
+
+    pub fn refresh(&self) {
+        self.refresh.notify_one();
+    }
 }

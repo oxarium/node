@@ -70,6 +70,16 @@ pub struct RenewResponse {
     pub renew_after: Option<OffsetDateTime>,
 }
 
+/// `POST /agent/v1/instances/{instance_id}/certificate` answer (service
+/// identity of a system workload).
+#[derive(Clone, Debug, Deserialize)]
+pub struct ServiceCertificateResponse {
+    pub certificate_pem: String,
+    pub ca_pem: String,
+    #[serde(with = "time::serde::rfc3339::option", default)]
+    pub renew_after: Option<OffsetDateTime>,
+}
+
 /// Top level of `GET /agent/v1/desired`. Instances and operations are kept
 /// as raw JSON so one malformed entry cannot poison the whole snapshot.
 #[derive(Clone, Debug, Deserialize)]
@@ -95,6 +105,8 @@ pub enum InstanceState {
     Stopping,
     Stopped,
     Failed,
+    /// `postgres` only: stopped by the agent for idleness, wakeable.
+    Sleeping,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,6 +138,42 @@ pub struct InstanceReport {
     pub started_at: Option<OffsetDateTime>,
     pub healthy: Option<bool>,
     pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postgres: Option<PostgresReport>,
+}
+
+/// Report addition of a `postgres` instance.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostgresReport {
+    pub size_bytes: u64,
+    pub connections: u32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_active_at: Option<OffsetDateTime>,
+    pub last_archived_wal: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_archived_wal_at: Option<OffsetDateTime>,
+    pub archive_failing: bool,
+    pub over_quota: bool,
+    pub backups: Vec<BackupReport>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupReport {
+    pub name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VolumeReport {
+    pub id: String,
+    pub driver: String,
+    pub bytes_used: u64,
+    pub quota_bytes: Option<u64>,
+    pub instance_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -150,6 +198,7 @@ pub struct Report {
     pub instances: Vec<InstanceReport>,
     pub operations: Vec<OperationReport>,
     pub wireguard: WireguardReport,
+    pub volumes: Vec<VolumeReport>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

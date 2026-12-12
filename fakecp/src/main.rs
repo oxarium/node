@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! oxarium-fakecp [--agent-bind ADDR] [--admin-bind ADDR] [--state FILE]
-//!             [--host NAME]... [--cert-ttl SECONDS] [--report-interval SECONDS]
+//!             [--host NAME]... [--cert-ttl SECONDS] [--service-cert-ttl SECONDS]
+//!             [--report-interval SECONDS]
 //! ```
 
 use std::net::SocketAddr;
@@ -33,6 +34,10 @@ fn parse(args: &[String]) -> Result<oxarium_fakecp::Options, String> {
             "--state" => o.state_path = Some(PathBuf::from(value)),
             "--host" => o.hosts.push(value),
             "--cert-ttl" => o.cert_ttl = Duration::from_secs(value.parse().map_err(|e| format!("--cert-ttl: {e}"))?),
+            "--service-cert-ttl" => {
+                o.service_cert_ttl =
+                    Duration::from_secs(value.parse().map_err(|e| format!("--service-cert-ttl: {e}"))?);
+            }
             "--report-interval" => {
                 o.report_interval_seconds = value.parse().map_err(|e| format!("--report-interval: {e}"))?;
             }

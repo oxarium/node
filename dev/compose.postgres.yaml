@@ -1,0 +1,86 @@
+# Override of compose.yaml for managed Postgres (iteration 3): every node
+# also joins `oxarium_default` (dev registry and S3 store from
+# compose.dataplane.yaml), pulls from the dev registry over plain HTTP, and
+# two nodes are added: `db` (pool db-free, Postgres instances) and `edge`
+# (pool edge, the DB router system workload).
+#
+#   docker compose -f dev/compose.yaml -f dev/compose.postgres.yaml up -d
+#
+# OXARIUM_S3_ADDRESS (the IP of oxarium-s3 on oxarium_default) lets
+# instances, which do not use Docker's DNS, resolve `oxarium-s3`.
+networks:
+  oxarium_default:
+    name: oxarium_default
+    external: true
+
+x-dataplane-env: &dataplane-env
+  OXARIUM_NODE_SERVER: ${OXARIUM_NODE_SERVER:-https://fakecp:8443}
+  OXARIUM_NODE_CA_PIN: ${OXARIUM_NODE_CA_PIN:-}
+  OXARIUM_NODE_LOG_FORMAT: ${OXARIUM_NODE_LOG_FORMAT:-json}
+  OXARIUM_NODE_LOG_LEVEL: ${OXARIUM_NODE_LOG_LEVEL:-info}
+  OXARIUM_NODE_INSECURE_REGISTRIES: oxarium-registry:5000
+  OXARIUM_NODE_INSTANCE_HOSTS: oxarium-s3=${OXARIUM_S3_ADDRESS:-127.0.0.1}
+
+x-dataplane-node: &dataplane-node
+  image: oxarium-nodes/node:dev
+  privileged: true
+  cgroup: private
+  init: true
+  networks: [oxarium-fleet, oxarium_default]
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  fakecp:
+    # Short service certificates: the e2e watches a renewal (at 2/3).
+    command:
+      - --agent-bind=0.0.0.0:8443
+      - --admin-bind=0.0.0.0:8491
+      - --state=/data/fakecp.json
+      - --host=fakecp
+      - --report-interval=5
+      - --service-cert-ttl=${FAKECP_SERVICE_CERT_TTL:-86400}
+
+  node1:
+    networks: [oxarium-fleet, oxarium_default]
+    environment:
+      <<: *dataplane-env
+      OXARIUM_NODE_JOIN_TOKEN: ${NODE1_TOKEN:-}
+  node2:
+    networks: [oxarium-fleet, oxarium_default]
+    environment:
+      <<: *dataplane-env
+      OXARIUM_NODE_JOIN_TOKEN: ${NODE2_TOKEN:-}
+  node3:
+    networks: [oxarium-fleet, oxarium_default]
+    environment:
+      <<: *dataplane-env
+      OXARIUM_NODE_JOIN_TOKEN: ${NODE3_TOKEN:-}
+
+  db:
+    <<: *dataplane-node
+    hostname: db
+    environment:
+      <<: *dataplane-env
+      OXARIUM_NODE_JOIN_TOKEN: ${DB_TOKEN:-}
+    volumes:
+      - /lib/modules:/lib/modules:ro
+      - db-containerd:/var/lib/containerd
+      - db-state:/var/lib/oxarium-node
+
+  edge:
+    <<: *dataplane-node
+    hostname: edge
+    environment:
+      <<: *dataplane-env
+      OXARIUM_NODE_JOIN_TOKEN: ${EDGE_TOKEN:-}
+    volumes:
+      - /lib/modules:/lib/modules:ro
+      - edge-containerd:/var/lib/containerd
+      - edge-state:/var/lib/oxarium-node
+
+volumes:
+  db-containerd:
+  db-state:
+  edge-containerd:
+  edge-state:

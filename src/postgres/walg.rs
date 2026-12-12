@@ -1,0 +1,133 @@
+//! WAL-G commands run inside a Postgres container, and parsing of their
+//! output. Arguments are fixed strings; nothing from the control plane is
+//! passed on a command line (credentials live in the 0600 config file).
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use time::OffsetDateTime;
+
+use super::files::{PG_GID, PG_UID, PGDATA, WALG, WALG_CONFIG};
+use crate::protocol::types::BackupReport;
+use crate::runtime::ExecRequest;
+
+const MAX_OUTPUT: usize = 256 * 1024;
+
+fn exec(args: &[&str], timeout: Duration) -> ExecRequest {
+    let mut argv = vec![WALG.to_owned(), "--config".to_owned(), WALG_CONFIG.to_owned()];
+    argv.extend(args.iter().map(|a| (*a).to_owned()));
+    ExecRequest {
+        args: argv,
+        env: vec![
+            "PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin".to_owned(),
+            "HOME=/tmp".to_owned(),
+            "TMPDIR=/tmp".to_owned(),
+        ],
+        uid: PG_UID,
+        gid: PG_GID,
+        cwd: "/tmp".to_owned(),
+        timeout,
+        max_output: MAX_OUTPUT,
+    }
+}
+
+pub fn backup_push() -> ExecRequest {
+    exec(&["backup-push", PGDATA], Duration::from_secs(6 * 3600))
+}
+
+pub fn backup_list() -> ExecRequest {
+    exec(&["backup-list", "--json", "--detail"], Duration::from_secs(120))
+}
+
+pub fn delete_retain(retain_full: u32) -> ExecRequest {
+    let n = retain_full.to_string();
+    exec(&["delete", "retain", "FULL", &n, "--confirm"], Duration::from_secs(600))
+}
+
+#[derive(Deserialize)]
+struct RawBackup {
+    backup_name: String,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    start_time: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    finish_time: Option<OffsetDateTime>,
+    #[serde(default)]
+    compressed_size: Option<u64>,
+    #[serde(default)]
+    uncompressed_size: Option<u64>,
+}
+
+/// `backup-list --json --detail` → newest first, at most `limit`.
+/// WAL-G prints `null` or nothing when the prefix holds no backup.
+pub fn parse_backup_list(stdout: &str, limit: usize) -> Result<Vec<BackupReport>, String> {
+    let text = stdout.trim();
+    if text.is_empty() || text == "null" {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<RawBackup> = serde_json::from_str(text).map_err(|e| format!("backup-list: {e}"))?;
+    let mut out: Vec<BackupReport> = raw
+        .into_iter()
+        .filter(|b| super::spec::valid_backup_name(&b.backup_name))
+        .filter_map(|b| {
+            Some(BackupReport {
+                name: b.backup_name,
+                started_at: b.start_time?,
+                finished_at: b.finish_time?,
+                size_bytes: b.compressed_size.or(b.uncompressed_size).unwrap_or(0),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.finished_at.cmp(&a.finished_at).then_with(|| b.name.cmp(&a.name)));
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// The last lines of a tool's output with every secret replaced, for an
+/// error message.
+pub fn redact_tail(text: &str, secrets: &[&str], max_chars: usize) -> String {
+    let mut clean = text.to_owned();
+    for s in secrets.iter().filter(|s| s.len() >= 4) {
+        clean = clean.replace(s, "<redacted>");
+    }
+    let lines: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
+    let chars: Vec<char> = tail.chars().collect();
+    chars[chars.len().saturating_sub(max_chars)..].iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_list_parsing() {
+        let out = r#"[
+          {"backup_name":"base_000000010000000000000002","time":"2026-12-11T10:00:05Z","wal_file_name":"000000010000000000000002",
+           "start_time":"2026-12-11T10:00:00.123456Z","finish_time":"2026-12-11T10:00:05.5Z","compressed_size":4194304,"uncompressed_size":30000000},
+          {"backup_name":"base_000000010000000000000009","start_time":"2026-12-11T11:00:00Z","finish_time":"2026-12-11T11:00:02Z","compressed_size":10},
+          {"backup_name":"bad name; rm","start_time":"2026-12-11T11:00:00Z","finish_time":"2026-12-11T11:00:02Z"}
+        ]"#;
+        let list = parse_backup_list(out, 10).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "base_000000010000000000000009");
+        assert_eq!(list[1].size_bytes, 4_194_304);
+        assert_eq!(parse_backup_list(out, 1).map(|l| l.len()), Ok(1));
+        assert_eq!(parse_backup_list("null\n", 5), Ok(vec![]));
+        assert!(parse_backup_list("garbage", 5).is_err());
+    }
+
+    #[test]
+    fn redaction() {
+        let text = "INFO start\nERROR: access denied for key s3-secret-1234 at endpoint\n";
+        let r = redact_tail(text, &["s3-secret-1234"], 200);
+        assert!(!r.contains("s3-secret-1234") && r.contains("<redacted>"));
+        assert!(redact_tail(&"x".repeat(1000), &[], 50).len() == 50);
+    }
+
+    #[test]
+    fn commands_are_fixed() {
+        let r = delete_retain(7);
+        assert_eq!(r.args[3..], ["delete", "retain", "FULL", "7", "--confirm"]);
+        assert_eq!((r.uid, r.gid), (999, 999));
+    }
+}

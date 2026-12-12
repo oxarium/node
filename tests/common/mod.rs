@@ -7,25 +7,31 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use oxarium_node::network::{MeshStatus, NetError, NetworkDriver};
+use oxarium_node::network::{InstanceRules, MeshStatus, NetError, NetworkDriver};
 use oxarium_node::runtime::{
-    CreateRequest, ObservedWorkload, RuntimeDriver, RuntimeError, TaskState, TaskStatus, WorkloadKey,
+    BindMount, CreateRequest, Created, ExecOutput, ExecRequest, ObservedWorkload, RuntimeDriver, RuntimeError,
+    TaskState, TaskStatus, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use tokio::sync::mpsc;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 #[derive(Clone, Debug)]
 pub struct FakeContainer {
     pub key: WorkloadKey,
     pub image: String,
     pub sandbox: Sandbox,
-    pub address: Ipv4Addr,
+    pub address: Option<Ipv4Addr>,
     pub spec_hash: String,
     pub task: Option<TaskState>,
     pub starts: u32,
+    pub kind: WorkloadKind,
+    pub env: BTreeMap<String, String>,
+    pub mounts: Vec<BindMount>,
 }
 
 #[derive(Default)]
@@ -66,6 +72,21 @@ impl FakeRuntime {
         self.with(|s| s.pulls)
     }
 
+    fn observed(id: &str, c: &FakeContainer) -> ObservedWorkload {
+        ObservedWorkload {
+            key: c.key.clone(),
+            container_id: id.to_owned(),
+            image: c.image.clone(),
+            sandbox: c.sandbox,
+            address: c.address,
+            spec_hash: c.spec_hash.clone(),
+            task: c.task.clone(),
+            kind: c.kind,
+            user: None,
+            volume: None,
+        }
+    }
+
     /// Simulates the task's process exiting.
     pub fn crash(&self, container_id: &str, exit_code: u32) {
         let tx = self.with(|s| {
@@ -88,20 +109,7 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
-        Ok(self.with(|s| {
-            s.containers
-                .iter()
-                .map(|(id, c)| ObservedWorkload {
-                    key: c.key.clone(),
-                    container_id: id.clone(),
-                    image: c.image.clone(),
-                    sandbox: c.sandbox,
-                    address: Some(c.address),
-                    spec_hash: c.spec_hash.clone(),
-                    task: c.task.clone(),
-                })
-                .collect()
-        }))
+        Ok(self.with(|s| s.containers.iter().map(|(id, c)| Self::observed(id, c)).collect()))
     }
 
     async fn image_ready(&self, image: &ImageRef) -> Result<bool, RuntimeError> {
@@ -117,19 +125,56 @@ impl RuntimeDriver for FakeRuntime {
         Ok(())
     }
 
-    async fn create(&self, r: &CreateRequest) -> Result<(), RuntimeError> {
+    async fn create(&self, r: &CreateRequest) -> Result<Created, RuntimeError> {
         self.with(|s| {
             s.containers.entry(r.key.container_id()).or_insert_with(|| FakeContainer {
                 key: r.key.clone(),
                 image: r.spec.image.as_str().to_owned(),
                 sandbox: r.spec.sandbox,
-                address: r.address,
+                address: r.address(),
                 spec_hash: r.spec_hash.clone(),
                 task: None,
                 starts: 0,
+                kind: r.kind,
+                env: r.spec.env.clone(),
+                mounts: r.mounts.clone(),
             });
         });
+        // The workload "runs" as the test process (identity files are
+        // chowned to it).
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self").map(|m| (m.uid(), m.gid())).unwrap_or((0, 0));
+        Ok(Created { uid: me.0, gid: me.1 })
+    }
+
+    async fn inspect(&self, container_id: &str) -> Result<Option<ObservedWorkload>, RuntimeError> {
+        Ok(self.with(|s| s.containers.get(container_id).map(|c| Self::observed(container_id, c))))
+    }
+
+    async fn signal(&self, container_id: &str, _signal: u32) -> Result<(), RuntimeError> {
+        self.crash(container_id, 0);
         Ok(())
+    }
+
+    async fn wait_stopped(&self, container_id: &str, _timeout: Duration) -> Result<bool, RuntimeError> {
+        Ok(self.with(|s| {
+            s.containers
+                .get(container_id)
+                .is_none_or(|c| !matches!(c.task, Some(TaskState { status: TaskStatus::Running, .. })))
+        }))
+    }
+
+    async fn delete_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+        self.with(|s| {
+            if let Some(c) = s.containers.get_mut(container_id) {
+                c.task = None;
+            }
+        });
+        Ok(())
+    }
+
+    async fn exec(&self, _container_id: &str, _request: ExecRequest) -> Result<ExecOutput, RuntimeError> {
+        Err(RuntimeError::Other("exec is not supported by the fake runtime".into()))
     }
 
     async fn start(&self, container_id: &str) -> Result<u32, RuntimeError> {
@@ -184,6 +229,7 @@ pub struct FakeNetwork {
     pub applied: Mutex<Option<NetworkConfig>>,
     pub attached: Mutex<HashMap<String, Ipv4Addr>>,
     pub torn_down: Mutex<bool>,
+    pub rules: Mutex<Option<InstanceRules>>,
 }
 
 impl FakeNetwork {
@@ -197,6 +243,10 @@ impl FakeNetwork {
 
     pub fn torn_down(&self) -> bool {
         self.torn_down.lock().map(|g| *g).unwrap_or(false)
+    }
+
+    pub fn rules(&self) -> Option<InstanceRules> {
+        self.rules.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -226,6 +276,13 @@ impl NetworkDriver for FakeNetwork {
         Ok(())
     }
 
+    async fn set_rules(&self, rules: &InstanceRules) -> Result<(), NetError> {
+        if let Ok(mut g) = self.rules.lock() {
+            *g = Some(rules.clone());
+        }
+        Ok(())
+    }
+
     async fn status(&self) -> MeshStatus {
         MeshStatus { public_key: "fake".into(), peers_up: 0 }
     }
@@ -238,11 +295,53 @@ impl NetworkDriver for FakeNetwork {
     }
 }
 
-/// Agent logs on stderr when `TEST_LOG=1`.
-pub fn init_logs() {
-    if std::env::var("TEST_LOG").is_ok_and(|v| v == "1") {
-        let _ = oxarium_node::telemetry::init(oxarium_node::telemetry::LogFormat::Pretty, "info");
+/// Every log line of the test process (agent and fake control plane, debug
+/// level, JSON as in production), kept for leak checks; echoed to stderr
+/// when `TEST_LOG=1`.
+static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct Capture {
+    buf: Arc<Mutex<Vec<u8>>>,
+    echo: bool,
+}
+
+impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.echo {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), bytes);
+        }
+        self.buf.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(bytes);
+        Ok(bytes.len())
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn init_logs() {
+    LOGS.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture { buf: buf.clone(), echo: std::env::var("TEST_LOG").is_ok_and(|v| v == "1") };
+        let targets: Targets = "oxarium_node=debug,oxarium_fakecp=debug,warn".parse().unwrap_or_default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_writer(move || capture.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .finish()
+            .with(targets);
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        buf
+    });
+}
+
+/// Everything logged so far.
+pub fn captured_logs() -> String {
+    LOGS.get()
+        .map(|b| String::from_utf8_lossy(&b.lock().unwrap_or_else(PoisonError::into_inner)).into_owned())
+        .unwrap_or_default()
 }
 
 /// Polls `check` every 50 ms until it returns `Some` or `timeout` passes.

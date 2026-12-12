@@ -9,14 +9,16 @@
 
 pub mod containerd;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use time::OffsetDateTime;
+use tokio::sync::watch;
 
 use crate::validate::{ContainerSpec, ImageRef, Sandbox};
 
@@ -26,6 +28,27 @@ pub const LABEL_GENERATION: &str = "oxarium.generation";
 pub const LABEL_ADDRESS: &str = "oxarium.address";
 pub const LABEL_SPEC_HASH: &str = "oxarium.spec-hash";
 pub const LABEL_SANDBOX: &str = "oxarium.sandbox";
+pub const LABEL_KIND: &str = "oxarium.kind";
+pub const LABEL_USER: &str = "oxarium.user";
+pub const LABEL_VOLUME: &str = "oxarium.volume";
+
+/// What a container runs (recorded as a label so an agent restart knows how
+/// to stop it: a Postgres server gets a clean shutdown, not SIGKILL).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorkloadKind {
+    #[default]
+    Container,
+    Postgres,
+}
+
+impl WorkloadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Container => "container",
+            Self::Postgres => "postgres",
+        }
+    }
+}
 
 /// One container = one generation of one instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -78,6 +101,10 @@ pub struct ObservedWorkload {
     pub address: Option<Ipv4Addr>,
     pub spec_hash: String,
     pub task: Option<TaskState>,
+    pub kind: WorkloadKind,
+    /// uid/gid the process runs as (recorded at creation).
+    pub user: Option<(u32, u32)>,
+    pub volume: Option<String>,
 }
 
 impl ObservedWorkload {
@@ -86,19 +113,81 @@ impl ObservedWorkload {
     }
 }
 
+/// An extra bind mount (volume, identity files).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindMount {
+    pub source: PathBuf,
+    pub destination: String,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkloadNetwork {
+    /// Own network namespace (pinned by the network driver) with an
+    /// instance address on the bridge.
+    Bridge { address: Ipv4Addr, netns_path: PathBuf },
+    /// The node's network namespace.
+    Host,
+}
+
 /// Everything needed to create the container of one instance generation.
 #[derive(Clone, Debug)]
 pub struct CreateRequest {
     pub key: WorkloadKey,
     pub spec: ContainerSpec,
     pub spec_hash: String,
-    pub address: Ipv4Addr,
-    pub netns_path: PathBuf,
+    pub network: WorkloadNetwork,
     pub hostname: String,
     /// Directory with `resolv.conf`, `hosts`, `hostname` bind-mounted
     /// read-only into the container.
     pub etc_dir: PathBuf,
     pub pids_limit: u32,
+    pub kind: WorkloadKind,
+    pub mounts: Vec<BindMount>,
+    /// Overrides the image's USER.
+    pub user: Option<(u32, u32)>,
+    /// No capabilities at all, read-only root filesystem with a private
+    /// `/tmp` (used for Postgres, which needs neither).
+    pub locked_down: bool,
+    pub volume: Option<String>,
+}
+
+impl CreateRequest {
+    pub fn address(&self) -> Option<Ipv4Addr> {
+        match &self.network {
+            WorkloadNetwork::Bridge { address, .. } => Some(*address),
+            WorkloadNetwork::Host => None,
+        }
+    }
+}
+
+/// What `create` resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Created {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// A short-lived process inside a running container (WAL-G commands of a
+/// Postgres instance). Never built from control-plane strings.
+#[derive(Clone, Debug)]
+pub struct ExecRequest {
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+    pub uid: u32,
+    pub gid: u32,
+    pub cwd: String,
+    pub timeout: Duration,
+    /// Output beyond this is dropped (the tail is kept).
+    pub max_output: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: u32,
+    /// stdout followed by stderr.
+    pub stdout: String,
+    pub stderr: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,7 +239,35 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     fn pull(&self, image: &ImageRef) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// Creates the container (no task). Idempotent.
-    fn create(&self, request: &CreateRequest) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+    fn create(&self, request: &CreateRequest) -> impl Future<Output = Result<Created, RuntimeError>> + Send;
+
+    /// The container and its task, if it exists and is ours.
+    fn inspect(
+        &self,
+        container_id: &str,
+    ) -> impl Future<Output = Result<Option<ObservedWorkload>, RuntimeError>> + Send;
+
+    /// Sends `signal` to the task's init process only.
+    fn signal(&self, container_id: &str, signal: u32) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// Waits up to `timeout` for the task to exit; `true` if it is not
+    /// running (any more).
+    fn wait_stopped(
+        &self,
+        container_id: &str,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<bool, RuntimeError>> + Send;
+
+    /// Deletes a stopped task (frees its shim). Idempotent.
+    fn delete_task(&self, container_id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// Runs a process in the running task and waits for it (killed after
+    /// the request's timeout).
+    fn exec(
+        &self,
+        container_id: &str,
+        request: ExecRequest,
+    ) -> impl Future<Output = Result<ExecOutput, RuntimeError>> + Send;
 
     /// Starts (or restarts) the container's task; returns its pid.
     fn start(&self, container_id: &str) -> impl Future<Output = Result<u32, RuntimeError>> + Send;
@@ -171,5 +288,50 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     /// crashes are handled without polling. `None` if unsupported.
     fn watch_exits(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
         None
+    }
+}
+
+type PullWaiter = watch::Receiver<Option<Result<(), RuntimeError>>>;
+
+/// Coalesces concurrent pulls of the same image (many Postgres instances
+/// created at once share one pull).
+pub struct Puller<R> {
+    runtime: Arc<R>,
+    inflight: Mutex<HashMap<ImageRef, PullWaiter>>,
+}
+
+impl<R: RuntimeDriver> Puller<R> {
+    pub fn new(runtime: Arc<R>) -> Self {
+        Self { runtime, inflight: Mutex::new(HashMap::new()) }
+    }
+
+    /// Ensures the image is present, pulling it (once) if needed.
+    pub async fn ensure(self: &Arc<Self>, image: &ImageRef) -> Result<(), RuntimeError> {
+        if self.runtime.image_ready(image).await? {
+            return Ok(());
+        }
+        let mut rx = {
+            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            match map.get(image) {
+                Some(rx) => rx.clone(),
+                None => {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(image.clone(), rx.clone());
+                    let this = self.clone();
+                    let image = image.clone();
+                    tokio::spawn(async move {
+                        tracing::info!(image = %image, "pulling image");
+                        let result = this.runtime.pull(&image).await;
+                        this.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&image);
+                        let _ = tx.send(Some(result));
+                    });
+                    rx
+                }
+            }
+        };
+        match rx.wait_for(Option::is_some).await {
+            Ok(result) => result.clone().unwrap_or_else(|| Err(RuntimeError::Other("pull ended".into()))),
+            Err(_) => Err(RuntimeError::Other("pull task ended".into())),
+        }
     }
 }

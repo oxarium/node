@@ -1,0 +1,377 @@
+//! SQL the agent runs as the container's local superuser (`database.md`
+//! "Roles and schemas inside a database").
+//!
+//! Everything is idempotent: the same scripts bootstrap a new database,
+//! converge one after a spec change and repair one restored from a backup.
+//! Values come only from the validated spec (identifiers are checked by
+//! grammar, verifiers by format) and are still quoted here. Scripts that
+//! carry verifiers are "secret": their errors are redacted by the caller and
+//! the session never logs statements (see [`super::wire::AGENT_OPTIONS`]).
+
+use std::fmt::Write as _;
+
+use super::spec::{DbKind, Extension, PostgresSpec, TenantRole};
+
+/// `"name"` with embedded quotes doubled.
+pub fn ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// `'text'` with embedded quotes doubled (`standard_conforming_strings` is
+/// on for agent sessions, so backslashes are literal).
+pub fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn create_role_if_missing(out: &mut String, role: &str, login: bool) {
+    let _ = writeln!(
+        out,
+        "DO $do$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {lit}) THEN CREATE ROLE {id} {kind}; END IF; END $do$;",
+        lit = literal(role),
+        id = ident(role),
+        kind = if login { "LOGIN" } else { "NOLOGIN" },
+    );
+}
+
+const TENANT_ATTRIBUTES: &str = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT";
+
+/// Cluster-wide part, run on database `postgres`: platform and tenant roles
+/// with their verifiers and settings. Secret.
+pub fn roles(spec: &PostgresSpec) -> String {
+    let mut out = String::with_capacity(2048);
+    create_role_if_missing(&mut out, "oxarium_admin", false);
+    if spec.kind == DbKind::Workspace {
+        create_role_if_missing(&mut out, "oxarium_system", false);
+    }
+    for r in &spec.roles {
+        let name = r.role.as_str();
+        create_role_if_missing(&mut out, name, true);
+        let _ =
+            writeln!(out, "ALTER ROLE {} {TENANT_ATTRIBUTES} PASSWORD {};", ident(name), literal(r.verifier.expose()));
+        match r.role {
+            TenantRole::Migration => {
+                let _ = writeln!(out, "ALTER ROLE migration SET lock_timeout = '10s';");
+                let _ = writeln!(out, "ALTER ROLE migration SET statement_timeout = '15min';");
+            }
+            TenantRole::App | TenantRole::Readonly => {
+                let _ = writeln!(out, "ALTER ROLE {name} SET statement_timeout = {};", spec.statement_timeout_ms);
+            }
+        }
+    }
+    let _ = writeln!(out, "GRANT pg_read_all_data TO readonly;");
+    let _ = writeln!(out, "ALTER ROLE readonly SET default_transaction_read_only = on;");
+    for p in spec.workspace.iter().flatten() {
+        create_role_if_missing(&mut out, &p.role, true);
+        let _ = writeln!(
+            out,
+            "ALTER ROLE {} {TENANT_ATTRIBUTES} PASSWORD {};",
+            ident(&p.role),
+            literal(p.verifier.expose())
+        );
+        let _ = writeln!(out, "ALTER ROLE {} SET statement_timeout = {};", ident(&p.role), spec.statement_timeout_ms);
+    }
+    out.push_str(
+        "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;\nREVOKE CONNECT ON DATABASE template1 FROM PUBLIC;\n",
+    );
+    out
+}
+
+pub const MAIN_EXISTS: &str = "SELECT count(*) FROM pg_database WHERE datname = 'main'";
+pub const CREATE_MAIN: &str = "CREATE DATABASE main OWNER oxarium_admin";
+
+/// Run on database `main`: privileges, schemas, the event trigger, the
+/// platform schema, extensions, workspace schemas and project roles.
+/// Secret when the database has project roles (none of their verifiers is
+/// in here, but their names are tenant data all the same).
+pub fn main(spec: &PostgresSpec) -> String {
+    let mut out = String::with_capacity(8192);
+    out.push_str(
+        r#"ALTER DATABASE main OWNER TO oxarium_admin;
+REVOKE ALL ON DATABASE main FROM PUBLIC;
+GRANT CONNECT, TEMPORARY ON DATABASE main TO app, migration, readonly;
+GRANT CREATE ON DATABASE main TO migration;
+ALTER SCHEMA public OWNER TO migration;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO app, readonly;
+ALTER DEFAULT PRIVILEGES FOR ROLE migration GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app;
+ALTER DEFAULT PRIVILEGES FOR ROLE migration GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO app;
+ALTER DEFAULT PRIVILEGES FOR ROLE migration GRANT EXECUTE ON FUNCTIONS TO app;
+CREATE SCHEMA IF NOT EXISTS _platform AUTHORIZATION oxarium_admin;
+ALTER SCHEMA _platform OWNER TO oxarium_admin;
+REVOKE ALL ON SCHEMA _platform FROM PUBLIC;
+GRANT USAGE ON SCHEMA _platform TO migration;
+CREATE TABLE IF NOT EXISTS _platform.migrations (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name       text NOT NULL UNIQUE CHECK (char_length(name) BETWEEN 1 AND 255),
+    checksum   text,
+    applied_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE _platform.migrations OWNER TO oxarium_admin;
+REVOKE ALL ON _platform.migrations FROM PUBLIC;
+GRANT SELECT, INSERT ON _platform.migrations TO migration;
+CREATE TABLE IF NOT EXISTS _platform.system_migrations (
+    name       text PRIMARY KEY,
+    applied_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE _platform.system_migrations OWNER TO oxarium_admin;
+REVOKE ALL ON _platform.system_migrations FROM PUBLIC;
+CREATE SCHEMA IF NOT EXISTS extensions;
+ALTER SCHEMA extensions OWNER TO postgres;
+REVOKE ALL ON SCHEMA extensions FROM PUBLIC;
+GRANT USAGE ON SCHEMA extensions TO PUBLIC;
+ALTER DATABASE main SET search_path = "$user", public, extensions;
+CREATE OR REPLACE FUNCTION _platform.grant_schema_usage() RETURNS event_trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog AS $f$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN SELECT n.nspname FROM pg_event_trigger_ddl_commands() c
+             JOIN pg_namespace n ON n.oid = c.objid
+             WHERE c.object_type = 'schema' AND n.nspowner = 'migration'::regrole
+    LOOP
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO app', r.nspname);
+    END LOOP;
+END
+$f$;
+ALTER FUNCTION _platform.grant_schema_usage() OWNER TO postgres;
+REVOKE ALL ON FUNCTION _platform.grant_schema_usage() FROM PUBLIC;
+DO $do$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'oxarium_grant_schema_usage') THEN
+        CREATE EVENT TRIGGER oxarium_grant_schema_usage ON ddl_command_end WHEN TAG IN ('CREATE SCHEMA')
+            EXECUTE FUNCTION _platform.grant_schema_usage();
+    END IF;
+END $do$;
+DO $do$ DECLARE r record; BEGIN
+    FOR r IN SELECT nspname FROM pg_namespace WHERE nspowner = 'migration'::regrole LOOP
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO app', r.nspname);
+    END LOOP;
+END $do$;
+"#,
+    );
+    for ext in &spec.extensions {
+        let _ = writeln!(out, "CREATE EXTENSION IF NOT EXISTS {} WITH SCHEMA extensions;", ident(ext.as_str()));
+    }
+    if spec.kind == DbKind::Workspace {
+        out.push_str(
+            r#"CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION oxarium_system;
+CREATE SCHEMA IF NOT EXISTS billing AUTHORIZATION oxarium_system;
+CREATE SCHEMA IF NOT EXISTS ledger AUTHORIZATION oxarium_system;
+ALTER SCHEMA auth OWNER TO oxarium_system;
+ALTER SCHEMA billing OWNER TO oxarium_system;
+ALTER SCHEMA ledger OWNER TO oxarium_system;
+REVOKE ALL ON SCHEMA auth, billing, ledger FROM PUBLIC;
+DO $do$ BEGIN
+    IF to_regclass('auth.users_view') IS NULL THEN
+        CREATE VIEW auth.users_view AS
+            SELECT NULL::uuid AS id, NULL::text AS email, NULL::text AS name, NULL::timestamptz AS created_at
+            WHERE false;
+        ALTER VIEW auth.users_view OWNER TO oxarium_system;
+        REVOKE ALL ON auth.users_view FROM PUBLIC;
+    END IF;
+END $do$;
+CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;
+"#,
+        );
+    }
+    projects(&mut out, spec);
+    out
+}
+
+/// Project roles of a Workspace DB: default access, listed table grants
+/// (everything else revoked), and removal of roles no longer listed.
+fn projects(out: &mut String, spec: &PostgresSpec) {
+    let projects = spec.workspace.as_deref().unwrap_or_default();
+    for p in projects {
+        let role = ident(&p.role);
+        let role_lit = literal(&p.role);
+        let _ = writeln!(out, "GRANT CONNECT ON DATABASE main TO {role};");
+        let _ = writeln!(
+            out,
+            "DO $do$ BEGIN
+    IF to_regnamespace('auth') IS NOT NULL THEN EXECUTE 'GRANT USAGE ON SCHEMA auth TO ' || quote_ident({role_lit}); END IF;
+    IF to_regclass('auth.users_view') IS NOT NULL THEN EXECUTE 'GRANT SELECT ON auth.users_view TO ' || quote_ident({role_lit}); END IF;
+    IF to_regnamespace('shared') IS NOT NULL THEN EXECUTE 'GRANT USAGE ON SCHEMA shared TO ' || quote_ident({role_lit}); END IF;
+END $do$;"
+        );
+        let mut keep_schemas: Vec<String> = vec![literal("auth"), literal("shared")];
+        for g in &p.grants {
+            let schema = literal(&g.schema);
+            if !keep_schemas.contains(&schema) {
+                keep_schemas.push(schema);
+            }
+        }
+        let _ = writeln!(
+            out,
+            "DO $do$ DECLARE r record; BEGIN
+    FOR r IN SELECT DISTINCT n.nspname, c.relname FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) a
+             WHERE a.grantee = {role_lit}::regrole AND NOT (n.nspname = 'auth' AND c.relname = 'users_view')
+    LOOP
+        EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM %I', r.nspname, r.relname, {role_lit});
+    END LOOP;
+    FOR r IN SELECT DISTINCT n.nspname FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a
+             WHERE a.grantee = {role_lit}::regrole AND n.nspname <> ALL (ARRAY[{keep}]::text[])
+    LOOP
+        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', r.nspname, {role_lit});
+    END LOOP;
+END $do$;",
+            keep = keep_schemas.join(", ")
+        );
+        for g in &p.grants {
+            let qualified = format!("{}.{}", ident(&g.schema), ident(&g.table));
+            let privileges: Vec<&str> = g.privileges.iter().map(|p| p.as_sql()).collect();
+            let _ = writeln!(
+                out,
+                "DO $do$ BEGIN IF to_regclass({reg}) IS NOT NULL THEN
+    GRANT USAGE ON SCHEMA {schema} TO {role};
+    GRANT {privs} ON TABLE {qualified} TO {role};
+END IF; END $do$;",
+                reg = literal(&qualified),
+                schema = ident(&g.schema),
+                privs = privileges.join(", "),
+            );
+        }
+    }
+    let listed: Vec<String> = projects.iter().map(|p| literal(&p.role)).collect();
+    let _ = writeln!(
+        out,
+        "DO $do$ DECLARE r record; BEGIN
+    FOR r IN SELECT rolname FROM pg_roles
+             WHERE rolname ~ '^project_[a-z0-9]{{1,54}}$' AND rolname <> ALL (ARRAY[{}]::text[])
+    LOOP
+        PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = r.rolname;
+        EXECUTE format('DROP OWNED BY %I', r.rolname);
+        EXECUTE format('DROP ROLE %I', r.rolname);
+    END LOOP;
+END $do$;",
+        listed.join(", ")
+    );
+}
+
+/// One row: client backends (tenant sessions), database size, archiver
+/// state, the next transaction id (moves only when something was written)
+/// and whether the server is still recovering.
+pub const STATS: &str = "SELECT \
+    (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND usename IS DISTINCT FROM 'postgres' AND pid <> pg_backend_pid())::text, \
+    (SELECT pg_database_size(oid) FROM pg_database WHERE datname = 'main')::text, \
+    a.last_archived_wal, \
+    floor(extract(epoch FROM a.last_archived_time))::bigint::text, \
+    floor(extract(epoch FROM a.last_failed_time))::bigint::text, \
+    pg_snapshot_xmax(pg_current_snapshot())::text, \
+    pg_is_in_recovery()::text, \
+    (SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready')::text \
+    FROM pg_stat_archiver a";
+
+pub const IN_RECOVERY: &str = "SELECT pg_is_in_recovery()::text";
+pub const SWITCH_WAL: &str = "SELECT pg_walfile_name(pg_switch_wal())";
+pub const CHECKPOINT: &str = "CHECKPOINT";
+pub const READY_SEGMENTS: &str = "SELECT count(*)::text FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready'";
+pub const RELOAD: &str = "SELECT pg_reload_conf()";
+
+/// Closes every tenant session (used before a move and when the quota is
+/// exceeded, so sessions pick up the new defaults).
+pub const TERMINATE_TENANTS: &str = "SELECT count(pg_terminate_backend(pid))::text FROM pg_stat_activity \
+    WHERE backend_type = 'client backend' AND usename IS DISTINCT FROM 'postgres' AND pid <> pg_backend_pid()";
+
+pub const QUOTA_ON: &str = "ALTER DATABASE main SET default_transaction_read_only = on";
+pub const QUOTA_OFF: &str = "ALTER DATABASE main RESET default_transaction_read_only";
+
+/// `postgres.system_migration`: one transaction, recorded by name.
+/// Returns (check, apply) — the check runs first on the same session.
+pub fn system_migration(name: &str, sql: &str) -> String {
+    format!(
+        "BEGIN;\nLOCK TABLE _platform.system_migrations IN EXCLUSIVE MODE;\n{sql}\n;\nINSERT INTO _platform.system_migrations (name) VALUES ({});\nCOMMIT;",
+        literal(name)
+    )
+}
+
+pub fn system_migration_applied(name: &str) -> String {
+    format!("SELECT count(*)::text FROM _platform.system_migrations WHERE name = {}", literal(name))
+}
+
+/// `postgres.extension_drop`: never `CASCADE`.
+pub fn drop_extension(ext: Extension) -> String {
+    format!("DROP EXTENSION IF EXISTS {} RESTRICT", ident(ext.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::spec::parse_postgres_spec;
+    use crate::postgres::spec::tests::{VERIFIER, sample};
+
+    fn spec(v: serde_json::Value) -> PostgresSpec {
+        parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(literal("it's"), "'it''s'");
+        assert_eq!(literal("a\\b"), "'a\\b'");
+    }
+
+    #[test]
+    fn roles_carry_verifiers_and_timeouts() {
+        let s = spec(sample());
+        let sql = roles(&s);
+        assert!(sql.contains(&format!("ALTER ROLE \"app\" {TENANT_ATTRIBUTES} PASSWORD '{VERIFIER}';")));
+        assert!(sql.contains("ALTER ROLE app SET statement_timeout = 30000;"));
+        assert!(sql.contains("ALTER ROLE readonly SET statement_timeout = 30000;"));
+        assert!(sql.contains("ALTER ROLE migration SET lock_timeout = '10s';"));
+        assert!(sql.contains("GRANT pg_read_all_data TO readonly;"));
+        assert!(!sql.contains("oxarium_system"), "project databases have no system role");
+        assert!(!sql.to_ascii_uppercase().contains(" SUPERUSER "), "{sql}");
+    }
+
+    #[test]
+    fn main_script_privileges_and_extensions() {
+        let s = spec(sample());
+        let sql = main(&s);
+        for needle in [
+            "ALTER SCHEMA public OWNER TO migration;",
+            "GRANT CREATE ON DATABASE main TO migration;",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE migration GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app;",
+            "GRANT SELECT, INSERT ON _platform.migrations TO migration;",
+            "CREATE EVENT TRIGGER oxarium_grant_schema_usage",
+            "CREATE EXTENSION IF NOT EXISTS \"vector\" WITH SCHEMA extensions;",
+            "CREATE EXTENSION IF NOT EXISTS \"pg_stat_statements\" WITH SCHEMA extensions;",
+            "rolname <> ALL (ARRAY[]::text[])",
+        ] {
+            assert!(sql.contains(needle), "missing {needle}");
+        }
+        assert!(!sql.contains("CREATE SCHEMA IF NOT EXISTS auth"));
+        assert!(!sql.contains(VERIFIER));
+    }
+
+    #[test]
+    fn workspace_projects_and_grants() {
+        let mut v = sample();
+        v["kind"] = serde_json::json!("workspace");
+        v["workspace"] = serde_json::json!({ "projects": [
+            { "role": "project_ab12", "verifier": VERIFIER,
+              "grants": [ { "schema": "shared", "table": "Orders", "privileges": ["select", "insert"] } ] } ] });
+        let s = spec(v);
+        let r = roles(&s);
+        assert!(r.contains("CREATE ROLE \"oxarium_system\" NOLOGIN"));
+        assert!(r.contains("ALTER ROLE \"project_ab12\" SET statement_timeout = 30000;"));
+        let m = main(&s);
+        assert!(m.contains("CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION oxarium_system;"));
+        assert!(m.contains("CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;"));
+        assert!(m.contains("to_regclass('\"shared\".\"Orders\"')"));
+        assert!(
+            m.contains("GRANT INSERT, SELECT ON TABLE \"shared\".\"Orders\" TO \"project_ab12\";")
+                || m.contains("GRANT SELECT, INSERT ON TABLE \"shared\".\"Orders\" TO \"project_ab12\";")
+        );
+        assert!(m.contains("ARRAY['project_ab12']::text[]"));
+    }
+
+    #[test]
+    fn operations() {
+        assert_eq!(drop_extension(Extension::Vector), "DROP EXTENSION IF EXISTS \"vector\" RESTRICT");
+        let m = system_migration("0001_platform", "SELECT 1");
+        assert!(m.starts_with("BEGIN;") && m.ends_with("COMMIT;"));
+        assert!(m.contains("VALUES ('0001_platform')"));
+        assert!(system_migration_applied("x'y").contains("'x''y'"));
+    }
+}

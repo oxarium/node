@@ -1,0 +1,1011 @@
+//! The `postgres` instance spec (contract: `fleet-protocol.md` "Postgres
+//! instances", `database.md`), validated like everything else the control
+//! plane sends.
+//!
+//! Every string that ends up in a configuration file, a SQL statement or a
+//! WAL-G setting is checked against a strict grammar here, so the renderers
+//! never see anything that needs escaping beyond what they do anyway. The
+//! four secret fields are held in [`Secret`], whose `Debug` output is
+//! `<redacted>` and which has no `Serialize`: a secret cannot reach a log
+//! line or a report by accident.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+
+use serde::Deserialize;
+use time::OffsetDateTime;
+use zeroize::Zeroizing;
+
+use crate::validate::{ImageRef, Ipv4Net, MAX_CPU_MILLIS, MIN_CPU_MILLIS, Resources, ValidationError, parse_uuid};
+
+const MIN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MEMORY_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+const MIN_QUOTA_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_QUOTA_BYTES: u64 = 64 * 1024 * 1024 * 1024 * 1024;
+const MAX_SETTINGS: usize = 32;
+const MAX_INGRESS: usize = 64;
+const MAX_PROJECTS: usize = 256;
+const MAX_GRANTS: usize = 256;
+
+fn invalid(msg: impl Into<String>) -> ValidationError {
+    ValidationError(msg.into())
+}
+
+/// A secret value from the desired state. Never printed, never serialised;
+/// zeroed when dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DbKind {
+    Project,
+    Workspace,
+}
+
+/// The tenant roles of every database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TenantRole {
+    App,
+    Migration,
+    Readonly,
+}
+
+impl TenantRole {
+    pub const ALL: [TenantRole; 3] = [TenantRole::App, TenantRole::Migration, TenantRole::Readonly];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Migration => "migration",
+            Self::Readonly => "readonly",
+        }
+    }
+}
+
+/// Extensions a tenant may have (DB-11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Extension {
+    Vector,
+    PgStatStatements,
+    Pgcrypto,
+    Citext,
+    PgTrgm,
+}
+
+impl Extension {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vector => "vector",
+            Self::PgStatStatements => "pg_stat_statements",
+            Self::Pgcrypto => "pgcrypto",
+            Self::Citext => "citext",
+            Self::PgTrgm => "pg_trgm",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "vector" => Self::Vector,
+            "pg_stat_statements" => Self::PgStatStatements,
+            "pgcrypto" => Self::Pgcrypto,
+            "citext" => Self::Citext,
+            "pg_trgm" => Self::PgTrgm,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleSecret {
+    pub role: TenantRole,
+    pub verifier: Secret,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TablePrivilege {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Truncate,
+    References,
+    Trigger,
+}
+
+impl TablePrivilege {
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+            Self::Truncate => "TRUNCATE",
+            Self::References => "REFERENCES",
+            Self::Trigger => "TRIGGER",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableGrant {
+    pub schema: String,
+    pub table: String,
+    pub privileges: Vec<TablePrivilege>,
+}
+
+/// One project's login into a Workspace DB (DB-14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectAccess {
+    pub role: String,
+    pub verifier: Secret,
+    pub grants: Vec<TableGrant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupMode {
+    Daily,
+    Pitr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupStorage {
+    /// `http(s)://host[:port]`, no path.
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    /// Ends with `/`, e.g. `databases/<id>/`.
+    pub prefix: String,
+    pub access_key_id: String,
+    pub secret_access_key: Secret,
+    pub force_path_style: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupSpec {
+    pub mode: BackupMode,
+    pub base_backup_interval_h: u32,
+    pub retain_full: u32,
+    pub storage: BackupStorage,
+    /// Base64 of 32 random bytes (WAL-G libsodium key).
+    pub encryption_key: Secret,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreTarget {
+    Latest,
+    Time(OffsetDateTime),
+    Backup(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitSpec {
+    New,
+    Restore { from_prefix: String, target: RestoreTarget },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeSpec {
+    pub id: String,
+    pub quota_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostgresSpec {
+    pub database_id: String,
+    pub db_ref: String,
+    pub kind: DbKind,
+    pub image: ImageRef,
+    pub resources: Resources,
+    pub volume: VolumeSpec,
+    pub sleep_after_s: Option<u32>,
+    /// Validated settings, rendered as Postgres configuration values.
+    pub settings: BTreeMap<String, String>,
+    pub statement_timeout_ms: u32,
+    pub roles: Vec<RoleSecret>,
+    pub extensions: Vec<Extension>,
+    /// `Some` for a Workspace DB.
+    pub workspace: Option<Vec<ProjectAccess>>,
+    pub ingress_from: Vec<Ipv4Net>,
+    /// `None`: no archiving and no backups (allowed, e.g. for tests).
+    pub backup: Option<BackupSpec>,
+    pub init: InitSpec,
+}
+
+impl PostgresSpec {
+    pub fn verifier(&self, role: TenantRole) -> Option<&Secret> {
+        self.roles.iter().find(|r| r.role == role).map(|r| &r.verifier)
+    }
+
+    /// Every secret value of the spec (for redaction of tool output).
+    pub fn secrets(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.roles.iter().map(|r| r.verifier.expose()).collect();
+        if let Some(projects) = &self.workspace {
+            out.extend(projects.iter().map(|p| p.verifier.expose()));
+        }
+        if let Some(b) = &self.backup {
+            out.push(b.storage.secret_access_key.expose());
+            out.push(b.encryption_key.expose());
+        }
+        out.retain(|s| !s.is_empty());
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw (serde) shapes
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSpec {
+    database_id: String,
+    #[serde(rename = "ref")]
+    db_ref: String,
+    kind: String,
+    image: String,
+    resources: RawResources,
+    volume: RawVolume,
+    #[serde(default)]
+    sleep_after_s: Option<u64>,
+    #[serde(default)]
+    settings: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    statement_timeout_ms: Option<u64>,
+    roles: Vec<RawRole>,
+    #[serde(default)]
+    extensions: Option<Vec<String>>,
+    #[serde(default)]
+    workspace: Option<RawWorkspace>,
+    #[serde(default)]
+    ingress_from: Option<Vec<String>>,
+    #[serde(default)]
+    backup: Option<RawBackup>,
+    init: RawInit,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawResources {
+    cpu_millis: u64,
+    memory_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVolume {
+    id: String,
+    quota_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRole {
+    name: String,
+    verifier: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkspace {
+    projects: Vec<RawProject>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProject {
+    role: String,
+    verifier: String,
+    #[serde(default)]
+    grants: Vec<RawGrant>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGrant {
+    schema: String,
+    table: String,
+    privileges: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBackup {
+    mode: String,
+    base_backup_interval_h: u64,
+    retain_full: u64,
+    storage: RawStorage,
+    encryption_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStorage {
+    endpoint: String,
+    region: String,
+    bucket: String,
+    prefix: String,
+    access_key_id: String,
+    secret_access_key: String,
+    #[serde(default)]
+    force_path_style: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInit {
+    mode: String,
+    #[serde(default)]
+    from_prefix: Option<String>,
+    #[serde(default)]
+    target: Option<serde_json::Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Grammar helpers
+
+fn all_bytes(s: &str, f: impl Fn(u8) -> bool) -> bool {
+    s.bytes().all(f)
+}
+
+/// `^[a-z][a-z0-9]{13}$`
+pub fn valid_ref(s: &str) -> bool {
+    s.len() == 14
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && all_bytes(s, |b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// `^project_[a-z0-9]{1,54}$`
+pub fn valid_project_role(s: &str) -> bool {
+    s.strip_prefix("project_")
+        .is_some_and(|r| (1..=54).contains(&r.len()) && all_bytes(r, |b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// SQL identifier a tenant may have created: `^[A-Za-z_][A-Za-z0-9_$]{0,62}$`.
+fn valid_identifier(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && all_bytes(s, |c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
+}
+
+fn is_b64(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='
+}
+
+/// `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, base64 parts.
+pub fn valid_verifier(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("SCRAM-SHA-256$") else { return false };
+    let Some((head, keys)) = rest.split_once('$') else { return false };
+    let Some((iterations, salt)) = head.split_once(':') else { return false };
+    let Some((stored, server)) = keys.split_once(':') else { return false };
+    let iterations_ok = (1..=7).contains(&iterations.len())
+        && all_bytes(iterations, |b| b.is_ascii_digit())
+        && iterations.parse::<u32>().is_ok_and(|i| (1000..=1_000_000).contains(&i));
+    let part = |p: &str| (4..=256).contains(&p.len()) && all_bytes(p, is_b64);
+    s.len() <= 512 && iterations_ok && part(salt) && part(stored) && part(server)
+}
+
+/// `http(s)://host[:port]` with a DNS name or IPv4 host; no path, no user.
+fn valid_endpoint(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")) else { return false };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    let port_ok = port.is_none_or(|p| (1..=5).contains(&p.len()) && p.parse::<u16>().is_ok_and(|p| p > 0));
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && all_bytes(l, |b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    s.len() <= 300 && port_ok && host_ok
+}
+
+/// S3 bucket names: `^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`.
+fn valid_bucket(s: &str) -> bool {
+    let b = s.as_bytes();
+    (3..=63).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && (b[b.len() - 1].is_ascii_lowercase() || b[b.len() - 1].is_ascii_digit())
+        && all_bytes(s, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-')
+}
+
+/// Object key prefix: `[A-Za-z0-9_.-]` segments separated by `/`, ending
+/// with `/`, no empty, `.` or `..` segments.
+pub fn valid_prefix(s: &str) -> bool {
+    let Some(body) = s.strip_suffix('/') else { return false };
+    (2..=512).contains(&s.len())
+        && body.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && all_bytes(seg, |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+}
+
+fn valid_region(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && all_bytes(s, |b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_access_key_id(s: &str) -> bool {
+    (1..=256).contains(&s.len())
+        && all_bytes(s, |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'/' | b'=' | b'.' | b'-'))
+}
+
+fn valid_secret_text(s: &str) -> bool {
+    (1..=256).contains(&s.len()) && all_bytes(s, |b| b.is_ascii_graphic())
+}
+
+/// WAL-G backup names: `base_<24 hex>` with an optional delta suffix.
+pub fn valid_backup_name(s: &str) -> bool {
+    let hex24 = |p: &str| p.len() == 24 && all_bytes(p, |b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+    let Some(rest) = s.strip_prefix("base_") else { return false };
+    match rest.split_once("_D_") {
+        Some((a, b)) => hex24(a) && hex24(b),
+        None => hex24(rest),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings (allow-list; anything else could change how the agent manages
+// the server, e.g. `archive_command` or `listen_addresses`)
+
+#[derive(Clone, Copy)]
+enum SettingKind {
+    /// Size with an optional unit (`kB`, `MB`, `GB`, `TB`).
+    Memory,
+    Integer {
+        min: i64,
+        max: i64,
+    },
+    Real {
+        min: f64,
+        max: f64,
+    },
+    /// Duration with an optional unit (`ms`, `s`, `min`, `h`, `d`); `-1`
+    /// allowed where Postgres uses it to disable.
+    Duration {
+        allow_disable: bool,
+    },
+    Bool,
+}
+
+const SETTINGS: &[(&str, SettingKind)] = &[
+    ("shared_buffers", SettingKind::Memory),
+    ("work_mem", SettingKind::Memory),
+    ("maintenance_work_mem", SettingKind::Memory),
+    ("effective_cache_size", SettingKind::Memory),
+    ("temp_buffers", SettingKind::Memory),
+    ("wal_buffers", SettingKind::Memory),
+    ("max_wal_size", SettingKind::Memory),
+    ("min_wal_size", SettingKind::Memory),
+    ("max_connections", SettingKind::Integer { min: 2, max: 10_000 }),
+    ("max_worker_processes", SettingKind::Integer { min: 0, max: 256 }),
+    ("max_parallel_workers", SettingKind::Integer { min: 0, max: 256 }),
+    ("max_parallel_workers_per_gather", SettingKind::Integer { min: 0, max: 64 }),
+    ("max_parallel_maintenance_workers", SettingKind::Integer { min: 0, max: 64 }),
+    ("default_statistics_target", SettingKind::Integer { min: 1, max: 10_000 }),
+    ("effective_io_concurrency", SettingKind::Integer { min: 0, max: 1000 }),
+    ("max_locks_per_transaction", SettingKind::Integer { min: 10, max: 10_000 }),
+    ("random_page_cost", SettingKind::Real { min: 0.0, max: 1000.0 }),
+    ("seq_page_cost", SettingKind::Real { min: 0.0, max: 1000.0 }),
+    ("checkpoint_completion_target", SettingKind::Real { min: 0.0, max: 1.0 }),
+    ("checkpoint_timeout", SettingKind::Duration { allow_disable: false }),
+    ("idle_in_transaction_session_timeout", SettingKind::Duration { allow_disable: false }),
+    ("log_min_duration_statement", SettingKind::Duration { allow_disable: true }),
+    ("jit", SettingKind::Bool),
+];
+
+fn number_with_unit(s: &str, units: &[&str]) -> bool {
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=10).contains(&digits) && (s.len() == digits || units.contains(&&s[digits..]))
+}
+
+fn setting_value(name: &str, kind: SettingKind, value: &serde_json::Value) -> Result<String, ValidationError> {
+    let bad = || invalid(format!("settings.{name} has an invalid value"));
+    let text = match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => if *b { "on" } else { "off" }.to_owned(),
+        _ => return Err(bad()),
+    };
+    let ok = match kind {
+        SettingKind::Memory => number_with_unit(&text, &["kB", "MB", "GB", "TB"]),
+        SettingKind::Integer { min, max } => {
+            text.len() <= 12 && text.parse::<i64>().is_ok_and(|v| (min..=max).contains(&v))
+        }
+        SettingKind::Real { min, max } => {
+            text.len() <= 16
+                && all_bytes(&text, |b| b.is_ascii_digit() || b == b'.')
+                && text.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= min && v <= max)
+        }
+        SettingKind::Duration { allow_disable } => {
+            (allow_disable && text == "-1") || number_with_unit(&text, &["ms", "s", "min", "h", "d"])
+        }
+        SettingKind::Bool => matches!(text.as_str(), "on" | "off" | "true" | "false"),
+    };
+    if ok { Ok(text) } else { Err(bad()) }
+}
+
+fn parse_settings(raw: BTreeMap<String, serde_json::Value>) -> Result<BTreeMap<String, String>, ValidationError> {
+    if raw.len() > MAX_SETTINGS {
+        return Err(invalid(format!("settings has more than {MAX_SETTINGS} entries")));
+    }
+    let mut out = BTreeMap::new();
+    for (name, value) in raw {
+        let Some((canonical, kind)) = SETTINGS.iter().find(|(n, _)| *n == name) else {
+            return Err(invalid(format!(
+                "settings.{} is not a supported setting",
+                name.chars().take(64).collect::<String>()
+            )));
+        };
+        out.insert((*canonical).to_owned(), setting_value(canonical, *kind, &value)?);
+    }
+    Ok(out)
+}
+
+fn parse_target(value: Option<serde_json::Value>) -> Result<RestoreTarget, ValidationError> {
+    match value {
+        None => Err(invalid("init.target is required for a restore")),
+        Some(serde_json::Value::String(s)) if s == "latest" => Ok(RestoreTarget::Latest),
+        Some(serde_json::Value::Object(map)) if map.len() == 1 => {
+            if let Some(t) = map.get("time").and_then(|v| v.as_str()) {
+                let time = OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| invalid("init.target.time must be an RFC 3339 time"))?;
+                return Ok(RestoreTarget::Time(time));
+            }
+            if let Some(b) = map.get("backup").and_then(|v| v.as_str()) {
+                if !valid_backup_name(b) {
+                    return Err(invalid("init.target.backup is not a backup name"));
+                }
+                return Ok(RestoreTarget::Backup(b.to_owned()));
+            }
+            Err(invalid("init.target must be \"latest\", {\"time\": …} or {\"backup\": …}"))
+        }
+        Some(_) => Err(invalid("init.target must be \"latest\", {\"time\": …} or {\"backup\": …}")),
+    }
+}
+
+fn parse_backup(raw: RawBackup) -> Result<BackupSpec, ValidationError> {
+    let mode = match raw.mode.as_str() {
+        "daily" => BackupMode::Daily,
+        "pitr" => BackupMode::Pitr,
+        _ => return Err(invalid("backup.mode must be daily or pitr")),
+    };
+    let base_backup_interval_h = u32::try_from(raw.base_backup_interval_h)
+        .ok()
+        .filter(|h| (1..=168).contains(h))
+        .ok_or_else(|| invalid("backup.base_backup_interval_h must be between 1 and 168"))?;
+    let retain_full = u32::try_from(raw.retain_full)
+        .ok()
+        .filter(|r| (1..=100).contains(r))
+        .ok_or_else(|| invalid("backup.retain_full must be between 1 and 100"))?;
+    let s = raw.storage;
+    if !valid_endpoint(&s.endpoint) {
+        return Err(invalid("backup.storage.endpoint must be http(s)://host[:port]"));
+    }
+    if !valid_region(&s.region) {
+        return Err(invalid("backup.storage.region is invalid"));
+    }
+    if !valid_bucket(&s.bucket) {
+        return Err(invalid("backup.storage.bucket is not a valid bucket name"));
+    }
+    if !valid_prefix(&s.prefix) {
+        return Err(invalid("backup.storage.prefix must be path segments ending with '/'"));
+    }
+    if !valid_access_key_id(&s.access_key_id) {
+        return Err(invalid("backup.storage.access_key_id is invalid"));
+    }
+    // Messages never include secret values.
+    if !valid_secret_text(&s.secret_access_key) {
+        return Err(invalid("backup.storage.secret_access_key is invalid"));
+    }
+    let key_ok = raw.encryption_key.len() <= 64
+        && data_encoding::BASE64.decode(raw.encryption_key.as_bytes()).is_ok_and(|k| k.len() == 32);
+    if !key_ok {
+        return Err(invalid("backup.encryption_key must be base64 of 32 bytes"));
+    }
+    Ok(BackupSpec {
+        mode,
+        base_backup_interval_h,
+        retain_full,
+        storage: BackupStorage {
+            endpoint: s.endpoint.trim_end_matches('/').to_owned(),
+            region: s.region,
+            bucket: s.bucket,
+            prefix: s.prefix,
+            access_key_id: s.access_key_id,
+            secret_access_key: Secret::new(s.secret_access_key),
+            force_path_style: s.force_path_style,
+        },
+        encryption_key: Secret::new(raw.encryption_key),
+    })
+}
+
+fn parse_workspace(raw: RawWorkspace) -> Result<Vec<ProjectAccess>, ValidationError> {
+    if raw.projects.len() > MAX_PROJECTS {
+        return Err(invalid(format!("workspace.projects has more than {MAX_PROJECTS} entries")));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.projects.len());
+    for (i, p) in raw.projects.into_iter().enumerate() {
+        if !valid_project_role(&p.role) {
+            return Err(invalid(format!("workspace.projects[{i}].role must match ^project_[a-z0-9]{{1,54}}$")));
+        }
+        if !seen.insert(p.role.clone()) {
+            return Err(invalid(format!("workspace.projects[{i}].role is listed twice")));
+        }
+        if !valid_verifier(&p.verifier) {
+            return Err(invalid(format!("workspace.projects[{i}].verifier is not a SCRAM-SHA-256 verifier")));
+        }
+        if p.grants.len() > MAX_GRANTS {
+            return Err(invalid(format!("workspace.projects[{i}].grants has more than {MAX_GRANTS} entries")));
+        }
+        let mut grants = Vec::with_capacity(p.grants.len());
+        for (j, g) in p.grants.into_iter().enumerate() {
+            let at = format!("workspace.projects[{i}].grants[{j}]");
+            if !valid_identifier(&g.schema) || !valid_identifier(&g.table) {
+                return Err(invalid(format!("{at}: schema and table must be plain identifiers")));
+            }
+            let lower = g.schema.to_ascii_lowercase();
+            if lower.starts_with("pg_") || matches!(lower.as_str(), "information_schema" | "_platform" | "extensions") {
+                return Err(invalid(format!("{at}: grants on schema {} are not allowed", g.schema)));
+            }
+            if g.privileges.is_empty() || g.privileges.len() > 7 {
+                return Err(invalid(format!("{at}: privileges must list 1–7 privileges")));
+            }
+            let mut privileges = Vec::new();
+            for p in &g.privileges {
+                let privilege = match p.as_str() {
+                    "select" => TablePrivilege::Select,
+                    "insert" => TablePrivilege::Insert,
+                    "update" => TablePrivilege::Update,
+                    "delete" => TablePrivilege::Delete,
+                    "truncate" => TablePrivilege::Truncate,
+                    "references" => TablePrivilege::References,
+                    "trigger" => TablePrivilege::Trigger,
+                    _ => return Err(invalid(format!("{at}: unknown privilege"))),
+                };
+                if !privileges.contains(&privilege) {
+                    privileges.push(privilege);
+                }
+            }
+            privileges.sort();
+            grants.push(TableGrant { schema: g.schema, table: g.table, privileges });
+        }
+        out.push(ProjectAccess { role: p.role, verifier: Secret::new(p.verifier), grants });
+    }
+    Ok(out)
+}
+
+pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, ValidationError> {
+    let raw: RawSpec = serde_json::from_value(value.clone()).map_err(|e| {
+        // serde's messages quote unknown field names but never values.
+        invalid(format!("spec: {e}"))
+    })?;
+    let database_id = parse_uuid(&raw.database_id).map_err(|e| invalid(format!("database_id: {e}")))?;
+    if !valid_ref(&raw.db_ref) {
+        return Err(invalid("ref must match ^[a-z][a-z0-9]{13}$"));
+    }
+    let kind = match raw.kind.as_str() {
+        "project" => DbKind::Project,
+        "workspace" => DbKind::Workspace,
+        _ => return Err(invalid("kind must be project or workspace")),
+    };
+    let image: ImageRef = raw.image.parse()?;
+    let cpu_millis = u32::try_from(raw.resources.cpu_millis)
+        .ok()
+        .filter(|c| (MIN_CPU_MILLIS..=MAX_CPU_MILLIS).contains(c))
+        .ok_or_else(|| {
+            invalid(format!("resources.cpu_millis must be between {MIN_CPU_MILLIS} and {MAX_CPU_MILLIS}"))
+        })?;
+    if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&raw.resources.memory_bytes) {
+        return Err(invalid("resources.memory_bytes must be between 64 MiB and 1 TiB"));
+    }
+    let volume_id = parse_uuid(&raw.volume.id).map_err(|e| invalid(format!("volume.id: {e}")))?;
+    if !(MIN_QUOTA_BYTES..=MAX_QUOTA_BYTES).contains(&raw.volume.quota_bytes) {
+        return Err(invalid("volume.quota_bytes must be between 64 MiB and 64 TiB"));
+    }
+    let sleep_after_s = match raw.sleep_after_s {
+        None => None,
+        Some(s) => Some(
+            u32::try_from(s)
+                .ok()
+                .filter(|s| (10..=604_800).contains(s))
+                .ok_or_else(|| invalid("sleep_after_s must be null or between 10 and 604800"))?,
+        ),
+    };
+    let settings = parse_settings(raw.settings.unwrap_or_default())?;
+    let statement_timeout_ms = match raw.statement_timeout_ms {
+        None => 30_000,
+        Some(ms) => u32::try_from(ms)
+            .ok()
+            .filter(|ms| (1..=86_400_000).contains(ms))
+            .ok_or_else(|| invalid("statement_timeout_ms must be between 1 and 86400000"))?,
+    };
+
+    let mut roles = Vec::with_capacity(3);
+    for (i, r) in raw.roles.into_iter().enumerate() {
+        let role = match r.name.as_str() {
+            "app" => TenantRole::App,
+            "migration" => TenantRole::Migration,
+            "readonly" => TenantRole::Readonly,
+            _ => return Err(invalid(format!("roles[{i}].name must be app, migration or readonly"))),
+        };
+        if roles.iter().any(|x: &RoleSecret| x.role == role) {
+            return Err(invalid(format!("roles[{i}]: {} is listed twice", role.as_str())));
+        }
+        if !valid_verifier(&r.verifier) {
+            return Err(invalid(format!("roles[{i}].verifier is not a SCRAM-SHA-256 verifier")));
+        }
+        roles.push(RoleSecret { role, verifier: Secret::new(r.verifier) });
+    }
+    if roles.len() != 3 {
+        return Err(invalid("roles must list app, migration and readonly"));
+    }
+    roles.sort_by_key(|r| r.role);
+
+    let mut extensions = Vec::new();
+    for name in raw.extensions.unwrap_or_default() {
+        let ext = Extension::parse(&name).ok_or_else(|| {
+            invalid(format!("extension {:?} is not allowed", name.chars().take(64).collect::<String>()))
+        })?;
+        if !extensions.contains(&ext) {
+            extensions.push(ext);
+        }
+    }
+    extensions.sort();
+
+    let workspace = match (kind, raw.workspace) {
+        (DbKind::Workspace, Some(w)) => Some(parse_workspace(w)?),
+        (DbKind::Workspace, None) => Some(Vec::new()),
+        (DbKind::Project, None) => None,
+        (DbKind::Project, Some(_)) => return Err(invalid("workspace must be null for a project database")),
+    };
+
+    let raw_ingress = raw.ingress_from.unwrap_or_default();
+    if raw_ingress.len() > MAX_INGRESS {
+        return Err(invalid(format!("ingress_from has more than {MAX_INGRESS} entries")));
+    }
+    let mut ingress_from = Vec::with_capacity(raw_ingress.len());
+    for (i, c) in raw_ingress.iter().enumerate() {
+        let net: Ipv4Net = c.parse().map_err(|e| invalid(format!("ingress_from[{i}]: {e}")))?;
+        if !crate::validate::is_private_range(&net) {
+            return Err(invalid(format!("ingress_from[{i}] {net} is not a private range")));
+        }
+        if !ingress_from.contains(&net) {
+            ingress_from.push(net);
+        }
+    }
+
+    let backup = raw.backup.map(parse_backup).transpose()?;
+    let init = match raw.init.mode.as_str() {
+        "new" if raw.init.from_prefix.is_none() && raw.init.target.is_none() => InitSpec::New,
+        "new" => return Err(invalid("init: from_prefix and target are only for mode restore")),
+        "restore" => {
+            let from_prefix = raw.init.from_prefix.ok_or_else(|| invalid("init.from_prefix is required"))?;
+            if !valid_prefix(&from_prefix) {
+                return Err(invalid("init.from_prefix must be path segments ending with '/'"));
+            }
+            if backup.is_none() {
+                return Err(invalid("init.mode restore needs the backup storage settings"));
+            }
+            InitSpec::Restore { from_prefix, target: parse_target(raw.init.target)? }
+        }
+        _ => return Err(invalid("init.mode must be new or restore")),
+    };
+
+    Ok(PostgresSpec {
+        database_id,
+        db_ref: raw.db_ref,
+        kind,
+        image,
+        resources: Resources { cpu_millis, memory_bytes: raw.resources.memory_bytes },
+        volume: VolumeSpec { id: volume_id, quota_bytes: raw.volume.quota_bytes },
+        sleep_after_s,
+        settings,
+        statement_timeout_ms,
+        roles,
+        extensions,
+        workspace,
+        ingress_from,
+        backup,
+        init,
+    })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    pub const VERIFIER: &str = "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0c2FsdA==$c3RvcmVka2V5c3RvcmVka2V5c3RvcmVka2V5MTIzNA==:c2VydmVya2V5c2VydmVya2V5c2VydmVya2V5MTIzNA==";
+    pub const S3_SECRET: &str = "s3-secret-DO-NOT-LEAK-1234567890";
+    pub const ENC_KEY: &str = "S0VZLUtFWS1LRVktS0VZLUtFWS1LRVktS0VZLUtFWTE=";
+
+    pub fn sample() -> serde_json::Value {
+        json!({
+            "database_id": "0193aaaa-bbbb-7ccc-8ddd-000000000001",
+            "ref": "k3x9p2m7q4r8tz",
+            "kind": "project",
+            "image": "oxarium-registry:5000/oxarium-postgres:18.7-1",
+            "resources": { "cpu_millis": 500, "memory_bytes": 268435456 },
+            "volume": { "id": "0193aaaa-bbbb-7ccc-8ddd-0000000000f1", "quota_bytes": 1073741824 },
+            "sleep_after_s": 600,
+            "settings": { "shared_buffers": "32MB", "max_connections": 20, "work_mem": "2MB" },
+            "statement_timeout_ms": 30000,
+            "roles": [ { "name": "app", "verifier": VERIFIER }, { "name": "migration", "verifier": VERIFIER },
+                       { "name": "readonly", "verifier": VERIFIER } ],
+            "extensions": ["pg_stat_statements", "vector"],
+            "workspace": null,
+            "ingress_from": ["10.90.0.3/32"],
+            "backup": {
+                "mode": "pitr", "base_backup_interval_h": 24, "retain_full": 7,
+                "storage": { "endpoint": "http://oxarium-s3:8333", "region": "us-east-1", "bucket": "oxarium-backups",
+                             "prefix": "databases/0193aaaa-bbbb-7ccc-8ddd-000000000001/", "access_key_id": "dev-key",
+                             "secret_access_key": S3_SECRET, "force_path_style": true },
+                "encryption_key": ENC_KEY
+            },
+            "init": { "mode": "new" }
+        })
+    }
+
+    fn with(mut v: serde_json::Value, pointer: &str, value: serde_json::Value) -> serde_json::Value {
+        if let Some(slot) = v.pointer_mut(pointer) {
+            *slot = value;
+        }
+        v
+    }
+
+    #[test]
+    fn contract_example_parses() {
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.db_ref, "k3x9p2m7q4r8tz");
+        assert_eq!(spec.roles.len(), 3);
+        assert_eq!(spec.extensions, vec![Extension::Vector, Extension::PgStatStatements]);
+        assert_eq!(spec.settings.get("max_connections").map(String::as_str), Some("20"));
+        assert_eq!(spec.sleep_after_s, Some(600));
+        assert_eq!(spec.init, InitSpec::New);
+        assert_eq!(spec.secrets().len(), 5);
+    }
+
+    #[test]
+    fn debug_output_never_contains_secrets() {
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        let text = format!("{spec:?}");
+        for secret in [VERIFIER, S3_SECRET, ENC_KEY] {
+            assert!(!text.contains(secret), "secret in Debug output");
+        }
+        assert!(text.contains("<redacted>"));
+    }
+
+    #[test]
+    fn errors_never_contain_secrets() {
+        let bad = with(sample(), "/backup/storage/secret_access_key", json!("has space secret"));
+        let err = parse_postgres_spec(&bad).err().map(|e| e.0).unwrap_or_default();
+        assert!(err.contains("secret_access_key") && !err.contains("has space"));
+        let bad = with(sample(), "/roles/0/verifier", json!("SCRAM-SHA-256$1:x$y:z-leak"));
+        let err = parse_postgres_spec(&bad).err().map(|e| e.0).unwrap_or_default();
+        assert!(!err.contains("leak"));
+    }
+
+    #[test]
+    fn rejects_dangerous_or_malformed_fields() {
+        let cases = [
+            ("/settings", json!({ "archive_command": "/bin/sh -c id" })),
+            ("/settings", json!({ "shared_buffers": "32MB'; x" })),
+            ("/settings", json!({ "max_connections": 1_000_000 })),
+            ("/ref", json!("Bad-Ref")),
+            ("/kind", json!("other")),
+            ("/extensions", json!(["plpython3u"])),
+            ("/ingress_from", json!(["8.8.8.8/32"])),
+            ("/roles", json!([{ "name": "app", "verifier": VERIFIER }])),
+            ("/roles/0/name", json!("postgres")),
+            ("/roles/0/verifier", json!("md5abcdef")),
+            ("/backup/storage/endpoint", json!("http://host/path")),
+            ("/backup/storage/endpoint", json!("file:///etc/passwd")),
+            ("/backup/storage/bucket", json!("Bucket_With_Caps")),
+            ("/backup/storage/prefix", json!("../escape/")),
+            ("/backup/storage/prefix", json!("databases/x")),
+            ("/backup/encryption_key", json!("c2hvcnQ=")),
+            ("/volume/quota_bytes", json!(1)),
+            ("/sleep_after_s", json!(1)),
+            ("/workspace", json!({ "projects": [] })),
+            ("/init", json!({ "mode": "restore", "from_prefix": "databases/x/" })),
+            ("/init", json!({ "mode": "restore", "from_prefix": "databases/x/", "target": { "backup": "x" } })),
+            ("/init", json!({ "mode": "restore", "from_prefix": "databases/x/", "target": { "time": "yesterday" } })),
+        ];
+        for (pointer, value) in cases {
+            let doc = with(sample(), pointer, value.clone());
+            assert!(parse_postgres_spec(&doc).is_err(), "{pointer} = {value} was accepted");
+        }
+        let mut unknown = sample();
+        if let Some(o) = unknown.as_object_mut() {
+            o.insert("command".into(), json!(["/bin/sh"]));
+        }
+        assert!(parse_postgres_spec(&unknown).is_err());
+    }
+
+    #[test]
+    fn restore_targets_and_workspace() {
+        for (target, expected) in [
+            (json!("latest"), RestoreTarget::Latest),
+            (
+                json!({ "backup": "base_000000010000000000000002" }),
+                RestoreTarget::Backup("base_000000010000000000000002".into()),
+            ),
+        ] {
+            let doc = with(
+                sample(),
+                "/init",
+                json!({ "mode": "restore", "from_prefix": "databases/other/", "target": target }),
+            );
+            let spec = parse_postgres_spec(&doc).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(spec.init, InitSpec::Restore { from_prefix: "databases/other/".into(), target: expected });
+        }
+        let doc = with(
+            sample(),
+            "/init",
+            json!({ "mode": "restore", "from_prefix": "d/", "target": { "time": "2026-12-11T10:00:00Z" } }),
+        );
+        assert!(matches!(
+            parse_postgres_spec(&doc).map(|s| s.init),
+            Ok(InitSpec::Restore { target: RestoreTarget::Time(_), .. })
+        ));
+
+        let ws = with(sample(), "/kind", json!("workspace"));
+        let ws = with(
+            ws,
+            "/workspace",
+            json!({ "projects": [ { "role": "project_ab12cd34ef56gh", "verifier": VERIFIER,
+                "grants": [ { "schema": "shared", "table": "orders", "privileges": ["select", "insert", "select"] } ] } ] }),
+        );
+        let spec = parse_postgres_spec(&ws).unwrap_or_else(|e| panic!("{e}"));
+        let projects = spec.workspace.unwrap_or_default();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].grants[0].privileges, vec![TablePrivilege::Select, TablePrivilege::Insert]);
+        let bad = with(
+            with(sample(), "/kind", json!("workspace")),
+            "/workspace",
+            json!({ "projects": [ { "role": "project_x", "verifier": VERIFIER,
+                "grants": [ { "schema": "pg_catalog", "table": "pg_authid", "privileges": ["select"] } ] } ] }),
+        );
+        assert!(parse_postgres_spec(&bad).is_err());
+    }
+
+    #[test]
+    fn grammar_helpers() {
+        assert!(valid_backup_name("base_000000010000000000000002"));
+        assert!(valid_backup_name("base_000000010000000000000004_D_000000010000000000000002"));
+        assert!(!valid_backup_name("base_00000001000000000000000g"));
+        assert!(valid_prefix("databases/0193/"));
+        assert!(!valid_prefix("/abs/"));
+        assert!(!valid_prefix("a//b/"));
+        assert!(valid_endpoint("https://s3.ap-southeast-3.amazonaws.com"));
+        assert!(valid_endpoint("http://10.0.0.5:9000/"));
+        assert!(!valid_endpoint("http://user@host"));
+        assert!(valid_verifier(VERIFIER));
+    }
+}

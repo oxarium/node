@@ -28,8 +28,19 @@ pub struct Config {
     pub nft_binary: PathBuf,
     /// Directories searched for `containerd-shim-runsc-v1` (gVisor).
     pub shim_search_path: Vec<PathBuf>,
-    /// Root of the `dir` storage driver.
+    /// `storage.driver`.
+    pub storage_driver: StorageKind,
+    /// `storage.zfs_parent` (driver `zfs`), e.g. `tank/oxarium`.
+    pub zfs_parent: Option<String>,
+    /// `storage.dir`: root of the `dir` driver and mount root of `zfs`
+    /// datasets.
     pub storage_dir: PathBuf,
+    /// Registries pulled from over plain HTTP (`host[:port]`). Dev only.
+    pub insecure_registries: Vec<String>,
+    /// Static `/etc/hosts` entries for instances (`name=ip`). Dev only.
+    pub instance_hosts: Vec<(String, Ipv4Addr)>,
+    /// Port of the wake API on the overlay address (0 disables it).
+    pub wake_port: u16,
     /// Filesystem whose usage is reported (containerd's root).
     pub disk_path: PathBuf,
     pub instance_dns: Vec<Ipv4Addr>,
@@ -59,7 +70,12 @@ impl Default for Config {
                 .iter()
                 .map(PathBuf::from)
                 .collect(),
+            storage_driver: StorageKind::Dir,
+            zfs_parent: None,
             storage_dir: PathBuf::from("/var/lib/oxarium-node/volumes"),
+            insecure_registries: Vec::new(),
+            instance_hosts: Vec::new(),
+            wake_port: 8491,
             disk_path: PathBuf::from("/var/lib/containerd"),
             instance_dns: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)],
             log_format: LogFormat::Json,
@@ -73,6 +89,41 @@ impl Default for Config {
             max_log_bytes: 16 * 1024 * 1024,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StorageKind {
+    #[default]
+    Dir,
+    Zfs,
+}
+
+/// `[storage]` table.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileStorage {
+    driver: Option<String>,
+    zfs_parent: Option<String>,
+    dir: Option<PathBuf>,
+}
+
+/// `host[:port]` of a registry.
+fn valid_registry(s: &str) -> bool {
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (s, None),
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
+fn valid_host_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
 }
 
 /// `config.toml`; every key optional, unknown keys rejected.
@@ -99,6 +150,9 @@ struct FileConfig {
     advertise_address: Option<String>,
     labels: Option<BTreeMap<String, String>>,
     max_log_bytes: Option<u64>,
+    storage: Option<FileStorage>,
+    insecure_registries: Option<Vec<String>>,
+    instance_hosts: Option<Vec<String>>,
 }
 
 /// Overrides from the command line (only what the CLI exposes).
@@ -146,7 +200,38 @@ impl Config {
         set!(snapshotter, file.snapshotter, "OXARIUM_NODE_SNAPSHOTTER");
         set!(cni_bin_dir, file.cni_bin_dir, "OXARIUM_NODE_CNI_BIN_DIR");
         set!(nft_binary, file.nft_binary, "OXARIUM_NODE_NFT_BINARY");
-        set!(storage_dir, file.storage_dir, "OXARIUM_NODE_STORAGE_DIR");
+        let storage = file.storage.unwrap_or_default();
+        set!(storage_dir, file.storage_dir.or(storage.dir), "OXARIUM_NODE_STORAGE_DIR");
+        match env("OXARIUM_NODE_STORAGE_DRIVER").or(storage.driver).as_deref() {
+            None | Some("dir") => c.storage_driver = StorageKind::Dir,
+            Some("zfs") => c.storage_driver = StorageKind::Zfs,
+            Some(other) => errors.push(format!("storage.driver {other:?} must be dir or zfs")),
+        }
+        c.zfs_parent = env("OXARIUM_NODE_STORAGE_ZFS_PARENT").or(storage.zfs_parent);
+        if c.storage_driver == StorageKind::Zfs {
+            match &c.zfs_parent {
+                Some(p) if crate::storage::zfs::valid_parent(p) => {}
+                Some(_) => errors.push("storage.zfs_parent must be a dataset name such as tank/oxarium".to_owned()),
+                None => errors.push("storage.driver zfs needs storage.zfs_parent".to_owned()),
+            }
+        }
+        let list = |v: String| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        if let Some(registries) = env("OXARIUM_NODE_INSECURE_REGISTRIES").map(list).or(file.insecure_registries) {
+            for r in &registries {
+                if !valid_registry(r) {
+                    errors.push(format!("insecure registry {r:?} must be host[:port]"));
+                }
+            }
+            c.insecure_registries = registries;
+        }
+        if let Some(hosts) = env("OXARIUM_NODE_INSTANCE_HOSTS").map(list).or(file.instance_hosts) {
+            for h in hosts {
+                match h.split_once('=').map(|(n, ip)| (n.trim(), ip.trim().parse::<Ipv4Addr>())) {
+                    Some((name, Ok(ip))) if valid_host_name(name) => c.instance_hosts.push((name.to_owned(), ip)),
+                    _ => errors.push(format!("instance host {h:?} must be name=IPv4")),
+                }
+            }
+        }
         set!(disk_path, file.disk_path, "OXARIUM_NODE_DISK_PATH");
         set!(log_level, file.log_level, "OXARIUM_NODE_LOG_LEVEL");
         if let Some(v) = file.shim_search_path {
@@ -298,6 +383,29 @@ mod tests {
         for needle in ["pids_limit", "containerd_namespace", "log format", "key=value"] {
             assert!(err.contains(needle), "{needle} missing in {err}");
         }
+    }
+
+    #[test]
+    fn storage_and_dev_settings() {
+        let c = build(
+            "[storage]\ndriver = \"zfs\"\nzfs_parent = \"tank/oxarium\"\ndir = \"/srv/volumes\"\n",
+            &[
+                ("OXARIUM_NODE_INSECURE_REGISTRIES", "oxarium-registry:5000"),
+                ("OXARIUM_NODE_INSTANCE_HOSTS", "oxarium-s3=172.18.0.9"),
+            ],
+            Overrides::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.storage_driver, StorageKind::Zfs);
+        assert_eq!(c.storage_dir, PathBuf::from("/srv/volumes"));
+        assert_eq!(c.insecure_registries, vec!["oxarium-registry:5000".to_owned()]);
+        assert_eq!(c.instance_hosts, vec![("oxarium-s3".to_owned(), Ipv4Addr::new(172, 18, 0, 9))]);
+        let err =
+            build("[storage]\ndriver = \"zfs\"\n", &[("OXARIUM_NODE_INSTANCE_HOSTS", "bad")], Overrides::default())
+                .err()
+                .unwrap_or_default();
+        assert!(err.contains("zfs_parent") && err.contains("instance host"), "{err}");
+        assert_eq!(build("", &[], Overrides::default()).map(|c| c.storage_driver), Ok(StorageKind::Dir));
     }
 
     #[test]

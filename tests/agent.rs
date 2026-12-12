@@ -2,7 +2,9 @@
 //! in-memory runtime and network drivers: join (pin, single-use and
 //! expiring tokens), long-poll, reports, adoption after an agent restart,
 //! offline convergence, generation replacement, at-most-once operations,
-//! removal, certificate renewal and fencing on revocation.
+//! removal, certificate renewal and fencing on revocation, service
+//! identities of host-network system workloads, and that Postgres secrets
+//! never reach logs, reports or the local status.
 
 mod common;
 
@@ -27,6 +29,7 @@ use tokio::task::JoinHandle;
 const WAIT: Duration = Duration::from_secs(20);
 
 async fn control_plane(state: &Path, port: u16, cert_ttl: Duration) -> Handle {
+    common::init_logs();
     oxarium_fakecp::start(Options {
         agent_bind: SocketAddr::from(([127, 0, 0, 1], port)),
         state_path: Some(state.to_path_buf()),
@@ -50,6 +53,8 @@ fn node_config(dir: &Path) -> Config {
         disk_path: dir.to_path_buf(),
         advertise_address: Some(Ipv4Addr::LOCALHOST.into()),
         resync_interval: Duration::from_millis(500),
+        storage_dir: dir.join("volumes"),
+        wake_port: 0,
         ..Config::default()
     }
 }
@@ -292,15 +297,15 @@ async fn invalid_instances_are_isolated_and_gvisor_is_never_downgraded() {
 
     let good = "0193dddd-0000-7000-8000-000000000001";
     let gvisor = "0193dddd-0000-7000-8000-000000000002";
-    let postgres = "0193dddd-0000-7000-8000-000000000003";
+    let vm = "0193dddd-0000-7000-8000-000000000003";
     let bad = "0193dddd-0000-7000-8000-000000000004";
     let mut gv = instance(gvisor, 1);
     gv["spec"]["sandbox"] = json!("gvisor");
-    let mut pg = instance(postgres, 1);
-    pg["kind"] = json!("postgres");
+    let mut other = instance(vm, 1);
+    other["kind"] = json!("vm");
     let mut invalid = instance(bad, 1);
     invalid["spec"]["env"] = json!({ "BAD KEY": "x" });
-    cp.set_instances(&node, vec![instance(good, 1), gv, pg, invalid]);
+    cp.set_instances(&node, vec![instance(good, 1), gv, other, invalid]);
 
     eventually("good instance running", WAIT, || {
         reported_instance(&cp, &node, good).filter(|i| i["state"] == "running")
@@ -310,11 +315,182 @@ async fn invalid_instances_are_isolated_and_gvisor_is_never_downgraded() {
         eventually("gvisor failed", WAIT, || reported_instance(&cp, &node, gvisor).filter(|i| i["state"] == "failed"))
             .await;
     assert_eq!(g["message"], "sandbox_unavailable");
-    let p = reported_instance(&cp, &node, postgres).unwrap_or_default();
+    let p = reported_instance(&cp, &node, vm).unwrap_or_default();
     assert_eq!((p["state"].as_str(), p["message"].as_str()), (Some("failed"), Some("unsupported_kind")));
     let b = reported_instance(&cp, &node, bad).unwrap_or_default();
     assert_eq!(b["state"], "failed");
     assert!(b["message"].as_str().is_some_and(|m| m.starts_with("invalid_spec")), "{b}");
     assert_eq!(runtime.containers().len(), 1);
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_workload_gets_a_service_identity_renewed_and_its_host_ports() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = oxarium_fakecp::start(Options {
+        agent_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        state_path: Some(tmp.path().join("cp.json")),
+        service_cert_ttl: Duration::from_secs(6),
+        report_interval_seconds: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap_or_else(|e| panic!("fake control plane: {e}"));
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let id = "0193eeee-0000-7000-8000-000000000001";
+    let mut router = instance(id, 1);
+    router["spec"]["identity"] = json!("db-router");
+    router["spec"]["network"] = json!("host");
+    router["spec"]["ports"] = json!([]);
+    router["spec"]["host_ports"] = json!([{ "port": 5432, "interface": "overlay", "allow_from": ["10.90.0.0/16"] }]);
+    cp.set_instances(&node, vec![router]);
+    let report =
+        eventually("router running", WAIT, || reported_instance(&cp, &node, id).filter(|i| i["state"] == "running"))
+            .await;
+    assert!(report["address"].is_null(), "a host-network instance has no address: {report}");
+
+    let dir = config.run_dir.join("identity").join(id);
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&dir.join("key.pem")), 0o600);
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let (_, cert) = oxarium_node::identity::parse_cert_pem(&read("cert.pem")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(cert.san_uris.contains(&format!("urn:oxarium:service:db-router:{id}")), "{:?}", cert.san_uris);
+    assert_eq!(read("ca.pem"), cp.ca_pem);
+
+    let c = runtime.containers().into_iter().next().unwrap_or_else(|| panic!("no container"));
+    assert_eq!(c.address, None);
+    assert_eq!(c.env.get("OXARIUM_INSTANCE_ID").map(String::as_str), Some(id));
+    assert_eq!(c.env.get("OXARIUM_NODE_ID"), Some(&node));
+    assert_eq!(c.env.get("OXARIUM_IDENTITY_DIR").map(String::as_str), Some("/run/oxarium/identity"));
+    assert!(c.env.contains_key("OXARIUM_OVERLAY_ADDRESS") && c.env.contains_key("OXARIUM_CONTROL_PLANE_URL"));
+    assert!(c.mounts.iter().any(|m| m.source == dir && m.destination == "/run/oxarium/identity" && m.read_only));
+    let rules = network.rules().unwrap_or_default();
+    assert_eq!(rules.host_ports.len(), 1, "{rules:?}");
+
+    // Renewed at 2/3 of the 6 s lifetime: new certificate, same key.
+    let key = read("key.pem");
+    let first = read("cert.pem");
+    eventually("service certificate renewed", WAIT, || (read("cert.pem") != first).then_some(())).await;
+    assert_eq!(read("key.pem"), key);
+    let issued = cp.node(&node).and_then(|n| n.service_certificates.get(id).copied()).unwrap_or(0);
+    assert!(issued >= 2, "issued {issued}");
+
+    // Removal drops the identity.
+    cp.set_instances(&node, vec![]);
+    eventually("identity removed", WAIT, || (!dir.exists()).then_some(())).await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_secrets_stay_out_of_logs_reports_and_status() {
+    const SERVER_KEY: &str = "bGVha3Rlc3Qtc2VydmVyLWtleS0zMi1ieXRlcy14eXo=";
+    const STORED_KEY: &str = "bGVha3Rlc3Qtc3RvcmVkLWtleS0zMi1ieXRlcy1hYmM=";
+    const S3_SECRET: &str = "s3-secret-leaktest-0123456789abcdef";
+    const ENC_KEY: &str = "bGVha3Rlc3QtZW5jcnlwdGlvbi1rZXktMzJieXRlcyE=";
+    const BAD_VERIFIER: &str = "SCRAM-SHA-256$4096:leaktest-invalid-verifier-marker";
+    let verifier = format!("SCRAM-SHA-256$4096:bGVha3Rlc3Qtc2FsdC0xMjM0${STORED_KEY}:{SERVER_KEY}");
+    let database = |id: &str, verifier: &str| {
+        json!({
+            "id": id,
+            "workload_id": "0193aaaa-0000-7000-8000-000000000002",
+            "generation": 1,
+            "kind": "postgres",
+            "desired_state": "running",
+            "spec": {
+                "database_id": "0193aaaa-bbbb-7ccc-8ddd-000000000001",
+                "ref": "k3x9p2m7q4r8tz",
+                "kind": "project",
+                "image": "oxarium-registry:5000/oxarium/postgres:18.7-1",
+                "resources": { "cpu_millis": 500, "memory_bytes": 268435456 },
+                "volume": { "id": format!("{}f{}", &id[..24], &id[25..]), "quota_bytes": 268435456 },
+                "sleep_after_s": 600,
+                "settings": {},
+                "statement_timeout_ms": 30000,
+                "roles": [ { "name": "app", "verifier": verifier }, { "name": "migration", "verifier": verifier },
+                           { "name": "readonly", "verifier": verifier } ],
+                "extensions": ["vector"],
+                "workspace": null,
+                "ingress_from": ["10.90.0.3/32"],
+                "backup": {
+                    "mode": "pitr", "base_backup_interval_h": 24, "retain_full": 7,
+                    "storage": { "endpoint": "http://oxarium-s3:8333", "region": "us-east-1", "bucket": "oxarium-backups",
+                                 "prefix": "databases/0193aaaa-bbbb-7ccc-8ddd-000000000001/", "access_key_id": "k",
+                                 "secret_access_key": S3_SECRET, "force_path_style": true },
+                    "encryption_key": ENC_KEY
+                },
+                "init": { "mode": "new" }
+            }
+        })
+    };
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let good = "0193eeee-0000-7000-8000-000000000001";
+    let bad = "0193eeee-0000-7000-8000-000000000002";
+    cp.set_instances(&node, vec![database(good, &verifier), database(bad, BAD_VERIFIER)]);
+    let b = eventually("invalid database failed", WAIT, || {
+        reported_instance(&cp, &node, bad).filter(|i| i["state"] == "failed")
+    })
+    .await;
+    assert!(b["message"].as_str().is_some_and(|m| m.starts_with("invalid_spec")), "{b}");
+    // The valid one is supervised (as an unprivileged test process it cannot
+    // hand its volume to uid 999, so it ends up failed or keeps retrying).
+    eventually("database reported", WAIT, || {
+        reported_instance(&cp, &node, good).filter(|i| i["state"] != "pending" && i["state"] != "pulling")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+
+    let desired = config.state_dir.join("desired.json");
+    assert_eq!(mode(&desired), 0o600);
+    let cached = std::fs::read_to_string(&desired).unwrap_or_default();
+    assert!(cached.contains(S3_SECRET), "the test secrets reached the agent");
+
+    let mut haystacks = vec![
+        ("logs".to_owned(), common::captured_logs()),
+        ("report".to_owned(), cp.node(&node).and_then(|n| n.last_report).map(|r| r.to_string()).unwrap_or_default()),
+    ];
+    for dir in [&config.state_dir, &config.run_dir, &config.log_dir] {
+        for entry in walk(dir) {
+            if entry != desired {
+                let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap_or_default()).into_owned();
+                haystacks.push((entry.to_string_lossy().into_owned(), text));
+            }
+        }
+    }
+    assert!(haystacks[0].1.contains(good), "logs were captured");
+    for (name, text) in &haystacks {
+        for secret in
+            [SERVER_KEY, STORED_KEY, verifier.as_str(), S3_SECRET, ENC_KEY, "leaktest-invalid-verifier-marker"]
+        {
+            assert!(!text.contains(secret), "{name} contains a secret");
+        }
+    }
+}
+
+/// Regular files under `dir` (no symlinks followed).
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(entry.path()),
+                Ok(t) if t.is_file() => files.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    files
 }

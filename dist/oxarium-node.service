@@ -36,7 +36,11 @@ NoNewPrivileges=yes
 # SYS_ADMIN: unshare/setns of network namespaces, bind mounts, read-only
 #            mounts of image layers to resolve USER names.
 # NET_RAW:   CNI bridge plugin (gratuitous ARP).
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW
+# CHOWN, FOWNER, DAC_OVERRIDE: Postgres volumes and service identities
+#            belong to the workload's user (uid 999 for Postgres): the agent
+#            writes their configuration and secrets, sets owners and modes and
+#            connects to the superuser socket in a 0700 directory.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 RestrictNamespaces=net

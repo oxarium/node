@@ -1,0 +1,296 @@
+//! Files the agent writes into a Postgres volume, and the volume layout.
+//!
+//! The volume's `pg/` directory is mounted at `/var/lib/postgresql`:
+//!
+//! | Path | Owner, mode | Content |
+//! | --- | --- | --- |
+//! | `data/` | postgres, 0700 | `PGDATA` |
+//! | `run/` | postgres, 0700 | the Unix socket (superuser access only) |
+//! | `state/` | postgres, 0700 | markers of the entry script (`initialized`, …) |
+//! | `secrets/` | postgres, 0700 | WAL-G configuration (0600; S3 key and encryption key) |
+//! | `conf/` | root, 0755 | `postgresql.conf`, `pg_hba.conf`, `pg_ident.conf`, `bootstrap.env`, `restore.conf` |
+//!
+//! `conf/` is root-owned so a compromised server process cannot rewrite
+//! its own access rules. Everything is rendered from the validated spec;
+//! nothing is ever read back from the volume into a decision that matters
+//! for security (only the entry script's markers).
+
+use std::fmt::Write as _;
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use time::OffsetDateTime;
+
+use super::spec::{BackupSpec, InitSpec, PostgresSpec, RestoreTarget};
+use crate::state::write_atomic_owned;
+use crate::validate::Ipv4Net;
+
+/// uid/gid of `postgres` in the official image (Debian).
+pub const PG_UID: u32 = 999;
+pub const PG_GID: u32 = 999;
+
+pub const MOUNT: &str = "/var/lib/postgresql";
+pub const PGDATA: &str = "/var/lib/postgresql/data";
+pub const SOCKET_DIR: &str = "/var/lib/postgresql/run";
+pub const WALG: &str = "/usr/local/bin/wal-g";
+pub const WALG_CONFIG: &str = "/var/lib/postgresql/secrets/walg.json";
+pub const WALG_RESTORE_CONFIG: &str = "/var/lib/postgresql/secrets/walg-restore.json";
+pub const BASE_CONF: &str = "/usr/local/share/oxarium/postgresql.base.conf";
+pub const ENTRYPOINT: &str = "/usr/local/bin/oxarium-pg-entry";
+
+/// Host-side paths of one volume.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    /// Mounted at [`MOUNT`].
+    pub root: PathBuf,
+}
+
+impl Layout {
+    pub fn new(volume_dir: &Path) -> Self {
+        Self { root: volume_dir.join("pg") }
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.root.join("run/.s.PGSQL.5432")
+    }
+
+    pub fn conf(&self, name: &str) -> PathBuf {
+        self.root.join("conf").join(name)
+    }
+
+    pub fn state(&self, name: &str) -> PathBuf {
+        self.root.join("state").join(name)
+    }
+
+    pub fn secret(&self, name: &str) -> PathBuf {
+        self.root.join("secrets").join(name)
+    }
+
+    /// Creates the directories with their owners and modes (idempotent).
+    pub fn prepare(&self) -> io::Result<()> {
+        mkdir(&self.root, 0o755, None)?;
+        mkdir(&self.root.join("conf"), 0o755, None)?;
+        for d in ["data", "run", "state", "secrets"] {
+            mkdir(&self.root.join(d), 0o700, Some((PG_UID, PG_GID)))?;
+        }
+        Ok(())
+    }
+
+    /// Marker written by the entry script once `PGDATA` is complete.
+    pub fn initialized(&self) -> bool {
+        self.state("initialized").exists()
+    }
+
+    /// Why the entry script gave up (first line, bounded).
+    pub fn init_failure(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.state("init-failed")).ok()?;
+        let line: String = text.lines().next().unwrap_or_default().chars().take(200).collect();
+        (!line.is_empty()).then_some(line)
+    }
+
+    /// Writes a file only when its content changed; returns whether it did.
+    pub fn write(&self, path: &Path, content: &str, mode: u32, owner: Option<(u32, u32)>) -> io::Result<bool> {
+        if std::fs::read(path).is_ok_and(|current| current == content.as_bytes()) {
+            return Ok(false);
+        }
+        // Owner set before the rename: a crash never leaves a file the
+        // agent would consider current but Postgres cannot read.
+        write_atomic_owned(path, content.as_bytes(), mode, owner)?;
+        Ok(true)
+    }
+
+    pub fn remove(&self, path: &Path) -> io::Result<bool> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn mkdir(path: &Path, mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
+    match std::fs::DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path)?;
+            if !meta.is_dir() {
+                return Err(io::Error::other(format!("{} is not a directory", path.display())));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
+    }
+    Ok(())
+}
+
+/// `postgresql.conf`. `settings` changes need a restart (they are part of
+/// the restart hash); the rest is reloadable.
+pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("# Managed by oxarium-node. Changes are overwritten.\n");
+    let _ = writeln!(out, "include '{BASE_CONF}'");
+    let _ = writeln!(out, "listen_addresses = '{address}'");
+    out.push_str("port = 5432\n");
+    let _ = writeln!(out, "unix_socket_directories = '{SOCKET_DIR}'");
+    out.push_str("unix_socket_permissions = 0700\n");
+    let _ = writeln!(out, "hba_file = '{MOUNT}/conf/pg_hba.conf'");
+    let _ = writeln!(out, "ident_file = '{MOUNT}/conf/pg_ident.conf'");
+    out.push_str("archive_mode = on\narchive_timeout = 60\n");
+    if spec.backup.is_some() {
+        let _ = writeln!(out, "archive_command = '{WALG} --config {WALG_CONFIG} wal-push %p'");
+    } else {
+        // No storage: segments are recycled instead of piling up.
+        out.push_str("archive_command = '/bin/true'\n");
+    }
+    for (name, value) in &spec.settings {
+        let _ = writeln!(out, "{name} = '{value}'");
+    }
+    let _ = writeln!(out, "include_if_exists = '{MOUNT}/conf/restore.conf'");
+    out
+}
+
+/// `pg_hba.conf`: the superuser only over the socket (peer, mapped), the
+/// tenant roles only to `main`, with SCRAM, from `allow`. `locked` removes
+/// every network rule (before a move).
+pub fn pg_hba(allow: &[Ipv4Net], locked: bool) -> String {
+    let mut out = String::from(
+        "# Managed by oxarium-node. Changes are overwritten.\n\
+         local all postgres peer map=oxarium\n\
+         local all all reject\n\
+         host all postgres 0.0.0.0/0 reject\n\
+         host all postgres ::/0 reject\n",
+    );
+    if !locked {
+        for net in allow {
+            let _ = writeln!(out, "host main all {net} scram-sha-256");
+        }
+    }
+    out.push_str("host all all 0.0.0.0/0 reject\nhost all all ::/0 reject\n");
+    out
+}
+
+/// Peer map: the agent (root) and WAL-G (postgres) log in as `postgres`.
+pub const PG_IDENT: &str = "# Managed by oxarium-node.\noxarium root postgres\noxarium postgres postgres\n";
+
+/// WAL-G configuration (JSON, read with `--config`). Secret: 0600, owned
+/// by postgres.
+pub fn walg_config(backup: &BackupSpec, prefix: &str) -> String {
+    let s = &backup.storage;
+    let config = serde_json::json!({
+        "WALG_S3_PREFIX": format!("s3://{}/{}", s.bucket, prefix.trim_end_matches('/')),
+        "AWS_ENDPOINT": s.endpoint,
+        "AWS_REGION": s.region,
+        "AWS_S3_FORCE_PATH_STYLE": if s.force_path_style { "true" } else { "false" },
+        "AWS_ACCESS_KEY_ID": s.access_key_id,
+        "AWS_SECRET_ACCESS_KEY": s.secret_access_key.expose(),
+        "WALG_LIBSODIUM_KEY": backup.encryption_key.expose(),
+        "WALG_LIBSODIUM_KEY_TRANSFORM": "base64",
+        "WALG_PREVENT_WAL_OVERWRITE": "true",
+        "WALG_UPLOAD_CONCURRENCY": "4",
+        "WALG_DOWNLOAD_CONCURRENCY": "4",
+        "PGHOST": SOCKET_DIR,
+        "PGPORT": "5432",
+        "PGUSER": "postgres",
+        "PGDATABASE": "postgres",
+    });
+    config.to_string()
+}
+
+/// `bootstrap.env`, read by the entry script before the first start.
+/// Values are validated (mode, backup name grammar, digits).
+pub fn bootstrap_env(init: &InitSpec) -> String {
+    match init {
+        InitSpec::New => "OXARIUM_INIT_MODE='new'\n".to_owned(),
+        InitSpec::Restore { target, .. } => {
+            let mut out = String::from("OXARIUM_INIT_MODE='restore'\n");
+            match target {
+                RestoreTarget::Latest => out.push_str("OXARIUM_RESTORE_TARGET='latest'\n"),
+                RestoreTarget::Time(t) => {
+                    let _ =
+                        write!(out, "OXARIUM_RESTORE_TARGET='time'\nOXARIUM_RESTORE_BEFORE='{}'\n", t.unix_timestamp());
+                }
+                RestoreTarget::Backup(name) => {
+                    let _ = write!(out, "OXARIUM_RESTORE_TARGET='backup'\nOXARIUM_RESTORE_BACKUP='{name}'\n");
+                }
+            }
+            out
+        }
+    }
+}
+
+fn pg_time(t: OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}+00",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.microsecond()
+    )
+}
+
+/// `restore.conf`: archive recovery from the source prefix, promoted at
+/// the target.
+pub fn restore_conf(target: &RestoreTarget) -> String {
+    let mut out = String::from("# Managed by oxarium-node: archive recovery of a restore.\n");
+    let _ = writeln!(out, "restore_command = '{WALG} --config {WALG_RESTORE_CONFIG} wal-fetch %f %p'");
+    out.push_str("recovery_target_timeline = 'latest'\nrecovery_target_action = 'promote'\n");
+    match target {
+        RestoreTarget::Latest => {}
+        RestoreTarget::Time(t) => {
+            let _ = writeln!(out, "recovery_target_time = '{}'", pg_time(*t));
+        }
+        RestoreTarget::Backup(_) => out.push_str("recovery_target = 'immediate'\n"),
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::spec::parse_postgres_spec;
+    use crate::postgres::spec::tests::{ENC_KEY, S3_SECRET, sample};
+
+    #[test]
+    fn conf_and_hba() {
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        let conf = postgresql_conf(&spec, Ipv4Addr::new(10, 96, 7, 12));
+        assert!(conf.contains("listen_addresses = '10.96.7.12'"));
+        assert!(conf.contains("shared_buffers = '32MB'"));
+        assert!(conf.contains("max_connections = '20'"));
+        assert!(conf.contains("wal-push %p"));
+        assert!(!conf.contains(S3_SECRET));
+        let hba = pg_hba(&["10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"))], false);
+        assert!(hba.contains("host main all 10.90.0.3/32 scram-sha-256"));
+        assert!(hba.find("host all postgres 0.0.0.0/0 reject") < hba.find("host main all"));
+        let locked = pg_hba(&["10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"))], true);
+        assert!(!locked.contains("scram-sha-256"));
+    }
+
+    #[test]
+    fn walg_and_restore_files() {
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        let backup = spec.backup.as_ref().unwrap_or_else(|| panic!("backup"));
+        let json: serde_json::Value =
+            serde_json::from_str(&walg_config(backup, &backup.storage.prefix)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(json["WALG_S3_PREFIX"], "s3://oxarium-backups/databases/0193aaaa-bbbb-7ccc-8ddd-000000000001");
+        assert_eq!(json["AWS_SECRET_ACCESS_KEY"], S3_SECRET);
+        assert_eq!(json["WALG_LIBSODIUM_KEY"], ENC_KEY);
+        let t = OffsetDateTime::from_unix_timestamp(1_765_000_000).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            restore_conf(&RestoreTarget::Time(t)).contains("recovery_target_time = '2025-12-06 05:46:40.000000+00'")
+        );
+        assert!(restore_conf(&RestoreTarget::Backup("base_x".into())).contains("recovery_target = 'immediate'"));
+        let env =
+            bootstrap_env(&InitSpec::Restore { from_prefix: "databases/x/".into(), target: RestoreTarget::Time(t) });
+        assert!(env.contains("OXARIUM_RESTORE_BEFORE='1765000000'"));
+    }
+}

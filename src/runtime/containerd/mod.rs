@@ -41,17 +41,19 @@ use self::api::containerd::services::tasks::v1 as tasks;
 use self::api::containerd::services::transfer::v1 as transfer;
 use self::api::containerd::services::version::v1 as version;
 use self::api::containerd::types::Platform;
-use self::api::containerd::types::transfer::{ImageStore, OciRegistry, UnpackConfiguration};
+use self::api::containerd::types::transfer::{ImageStore, OciRegistry, RegistryResolver, UnpackConfiguration};
 use self::api::containerd::v1::types::Status as ProcStatus;
 use self::channel::UdsChannel;
 use self::image::{ImageConfig, ImageUser, Resolved};
 use super::{
-    CreateRequest, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE, LABEL_MANAGED, LABEL_SANDBOX, LABEL_SPEC_HASH,
-    ObservedWorkload, RuntimeDriver, RuntimeError, TaskState, TaskStatus, WorkloadKey,
+    CreateRequest, Created, ExecOutput, ExecRequest, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE, LABEL_KIND,
+    LABEL_MANAGED, LABEL_SANDBOX, LABEL_SPEC_HASH, LABEL_USER, LABEL_VOLUME, ObservedWorkload, RuntimeDriver,
+    RuntimeError, TaskState, TaskStatus, WorkloadKey, WorkloadKind,
 };
 use crate::validate::{ImageRef, Sandbox};
 
 const SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
+const PROCESS_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
 const RUNC_SHIM: &str = "io.containerd.runc.v2";
 const RUNSC_SHIM: &str = "io.containerd.runsc.v1";
 const RUNSC_SHIM_BINARY: &str = "containerd-shim-runsc-v1";
@@ -59,6 +61,10 @@ const MAX_BLOB: usize = 4 * 1024 * 1024;
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const PULL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Task deletion is not cancelled early: containerd cancels a delete with
+/// its caller and can leave the shim and bundle behind (the task is gone
+/// from `Get` but `Create` reports it as existing).
+const DELETE_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug)]
 pub struct ContainerdConfig {
@@ -69,6 +75,8 @@ pub struct ContainerdConfig {
     pub run_dir: PathBuf,
     pub shim_search_path: Vec<PathBuf>,
     pub cgroup_root: PathBuf,
+    /// Registries (`host[:port]`) pulled from over plain HTTP. Dev only.
+    pub insecure_registries: Vec<String>,
 }
 
 pub struct Containerd {
@@ -349,13 +357,23 @@ impl Containerd {
     }
 
     async fn kill(&self, container_id: &str, signal: u32) -> Result<(), RuntimeError> {
+        self.kill_process(container_id, "", signal, true).await
+    }
+
+    async fn kill_process(
+        &self,
+        container_id: &str,
+        exec_id: &str,
+        signal: u32,
+        all: bool,
+    ) -> Result<(), RuntimeError> {
         match with_timeout(
             CALL_TIMEOUT,
             self.tasks().kill(tasks::KillRequest {
                 container_id: container_id.to_owned(),
-                exec_id: String::new(),
+                exec_id: exec_id.to_owned(),
                 signal,
-                all: true,
+                all,
             }),
         )
         .await
@@ -371,9 +389,9 @@ impl Containerd {
         tokio::time::timeout(timeout, wait).await.is_ok()
     }
 
-    async fn delete_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+    async fn remove_task(&self, container_id: &str) -> Result<(), RuntimeError> {
         match with_timeout(
-            CALL_TIMEOUT,
+            DELETE_TIMEOUT,
             self.tasks().delete(tasks::DeleteTaskRequest { container_id: container_id.to_owned() }),
         )
         .await
@@ -382,6 +400,29 @@ impl Containerd {
             Err(e) => Err(e),
         }
     }
+
+    fn resolver_for(&self, image: &ImageRef) -> Option<RegistryResolver> {
+        let domain = image.as_str().split('/').next().unwrap_or_default();
+        self.config
+            .insecure_registries
+            .iter()
+            .any(|r| r == domain)
+            .then(|| RegistryResolver { default_scheme: "http".to_owned(), ..Default::default() })
+    }
+}
+
+/// Reads at most `max` bytes from the end of a file the shim wrote.
+fn read_tail(path: &Path, max: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    let _ = file.take(max as u64).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn task_state(p: &self::api::containerd::v1::types::Process) -> TaskState {
@@ -410,6 +451,14 @@ fn observed(c: &containers::Container) -> Option<ObservedWorkload> {
         Some("gvisor") => Sandbox::Gvisor,
         _ => Sandbox::Runc,
     };
+    let kind = match c.labels.get(LABEL_KIND).map(String::as_str) {
+        Some("postgres") => WorkloadKind::Postgres,
+        _ => WorkloadKind::Container,
+    };
+    let user = c.labels.get(LABEL_USER).and_then(|u| {
+        let (uid, gid) = u.split_once(':')?;
+        Some((uid.parse().ok()?, gid.parse().ok()?))
+    });
     Some(ObservedWorkload {
         key,
         container_id: c.id.clone(),
@@ -418,6 +467,9 @@ fn observed(c: &containers::Container) -> Option<ObservedWorkload> {
         address: c.labels.get(LABEL_ADDRESS).and_then(|a| a.parse::<Ipv4Addr>().ok()),
         spec_hash: c.labels.get(LABEL_SPEC_HASH).cloned().unwrap_or_default(),
         task: None,
+        kind,
+        user,
+        volume: c.labels.get(LABEL_VOLUME).filter(|v| crate::storage::valid_volume_id(v)).cloned(),
     })
 }
 
@@ -464,7 +516,7 @@ impl RuntimeDriver for Containerd {
     }
 
     async fn pull(&self, image: &ImageRef) -> Result<(), RuntimeError> {
-        let source = OciRegistry { reference: image.as_str().to_owned(), resolver: None };
+        let source = OciRegistry { reference: image.as_str().to_owned(), resolver: self.resolver_for(image) };
         let destination = ImageStore {
             name: image.as_str().to_owned(),
             labels: HashMap::from([(LABEL_MANAGED.to_owned(), "true".to_owned())]),
@@ -489,7 +541,7 @@ impl RuntimeDriver for Containerd {
         }
     }
 
-    async fn create(&self, req: &CreateRequest) -> Result<(), RuntimeError> {
+    async fn create(&self, req: &CreateRequest) -> Result<Created, RuntimeError> {
         let id = req.key.container_id();
         let config = self.resolve(req.spec.image.as_str()).await?;
         let chain_id = config.chain_id().map_err(RuntimeError::Image)?;
@@ -497,7 +549,10 @@ impl RuntimeDriver for Containerd {
         let lease = format!("oxarium-create-{id}");
         self.create_lease(&lease).await?;
         let result = async {
-            let user = self.resolve_user(&process, &chain_id, &lease, &id).await?;
+            let user = match req.user {
+                Some((uid, gid)) => spec::ProcessIdentity { uid, gid },
+                None => self.resolve_user(&process, &chain_id, &lease, &id).await?,
+            };
             let cgroups_path = format!("/oxarium/{id}");
             let spec = spec::build(req, &process, &user, &cgroups_path)?;
             let spec_bytes = serde_json::to_vec(&spec).map_err(|e| RuntimeError::Other(e.to_string()))?;
@@ -522,14 +577,21 @@ impl RuntimeDriver for Containerd {
                 Err(e) => return Err(e),
             }
 
-            let labels = HashMap::from([
+            let mut labels = HashMap::from([
                 (LABEL_MANAGED.to_owned(), "true".to_owned()),
                 (LABEL_INSTANCE.to_owned(), req.key.instance_id.clone()),
                 (LABEL_GENERATION.to_owned(), req.key.generation.to_string()),
-                (LABEL_ADDRESS.to_owned(), req.address.to_string()),
                 (LABEL_SPEC_HASH.to_owned(), req.spec_hash.clone()),
                 (LABEL_SANDBOX.to_owned(), req.spec.sandbox.as_str().to_owned()),
+                (LABEL_KIND.to_owned(), req.kind.as_str().to_owned()),
+                (LABEL_USER.to_owned(), format!("{}:{}", user.uid, user.gid)),
             ]);
+            if let Some(address) = req.address() {
+                labels.insert(LABEL_ADDRESS.to_owned(), address.to_string());
+            }
+            if let Some(volume) = &req.volume {
+                labels.insert(LABEL_VOLUME.to_owned(), volume.clone());
+            }
             let runtime_name = match req.spec.sandbox {
                 Sandbox::Runc => RUNC_SHIM,
                 Sandbox::Gvisor => RUNSC_SHIM,
@@ -544,6 +606,7 @@ impl RuntimeDriver for Containerd {
                 snapshot_key: id.clone(),
                 ..Default::default()
             };
+            let created = Created { uid: user.uid, gid: user.gid };
             match with_timeout(
                 CALL_TIMEOUT,
                 self.containers()
@@ -551,8 +614,8 @@ impl RuntimeDriver for Containerd {
             )
             .await
             {
-                Ok(_) => Ok(()),
-                Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => Ok(()),
+                Ok(_) => Ok(created),
+                Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => Ok(created),
                 Err(e) => Err(e),
             }
         }
@@ -566,7 +629,7 @@ impl RuntimeDriver for Containerd {
             if matches!(task.status, TaskStatus::Running | TaskStatus::Paused) {
                 return Ok(task.pid);
             }
-            self.delete_task(container_id).await?;
+            self.remove_task(container_id).await?;
         }
         let mounts = with_timeout(
             CALL_TIMEOUT,
@@ -590,19 +653,25 @@ impl RuntimeDriver for Containerd {
         } else {
             format!("file://{}", log.display())
         };
-        let created = with_timeout(
-            CALL_TIMEOUT,
-            self.tasks().create(tasks::CreateTaskRequest {
-                container_id: container_id.to_owned(),
-                rootfs: mounts,
-                stdin: String::new(),
-                stdout: log_uri.clone(),
-                stderr: log_uri,
-                terminal: false,
-                ..Default::default()
-            }),
-        )
-        .await?;
+        let request = tasks::CreateTaskRequest {
+            container_id: container_id.to_owned(),
+            rootfs: mounts,
+            stdin: String::new(),
+            stdout: log_uri.clone(),
+            stderr: log_uri,
+            terminal: false,
+            ..Default::default()
+        };
+        let created = match with_timeout(CALL_TIMEOUT, self.tasks().create(request.clone())).await {
+            // A task left half-deleted (its shim still registered) is not
+            // visible to `Get`: delete it and create again, once.
+            Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => {
+                tracing::warn!(container = container_id, "removing a half-deleted task");
+                self.remove_task(container_id).await?;
+                with_timeout(CALL_TIMEOUT, self.tasks().create(request)).await?
+            }
+            result => result?,
+        };
         let pid = created.into_inner().pid;
         if let Err(e) = with_timeout(
             CALL_TIMEOUT,
@@ -611,7 +680,7 @@ impl RuntimeDriver for Containerd {
         .await
         {
             let _ = self.kill(container_id, 9).await;
-            let _ = self.delete_task(container_id).await;
+            let _ = self.remove_task(container_id).await;
             return Err(e);
         }
         Ok(pid)
@@ -629,7 +698,110 @@ impl RuntimeDriver for Containerd {
                 }
             }
         }
-        self.delete_task(container_id).await
+        self.remove_task(container_id).await
+    }
+
+    async fn inspect(&self, container_id: &str) -> Result<Option<ObservedWorkload>, RuntimeError> {
+        let container = match with_timeout(
+            CALL_TIMEOUT,
+            self.containers().get(containers::GetContainerRequest { id: container_id.to_owned() }),
+        )
+        .await
+        {
+            Ok(response) => response.into_inner().container,
+            Err(RuntimeError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let Some(mut observed) = container.as_ref().and_then(observed) else { return Ok(None) };
+        observed.task = self.task(container_id).await?;
+        Ok(Some(observed))
+    }
+
+    async fn signal(&self, container_id: &str, signal: u32) -> Result<(), RuntimeError> {
+        self.kill_process(container_id, "", signal, false).await
+    }
+
+    async fn wait_stopped(&self, container_id: &str, timeout: Duration) -> Result<bool, RuntimeError> {
+        match self.task(container_id).await? {
+            None => Ok(true),
+            Some(task) if matches!(task.status, TaskStatus::Stopped { .. }) => Ok(true),
+            Some(_) => Ok(self.wait_exit(container_id, timeout).await),
+        }
+    }
+
+    async fn delete_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+        self.remove_task(container_id).await
+    }
+
+    async fn exec(&self, container_id: &str, req: ExecRequest) -> Result<ExecOutput, RuntimeError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let exec_id = format!("oxarium-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = self.config.run_dir.join("exec");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| RuntimeError::Other(format!("cannot create {}: {e}", dir.display())))?;
+        let stdout_path = dir.join(format!("{exec_id}.out"));
+        let stderr_path = dir.join(format!("{exec_id}.err"));
+        let process = serde_json::to_vec(&spec::exec_process(&req)).map_err(|e| RuntimeError::Other(e.to_string()))?;
+        let cleanup = |paths: [&Path; 2]| {
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
+        };
+        with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().exec(tasks::ExecProcessRequest {
+                container_id: container_id.to_owned(),
+                stdin: String::new(),
+                stdout: format!("file://{}", stdout_path.display()),
+                stderr: format!("file://{}", stderr_path.display()),
+                terminal: false,
+                spec: Some(Any { type_url: PROCESS_TYPE_URL.to_owned(), value: process }),
+                exec_id: exec_id.clone(),
+            }),
+        )
+        .await?;
+        let delete = |this: &Self| {
+            let mut client = this.tasks();
+            let request =
+                tasks::DeleteProcessRequest { container_id: container_id.to_owned(), exec_id: exec_id.clone() };
+            async move {
+                let _ = with_timeout(CALL_TIMEOUT, client.delete_process(request)).await;
+            }
+        };
+        if let Err(e) = with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().start(tasks::StartRequest { container_id: container_id.to_owned(), exec_id: exec_id.clone() }),
+        )
+        .await
+        {
+            delete(self).await;
+            cleanup([&stdout_path, &stderr_path]);
+            return Err(e);
+        }
+        let mut client = self.tasks();
+        let wait = client.wait(tasks::WaitRequest { container_id: container_id.to_owned(), exec_id: exec_id.clone() });
+        let outcome = tokio::time::timeout(req.timeout, wait).await;
+        let exit_code = match outcome {
+            Ok(Ok(response)) => Ok(response.into_inner().exit_status),
+            Ok(Err(e)) => Err(status(e)),
+            Err(_) => {
+                let _ = self.kill_process(container_id, &exec_id, 9, false).await;
+                let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut client = self.tasks();
+                    let _ = client
+                        .wait(tasks::WaitRequest { container_id: container_id.to_owned(), exec_id: exec_id.clone() })
+                        .await;
+                })
+                .await;
+                Err(RuntimeError::Other(format!("exec timed out after {}s", req.timeout.as_secs())))
+            }
+        };
+        delete(self).await;
+        let stdout = read_tail(&stdout_path, req.max_output);
+        let stderr = read_tail(&stderr_path, req.max_output);
+        cleanup([&stdout_path, &stderr_path]);
+        Ok(ExecOutput { exit_code: exit_code?, stdout, stderr })
     }
 
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {

@@ -30,19 +30,61 @@ pub fn etc_dir(run_dir: &Path, container_id: &str) -> PathBuf {
     run_dir.join("instances").join(container_id)
 }
 
+/// Writes an `/etc` file unless it already has this content: every start
+/// (and wake) of a database comes here, and the write fsyncs.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if std::fs::read(path).is_ok_and(|current| current == bytes) {
+        return Ok(());
+    }
+    write_atomic_mode(path, bytes, 0o644)
+}
+
 /// Writes `resolv.conf`, `hosts` and `hostname` for a container (bind
-/// mounted read-only). Rewritten before every start: `/run` is a tmpfs.
-pub fn write_etc_files(dir: &Path, hostname: &str, address: Ipv4Addr, dns: &[Ipv4Addr]) -> io::Result<()> {
+/// mounted read-only). Checked before every start: `/run` is a tmpfs.
+/// `extra_hosts` are static entries from the agent config (dev only).
+pub fn write_etc_files(
+    dir: &Path,
+    hostname: &str,
+    address: Ipv4Addr,
+    dns: &[Ipv4Addr],
+    extra_hosts: &[(String, Ipv4Addr)],
+) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut resolv = String::new();
     for server in dns {
         resolv.push_str(&format!("nameserver {server}\n"));
     }
     resolv.push_str("options ndots:1\n");
-    let hosts = format!("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{address}\t{hostname}\n");
-    write_atomic_mode(&dir.join("resolv.conf"), resolv.as_bytes(), 0o644)?;
-    write_atomic_mode(&dir.join("hosts"), hosts.as_bytes(), 0o644)?;
-    write_atomic_mode(&dir.join("hostname"), format!("{hostname}\n").as_bytes(), 0o644)
+    let mut hosts = format!("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{address}\t{hostname}\n");
+    for (name, ip) in extra_hosts {
+        hosts.push_str(&format!("{ip}\t{name}\n"));
+    }
+    write_if_changed(&dir.join("resolv.conf"), resolv.as_bytes())?;
+    write_if_changed(&dir.join("hosts"), hosts.as_bytes())?;
+    write_if_changed(&dir.join("hostname"), format!("{hostname}\n").as_bytes())
+}
+
+/// `/etc` files of a host-network workload: the node's own resolver
+/// configuration and hosts file (the workload shares its network).
+pub fn write_host_etc_files(dir: &Path, hostname: &str, extra_hosts: &[(String, Ipv4Addr)]) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let read = |p: &str, max: usize| -> String {
+        std::fs::read(p).map(|b| String::from_utf8_lossy(&b[..b.len().min(max)]).into_owned()).unwrap_or_default()
+    };
+    let resolv = read("/etc/resolv.conf", 64 * 1024);
+    let mut hosts = read("/etc/hosts", 256 * 1024);
+    if hosts.is_empty() {
+        hosts = "127.0.0.1\tlocalhost\n".to_owned();
+    }
+    if !hosts.ends_with('\n') {
+        hosts.push('\n');
+    }
+    for (name, ip) in extra_hosts {
+        hosts.push_str(&format!("{ip}\t{name}\n"));
+    }
+    write_if_changed(&dir.join("resolv.conf"), resolv.as_bytes())?;
+    write_if_changed(&dir.join("hosts"), hosts.as_bytes())?;
+    write_if_changed(&dir.join("hostname"), format!("{hostname}\n").as_bytes())
 }
 
 pub fn remove_etc_files(dir: &Path) {
@@ -121,12 +163,19 @@ mod tests {
     fn etc_files() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let dir = tmp.path().join("x");
-        write_etc_files(&dir, "i-abc-g1", Ipv4Addr::new(10, 96, 7, 2), &[Ipv4Addr::new(1, 1, 1, 1)])
-            .unwrap_or_else(|e| panic!("{e}"));
+        write_etc_files(
+            &dir,
+            "i-abc-g1",
+            Ipv4Addr::new(10, 96, 7, 2),
+            &[Ipv4Addr::new(1, 1, 1, 1)],
+            &[("oxarium-s3".to_owned(), Ipv4Addr::new(172, 18, 0, 9))],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let resolv = std::fs::read_to_string(dir.join("resolv.conf")).unwrap_or_default();
         assert!(resolv.starts_with("nameserver 1.1.1.1\n"));
         let hosts = std::fs::read_to_string(dir.join("hosts")).unwrap_or_default();
         assert!(hosts.contains("10.96.7.2\ti-abc-g1"));
+        assert!(hosts.contains("172.18.0.9\toxarium-s3"));
     }
 
     #[tokio::test]

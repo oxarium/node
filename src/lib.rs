@@ -13,6 +13,8 @@
 //! - [`state`]: the on-disk state directory (atomic writes, file modes).
 //! - [`agent`]: the daemon (join, long-poll, report, renewal, fencing).
 //! - [`reconciler`]: the level-triggered convergence loop.
+//! - [`postgres`]: managed Postgres instances (lifecycle, sleep/wake,
+//!   backups, quota) and the wake API.
 //! - [`runtime`], [`network`], [`storage`]: driver traits and implementations.
 //! - [`metrics`]: usage numbers from `/proc` and cgroups.
 
@@ -23,6 +25,7 @@ pub mod config;
 pub mod identity;
 pub mod metrics;
 pub mod network;
+pub mod postgres;
 pub mod protocol;
 pub mod reconciler;
 pub mod runtime;

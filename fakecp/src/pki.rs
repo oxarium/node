@@ -87,7 +87,8 @@ impl Ca {
         params.subject_alt_names = vec![SanType::URI(
             Ia5String::try_from(format!("urn:oxarium:node:{node_id}")).map_err(|err| err.to_string())?,
         )];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        // Client auth to the agent listener, server auth for the wake API.
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth, ExtendedKeyUsagePurpose::ServerAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         let now = OffsetDateTime::now_utc();
         // Small clock-skew allowance, but never a noticeable part of short
@@ -95,6 +96,47 @@ impl Ca {
         params.not_before = if ttl >= Duration::minutes(10) { now - Duration::minutes(1) } else { now };
         params.not_after = now + ttl;
         let cert = params.signed_by(&csr.public_key, &self.issuer()?).map_err(e("node certificate"))?;
+        Ok(cert.pem())
+    }
+}
+
+impl Ca {
+    /// Service certificate for an instance with an identity:
+    /// `CN=<instance_id>`, SAN `urn:oxarium:service:<identity>:<instance_id>`.
+    pub fn service_cert(&self, csr_pem: &str, identity: &str, instance_id: &str, ttl: Duration) -> PkiResult<String> {
+        let csr = CertificateSigningRequestParams::from_pem(csr_pem).map_err(e("CSR"))?;
+        self.service_cert_for(&csr.public_key, identity, instance_id, ttl)
+    }
+
+    /// A key and service certificate made here (test clients such as a
+    /// fake DB router). Returns (cert PEM, key PEM).
+    pub fn service_keypair(&self, identity: &str, instance_id: &str, ttl: Duration) -> PkiResult<(String, String)> {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(e("service key"))?;
+        let cert = self.service_cert_for(&key, identity, instance_id, ttl)?;
+        Ok((cert, key.serialize_pem()))
+    }
+
+    fn service_cert_for(
+        &self,
+        key: &impl rcgen::PublicKeyData,
+        identity: &str,
+        instance_id: &str,
+        ttl: Duration,
+    ) -> PkiResult<String> {
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, instance_id);
+        params.distinguished_name = dn;
+        params.subject_alt_names = vec![SanType::URI(
+            Ia5String::try_from(format!("urn:oxarium:service:{identity}:{instance_id}"))
+                .map_err(|err| err.to_string())?,
+        )];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let now = OffsetDateTime::now_utc();
+        params.not_before = if ttl >= Duration::minutes(10) { now - Duration::minutes(1) } else { now };
+        params.not_after = now + ttl;
+        let cert = params.signed_by(key, &self.issuer()?).map_err(e("service certificate"))?;
         Ok(cert.pem())
     }
 }
@@ -113,4 +155,53 @@ pub fn node_id_from_cert(der: &[u8]) -> Option<String> {
         x509_parser::extensions::GeneralName::URI(uri) => uri.strip_prefix("urn:oxarium:node:").map(str::to_owned),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use x509_parser::extensions::GeneralName;
+
+    use super::*;
+
+    /// (EKU serverAuth, EKU clientAuth, SAN URIs, SAN DNS names) of a PEM.
+    fn profile(pem: &str) -> (bool, bool, Vec<String>, usize) {
+        let der = pem_to_der(pem).unwrap_or_default();
+        let Ok((_, cert)) = X509Certificate::from_der(&der) else { return (false, false, vec![], 0) };
+        let eku = cert.extended_key_usage().ok().flatten().map(|e| (e.value.server_auth, e.value.client_auth));
+        let names = cert.subject_alternative_name().ok().flatten().map(|s| s.value.general_names.clone());
+        let names = names.unwrap_or_default();
+        let uris = names.iter().filter_map(|n| if let GeneralName::URI(u) = n { Some((*u).to_owned()) } else { None });
+        let dns = names.iter().filter(|n| matches!(n, GeneralName::DNSName(_))).count();
+        let (server, client) = eku.unwrap_or_default();
+        (server, client, uris.collect(), dns)
+    }
+
+    fn csr() -> String {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string());
+        key.and_then(|k| {
+            CertificateParams::default()
+                .serialize_request(&k)
+                .map_err(|e| e.to_string())?
+                .pem()
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn node_and_service_certificates_follow_the_contract() {
+        let ca = Ca::generate();
+        assert!(ca.is_ok());
+        let Ok(ca) = ca else { return };
+        let node = ca.node_cert(&csr(), "0193e3e3-0000-7000-8000-000000000001", Duration::hours(1));
+        assert_eq!(
+            profile(&node.unwrap_or_default()),
+            (true, true, vec!["urn:oxarium:node:0193e3e3-0000-7000-8000-000000000001".to_owned()], 0)
+        );
+        let service = ca.service_cert(&csr(), "db-router", "0193e3e3-0000-7000-8000-000000000002", Duration::hours(1));
+        assert_eq!(
+            profile(&service.unwrap_or_default()),
+            (true, true, vec!["urn:oxarium:service:db-router:0193e3e3-0000-7000-8000-000000000002".to_owned()], 0)
+        );
+    }
 }

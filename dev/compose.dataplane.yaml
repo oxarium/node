@@ -1,0 +1,61 @@
+# Dev data plane services for managed Postgres (contract/database.md,
+# "Development stack"): an OCI registry for oxarium-postgres and
+# oxarium-router images, and an S3-compatible store for backups. They join
+# the `oxarium_default` network next to the backend's compose project
+# (create it first if it is missing: `docker network create oxarium_default`).
+#
+#   docker compose -f dev/compose.dataplane.yaml up -d
+#
+# Credentials are dev-only and public. Both services listen on 127.0.0.1
+# only on the host.
+name: oxarium-dataplane
+
+networks:
+  oxarium_default:
+    name: oxarium_default
+    external: true
+
+services:
+  # The contract names registry:2; 2.8.3 is no longer maintained and has
+  # unfixed advisories (SECURITY.md), so dev uses 3.1.4: same API, port and
+  # storage layout.
+  oxarium-registry:
+    container_name: oxarium-registry
+    image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
+    environment:
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      REGISTRY_LOG_LEVEL: warn
+    ports:
+      - "127.0.0.1:5490:5000"
+    volumes:
+      - registry-data:/var/lib/registry
+    networks: [oxarium_default]
+    restart: unless-stopped
+
+  oxarium-s3:
+    container_name: oxarium-s3
+    image: chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    environment:
+      # Each bucket is a collection; grow one volume at a time instead of
+      # seven, so test buckets do not exhaust a small disk.
+      WEED_MASTER_VOLUME_GROWTH_COPY_1: "1"
+    command:
+      - server
+      - -dir=/data
+      - -ip.bind=0.0.0.0
+      - -master.volumeSizeLimitMB=256
+      - -volume.max=0
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/etc/seaweedfs/s3.json
+    ports:
+      - "127.0.0.1:9490:8333"
+    volumes:
+      - s3-data:/data
+      - ./dataplane/s3.json:/etc/seaweedfs/s3.json:ro
+    networks: [oxarium_default]
+    restart: unless-stopped
+
+volumes:
+  registry-data:
+  s3-data:

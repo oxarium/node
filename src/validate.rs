@@ -11,11 +11,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use time::OffsetDateTime;
 
 use crate::identity;
+use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec};
 use crate::protocol::types::RawDesiredState;
 
 pub const MAX_INSTANCES: usize = 1000;
@@ -153,7 +155,7 @@ impl FromStr for Ipv4Net {
 }
 
 /// Private ranges the overlay may live in (RFC 1918 + RFC 6598 CGNAT).
-fn is_private_range(net: &Ipv4Net) -> bool {
+pub fn is_private_range(net: &Ipv4Net) -> bool {
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
         .iter()
         .filter_map(|r| r.parse::<Ipv4Net>().ok())
@@ -379,6 +381,52 @@ pub struct Resources {
     pub memory_bytes: u64,
 }
 
+/// Service identity of a system workload (contract: "Service identity and
+/// host network").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ServiceIdentity {
+    DbRouter,
+}
+
+impl ServiceIdentity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DbRouter => "db-router",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NetworkMode {
+    /// An address on the node's instance bridge.
+    #[default]
+    Bridge,
+    /// The node's network namespace; no instance address.
+    Host,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HostInterface {
+    /// The WireGuard interface (`oxarium0`).
+    Overlay,
+    /// The interface that carries the advertise address.
+    Advertise,
+    /// `lo`.
+    Loopback,
+}
+
+/// A port a host-network workload may receive connections on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HostPort {
+    pub port: u16,
+    pub interface: HostInterface,
+    /// Empty: any source on that interface.
+    pub allow_from: Vec<Ipv4Net>,
+}
+
+const MAX_HOST_PORTS: usize = 8;
+const MAX_ALLOW_FROM: usize = 16;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ContainerSpec {
     pub image: ImageRef,
@@ -389,6 +437,9 @@ pub struct ContainerSpec {
     pub ports: Vec<Port>,
     pub sandbox: Sandbox,
     pub health: Option<HealthCheck>,
+    pub identity: Option<ServiceIdentity>,
+    pub network: NetworkMode,
+    pub host_ports: Vec<HostPort>,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +459,55 @@ struct RawContainerSpec {
     sandbox: Option<Sandbox>,
     #[serde(default)]
     health: Option<RawHealth>,
+    #[serde(default)]
+    identity: Option<String>,
+    #[serde(default)]
+    network: Option<String>,
+    #[serde(default)]
+    host_ports: Option<Vec<RawHostPort>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHostPort {
+    port: u64,
+    interface: String,
+    #[serde(default)]
+    allow_from: Option<Vec<String>>,
+}
+
+fn parse_host_ports(raw: Vec<RawHostPort>) -> Result<Vec<HostPort>, ValidationError> {
+    if raw.len() > MAX_HOST_PORTS {
+        return Err(invalid(format!("host_ports has more than {MAX_HOST_PORTS} entries")));
+    }
+    let mut out: Vec<HostPort> = Vec::with_capacity(raw.len());
+    for (i, p) in raw.into_iter().enumerate() {
+        let port = port_number(&format!("host_ports[{i}].port"), p.port)?;
+        let interface = match p.interface.as_str() {
+            "overlay" => HostInterface::Overlay,
+            "advertise" => HostInterface::Advertise,
+            "loopback" => HostInterface::Loopback,
+            _ => return Err(invalid(format!("host_ports[{i}].interface must be overlay, advertise or loopback"))),
+        };
+        let raw_allow = p.allow_from.unwrap_or_default();
+        if raw_allow.len() > MAX_ALLOW_FROM {
+            return Err(invalid(format!("host_ports[{i}].allow_from has more than {MAX_ALLOW_FROM} entries")));
+        }
+        let mut allow_from = Vec::with_capacity(raw_allow.len());
+        for c in &raw_allow {
+            let net: Ipv4Net = c.parse().map_err(|e| invalid(format!("host_ports[{i}].allow_from: {e}")))?;
+            if !allow_from.contains(&net) {
+                allow_from.push(net);
+            }
+        }
+        allow_from.sort();
+        if out.iter().any(|o| o.port == port && o.interface == interface) {
+            return Err(invalid(format!("host_ports[{i}] duplicates another entry")));
+        }
+        out.push(HostPort { port, interface, allow_from });
+    }
+    out.sort();
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -579,6 +679,25 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         }
     };
 
+    let identity = match raw.identity.as_deref() {
+        None => None,
+        Some("db-router") => Some(ServiceIdentity::DbRouter),
+        Some(_) => return Err(invalid("identity must be null or \"db-router\"")),
+    };
+    let network = match raw.network.as_deref() {
+        None | Some("bridge") => NetworkMode::Bridge,
+        Some("host") => NetworkMode::Host,
+        Some(_) => return Err(invalid("network must be bridge or host")),
+    };
+    let host_ports = parse_host_ports(raw.host_ports.unwrap_or_default())?;
+    if network == NetworkMode::Bridge && !host_ports.is_empty() {
+        return Err(invalid("host_ports needs network: host"));
+    }
+    let sandbox = raw.sandbox.unwrap_or(Sandbox::Runc);
+    if network == NetworkMode::Host && sandbox == Sandbox::Gvisor {
+        return Err(invalid("network: host is not supported with the gvisor sandbox"));
+    }
+
     Ok(ContainerSpec {
         image,
         command,
@@ -586,8 +705,11 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         env,
         resources: Resources { cpu_millis, memory_bytes },
         ports,
-        sandbox: raw.sandbox.unwrap_or(Sandbox::Runc),
+        sandbox,
         health,
+        identity,
+        network,
+        host_ports,
     })
 }
 
@@ -607,6 +729,16 @@ pub struct DesiredInstance {
     pub generation: u64,
     pub desired: RunState,
     pub spec: ContainerSpec,
+}
+
+/// A `postgres` instance (managed by its own supervisor, see
+/// [`crate::postgres`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesiredPostgres {
+    pub id: String,
+    pub generation: u64,
+    pub desired: RunState,
+    pub spec: Arc<PostgresSpec>,
 }
 
 /// An instance the agent will not run; reported as `failed` with `message`.
@@ -647,6 +779,21 @@ pub enum OperationKind {
     InstanceRestart {
         instance_id: String,
     },
+    PostgresBackup {
+        instance_id: String,
+    },
+    PostgresSystemMigration {
+        instance_id: String,
+        name: String,
+        sql: String,
+    },
+    PostgresExtensionDrop {
+        instance_id: String,
+        extension: Extension,
+    },
+    VolumeDelete {
+        volume_id: String,
+    },
     /// Reported `failed` (`unsupported_operation`), never run.
     Unsupported(String),
     /// Known kind with bad parameters: reported `failed`, never run.
@@ -672,6 +819,7 @@ pub struct DesiredState {
     pub generation: u64,
     pub node: NodeInfo,
     pub instances: Vec<DesiredInstance>,
+    pub postgres: Vec<DesiredPostgres>,
     pub rejected: Vec<RejectedInstance>,
     pub network: Option<NetworkConfig>,
     /// Why the network section was ignored (the previous one stays applied).
@@ -685,6 +833,7 @@ impl DesiredState {
             generation: 0,
             node: NodeInfo::default(),
             instances: vec![],
+            postgres: vec![],
             rejected: vec![],
             network: None,
             network_error: None,
@@ -708,15 +857,31 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
     let node = raw.node.as_ref().map(parse_node_info).unwrap_or_default();
 
     let mut instances = Vec::new();
+    let mut postgres: Vec<DesiredPostgres> = Vec::new();
     let mut rejected = Vec::new();
     let mut seen = HashSet::new();
     for value in &raw.instances {
         match parse_instance(value) {
             Ok(Parsed::Valid(instance)) => {
                 if seen.insert(instance.id.clone()) {
-                    instances.push(instance);
+                    instances.push(*instance);
                 } else {
                     tracing::warn!(instance = %instance.id, "duplicate instance id in desired state; ignoring the duplicate");
+                }
+            }
+            Ok(Parsed::Postgres(instance)) => {
+                if !seen.insert(instance.id.clone()) {
+                    tracing::warn!(instance = %instance.id, "duplicate instance id in desired state; ignoring the duplicate");
+                } else if let Some(other) = postgres.iter().find(|p| p.spec.volume.id == instance.spec.volume.id) {
+                    // One volume, one server: a second instance on the same
+                    // volume would corrupt it.
+                    rejected.push(RejectedInstance {
+                        id: instance.id.clone(),
+                        generation: instance.generation,
+                        message: format!("invalid_spec: volume is already used by instance {}", other.id),
+                    });
+                } else {
+                    postgres.push(instance);
                 }
             }
             Ok(Parsed::Rejected(r)) => {
@@ -749,7 +914,16 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
         }
     }
 
-    Ok(DesiredState { generation: raw.generation, node, instances, rejected, network, network_error, operations })
+    Ok(DesiredState {
+        generation: raw.generation,
+        node,
+        instances,
+        postgres,
+        rejected,
+        network,
+        network_error,
+        operations,
+    })
 }
 
 fn parse_node_info(value: &serde_json::Value) -> NodeInfo {
@@ -759,7 +933,8 @@ fn parse_node_info(value: &serde_json::Value) -> NodeInfo {
 }
 
 enum Parsed {
-    Valid(DesiredInstance),
+    Valid(Box<DesiredInstance>),
+    Postgres(DesiredPostgres),
     Rejected(RejectedInstance),
 }
 
@@ -779,18 +954,25 @@ fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> 
         },
         None => None,
     };
-    match value.get("kind").and_then(|v| v.as_str()) {
-        Some("container") => {}
+    let postgres = match value.get("kind").and_then(|v| v.as_str()) {
+        Some("container") => false,
+        Some("postgres") => true,
         _ => return reject("unsupported_kind".to_owned()),
-    }
+    };
     let desired = match value.get("desired_state").and_then(|v| v.as_str()) {
         Some("running") => RunState::Running,
         Some("stopped") => RunState::Stopped,
         _ => return reject("invalid_spec: desired_state must be running or stopped".to_owned()),
     };
     let Some(spec) = value.get("spec") else { return reject("invalid_spec: missing spec".to_owned()) };
+    if postgres {
+        return match parse_postgres_spec(spec) {
+            Ok(spec) => Ok(Parsed::Postgres(DesiredPostgres { id, generation, desired, spec: Arc::new(spec) })),
+            Err(e) => reject(format!("invalid_spec: {e}")),
+        };
+    }
     match parse_container_spec(spec) {
-        Ok(spec) => Ok(Parsed::Valid(DesiredInstance { id, workload_id, generation, desired, spec })),
+        Ok(spec) => Ok(Parsed::Valid(Box::new(DesiredInstance { id, workload_id, generation, desired, spec }))),
         Err(e) => reject(format!("invalid_spec: {e}")),
     }
 }
@@ -927,20 +1109,64 @@ fn parse_operation(value: &serde_json::Value) -> Result<Operation, ValidationErr
         },
         None => None,
     };
+    let params = value.get("params").cloned().unwrap_or(serde_json::Value::Null);
     let kind = match value.get("kind").and_then(|v| v.as_str()) {
-        Some("instance.restart") => {
-            let params = value.get("params").cloned().unwrap_or(serde_json::Value::Null);
-            match params.get("instance_id").and_then(|v| v.as_str()).map(parse_uuid) {
-                Some(Ok(instance_id)) if params.as_object().is_some_and(|o| o.keys().all(|k| k == "instance_id")) => {
-                    OperationKind::InstanceRestart { instance_id }
-                }
-                _ => OperationKind::Invalid("params must be {\"instance_id\": <uuid>}".to_owned()),
+        Some(kind @ ("instance.restart" | "postgres.backup")) => match uuid_param(&params, "instance_id", &[]) {
+            Ok(instance_id) if kind == "instance.restart" => OperationKind::InstanceRestart { instance_id },
+            Ok(instance_id) => OperationKind::PostgresBackup { instance_id },
+            Err(e) => OperationKind::Invalid(e),
+        },
+        Some("postgres.system_migration") => match parse_system_migration(&params) {
+            Ok(kind) => kind,
+            Err(e) => OperationKind::Invalid(e),
+        },
+        Some("postgres.extension_drop") => {
+            let name = params.get("name").and_then(|v| v.as_str()).and_then(Extension::parse);
+            match (uuid_param(&params, "instance_id", &["name"]), name) {
+                (Ok(instance_id), Some(extension)) => OperationKind::PostgresExtensionDrop { instance_id, extension },
+                (Err(e), _) => OperationKind::Invalid(e),
+                (_, None) => OperationKind::Invalid("params.name must be an allowed extension".to_owned()),
             }
         }
+        Some("volume.delete") => match uuid_param(&params, "volume_id", &[]) {
+            Ok(volume_id) => OperationKind::VolumeDelete { volume_id },
+            Err(e) => OperationKind::Invalid(e),
+        },
         Some(other) => OperationKind::Unsupported(truncate(other, 64)),
         None => OperationKind::Unsupported(String::new()),
     };
     Ok(Operation { id, kind, deadline })
+}
+
+const MAX_MIGRATION_SQL_BYTES: usize = 512 * 1024;
+
+/// `params.<name>` as a UUID; `params` may only hold `name` and `other`.
+fn uuid_param(params: &serde_json::Value, name: &str, other: &[&str]) -> Result<String, String> {
+    let keys_ok = params.as_object().is_some_and(|o| o.keys().all(|k| k == name || other.contains(&k.as_str())));
+    match params.get(name).and_then(|v| v.as_str()).map(parse_uuid) {
+        Some(Ok(id)) if keys_ok => Ok(id),
+        _ => Err(format!("params must be {{\"{name}\": <uuid>{}}}", if other.is_empty() { "" } else { ", …" })),
+    }
+}
+
+/// `name`: `^[a-z0-9][a-z0-9_.-]{0,127}$`; `sql`: non-empty, at most
+/// 512 KiB, no NUL.
+fn parse_system_migration(params: &serde_json::Value) -> Result<OperationKind, String> {
+    let instance_id = uuid_param(params, "instance_id", &["name", "sql"])?;
+    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+    let b = name.as_bytes();
+    let name_ok = !b.is_empty()
+        && b.len() <= 128
+        && is_alnum_lower(b[0])
+        && b.iter().all(|c| is_alnum_lower(*c) || matches!(c, b'_' | b'.' | b'-'));
+    if !name_ok {
+        return Err("params.name must match ^[a-z0-9][a-z0-9_.-]{0,127}$".to_owned());
+    }
+    let sql = params.get("sql").and_then(|v| v.as_str()).unwrap_or_default();
+    if sql.trim().is_empty() || sql.len() > MAX_MIGRATION_SQL_BYTES || sql.contains('\0') {
+        return Err("params.sql must be non-empty SQL of at most 512 KiB".to_owned());
+    }
+    Ok(OperationKind::PostgresSystemMigration { instance_id, name: name.to_owned(), sql: sql.to_owned() })
 }
 
 /// Join labels (contract): keys `^[a-z0-9][a-z0-9.\-/]{0,62}$`, values ≤ 63
@@ -1114,26 +1340,86 @@ mod tests {
     fn desired_state_isolates_bad_entries() {
         let instances = json!([
             { "id": ID, "workload_id": ID, "generation": 3, "kind": "container", "desired_state": "running", "spec": spec() },
-            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000001", "generation": 1, "kind": "postgres", "desired_state": "running", "spec": {} },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000001", "generation": 1, "kind": "vm", "desired_state": "running", "spec": {} },
             { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000002", "generation": 1, "kind": "container", "desired_state": "running", "spec": { "image": "x" } },
             { "id": "../../etc", "generation": 1, "kind": "container" },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000003", "generation": 2, "kind": "postgres", "desired_state": "running",
+              "spec": crate::postgres::spec::tests::sample() },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000004", "generation": 2, "kind": "postgres", "desired_state": "running",
+              "spec": crate::postgres::spec::tests::sample() },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000005", "generation": 1, "kind": "postgres", "desired_state": "running", "spec": {} },
         ]);
+        let pg = "0193aaaa-bbbb-7ccc-8ddd-000000000003";
         let ops = json!([
             { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000010", "kind": "instance.restart", "params": { "instance_id": ID } },
             { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000011", "kind": "host.exec", "params": { "cmd": "id" } },
             { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000012", "kind": "instance.restart", "params": { "instance_id": "x" } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000013", "kind": "postgres.backup", "params": { "instance_id": pg } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000014", "kind": "postgres.system_migration",
+              "params": { "instance_id": pg, "name": "0001_auth", "sql": "CREATE TABLE auth.x (id int)" } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000015", "kind": "postgres.extension_drop", "params": { "instance_id": pg, "name": "vector" } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000016", "kind": "postgres.extension_drop", "params": { "instance_id": pg, "name": "plpgsql" } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000017", "kind": "volume.delete", "params": { "volume_id": pg } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000018", "kind": "postgres.system_migration",
+              "params": { "instance_id": pg, "name": "../x", "sql": "SELECT 1" } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000019", "kind": "postgres.backup", "params": { "instance_id": pg, "extra": 1 } },
         ]);
         let state = parse_desired_state(&doc(instances, network(), ops), None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(state.generation, 42);
         assert_eq!(state.instances.len(), 1);
-        assert_eq!(state.rejected.len(), 2);
-        assert_eq!(state.rejected[0].message, "unsupported_kind");
-        assert!(state.rejected[1].message.starts_with("invalid_spec"));
+        assert_eq!(state.postgres.len(), 1);
+        assert_eq!(state.postgres[0].id, pg);
+        let messages: Vec<&str> = state.rejected.iter().map(|r| r.message.as_str()).collect();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert_eq!(messages[0], "unsupported_kind");
+        assert!(messages[1].starts_with("invalid_spec"));
+        assert!(messages[2].contains("volume is already used"), "{}", messages[2]);
+        assert!(messages[3].starts_with("invalid_spec"));
         assert!(state.network.is_some());
-        assert_eq!(state.operations.len(), 3);
-        assert_eq!(state.operations[0].kind, OperationKind::InstanceRestart { instance_id: ID.to_owned() });
-        assert_eq!(state.operations[1].kind, OperationKind::Unsupported("host.exec".to_owned()));
-        assert!(matches!(state.operations[2].kind, OperationKind::Invalid(_)));
+        let kinds: Vec<&OperationKind> = state.operations.iter().map(|o| &o.kind).collect();
+        assert_eq!(kinds[0], &OperationKind::InstanceRestart { instance_id: ID.to_owned() });
+        assert_eq!(kinds[1], &OperationKind::Unsupported("host.exec".to_owned()));
+        assert!(matches!(kinds[2], OperationKind::Invalid(_)));
+        assert_eq!(kinds[3], &OperationKind::PostgresBackup { instance_id: pg.to_owned() });
+        assert!(matches!(kinds[4], OperationKind::PostgresSystemMigration { name, .. } if name == "0001_auth"));
+        assert_eq!(
+            kinds[5],
+            &OperationKind::PostgresExtensionDrop { instance_id: pg.to_owned(), extension: Extension::Vector }
+        );
+        assert!(matches!(kinds[6], OperationKind::Invalid(_)));
+        assert_eq!(kinds[7], &OperationKind::VolumeDelete { volume_id: pg.to_owned() });
+        assert!(matches!(kinds[8], OperationKind::Invalid(_)));
+        assert!(matches!(kinds[9], OperationKind::Invalid(_)));
+    }
+
+    #[test]
+    fn system_workload_fields() {
+        let mut s = spec();
+        s["identity"] = json!("db-router");
+        s["network"] = json!("host");
+        s["host_ports"] = json!([
+            { "port": 5432, "interface": "overlay", "allow_from": ["10.96.0.0/12", "10.90.0.0/16"] },
+            { "port": 9432, "interface": "loopback" }
+        ]);
+        let parsed = parse_container_spec(&s).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parsed.identity, Some(ServiceIdentity::DbRouter));
+        assert_eq!(parsed.network, NetworkMode::Host);
+        assert_eq!(parsed.host_ports.len(), 2);
+        assert_eq!(parsed.host_ports[0].allow_from.len(), 2);
+
+        let mut bridge_with_ports = spec();
+        bridge_with_ports["host_ports"] = json!([{ "port": 1, "interface": "overlay" }]);
+        assert!(parse_container_spec(&bridge_with_ports).is_err());
+        let mut too_many = s.clone();
+        too_many["host_ports"] =
+            json!((1..=9).map(|p| json!({ "port": p, "interface": "loopback" })).collect::<Vec<_>>());
+        assert!(parse_container_spec(&too_many).is_err());
+        let mut bad_iface = s.clone();
+        bad_iface["host_ports"] = json!([{ "port": 80, "interface": "eth0" }]);
+        assert!(parse_container_spec(&bad_iface).is_err());
+        let mut bad_identity = s;
+        bad_identity["identity"] = json!("root");
+        assert!(parse_container_spec(&bad_identity).is_err());
     }
 
     #[test]

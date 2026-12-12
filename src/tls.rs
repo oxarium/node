@@ -7,6 +7,10 @@
 //!   that CA as the only trust anchor. The token is sent only afterwards.
 //! * **mTLS** ([`mtls_config`]): every other call trusts only the stored
 //!   fleet CA and presents the node certificate.
+//! * **Wake API server** ([`wake_server_config`]): the node certificate
+//!   (reloaded on renewal through [`NodeCertResolver`]) as server
+//!   certificate; a client certificate chaining to the fleet CA is required
+//!   (the caller then checks its service identity).
 
 use std::fmt;
 use std::sync::Arc;
@@ -14,7 +18,11 @@ use std::sync::Arc;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use std::sync::RwLock;
+
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
@@ -131,6 +139,63 @@ pub fn mtls_config(ca_pem: &str, cert_pem: &str, key_pem: &str) -> Result<Client
         .with_root_certificates(roots)
         .with_client_auth_cert(chain, key)
         .map_err(tls_error)
+}
+
+/// The node certificate as a server certificate, replaceable at runtime.
+pub struct NodeCertResolver {
+    current: RwLock<Arc<CertifiedKey>>,
+}
+
+impl fmt::Debug for NodeCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NodeCertResolver")
+    }
+}
+
+fn certified_key(cert_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>, IdentityError> {
+    let chain = identity::parse_cert_chain_pem(cert_pem)?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|_| IdentityError("invalid node key PEM".to_owned()))?;
+    let signing = provider().key_provider.load_private_key(key).map_err(tls_error)?;
+    Ok(Arc::new(CertifiedKey::new(chain, signing)))
+}
+
+impl NodeCertResolver {
+    pub fn new(cert_pem: &str, key_pem: &str) -> Result<Self, IdentityError> {
+        Ok(Self { current: RwLock::new(certified_key(cert_pem, key_pem)?) })
+    }
+
+    /// Installs a renewed certificate; new handshakes use it.
+    pub fn set(&self, cert_pem: &str, key_pem: &str) -> Result<(), IdentityError> {
+        let key = certified_key(cert_pem, key_pem)?;
+        *self.current.write().unwrap_or_else(|p| p.into_inner()) = key;
+        Ok(())
+    }
+}
+
+impl ResolvesServerCert for NodeCertResolver {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.current.read().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+}
+
+/// TLS 1.3 server configuration of the wake API: client certificates are
+/// mandatory and must chain to the fleet CA.
+pub fn wake_server_config(ca_pem: &str, resolver: Arc<NodeCertResolver>) -> Result<ServerConfig, IdentityError> {
+    let mut roots = RootCertStore::empty();
+    for ca in identity::parse_cert_chain_pem(ca_pem)? {
+        roots.add(ca).map_err(tls_error)?;
+    }
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+        .build()
+        .map_err(|e| IdentityError(format!("client verifier: {e}")))?;
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_error)?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(resolver);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 #[cfg(test)]

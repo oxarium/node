@@ -10,7 +10,7 @@
 use serde_json::{Value, json};
 
 use super::image::ProcessConfig;
-use crate::runtime::{CreateRequest, RuntimeError};
+use crate::runtime::{CreateRequest, ExecRequest, RuntimeError, WorkloadNetwork};
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub const CPU_PERIOD_US: u64 = 100_000;
@@ -180,6 +180,51 @@ pub fn build(
     let quota = u64::from(spec.resources.cpu_millis) * CPU_PERIOD_US / 1000;
     let etc = |name: &str| request.etc_dir.join(name).to_string_lossy().into_owned();
     let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
+    let capabilities: &[&str] = if request.locked_down { &[] } else { CAPABILITIES };
+
+    let mut mounts = vec![
+        json!({ "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] }),
+        json!({ "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] }),
+        json!({ "destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"] }),
+        json!({ "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"] }),
+        json!({ "destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue", "options": ["nosuid", "noexec", "nodev"] }),
+        json!({ "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] }),
+        json!({ "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"] }),
+        json!({ "destination": "/etc/resolv.conf", "type": "bind", "source": etc("resolv.conf"), "options": ro_bind }),
+        json!({ "destination": "/etc/hosts", "type": "bind", "source": etc("hosts"), "options": ro_bind }),
+        json!({ "destination": "/etc/hostname", "type": "bind", "source": etc("hostname"), "options": ro_bind }),
+    ];
+    if request.locked_down {
+        mounts.push(json!({ "destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "noexec", "mode=1777", "size=65536k"] }));
+        mounts.push(json!({ "destination": "/run", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "noexec", "mode=755", "size=1024k"] }));
+    }
+    for m in &request.mounts {
+        let mut options = vec!["rbind", "nosuid", "nodev", "noexec"];
+        options.push(if m.read_only { "ro" } else { "rw" });
+        mounts.push(json!({
+            "destination": m.destination,
+            "type": "bind",
+            "source": m.source.to_string_lossy(),
+            "options": options
+        }));
+    }
+
+    let mut namespaces = vec![
+        json!({ "type": "pid" }),
+        json!({ "type": "ipc" }),
+        json!({ "type": "uts" }),
+        json!({ "type": "mount" }),
+        json!({ "type": "cgroup" }),
+    ];
+    // Network sysctls are per network namespace; in the host's namespace
+    // they would change the node itself (runc refuses them there anyway).
+    let sysctl = match &request.network {
+        WorkloadNetwork::Bridge { netns_path, .. } => {
+            namespaces.push(json!({ "type": "network", "path": netns_path.to_string_lossy() }));
+            json!({ "net.ipv4.ping_group_range": "0 2147483647", "net.ipv4.ip_unprivileged_port_start": "0" })
+        }
+        WorkloadNetwork::Host => json!({}),
+    };
 
     Ok(json!({
         "ociVersion": "1.1.0",
@@ -190,28 +235,17 @@ pub fn build(
             "env": environment(image, &spec.env),
             "cwd": cwd,
             "capabilities": {
-                "bounding": CAPABILITIES,
-                "effective": CAPABILITIES,
-                "permitted": CAPABILITIES
+                "bounding": capabilities,
+                "effective": capabilities,
+                "permitted": capabilities
             },
             "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
             "noNewPrivileges": true,
             "oomScoreAdj": 500
         },
-        "root": { "path": "rootfs", "readonly": false },
+        "root": { "path": "rootfs", "readonly": request.locked_down },
         "hostname": request.hostname,
-        "mounts": [
-            { "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] },
-            { "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] },
-            { "destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"] },
-            { "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"] },
-            { "destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue", "options": ["nosuid", "noexec", "nodev"] },
-            { "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] },
-            { "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"] },
-            { "destination": "/etc/resolv.conf", "type": "bind", "source": etc("resolv.conf"), "options": ro_bind },
-            { "destination": "/etc/hosts", "type": "bind", "source": etc("hosts"), "options": ro_bind },
-            { "destination": "/etc/hostname", "type": "bind", "source": etc("hostname"), "options": ro_bind }
-        ],
+        "mounts": mounts,
         "linux": {
             "resources": {
                 "devices": [ { "allow": false, "access": "rwm" } ],
@@ -220,23 +254,28 @@ pub fn build(
                 "pids": { "limit": request.pids_limit }
             },
             "cgroupsPath": cgroups_path,
-            "namespaces": [
-                { "type": "pid" },
-                { "type": "ipc" },
-                { "type": "uts" },
-                { "type": "mount" },
-                { "type": "cgroup" },
-                { "type": "network", "path": request.netns_path.to_string_lossy() }
-            ],
-            "sysctl": {
-                "net.ipv4.ping_group_range": "0 2147483647",
-                "net.ipv4.ip_unprivileged_port_start": "0"
-            },
+            "namespaces": namespaces,
+            "sysctl": sysctl,
             "maskedPaths": MASKED_PATHS,
             "readonlyPaths": READONLY_PATHS,
             "seccomp": seccomp_profile()
         }
     }))
+}
+
+/// OCI `Process` of an exec inside a running container: same hardening as
+/// the init process (no capabilities, `noNewPrivileges`).
+pub fn exec_process(request: &ExecRequest) -> Value {
+    json!({
+        "terminal": false,
+        "user": { "uid": request.uid, "gid": request.gid, "additionalGids": [request.gid] },
+        "args": request.args,
+        "env": request.env,
+        "cwd": request.cwd,
+        "capabilities": { "bounding": [], "effective": [], "permitted": [] },
+        "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
+        "noNewPrivileges": true
+    })
 }
 
 #[cfg(test)]
@@ -247,7 +286,7 @@ mod tests {
 
     use super::*;
     use crate::runtime::WorkloadKey;
-    use crate::validate::{ContainerSpec, Resources, Sandbox};
+    use crate::validate::{ContainerSpec, NetworkMode, Resources, Sandbox};
 
     fn image() -> ProcessConfig {
         ProcessConfig {
@@ -292,13 +331,23 @@ mod tests {
                 ports: vec![],
                 sandbox: Sandbox::Runc,
                 health: None,
+                identity: None,
+                network: NetworkMode::Bridge,
+                host_ports: vec![],
             },
             spec_hash: String::new(),
-            address: Ipv4Addr::new(10, 96, 7, 2),
-            netns_path: PathBuf::from("/run/oxarium-node/netns/x"),
+            network: WorkloadNetwork::Bridge {
+                address: Ipv4Addr::new(10, 96, 7, 2),
+                netns_path: PathBuf::from("/run/oxarium-node/netns/x"),
+            },
             hostname: "h".into(),
             etc_dir: PathBuf::from("/run/oxarium-node/instances/x"),
             pids_limit: 4096,
+            kind: crate::runtime::WorkloadKind::Container,
+            mounts: vec![],
+            user: None,
+            locked_down: false,
+            volume: None,
         };
         let spec = build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));
@@ -320,5 +369,31 @@ mod tests {
             build(&request, &empty, &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x"),
             Err(RuntimeError::Invalid(_))
         ));
+
+        // Host network: no network namespace and no (host-wide) net sysctls.
+        let mut host = request.clone();
+        host.network = WorkloadNetwork::Host;
+        let spec = build(&host, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let namespaces = spec.pointer("/linux/namespaces").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        assert!(!namespaces.iter().any(|n| n["type"] == "network"));
+        assert_eq!(spec.pointer("/linux/sysctl"), Some(&json!({})));
+
+        // Locked down (Postgres): no capabilities, read-only root, volume mount.
+        let mut pg = request;
+        pg.locked_down = true;
+        pg.mounts.push(crate::runtime::BindMount {
+            source: PathBuf::from("/var/lib/oxarium-node/volumes/v"),
+            destination: "/var/lib/postgresql".into(),
+            read_only: false,
+        });
+        let spec = build(&pg, &image(), &ProcessIdentity { uid: 999, gid: 999 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.pointer("/process/capabilities/effective"), Some(&json!([])));
+        assert_eq!(spec.pointer("/root/readonly"), Some(&json!(true)));
+        let mounts = spec.pointer("/mounts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        assert!(mounts.iter().any(|m| m["destination"] == "/var/lib/postgresql"
+            && m["options"].as_array().is_some_and(|o| o.contains(&json!("rw")))));
+        assert!(mounts.iter().any(|m| m["destination"] == "/tmp"));
     }
 }

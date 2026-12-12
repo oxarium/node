@@ -1,0 +1,1546 @@
+//! The supervisor task of one `postgres` instance.
+//!
+//! A level-triggered loop like the reconciler's, but for one instance and
+//! with state the runtime cannot show (sleeping, convergence hash, backup
+//! schedule), persisted in `<state>/postgres/<id>.json` (no secrets):
+//!
+//! * **create**: volume, image, network, files, container, start, wait for
+//!   the socket, bootstrap/converge SQL, `running`;
+//! * **converge** on spec changes without a restart (verifiers, timeouts,
+//!   extensions, project roles, `ingress_from`, backup settings); settings,
+//!   resources and image recreate the container (same volume and address);
+//! * **sleep** after `sleep_after_s` without client backends: WAL switch,
+//!   archive flush, smart → fast shutdown, task deleted (the container,
+//!   its network namespace and address stay); **wake** starts the task again;
+//! * **stop** (desired `stopped`): tenants locked out, WAL switched and
+//!   archived, clean shutdown, `last_archived_wal` reported;
+//! * **retire** (no longer desired): clean shutdown, container and network
+//!   removed, the volume kept;
+//! * base backups on a jittered schedule, the backup catalogue, the `dir`
+//!   quota and the instance's operations.
+//!
+//! An agent restart adopts what runs: nothing is restarted.
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::files::{self, Layout};
+use super::spec::{InitSpec, PostgresSpec};
+use super::wire::{PgConn, PgError};
+use super::{OpResult, PgDesired, PgOp, PgView, Phase, sql, walg};
+use crate::backoff::Backoff;
+use crate::network::NetworkDriver;
+use crate::protocol::types::{BackupReport, PostgresReport};
+use crate::reconciler::support;
+use crate::runtime::{
+    BindMount, CreateRequest, ObservedWorkload, Puller, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind,
+    WorkloadNetwork,
+};
+use crate::state::StateDir;
+use crate::storage::{AnyStorage, StorageDriver, VolumeUsage};
+use crate::validate::{ContainerSpec, NetworkMode, RunState, Sandbox};
+
+const TICK: Duration = Duration::from_secs(15);
+const SMART_STOP: Duration = Duration::from_secs(10);
+const FAST_STOP: Duration = Duration::from_secs(60);
+const READY_TIMEOUT: Duration = Duration::from_secs(600);
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
+const ARCHIVE_WAIT_SLEEP: Duration = Duration::from_secs(60);
+const CATALOGUE_INTERVAL: time::Duration = time::Duration::hours(1);
+const SQL_TIMEOUT: Duration = Duration::from_secs(120);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PIDS_LIMIT: u32 = 1024;
+/// How often a database waiting for an initialisation slot retries.
+const INIT_SLOT_POLL: Duration = Duration::from_millis(500);
+
+/// Shared by every instance task of the node.
+pub struct PgContext<R, N> {
+    pub runtime: Arc<R>,
+    pub network: Arc<N>,
+    pub storage: Arc<AnyStorage>,
+    pub puller: Arc<Puller<R>>,
+    pub state: StateDir,
+    pub run_dir: PathBuf,
+    pub instance_dns: Vec<Ipv4Addr>,
+    /// Extra `/etc/hosts` entries (dev only).
+    pub extra_hosts: Vec<(String, Ipv4Addr)>,
+    pub usage: watch::Receiver<Arc<VolumeUsage>>,
+    /// Bumped whenever a task on the node exits.
+    pub exits: watch::Receiver<u64>,
+    /// Notified whenever a view changes (the reconciler republishes).
+    pub changed: Arc<Notify>,
+    /// Base backups running at once on this node.
+    pub backup_slots: Arc<Semaphore>,
+    /// New clusters initialising at once on this node (`initdb` and the
+    /// first bootstrap are I/O heavy; wakes and restarts are not limited).
+    pub init_slots: Arc<Semaphore>,
+}
+
+/// The reconciler's side of a running instance task.
+pub struct Spawned {
+    pub view: watch::Receiver<PgView>,
+    pub desired: watch::Sender<Option<PgDesired>>,
+    pub ops: mpsc::Sender<(PgOp, oneshot::Sender<OpResult>)>,
+    pub wake: Arc<Notify>,
+    pub task: JoinHandle<()>,
+}
+
+/// `settings`, `resources`, `image` and the volume: what needs a new
+/// container (recorded as the container's spec-hash label).
+pub fn restart_hash(spec: &PostgresSpec) -> String {
+    let mut h = Sha256::new();
+    h.update(b"pg-v1\0");
+    h.update(spec.image.as_str().as_bytes());
+    h.update(format!("\0{}\0{}\0{}\0", spec.resources.cpu_millis, spec.resources.memory_bytes, spec.volume.id));
+    for (k, v) in &spec.settings {
+        h.update(format!("{k}={v}\0"));
+    }
+    data_encoding::HEXLOWER.encode(&h.finalize()[..16])
+}
+
+/// Deterministic per-instance jitter in `[0, max)`.
+fn jitter(id: &str, salt: &str, max: Duration) -> Duration {
+    let digest = Sha256::digest(format!("{id}\0{salt}").as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    let max_ms = max.as_millis().max(1) as u64;
+    Duration::from_millis(u64::from_be_bytes(bytes) % max_ms)
+}
+
+fn backup_interval(spec: &PostgresSpec) -> Option<(time::Duration, Duration)> {
+    let b = spec.backup.as_ref()?;
+    let interval = Duration::from_secs(u64::from(b.base_backup_interval_h) * 3600);
+    let spread = (interval / 10).min(Duration::from_secs(3600));
+    Some((time::Duration::try_from(interval).unwrap_or(time::Duration::DAY), spread))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Persisted {
+    generation: u64,
+    restarts: u32,
+    sleeping: bool,
+    stopped: bool,
+    sql_hash: Option<String>,
+    restore_done: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_backup_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    next_backup_at: Option<OffsetDateTime>,
+    xid_at_backup: Option<String>,
+    xid_at_sleep: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    catalogue_at: Option<OffsetDateTime>,
+    report: PostgresReport,
+}
+
+#[derive(Clone, Debug)]
+struct Current {
+    id: String,
+    hash: String,
+}
+
+struct Actor<R, N> {
+    id: String,
+    ctx: Arc<PgContext<R, N>>,
+    address: Ipv4Addr,
+    volume_id: String,
+    desired_rx: watch::Receiver<Option<PgDesired>>,
+    desired: Option<PgDesired>,
+    ops: mpsc::Receiver<(PgOp, oneshot::Sender<OpResult>)>,
+    wake: Arc<Notify>,
+    view_tx: watch::Sender<PgView>,
+    exits: watch::Receiver<u64>,
+    usage: watch::Receiver<Arc<VolumeUsage>>,
+    layout: Option<Layout>,
+    /// Quota the volume was last prepared with (re-applied when it changes).
+    prepared_quota: Option<u64>,
+    container: Option<Current>,
+    stale: Vec<ObservedWorkload>,
+    phase: Phase,
+    message: Option<String>,
+    started_at: Option<OffsetDateTime>,
+    persisted: Persisted,
+    retry_at: Option<Instant>,
+    backoff: Backoff,
+    next_tick: Instant,
+    idle_since: Option<Instant>,
+    wake_requested: bool,
+    /// Woken for maintenance: sleep again as soon as nobody is connected.
+    sleep_soon: bool,
+    files_dirty: bool,
+    check_task: bool,
+    /// Held while a new cluster initialises.
+    init_permit: Option<OwnedSemaphorePermit>,
+    /// A base backup running next to the supervisor loop.
+    backup_job: Option<BackupJob>,
+}
+
+/// Starts the task of one instance. `desired: None` retires whatever
+/// containers `observed` lists (an instance that is no longer desired).
+pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
+    ctx: Arc<PgContext<R, N>>,
+    id: String,
+    address: Ipv4Addr,
+    volume_id: String,
+    desired: Option<PgDesired>,
+    observed: Vec<ObservedWorkload>,
+) -> Spawned {
+    let (desired_tx, desired_rx) = watch::channel(desired.clone());
+    let (ops_tx, ops_rx) = mpsc::channel(16);
+    let wake = Arc::new(Notify::new());
+    let view = PgView {
+        generation: desired.as_ref().map_or(0, |d| d.generation),
+        address: Some(address),
+        volume_id: volume_id.clone(),
+        ..Default::default()
+    };
+    let (view_tx, view_rx) = watch::channel(view);
+    let path = persisted_path(&ctx.state, &id);
+    let persisted: Persisted = match ctx.state.read_json_opt(&path) {
+        Ok(p) => p.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(instance = %id, error = %e, "ignoring unreadable postgres state");
+            Persisted::default()
+        }
+    };
+    let actor = Actor {
+        id,
+        exits: ctx.exits.clone(),
+        usage: ctx.usage.clone(),
+        ctx,
+        address,
+        volume_id,
+        desired_rx,
+        desired,
+        ops: ops_rx,
+        wake: wake.clone(),
+        view_tx,
+        layout: None,
+        prepared_quota: None,
+        container: None,
+        stale: Vec::new(),
+        phase: Phase::Pending,
+        message: None,
+        started_at: None,
+        persisted,
+        retry_at: None,
+        backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300)),
+        next_tick: Instant::now() + TICK,
+        idle_since: None,
+        wake_requested: false,
+        sleep_soon: false,
+        files_dirty: true,
+        check_task: false,
+        init_permit: None,
+        backup_job: None,
+    };
+    let task = tokio::spawn(actor.run(observed));
+    Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, task }
+}
+
+/// `wal-g backup-push` and retention, run as their own task: a base backup
+/// can take hours, and the database keeps converging meanwhile.
+struct BackupJob {
+    task: JoinHandle<Result<String, String>>,
+    began: Instant,
+    /// `postgres.backup` operations answered when this backup ends.
+    waiters: Vec<oneshot::Sender<OpResult>>,
+}
+
+/// Resolves when the running backup ends; never without one.
+async fn backup_finished(job: &mut Option<BackupJob>) -> Result<String, String> {
+    match job {
+        Some(j) => (&mut j.task).await.unwrap_or_else(|e| Err(format!("backup task ended: {e}"))),
+        None => std::future::pending().await,
+    }
+}
+
+/// Runs a WAL-G command in the instance's container; failures carry the
+/// redacted end of its output.
+async fn exec_walg<R: RuntimeDriver>(
+    runtime: &R,
+    container_id: &str,
+    request: crate::runtime::ExecRequest,
+    secrets: &[String],
+) -> Result<String, String> {
+    let out = runtime.exec(container_id, request).await.map_err(|e| e.to_string())?;
+    if out.exit_code == 0 {
+        Ok(format!("{}\n{}", out.stdout, out.stderr))
+    } else {
+        let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let tail = walg::redact_tail(&format!("{}\n{}", out.stdout, out.stderr), &secrets, 400);
+        Err(format!("wal-g exited with {}: {tail}", out.exit_code))
+    }
+}
+
+fn owned_secrets(spec: &PostgresSpec) -> Vec<String> {
+    spec.secrets().into_iter().map(str::to_owned).collect()
+}
+
+fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
+    state.root().join("postgres").join(format!("{id}.json"))
+}
+
+impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
+    async fn run(mut self, observed: Vec<ObservedWorkload>) {
+        self.adopt(observed);
+        self.publish();
+        loop {
+            self.step().await;
+            self.publish();
+            if self.phase == Phase::Gone {
+                return;
+            }
+            let deadline = self.next_deadline();
+            tokio::select! {
+                changed = self.desired_rx.changed() => {
+                    if changed.is_err() {
+                        // The reconciler is gone (agent shutdown): leave
+                        // everything as it is.
+                        return;
+                    }
+                    let next = self.desired_rx.borrow_and_update().clone();
+                    self.update_desired(next);
+                }
+                Some((op, reply)) = self.ops.recv() => {
+                    self.run_op(op, reply).await;
+                }
+                result = backup_finished(&mut self.backup_job) => {
+                    self.finish_backup(result).await;
+                }
+                () = self.wake.notified() => {
+                    if self.phase == Phase::Running {
+                        // A router is about to connect: not idle. (Also the
+                        // stored permit of wakes that came in while it started.)
+                        self.idle_since = Some(Instant::now());
+                    } else {
+                        self.wake_requested = true;
+                    }
+                }
+                Ok(()) = self.exits.changed() => {
+                    if matches!(self.phase, Phase::Running) {
+                        self.check_task = true;
+                    }
+                }
+                Ok(()) = self.usage.changed() => {
+                    if self.phase == Phase::Running {
+                        self.check_quota().await;
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
+    fn spec(&self) -> Option<Arc<PostgresSpec>> {
+        self.desired.as_ref().map(|d| d.spec.clone())
+    }
+
+    fn next_deadline(&self) -> Instant {
+        let mut at = Instant::now() + Duration::from_secs(3600);
+        if let Some(r) = self.retry_at {
+            at = at.min(r);
+        }
+        if self.phase == Phase::Running {
+            at = at.min(self.next_tick);
+        }
+        if self.phase == Phase::Sleeping
+            && let Some(due) = self.backup_due_at()
+        {
+            at = at.min(due);
+        }
+        if matches!(self.phase, Phase::Stopping | Phase::Retiring) || self.check_task {
+            at = at.min(Instant::now() + Duration::from_secs(1));
+        }
+        at.max(Instant::now() + Duration::from_millis(5))
+    }
+
+    fn update_desired(&mut self, next: Option<PgDesired>) {
+        if let (Some(old), Some(new)) = (&self.desired, &next)
+            && old.generation != new.generation
+        {
+            tracing::info!(instance = %self.id, from = old.generation, to = new.generation, "postgres spec changed");
+            if self.phase == Phase::Failed {
+                // A new spec may fix what failed.
+                self.retry_at = None;
+                self.backoff.reset();
+            }
+        }
+        self.desired = next;
+        self.files_dirty = true;
+    }
+
+    /// Persists the instance state. The write (with its fsyncs) runs on the
+    /// blocking pool: a slow disk must not stall the agent's only thread,
+    /// which serves every other database and the wake API.
+    async fn save(&mut self) {
+        let path = persisted_path(&self.ctx.state, &self.id);
+        let state = self.ctx.state.clone();
+        let persisted = self.persisted.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+            }
+            state.write_json(&path, &persisted)
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = written {
+            tracing::warn!(instance = %self.id, error = %e, "cannot persist postgres state");
+        }
+    }
+
+    fn set(&mut self, phase: Phase, message: Option<String>) {
+        self.phase = phase;
+        self.message = message;
+    }
+
+    fn publish(&mut self) {
+        let mut report = self.persisted.report.clone();
+        if let Some(spec) = self.spec()
+            && let Some(b) = &spec.backup
+        {
+            report.backups.truncate(b.retain_full as usize + 2);
+        }
+        let view = PgView {
+            generation: self.desired.as_ref().map_or(self.persisted.generation, |d| d.generation),
+            phase: self.phase,
+            message: self.message.clone(),
+            restarts: self.persisted.restarts,
+            started_at: if self.phase == Phase::Running { self.started_at } else { None },
+            address: Some(self.address),
+            container_id: self.container.as_ref().map(|c| c.id.clone()),
+            volume_id: self.volume_id.clone(),
+            report,
+        };
+        let changed = self.view_tx.send_if_modified(|current| {
+            if *current == view {
+                false
+            } else {
+                *current = view;
+                true
+            }
+        });
+        if changed {
+            self.ctx.changed.notify_one();
+        }
+    }
+
+    /// Takes over containers left by a previous agent process.
+    fn adopt(&mut self, mut observed: Vec<ObservedWorkload>) {
+        observed.sort_by_key(|w| std::cmp::Reverse(w.key.generation));
+        let mut iter = observed.into_iter();
+        let Some(current) = iter.next() else { return };
+        self.stale = iter.collect();
+        if self.desired.is_none() {
+            self.stale.push(current);
+            return;
+        }
+        self.container = Some(Current { id: current.container_id.clone(), hash: current.spec_hash.clone() });
+        match current.task.as_ref().map(|t| (t.status, t.pid)) {
+            Some((TaskStatus::Running | TaskStatus::Paused, pid)) => {
+                tracing::info!(instance = %self.id, container = %current.container_id, "adopted running postgres");
+                self.started_at = crate::metrics::process_start_time(pid);
+                self.set(Phase::Running, None);
+                self.idle_since = Some(Instant::now());
+                self.next_tick = Instant::now() + Duration::from_secs(1);
+                self.files_dirty = true;
+            }
+            _ if self.persisted.sleeping => self.set(Phase::Sleeping, None),
+            _ if self.persisted.stopped => self.set(Phase::Stopped, None),
+            _ => self.set(Phase::Pending, None),
+        }
+    }
+
+    async fn step(&mut self) {
+        let Some(d) = self.desired.clone() else {
+            self.retire().await;
+            return;
+        };
+        if self.persisted.generation != d.generation {
+            self.persisted.generation = d.generation;
+            self.persisted.restarts = 0;
+            self.save().await;
+        }
+        if self.retry_at.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        self.retry_at = None;
+        if !self.stale.is_empty() {
+            self.remove_stale().await;
+        }
+        if self.layout.is_none() || self.prepared_quota != Some(d.spec.volume.quota_bytes) {
+            match self.ctx.storage.prepare(&d.spec.volume.id, d.spec.volume.quota_bytes, &self.id).await {
+                Ok(info) => {
+                    let layout = Layout::new(&info.path);
+                    if let Err(e) = layout.prepare() {
+                        self.fail(format!("volume: {e}"));
+                        return;
+                    }
+                    self.layout = Some(layout);
+                    self.prepared_quota = Some(d.spec.volume.quota_bytes);
+                }
+                Err(e) => {
+                    self.fail(format!("volume: {e}"));
+                    return;
+                }
+            }
+        }
+        // Settings, resources or image changed: a new container.
+        if let Some(c) = self.container.clone()
+            && c.hash != restart_hash(&d.spec)
+        {
+            tracing::info!(instance = %self.id, "postgres settings, resources or image changed; restarting");
+            self.set(Phase::Starting, Some("restarting for new settings".into()));
+            self.publish();
+            if let Err(e) = self.remove_container(&c.id, true).await {
+                self.fail(e);
+                return;
+            }
+            self.container = None;
+            self.started_at = None;
+            if matches!(self.phase, Phase::Sleeping | Phase::Stopped) {
+                self.set(Phase::Pending, None);
+            }
+        }
+        if self.check_task {
+            self.check_task = false;
+            self.detect_exit().await;
+        }
+        match d.run {
+            RunState::Stopped => self.converge_stopped(&d).await,
+            RunState::Running => match self.phase {
+                Phase::Running => self.converge_running(&d).await,
+                Phase::Sleeping => {
+                    let due = self.backup_due_at().is_some_and(|at| at <= Instant::now());
+                    if self.wake_requested || (due && self.backup_needed_while_sleeping()) {
+                        if due && !self.wake_requested {
+                            tracing::info!(instance = %self.id, "waking postgres for a scheduled base backup");
+                            self.sleep_soon = true;
+                        }
+                        self.wake_requested = false;
+                        self.start(&d).await;
+                    } else if due {
+                        self.skip_backup().await;
+                    }
+                }
+                _ => {
+                    self.wake_requested = false;
+                    if !self.take_init_slot(&d) {
+                        return;
+                    }
+                    if self.container.is_some() || self.create(&d).await {
+                        self.start(&d).await;
+                    }
+                    self.init_permit = None;
+                }
+            },
+        }
+    }
+
+    /// A cluster that was never bootstrapped waits for one of the node's
+    /// initialisation slots (restores are not limited: they wait on S3).
+    fn take_init_slot(&mut self, d: &PgDesired) -> bool {
+        if self.persisted.sql_hash.is_some() || !matches!(d.spec.init, InitSpec::New) || self.init_permit.is_some() {
+            return true;
+        }
+        match self.ctx.init_slots.clone().try_acquire_owned() {
+            Ok(permit) => {
+                self.init_permit = Some(permit);
+                true
+            }
+            Err(_) => {
+                self.set(Phase::Pending, Some("waiting for an initialisation slot".into()));
+                self.publish();
+                self.retry_at = Some(Instant::now() + INIT_SLOT_POLL);
+                false
+            }
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        let delay = self.backoff.next_delay();
+        tracing::warn!(instance = %self.id, error = %message, retry_in_s = delay.as_secs(), "postgres instance failed");
+        self.set(Phase::Failed, Some(message));
+        self.retry_at = Some(Instant::now() + delay);
+    }
+
+    fn layout(&self) -> Result<&Layout, String> {
+        self.layout.as_ref().ok_or_else(|| "volume not prepared".to_owned())
+    }
+
+    /// Renders every file of the volume; returns whether a reloadable file
+    /// changed.
+    fn write_files(&mut self, d: &PgDesired, locked: bool) -> Result<bool, String> {
+        let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
+        let layout = self.layout()?.clone();
+        let io = |e: std::io::Error| format!("cannot write instance files: {e}");
+        let pg = Some((files::PG_UID, files::PG_GID));
+        let mut allow = d.spec.ingress_from.clone();
+        allow.extend(d.node_sources.iter().copied());
+        let mut changed = false;
+        changed |= layout
+            .write(&layout.conf("postgresql.conf"), &files::postgresql_conf(&d.spec, self.address), 0o644, None)
+            .map_err(io)?;
+        changed |=
+            layout.write(&layout.conf("pg_hba.conf"), &files::pg_hba(&allow, locked), 0o644, None).map_err(io)?;
+        changed |= layout.write(&layout.conf("pg_ident.conf"), files::PG_IDENT, 0o644, None).map_err(io)?;
+        layout.write(&layout.conf("bootstrap.env"), &files::bootstrap_env(&d.spec.init), 0o644, None).map_err(io)?;
+        match &d.spec.backup {
+            Some(b) => {
+                changed |= layout
+                    .write(&layout.secret("walg.json"), &files::walg_config(b, &b.storage.prefix), 0o600, pg)
+                    .map_err(io)?;
+            }
+            None => {
+                layout.remove(&layout.secret("walg.json")).map_err(io)?;
+            }
+        }
+        match (&d.spec.init, &d.spec.backup) {
+            (InitSpec::Restore { from_prefix, target }, Some(b)) if restoring => {
+                layout
+                    .write(&layout.secret("walg-restore.json"), &files::walg_config(b, from_prefix), 0o600, pg)
+                    .map_err(io)?;
+                layout.write(&layout.conf("restore.conf"), &files::restore_conf(target), 0o644, None).map_err(io)?;
+            }
+            _ => {
+                layout.remove(&layout.secret("walg-restore.json")).map_err(io)?;
+                layout.remove(&layout.conf("restore.conf")).map_err(io)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    async fn prepare_network(&self, container_id: &str) -> Result<(), String> {
+        self.ctx.network.attach(container_id, self.address).await.map_err(|e| format!("network attach failed: {e}"))?;
+        support::write_etc_files(
+            &support::etc_dir(&self.ctx.run_dir, container_id),
+            container_id,
+            self.address,
+            &self.ctx.instance_dns,
+            &self.ctx.extra_hosts,
+        )
+        .map_err(|e| format!("cannot write instance files: {e}"))
+    }
+
+    /// Pulls the image and creates the container. `false` on failure.
+    async fn create(&mut self, d: &PgDesired) -> bool {
+        if !matches!(self.ctx.runtime.image_ready(&d.spec.image).await, Ok(true)) {
+            self.set(Phase::Pulling, None);
+            self.publish();
+            if let Err(e) = self.ctx.puller.ensure(&d.spec.image).await {
+                self.fail(format!("image pull failed: {e}"));
+                return false;
+            }
+        }
+        let Some(layout) = self.layout.clone() else { return false };
+        let key = WorkloadKey::new(self.id.clone(), d.generation);
+        let container_id = key.container_id();
+        self.set(Phase::Starting, None);
+        self.publish();
+        if let Err(e) = self.prepare_network(&container_id).await {
+            self.fail(e);
+            return false;
+        }
+        let hash = restart_hash(&d.spec);
+        let request = CreateRequest {
+            key,
+            spec: ContainerSpec {
+                image: d.spec.image.clone(),
+                command: Some(vec![files::ENTRYPOINT.to_owned()]),
+                args: Some(vec![]),
+                env: Default::default(),
+                resources: d.spec.resources,
+                ports: vec![],
+                sandbox: Sandbox::Runc,
+                health: None,
+                identity: None,
+                network: NetworkMode::Bridge,
+                host_ports: vec![],
+            },
+            spec_hash: hash.clone(),
+            network: WorkloadNetwork::Bridge {
+                address: self.address,
+                netns_path: self.ctx.network.netns_path(&container_id),
+            },
+            hostname: container_id.clone(),
+            etc_dir: support::etc_dir(&self.ctx.run_dir, &container_id),
+            pids_limit: PIDS_LIMIT,
+            kind: WorkloadKind::Postgres,
+            mounts: vec![BindMount {
+                source: layout.root.clone(),
+                destination: files::MOUNT.to_owned(),
+                read_only: false,
+            }],
+            user: Some((files::PG_UID, files::PG_GID)),
+            locked_down: true,
+            volume: Some(self.volume_id.clone()),
+        };
+        tracing::info!(instance = %self.id, container = %container_id, address = %self.address, image = %d.spec.image, "creating postgres");
+        if let Err(e) = self.ctx.runtime.create(&request).await {
+            let _ = self.ctx.runtime.remove(&container_id, Duration::from_secs(5)).await;
+            self.fail(format!("create failed: {e}"));
+            return false;
+        }
+        self.container = Some(Current { id: container_id, hash });
+        true
+    }
+
+    /// Starts the task and brings the database to `running`.
+    async fn start(&mut self, d: &PgDesired) {
+        let Some(c) = self.container.clone() else { return };
+        let began = Instant::now();
+        let was_sleeping = self.phase == Phase::Sleeping;
+        if let Err(e) = self.write_files(d, false) {
+            self.fail(e);
+            return;
+        }
+        self.files_dirty = false;
+        if let Err(e) = self.prepare_network(&c.id).await {
+            self.fail(e);
+            return;
+        }
+        self.set(Phase::Starting, None);
+        self.publish();
+        let pid = match self.ctx.runtime.start(&c.id).await {
+            Ok(pid) => pid,
+            Err(e) => {
+                self.fail(format!("start failed: {e}"));
+                return;
+            }
+        };
+        self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(OffsetDateTime::now_utc()));
+        let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
+        let timeout = if restoring { RESTORE_TIMEOUT } else { READY_TIMEOUT };
+        if let Err(e) = self.wait_ready(&c.id, timeout).await {
+            self.fail(e);
+            return;
+        }
+        if let Err(e) = self.finish_recovery(&c.id, d).await {
+            self.fail(e);
+            return;
+        }
+        if let Err(e) = self.converge_sql(d).await {
+            if self.persisted.sql_hash.is_none() {
+                self.fail(e);
+                return;
+            }
+            tracing::warn!(instance = %self.id, error = %e, "postgres convergence failed; retrying");
+            self.message = Some(e);
+        } else {
+            self.message = None;
+        }
+        self.phase = Phase::Running;
+        self.wake_requested = false;
+        self.persisted.sleeping = false;
+        self.persisted.stopped = false;
+        self.save().await;
+        self.backoff.reset();
+        self.idle_since = Some(Instant::now());
+        self.next_tick = Instant::now() + if self.sleep_soon { Duration::from_secs(1) } else { TICK };
+        tracing::info!(
+            instance = %self.id,
+            woke = was_sleeping,
+            duration_ms = began.elapsed().as_millis() as u64,
+            "postgres running"
+        );
+        // A fresh database gets its first base backup right away (also the
+        // first one in its own prefix after a restore).
+        if self.persisted.next_backup_at.is_none() && d.spec.backup.is_some() {
+            let delay = jitter(&self.id, "first", Duration::from_secs(30));
+            self.persisted.next_backup_at =
+                Some(OffsetDateTime::now_utc() + time::Duration::try_from(delay).unwrap_or(time::Duration::ZERO));
+            self.save().await;
+        }
+        self.check_quota().await;
+    }
+
+    async fn connect(&self, database: &str) -> Result<PgConn, PgError> {
+        let layout = self.layout.as_ref().ok_or_else(|| PgError::Io("volume not prepared".into()))?;
+        PgConn::connect(&layout.socket(), "postgres", database, CONNECT_TIMEOUT).await
+    }
+
+    async fn task_running(&self, container_id: &str) -> Option<bool> {
+        match self.ctx.runtime.inspect(container_id).await {
+            Ok(Some(w)) => Some(w.is_running()),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    async fn exit_reason(&self, container_id: &str) -> String {
+        let code = match self.ctx.runtime.inspect(container_id).await {
+            Ok(Some(w)) => match w.task.map(|t| t.status) {
+                Some(TaskStatus::Stopped { exit_code }) => format!(" with code {exit_code}"),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        let detail = self.layout.as_ref().and_then(Layout::init_failure).map(|f| format!(": {f}")).unwrap_or_default();
+        format!("postgres exited{code}{detail}")
+    }
+
+    /// Polls the socket until the server accepts connections.
+    async fn wait_ready(&mut self, container_id: &str, timeout: Duration) -> Result<(), String> {
+        let began = Instant::now();
+        let mut last_check = Instant::now();
+        loop {
+            match self.connect("postgres").await {
+                Ok(conn) => {
+                    conn.close().await;
+                    return Ok(());
+                }
+                Err(e) if e.is_starting() || matches!(e, PgError::Timeout) => {}
+                Err(e) => tracing::debug!(instance = %self.id, error = %e, "postgres not ready yet"),
+            }
+            if began.elapsed() > timeout {
+                return Err(format!("postgres did not accept connections within {}s", timeout.as_secs()));
+            }
+            if last_check.elapsed() >= Duration::from_millis(250) {
+                last_check = Instant::now();
+                if self.task_running(container_id).await == Some(false) {
+                    return Err(self.exit_reason(container_id).await);
+                }
+                if self.desired_rx.has_changed().unwrap_or(false) && self.desired_rx.borrow().is_none() {
+                    return Err("instance removed while starting".into());
+                }
+            }
+            let pause = if began.elapsed() < Duration::from_secs(2) { 10 } else { 100 };
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+        }
+    }
+
+    /// Waits out archive recovery of a restore; afterwards the instance
+    /// archives into its own prefix.
+    async fn finish_recovery(&mut self, container_id: &str, d: &PgDesired) -> Result<(), String> {
+        loop {
+            let recovering = match self.connect("postgres").await {
+                Ok(mut c) => {
+                    let r = c.query_one(sql::IN_RECOVERY, SQL_TIMEOUT).await;
+                    c.close().await;
+                    r.map_err(|e| e.to_string())?.as_deref() == Some("true")
+                }
+                Err(e) if e.is_starting() => true,
+                Err(e) => return Err(e.to_string()),
+            };
+            if !recovering {
+                break;
+            }
+            if self.phase != Phase::Restoring {
+                tracing::info!(instance = %self.id, "postgres is replaying WAL (restore)");
+                self.set(Phase::Restoring, Some("restoring from backup".into()));
+                self.publish();
+            }
+            if self.task_running(container_id).await == Some(false) {
+                return Err(self.exit_reason(container_id).await);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done {
+            tracing::info!(instance = %self.id, "restore complete; archiving into the instance's own prefix");
+            self.persisted.restore_done = true;
+            self.persisted.next_backup_at = None;
+            self.save().await;
+            let _ = self.write_files(d, false);
+        }
+        Ok(())
+    }
+
+    /// Bootstraps or converges roles, schemas and extensions when the
+    /// rendered SQL changed.
+    async fn converge_sql(&mut self, d: &PgDesired) -> Result<(), String> {
+        let roles = sql::roles(&d.spec);
+        let main = sql::main(&d.spec);
+        let mut h = Sha256::new();
+        h.update(b"sql-v1\0");
+        h.update(roles.as_bytes());
+        h.update(b"\0");
+        h.update(main.as_bytes());
+        let hash = data_encoding::HEXLOWER.encode(&h.finalize()[..16]);
+        if self.persisted.sql_hash.as_deref() == Some(hash.as_str()) {
+            return Ok(());
+        }
+        let mut c = self.connect("postgres").await.map_err(|e| format!("database setup: {e}"))?;
+        // Carries verifiers: the server's message is never passed on.
+        c.query(&roles, SQL_TIMEOUT).await.map_err(|e| format!("role setup failed: {}", e.redacted()))?;
+        let exists = c.query_one(sql::MAIN_EXISTS, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+        if exists.as_deref() == Some("0") {
+            c.query(sql::CREATE_MAIN, SQL_TIMEOUT).await.map_err(|e| format!("create database: {e}"))?;
+        }
+        c.close().await;
+        let mut m = self.connect("main").await.map_err(|e| format!("database setup: {e}"))?;
+        m.query(&main, SQL_TIMEOUT).await.map_err(|e| format!("database setup failed: {e}"))?;
+        m.close().await;
+        tracing::info!(instance = %self.id, "postgres roles, schemas and extensions converged");
+        self.persisted.sql_hash = Some(hash);
+        self.save().await;
+        Ok(())
+    }
+
+    async fn converge_running(&mut self, d: &PgDesired) {
+        if self.files_dirty {
+            match self.write_files(d, false) {
+                Ok(changed) => {
+                    self.files_dirty = false;
+                    if changed && let Ok(mut c) = self.connect("postgres").await {
+                        let _ = c.query(sql::RELOAD, SQL_TIMEOUT).await;
+                        c.close().await;
+                        tracing::info!(instance = %self.id, "postgres configuration reloaded");
+                    }
+                }
+                Err(e) => self.message = Some(e),
+            }
+            match self.converge_sql(d).await {
+                Ok(()) => {
+                    if self.message.as_deref().is_some_and(|m| m.contains("failed")) {
+                        self.message = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(instance = %self.id, error = %e, "postgres convergence failed");
+                    self.message = Some(e);
+                    self.files_dirty = true;
+                }
+            }
+            // The quota may have changed with the spec.
+            self.check_quota().await;
+        }
+        if Instant::now() >= self.next_tick {
+            self.tick(d).await;
+        }
+    }
+
+    /// Called when some task on the node exited.
+    async fn detect_exit(&mut self) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        let Some(c) = self.container.clone() else { return };
+        if self.task_running(&c.id).await == Some(false) {
+            let reason = self.exit_reason(&c.id).await;
+            self.persisted.restarts = self.persisted.restarts.saturating_add(1);
+            self.save().await;
+            self.started_at = None;
+            self.fail(format!("{reason}; restarting"));
+        }
+    }
+
+    async fn tick(&mut self, d: &PgDesired) {
+        self.next_tick = Instant::now() + TICK;
+        let row = match self.connect("postgres").await {
+            Ok(mut c) => {
+                let r = c.query(sql::STATS, SQL_TIMEOUT).await;
+                c.close().await;
+                r.ok().and_then(|rows| rows.into_iter().next())
+            }
+            Err(_) => None,
+        };
+        let Some(row) = row else {
+            self.check_task = true;
+            self.detect_exit().await;
+            return;
+        };
+        let col = |i: usize| row.get(i).cloned().flatten();
+        let num = |i: usize| col(i).and_then(|v| v.parse::<i64>().ok());
+        let clients = num(0).unwrap_or(0).max(0) as u32;
+        let now = OffsetDateTime::now_utc();
+        {
+            let r = &mut self.persisted.report;
+            r.connections = clients;
+            if let Some(size) = num(1) {
+                r.size_bytes = size.max(0) as u64;
+            }
+            if clients > 0 {
+                r.last_active_at = Some(now);
+            }
+            r.last_archived_wal = col(2).or(r.last_archived_wal.take());
+            let archived_at = num(3).and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
+            let failed_at = num(4).and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
+            if archived_at.is_some() {
+                r.last_archived_wal_at = archived_at;
+            }
+            let ready = num(7).unwrap_or(0);
+            r.archive_failing = d.spec.backup.is_some()
+                && match (failed_at, archived_at) {
+                    (Some(f), Some(a)) => f > a,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+                && ready > 0;
+        }
+        if clients > 0 {
+            self.idle_since = None;
+            self.sleep_soon = false;
+        } else if self.idle_since.is_none() {
+            self.idle_since = Some(Instant::now());
+        }
+        if self.backup_job.is_none() {
+            if self.backup_due_at().is_some_and(|at| at <= Instant::now()) {
+                self.start_backup(d, None);
+            } else if d.spec.backup.is_some()
+                && self.persisted.catalogue_at.is_none_or(|at| now - at >= CATALOGUE_INTERVAL)
+            {
+                self.refresh_catalogue(d).await;
+            }
+        }
+        self.maybe_sleep(d, clients).await;
+    }
+
+    fn backup_due_at(&self) -> Option<Instant> {
+        let d = self.desired.as_ref()?;
+        d.spec.backup.as_ref()?;
+        let next = self.persisted.next_backup_at?;
+        let wait = Duration::try_from(next - OffsetDateTime::now_utc()).unwrap_or(Duration::ZERO);
+        Some(Instant::now() + wait)
+    }
+
+    /// A sleeping database needs a base backup only if something was
+    /// written since the last one.
+    fn backup_needed_while_sleeping(&self) -> bool {
+        match (&self.persisted.xid_at_sleep, &self.persisted.xid_at_backup) {
+            (Some(sleep), Some(backup)) => sleep != backup,
+            _ => true,
+        }
+    }
+
+    async fn skip_backup(&mut self) {
+        let Some(spec) = self.spec() else { return };
+        let Some((interval, spread)) = backup_interval(&spec) else { return };
+        tracing::info!(instance = %self.id, "skipping base backup of a sleeping database without new WAL");
+        let jitter = time::Duration::try_from(jitter(&self.id, "backup", spread)).unwrap_or(time::Duration::ZERO);
+        self.persisted.next_backup_at = Some(OffsetDateTime::now_utc() + interval + jitter);
+        self.save().await;
+    }
+
+    async fn maybe_sleep(&mut self, d: &PgDesired, clients: u32) {
+        let Some(after) = d.spec.sleep_after_s else {
+            self.sleep_soon = false;
+            return;
+        };
+        if clients > 0 || self.backup_job.is_some() {
+            return;
+        }
+        let idle = self.idle_since.map_or(Duration::ZERO, |s| s.elapsed());
+        if self.sleep_soon || idle >= Duration::from_secs(u64::from(after)) {
+            self.go_to_sleep(d).await;
+        }
+    }
+
+    /// WAL switch, archive flush; `false` if the archive did not catch up
+    /// within `wait`.
+    async fn flush_archive(&mut self, d: &PgDesired, wait: Duration) -> Result<bool, String> {
+        let mut c = self.connect("postgres").await.map_err(|e| e.to_string())?;
+        let segment = c.query_one(sql::SWITCH_WAL, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+        tracing::debug!(instance = %self.id, segment = ?segment, "WAL switched");
+        let began = Instant::now();
+        let mut done = d.spec.backup.is_none();
+        while !done {
+            let ready = c.query_one(sql::READY_SEGMENTS, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+            if ready.as_deref() == Some("0") {
+                done = true;
+                break;
+            }
+            if began.elapsed() >= wait {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if let Ok(rows) = c.query(sql::STATS, SQL_TIMEOUT).await
+            && let Some(row) = rows.into_iter().next()
+        {
+            let col = |i: usize| row.get(i).cloned().flatten();
+            if let Some(wal) = col(2) {
+                self.persisted.report.last_archived_wal = Some(wal);
+            }
+            if let Some(t) =
+                col(3).and_then(|t| t.parse().ok()).and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+            {
+                self.persisted.report.last_archived_wal_at = Some(t);
+            }
+            self.persisted.xid_at_sleep = col(5);
+        }
+        c.close().await;
+        self.persisted.report.archive_failing = !done;
+        Ok(done)
+    }
+
+    async fn go_to_sleep(&mut self, d: &PgDesired) {
+        let Some(c) = self.container.clone() else { return };
+        self.set(Phase::Dozing, None);
+        self.publish();
+        // Until the server is told to stop, a wake simply cancels the sleep.
+        let wake = self.wake.clone();
+        let flushed = tokio::select! {
+            r = self.flush_archive(d, ARCHIVE_WAIT_SLEEP) => Some(r),
+            () = wake.notified() => None,
+        };
+        let Some(flushed) = flushed else {
+            self.stay_awake();
+            return;
+        };
+        match flushed {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(instance = %self.id, "WAL archive is not catching up; staying awake");
+                self.set(Phase::Running, Some("archive_failing: not sleeping until the WAL archive catches up".into()));
+                self.idle_since = Some(Instant::now());
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(instance = %self.id, error = %e, "cannot prepare postgres for sleep");
+                self.set(Phase::Running, None);
+                self.check_task = true;
+                return;
+            }
+        }
+        // Dirty pages are written now, not by the shutdown checkpoint: on a
+        // slow disk that one would outlast the fast-shutdown grace, end in an
+        // immediate shutdown and make the next wake a crash recovery.
+        let checkpointed = tokio::select! {
+            r = self.checkpoint() => Some(r),
+            () = wake.notified() => None,
+        };
+        match checkpointed {
+            None => {
+                self.stay_awake();
+                return;
+            }
+            Some(Err(e)) => tracing::warn!(instance = %self.id, error = %e, "checkpoint before sleep failed"),
+            Some(Ok(())) => {}
+        }
+        if let Err(e) = self.stop_server(&c.id, false).await {
+            tracing::warn!(instance = %self.id, error = %e, "cannot stop postgres for sleep");
+            self.set(Phase::Running, None);
+            self.check_task = true;
+            return;
+        }
+        self.persisted.sleeping = true;
+        self.persisted.report.connections = 0;
+        self.save().await;
+        self.sleep_soon = false;
+        self.started_at = None;
+        self.set(Phase::Sleeping, None);
+        tracing::info!(instance = %self.id, "postgres is sleeping");
+    }
+
+    async fn checkpoint(&self) -> Result<(), String> {
+        let mut c = self.connect("postgres").await.map_err(|e| e.to_string())?;
+        let r = c.query(sql::CHECKPOINT, SQL_TIMEOUT).await.map(|_| ()).map_err(|e| e.to_string());
+        c.close().await;
+        r
+    }
+
+    /// A wake came in while preparing to sleep: back to running.
+    fn stay_awake(&mut self) {
+        tracing::info!(instance = %self.id, "wake while going to sleep; staying awake");
+        self.set(Phase::Running, None);
+        self.idle_since = Some(Instant::now());
+    }
+
+    /// Smart (or fast) shutdown, escalating; then the task is deleted.
+    async fn stop_server(&self, container_id: &str, fast: bool) -> Result<(), String> {
+        let rt = &self.ctx.runtime;
+        let running = self.task_running(container_id).await.unwrap_or(true);
+        if running {
+            let _ = rt.signal(container_id, if fast { 2 } else { 15 }).await;
+            let mut stopped = rt.wait_stopped(container_id, SMART_STOP).await.unwrap_or(false);
+            if !stopped {
+                let _ = rt.signal(container_id, 2).await;
+                stopped = rt.wait_stopped(container_id, FAST_STOP).await.unwrap_or(false);
+            }
+            if !stopped {
+                tracing::warn!(container = container_id, "postgres ignored a fast shutdown; stopping immediately");
+                let _ = rt.signal(container_id, 3).await;
+                stopped = rt.wait_stopped(container_id, Duration::from_secs(10)).await.unwrap_or(false);
+            }
+            if !stopped {
+                rt.stop(container_id, Duration::from_secs(5)).await.map_err(|e| e.to_string())?;
+            }
+        }
+        rt.delete_task(container_id).await.map_err(|e| e.to_string())
+    }
+
+    /// Stops the server and removes the container and its network.
+    async fn remove_container(&self, container_id: &str, fast: bool) -> Result<(), String> {
+        self.stop_server(container_id, fast).await?;
+        self.ctx
+            .runtime
+            .remove(container_id, Duration::from_secs(10))
+            .await
+            .map_err(|e| format!("remove failed: {e}"))?;
+        if let Err(e) = self.ctx.network.detach(container_id, Some(self.address)).await {
+            tracing::warn!(container = container_id, error = %e, "cannot detach postgres network");
+        }
+        support::remove_etc_files(&support::etc_dir(&self.ctx.run_dir, container_id));
+        Ok(())
+    }
+
+    async fn remove_stale(&mut self) {
+        let stale = std::mem::take(&mut self.stale);
+        for w in stale {
+            tracing::info!(instance = %self.id, container = %w.container_id, "removing previous postgres container");
+            if let Err(e) = self.remove_container(&w.container_id, true).await {
+                tracing::warn!(container = %w.container_id, error = %e, "cannot remove previous container; retrying");
+                self.stale.push(w);
+            }
+        }
+    }
+
+    /// Desired `stopped`: lock tenants out, flush the archive, stop cleanly.
+    async fn converge_stopped(&mut self, d: &PgDesired) {
+        match self.phase {
+            Phase::Stopped => return,
+            Phase::Sleeping => {
+                // Archived completely before it went to sleep.
+                self.persisted.stopped = true;
+                self.persisted.sleeping = false;
+                self.save().await;
+                self.set(Phase::Stopped, None);
+                return;
+            }
+            _ => {}
+        }
+        let Some(c) = self.container.clone() else {
+            self.set(Phase::Stopped, None);
+            return;
+        };
+        if self.task_running(&c.id).await != Some(true) || self.layout.is_none() {
+            let _ = self.stop_server(&c.id, true).await;
+            self.set(Phase::Stopped, None);
+            self.persisted.stopped = true;
+            self.save().await;
+            return;
+        }
+        if self.phase != Phase::Stopping {
+            tracing::info!(instance = %self.id, "stopping postgres (desired state: stopped): final WAL archive");
+            self.set(Phase::Stopping, Some("locking out clients and archiving WAL".into()));
+            self.publish();
+            if let Err(e) = self.write_files(d, true) {
+                self.message = Some(e);
+                return;
+            }
+            self.files_dirty = true;
+            if let Ok(mut conn) = self.connect("postgres").await {
+                let _ = conn.query(sql::RELOAD, SQL_TIMEOUT).await;
+                let _ = conn.query(sql::TERMINATE_TENANTS, SQL_TIMEOUT).await;
+                conn.close().await;
+            }
+        }
+        match self.flush_archive(d, Duration::from_secs(5)).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.message = Some("waiting for the WAL archive (archive_failing)".into());
+                return;
+            }
+            Err(e) => {
+                self.message = Some(format!("cannot switch WAL: {e}"));
+                return;
+            }
+        }
+        match self.stop_server(&c.id, false).await {
+            Ok(()) => {
+                tracing::info!(instance = %self.id, last_archived_wal = ?self.persisted.report.last_archived_wal, "postgres stopped cleanly");
+                self.persisted.stopped = true;
+                self.persisted.sleeping = false;
+                self.persisted.report.connections = 0;
+                self.save().await;
+                self.started_at = None;
+                self.set(Phase::Stopped, None);
+            }
+            Err(e) => self.message = Some(format!("stop failed: {e}")),
+        }
+    }
+
+    /// No longer desired: clean shutdown and removal; the volume is kept.
+    async fn retire(&mut self) {
+        if let Some(job) = self.backup_job.take() {
+            job.task.abort();
+            for w in job.waiters {
+                let _ = w.send(Err("instance_removed".into()));
+            }
+        }
+        if self.phase != Phase::Retiring {
+            tracing::info!(instance = %self.id, "removing postgres instance (the volume is kept)");
+            self.set(Phase::Retiring, None);
+            self.publish();
+        }
+        let mut containers: Vec<String> = self.stale.iter().map(|w| w.container_id.clone()).collect();
+        if let Some(c) = &self.container {
+            containers.push(c.id.clone());
+        }
+        for id in containers {
+            if let Err(e) = self.remove_container(&id, false).await {
+                tracing::warn!(container = %id, error = %e, "cannot remove postgres container; retrying");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                return;
+            }
+        }
+        self.stale.clear();
+        self.container = None;
+        let _ = std::fs::remove_file(persisted_path(&self.ctx.state, &self.id));
+        self.set(Phase::Gone, None);
+    }
+
+    async fn exec(&self, request: crate::runtime::ExecRequest, secrets: &[String]) -> Result<String, String> {
+        let Some(c) = &self.container else { return Err("no container".into()) };
+        exec_walg(&*self.ctx.runtime, &c.id, request, secrets).await
+    }
+
+    async fn refresh_catalogue(&mut self, d: &PgDesired) {
+        let Some(b) = &d.spec.backup else { return };
+        let secrets = owned_secrets(&d.spec);
+        match self.exec(walg::backup_list(), &secrets).await {
+            Ok(out) => {
+                let json = out.lines().find(|l| l.trim_start().starts_with('[') || l.trim() == "null").unwrap_or("");
+                match walg::parse_backup_list(json, b.retain_full as usize + 2) {
+                    Ok(list) => self.persisted.report.backups = list,
+                    Err(e) => tracing::warn!(instance = %self.id, error = %e, "cannot read the backup catalogue"),
+                }
+            }
+            Err(e) => tracing::warn!(instance = %self.id, error = %e, "cannot list backups"),
+        }
+        self.persisted.catalogue_at = Some(OffsetDateTime::now_utc());
+        self.save().await;
+    }
+
+    /// Starts a base backup unless one is running; `waiter` gets its result.
+    fn start_backup(&mut self, d: &PgDesired, waiter: Option<oneshot::Sender<OpResult>>) {
+        if let Some(job) = &mut self.backup_job {
+            job.waiters.extend(waiter);
+            return;
+        }
+        let (Some(b), Some(c)) = (&d.spec.backup, &self.container) else {
+            if let Some(w) = waiter {
+                let _ = w.send(Err("backup_not_configured".into()));
+            }
+            return;
+        };
+        let runtime = self.ctx.runtime.clone();
+        let slots = self.ctx.backup_slots.clone();
+        let container_id = c.id.clone();
+        let secrets = owned_secrets(&d.spec);
+        let retain = b.retain_full;
+        let id = self.id.clone();
+        let task = tokio::spawn(async move {
+            let _permit = slots.acquire_owned().await.map_err(|e| e.to_string())?;
+            tracing::info!(instance = %id, "base backup started");
+            let out = exec_walg(&*runtime, &container_id, walg::backup_push(), &secrets).await?;
+            if let Err(e) = exec_walg(&*runtime, &container_id, walg::delete_retain(retain), &secrets).await {
+                tracing::warn!(instance = %id, error = %e, "backup retention failed");
+            }
+            Ok(out)
+        });
+        self.backup_job = Some(BackupJob { task, began: Instant::now(), waiters: waiter.into_iter().collect() });
+    }
+
+    /// Records a finished base backup (name, catalogue, schedule) and
+    /// answers the operations that waited for it.
+    async fn finish_backup(&mut self, result: Result<String, String>) {
+        let Some(job) = self.backup_job.take() else { return };
+        let now = OffsetDateTime::now_utc();
+        let spec = self.spec();
+        let (interval, spread) =
+            spec.as_deref().and_then(backup_interval).unwrap_or((time::Duration::DAY, Duration::ZERO));
+        let outcome = match result {
+            Ok(out) => {
+                let pushed = out
+                    .lines()
+                    .find_map(|l| l.split("backup with name ").nth(1))
+                    .map(|n| n.trim().to_owned())
+                    .filter(|n| super::spec::valid_backup_name(n));
+                if let Some(d) = self.desired.clone() {
+                    self.refresh_catalogue(&d).await;
+                }
+                pushed
+                    .or_else(|| self.persisted.report.backups.first().map(|b: &BackupReport| b.name.clone()))
+                    .ok_or_else(|| "backup_failed: no backup name".to_owned())
+            }
+            Err(e) => Err(format!("backup_failed: {e}")),
+        };
+        match &outcome {
+            Ok(name) => {
+                if let Ok(mut c) = self.connect("postgres").await {
+                    if let Ok(rows) = c.query(sql::STATS, SQL_TIMEOUT).await {
+                        self.persisted.xid_at_backup =
+                            rows.into_iter().next().and_then(|r| r.get(5).cloned().flatten());
+                    }
+                    c.close().await;
+                }
+                let jitter =
+                    time::Duration::try_from(jitter(&self.id, "backup", spread)).unwrap_or(time::Duration::ZERO);
+                self.persisted.last_backup_at = Some(now);
+                self.persisted.next_backup_at = Some(now + interval + jitter);
+                tracing::info!(instance = %self.id, backup = %name, duration_ms = job.began.elapsed().as_millis() as u64, "base backup finished");
+            }
+            Err(e) => {
+                // Retry within the hour, not at the next interval.
+                self.persisted.next_backup_at = Some(now + time::Duration::minutes(15).min(interval));
+                tracing::warn!(instance = %self.id, error = %e, "base backup failed");
+            }
+        }
+        self.save().await;
+        for w in job.waiters {
+            let _ = w.send(outcome.clone().map(|name| serde_json::json!({ "backup": name })));
+        }
+        self.next_tick = self.next_tick.min(Instant::now() + Duration::from_secs(1));
+    }
+
+    /// `dir` quota: read-only database and closed sessions while over.
+    async fn check_quota(&mut self) {
+        let Some(spec) = self.spec() else { return };
+        let used = match self.usage.borrow().volumes.get(&spec.volume.id) {
+            Some(v) => v.used_bytes,
+            None => return,
+        };
+        let over = used >= spec.volume.quota_bytes;
+        if over == self.persisted.report.over_quota {
+            return;
+        }
+        let Ok(mut c) = self.connect("postgres").await else { return };
+        let result = if over {
+            match c.query(sql::QUOTA_ON, SQL_TIMEOUT).await {
+                Ok(_) => c.query(sql::TERMINATE_TENANTS, SQL_TIMEOUT).await.map(drop),
+                Err(e) => Err(e),
+            }
+        } else {
+            c.query(sql::QUOTA_OFF, SQL_TIMEOUT).await.map(drop)
+        };
+        c.close().await;
+        match result {
+            Ok(()) => {
+                if over {
+                    tracing::warn!(instance = %self.id, used, quota = spec.volume.quota_bytes, "volume over quota: database is read-only");
+                } else {
+                    tracing::info!(instance = %self.id, used, quota = spec.volume.quota_bytes, "volume back under quota: database is writable");
+                }
+                self.persisted.report.over_quota = over;
+                self.save().await;
+            }
+            Err(e) => tracing::warn!(instance = %self.id, error = %e, "cannot apply the quota state"),
+        }
+    }
+
+    /// Runs an operation and answers it (a backup answers when it ends).
+    async fn run_op(&mut self, op: PgOp, reply: oneshot::Sender<OpResult>) {
+        let d = match self.ready_for_op().await {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let result = match op {
+            PgOp::Backup => {
+                self.start_backup(&d, Some(reply));
+                return;
+            }
+            PgOp::SystemMigration { name, sql: script } => {
+                self.system_migration(&name, &script).await.map(|applied| serde_json::json!({ "applied": applied }))
+            }
+            PgOp::ExtensionDrop(ext) => {
+                let r = match self.connect("main").await {
+                    Ok(mut c) => {
+                        let r = c.query(&sql::drop_extension(ext), SQL_TIMEOUT).await;
+                        c.close().await;
+                        r
+                    }
+                    Err(e) => Err(e),
+                };
+                match r {
+                    Ok(_) => Ok(serde_json::json!({})),
+                    Err(e) if e.code() == Some("2BP01") => Err("extension_in_use".into()),
+                    Err(e) => Err(format!("extension_drop_failed: {e}")),
+                }
+            }
+        };
+        self.next_tick = self.next_tick.min(Instant::now() + Duration::from_secs(1));
+        let _ = reply.send(result);
+    }
+
+    /// Operations need a running database: a sleeping one is woken (and put
+    /// back to sleep afterwards).
+    async fn ready_for_op(&mut self) -> Result<PgDesired, String> {
+        let Some(d) = self.desired.clone() else { return Err("instance_not_found".into()) };
+        match self.phase {
+            Phase::Running => Ok(d),
+            Phase::Sleeping if d.run == RunState::Running => {
+                self.start(&d).await;
+                self.publish();
+                if self.phase != Phase::Running {
+                    return Err(format!("instance_not_running: {}", self.message.clone().unwrap_or_default()));
+                }
+                self.sleep_soon = true;
+                Ok(d)
+            }
+            _ => Err("instance_not_running".into()),
+        }
+    }
+
+    async fn system_migration(&mut self, name: &str, script: &str) -> Result<bool, String> {
+        let mut c = self.connect("main").await.map_err(|e| e.to_string())?;
+        let applied =
+            c.query_one(&sql::system_migration_applied(name), SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+        if applied.as_deref() == Some("1") {
+            c.close().await;
+            return Ok(false);
+        }
+        let result = c.query(&sql::system_migration(name, script), Duration::from_secs(600)).await;
+        c.close().await;
+        match result {
+            Ok(_) => {
+                tracing::info!(instance = %self.id, migration = name, "system migration applied");
+                // New schemas may enable grants that were skipped.
+                self.persisted.sql_hash = None;
+                self.files_dirty = true;
+                self.save().await;
+                Ok(true)
+            }
+            Err(e) => Err(format!("migration_failed: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::spec::parse_postgres_spec;
+    use crate::postgres::spec::tests::sample;
+
+    #[test]
+    fn restart_hash_tracks_restart_fields_only() {
+        let base = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        let h = restart_hash(&base);
+        let mut v = sample();
+        v["roles"][0]["verifier"] = serde_json::json!(crate::postgres::spec::tests::VERIFIER.replace("4096", "8192"));
+        v["ingress_from"] = serde_json::json!(["10.90.0.9/32"]);
+        v["sleep_after_s"] = serde_json::json!(60);
+        v["extensions"] = serde_json::json!(["pgcrypto"]);
+        let same = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(restart_hash(&same), h, "convergeable fields must not restart");
+        v["settings"]["work_mem"] = serde_json::json!("4MB");
+        let changed = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(restart_hash(&changed), h);
+        v = sample();
+        v["resources"]["memory_bytes"] = serde_json::json!(536_870_912u64);
+        assert_ne!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
+    }
+
+    #[test]
+    fn jitter_is_bounded_and_stable() {
+        let a = jitter("x", "backup", Duration::from_secs(3600));
+        assert_eq!(a, jitter("x", "backup", Duration::from_secs(3600)));
+        assert!(a < Duration::from_secs(3600));
+        assert_ne!(a, jitter("y", "backup", Duration::from_secs(3600)));
+    }
+}

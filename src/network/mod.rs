@@ -24,7 +24,7 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-use crate::validate::NetworkConfig;
+use crate::validate::{HostPort, Ipv4Net, NetworkConfig};
 
 pub const WIREGUARD_INTERFACE: &str = "oxarium0";
 pub const BRIDGE_INTERFACE: &str = "oxarium-br0";
@@ -44,6 +44,25 @@ impl From<std::io::Error> for NetError {
     fn from(e: std::io::Error) -> Self {
         Self(e.to_string())
     }
+}
+
+/// A `postgres` instance's address and the sources allowed on 5432.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PostgresIngress {
+    pub address: Ipv4Addr,
+    pub allow_from: Vec<Ipv4Net>,
+}
+
+/// Firewall rules that depend on the instances (in addition to the node
+/// policy derived from [`NetworkConfig`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstanceRules {
+    pub postgres: Vec<PostgresIngress>,
+    /// Ports of host-network workloads.
+    pub host_ports: Vec<HostPort>,
+    /// The wake API's port on the overlay address.
+    pub wake_port: Option<u16>,
+    pub advertise_address: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -73,6 +92,10 @@ pub trait NetworkDriver: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), NetError>> + Send;
 
     fn status(&self) -> impl Future<Output = MeshStatus> + Send;
+
+    /// Converges the instance-dependent firewall rules. Must be applied
+    /// before an instance it covers starts listening. Idempotent.
+    fn set_rules(&self, rules: &InstanceRules) -> impl Future<Output = Result<(), NetError>> + Send;
 
     /// Removes the mesh interface and firewall table (fencing).
     fn teardown(&self) -> impl Future<Output = Result<(), NetError>> + Send;

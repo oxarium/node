@@ -20,12 +20,17 @@
 //! * Crashes restart with exponential backoff (1 s → 5 min, reset after
 //!   a minute of stable running); failed health checks restart the task.
 //! * Operations run at most once per id ([`operations::OperationLog`]).
+//! * `postgres` instances are supervised by one task each
+//!   ([`crate::postgres::instance`]); the reconciler allocates their
+//!   addresses, applies their firewall rules before they start, hands them
+//!   their spec and operations and merges their views into the report.
 
+pub mod identity;
 pub mod operations;
 pub mod support;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,16 +38,25 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use self::identity::{CertificateIssuer, Identities};
 use self::operations::OperationLog;
 use crate::backoff::Backoff;
-use crate::network::NetworkDriver;
-use crate::protocol::types::{InstanceReport, InstanceState, OperationReport};
-use crate::runtime::{CreateRequest, ObservedWorkload, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey};
+use crate::network::{InstanceRules, NetworkDriver, PostgresIngress};
+use crate::postgres::instance::{self as pg_instance, PgContext, Spawned};
+use crate::postgres::{OpResult, PgDesired, PgOp, Registry, WakeHandle};
+use crate::protocol::types::{InstanceReport, InstanceState, OperationReport, VolumeReport};
+use crate::runtime::{
+    BindMount, CreateRequest, ObservedWorkload, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
+    WorkloadKind, WorkloadNetwork,
+};
 use crate::state::StateDir;
-use crate::validate::{DesiredInstance, DesiredState, ImageRef, NetworkConfig, OperationKind, RunState};
+use crate::storage::{AnyStorage, StorageDriver, UsageMonitor};
+use crate::validate::{
+    DesiredInstance, DesiredState, ImageRef, Ipv4Net, NetworkConfig, NetworkMode, OperationKind, RunState,
+};
 
 const STABLE_RUN: Duration = Duration::from_secs(60);
 const CRASH_BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -60,6 +74,38 @@ pub struct Settings {
     pub instance_dns: Vec<Ipv4Addr>,
     pub max_log_bytes: u64,
     pub resync_interval: Duration,
+    /// Static `/etc/hosts` entries for instances (dev only).
+    pub extra_hosts: Vec<(String, Ipv4Addr)>,
+    /// Injected into workloads with an identity.
+    pub node_id: String,
+    pub overlay_address: Option<Ipv4Addr>,
+    pub advertise_address: Option<IpAddr>,
+    pub control_plane_url: String,
+    /// Port of the wake API (opened on the overlay interface).
+    pub wake_port: Option<u16>,
+}
+
+/// Collaborators of the reconciler beyond the runtime and the network.
+pub struct Services {
+    pub storage: Arc<AnyStorage>,
+    pub usage: UsageMonitor,
+    pub registry: Registry,
+    pub issuer: Option<Arc<dyn CertificateIssuer>>,
+}
+
+/// A `postgres` instance task.
+struct PgEntry {
+    spawned: Spawned,
+    address: Ipv4Addr,
+    volume_id: String,
+    retiring: bool,
+}
+
+impl Drop for PgEntry {
+    fn drop(&mut self) {
+        // Never leave a task acting on its own (agent shutdown, fencing).
+        self.spawned.task.abort();
+    }
 }
 
 /// What the agent reports about the node (published after every pass).
@@ -70,12 +116,14 @@ pub struct NodeStatus {
     pub operations: Vec<OperationReport>,
     pub network_error: Option<String>,
     pub runtime_error: Option<String>,
+    pub volumes: Vec<VolumeReport>,
 }
 
 #[derive(Debug)]
 enum Event {
     Pulled { image: ImageRef, result: Result<(), RuntimeError> },
     Health { instance_id: String, generation: u64, epoch: u64, result: Result<(), String> },
+    OperationDone { id: String, result: OpResult },
 }
 
 struct PullState {
@@ -177,6 +225,7 @@ impl Tracker {
             started_at: if self.state == InstanceState::Running { self.started_at } else { None },
             healthy: if self.state == InstanceState::Running { self.healthy } else { None },
             address: self.address.map(|a| a.to_string()),
+            postgres: None,
         }
     }
 }
@@ -202,6 +251,18 @@ pub struct Reconciler<R, N> {
     last_gc: Option<Instant>,
     last_log_cap: Option<Instant>,
     observed_generation: u64,
+    storage: Arc<AnyStorage>,
+    usage: UsageMonitor,
+    registry: Registry,
+    identities: Identities,
+    pg_ctx: Arc<PgContext<R, N>>,
+    pg: BTreeMap<String, PgEntry>,
+    /// Why a desired `postgres` instance has no task yet.
+    pg_waiting: BTreeMap<String, String>,
+    pg_changed: Arc<Notify>,
+    exits_tx: watch::Sender<u64>,
+    /// Workloads of kind postgres seen in the last pass (volume labels).
+    pg_observed_volumes: HashSet<String>,
 }
 
 impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
@@ -212,8 +273,27 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         state: StateDir,
         desired_rx: watch::Receiver<Option<Arc<DesiredState>>>,
         status_tx: watch::Sender<NodeStatus>,
+        services: Services,
     ) -> std::io::Result<Self> {
         let ops = OperationLog::load(state.clone())?;
+        let (exits_tx, exits_rx) = watch::channel(0u64);
+        let pg_changed = Arc::new(Notify::new());
+        let pg_ctx = Arc::new(PgContext {
+            runtime: runtime.clone(),
+            network: network.clone(),
+            storage: services.storage.clone(),
+            puller: Arc::new(Puller::new(runtime.clone())),
+            state: state.clone(),
+            run_dir: settings.run_dir.clone(),
+            instance_dns: settings.instance_dns.clone(),
+            extra_hosts: settings.extra_hosts.clone(),
+            usage: services.usage.rx.clone(),
+            exits: exits_rx,
+            changed: pg_changed.clone(),
+            backup_slots: Arc::new(Semaphore::new(2)),
+            init_slots: Arc::new(Semaphore::new(4)),
+        });
+        let identities = Identities::new(&settings.run_dir, services.issuer.clone());
         let persisted = match state.read_json_opt(&state.runtime_path()) {
             Ok(p) => p.unwrap_or_default(),
             Err(e) => {
@@ -244,6 +324,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             last_gc: None,
             last_log_cap: None,
             observed_generation: 0,
+            storage: services.storage,
+            usage: services.usage,
+            registry: services.registry,
+            identities,
+            pg_ctx,
+            pg: BTreeMap::new(),
+            pg_waiting: BTreeMap::new(),
+            pg_changed,
+            exits_tx,
+            pg_observed_volumes: HashSet::new(),
         })
     }
 
@@ -256,8 +346,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             self.desired = first;
         }
         let mut exits = self.runtime.watch_exits();
+        let mut usage = self.usage.rx.clone();
+        let mut need_pass = true;
         loop {
-            self.pass().await;
+            if need_pass {
+                self.pass().await;
+            }
+            need_pass = true;
             let wake = self.next_wake();
             tokio::select! {
                 changed = self.desired_rx.changed() => {
@@ -274,12 +369,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                } => {}
+                } => {
+                    self.exits_tx.send_modify(|n| *n = n.wrapping_add(1));
+                }
+                // Instance tasks changed their view: report without a pass
+                // (coalescing bursts such as many wakes at once).
+                () = self.pg_changed.notified() => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    need_pass = self.reap_postgres();
+                    if !need_pass {
+                        self.publish();
+                    }
+                }
+                Ok(()) = usage.changed() => {
+                    need_pass = false;
+                    self.publish();
+                }
                 () = tokio::time::sleep_until(wake) => {}
             }
             // Coalesce bursts (several exits, results) into one pass.
             while let Ok(event) = self.events_rx.try_recv() {
                 self.handle_event(event);
+                need_pass = true;
             }
         }
     }
@@ -322,6 +433,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     }
                 }
             },
+            Event::OperationDone { id, result } => {
+                let (ok, message, result) = match result {
+                    Ok(result) => (true, None, result),
+                    Err(message) => (false, Some(message), serde_json::json!({})),
+                };
+                tracing::info!(operation = %id, ok, message = message.as_deref().unwrap_or(""), "operation finished");
+                if let Err(e) = self.ops.finish(&id, ok, message, result) {
+                    tracing::error!(operation = %id, error = %e, "cannot record operation result");
+                }
+            }
             Event::Health { instance_id, generation, epoch, result } => {
                 let Some(t) = self.trackers.get_mut(&instance_id) else { return };
                 if t.generation != generation || t.health.epoch != epoch {
@@ -385,12 +506,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             }
         };
         let mut by_instance: HashMap<String, Vec<ObservedWorkload>> = HashMap::new();
+        let mut pg_by_instance: HashMap<String, Vec<ObservedWorkload>> = HashMap::new();
+        self.pg_observed_volumes.clear();
         for w in observed {
-            by_instance.entry(w.key.instance_id.clone()).or_default().push(w);
+            if w.kind == WorkloadKind::Postgres {
+                if let Some(v) = &w.volume {
+                    self.pg_observed_volumes.insert(v.clone());
+                }
+                pg_by_instance.entry(w.key.instance_id.clone()).or_default().push(w);
+            } else {
+                by_instance.entry(w.key.instance_id.clone()).or_default().push(w);
+            }
         }
 
-        // Addresses in use (labels of every owned container).
-        let mut used: HashSet<Ipv4Addr> = by_instance.values().flatten().filter_map(|w| w.address).collect();
+        // Addresses in use (labels of every owned container, postgres tasks).
+        let mut used: HashSet<Ipv4Addr> =
+            by_instance.values().chain(pg_by_instance.values()).flatten().filter_map(|w| w.address).collect();
+        used.extend(self.pg.values().map(|e| e.address));
+
+        // Postgres addresses first: the firewall rules must cover them
+        // before anything starts listening.
+        let new_pg = self.allocate_postgres(&desired, &mut pg_by_instance, &mut used);
+        let rules_ok = self.apply_rules(&desired, &new_pg).await;
 
         // Listed instances.
         let mut listed: HashSet<&str> = HashSet::new();
@@ -419,6 +556,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             }
             self.remove_all(&orphans).await;
         }
+        self.converge_postgres(&desired, new_pg, pg_by_instance, rules_ok);
+        for p in &desired.postgres {
+            listed.insert(p.id.as_str());
+        }
+        let identity_ids: HashSet<&str> =
+            desired.instances.iter().filter(|d| d.spec.identity.is_some()).map(|d| d.id.as_str()).collect();
+        self.identities.retain(&|id| identity_ids.contains(id));
         self.trackers.retain(|id, _| listed.contains(id.as_str()));
         let before = self.persisted.len();
         self.persisted.retain(|id, _| listed.contains(id.as_str()));
@@ -510,6 +654,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             return;
         }
 
+        if let (Some(identity), Some(c)) = (d.spec.identity, current.as_ref())
+            && c.is_running()
+            && let Err(e) = self.identities.ensure(&d.id, identity, c.user.unwrap_or((0, 0))).await
+        {
+            tracing::warn!(instance = %d.id, error = %e, "cannot provision the service certificate");
+        }
         match current {
             Some(c) if c.is_running() => self.converge_running(d, &c),
             Some(c) => self.converge_not_running(d, &c).await,
@@ -618,12 +768,21 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             return;
         }
         let crashed = matches!(c.task.as_ref().map(|x| x.status), Some(TaskStatus::Stopped { .. }));
-        let Some(address) = c.address else {
+        let host = d.spec.network == NetworkMode::Host;
+        if !host && c.address.is_none() {
             // Created by us but missing its address label: recreate.
             self.remove_all(std::slice::from_ref(c)).await;
             return;
-        };
-        if self.start_workload(d, &c.container_id, address).await && crashed {
+        }
+        if let Some(identity) = d.spec.identity
+            && let Err(e) = self.identities.ensure(&d.id, identity, c.user.unwrap_or((0, 0))).await
+        {
+            if let Some(t) = self.trackers.get_mut(&d.id) {
+                t.fail(format!("service certificate: {e}"), false);
+            }
+            return;
+        }
+        if self.start_workload(d, &c.container_id, c.address).await && crashed {
             self.count_restart(&d.id);
         }
     }
@@ -657,62 +816,124 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 return;
             }
         }
-        // Network.
-        let Some(subnet) = self.applied_network.as_ref().map(|n| n.instance_subnet) else {
-            let message = match &self.network_error {
-                Some(e) => format!("waiting for the node network: {e}"),
-                None => "waiting for the node network configuration".to_owned(),
-            };
-            t.set(InstanceState::Pending, Some(message));
-            return;
-        };
-        let Some(address) = support::allocate_address(&subnet, used) else {
-            t.fail(format!("no free address in {subnet}"), false);
-            return;
-        };
-        used.insert(address);
-        t.set(InstanceState::Starting, None);
-        t.address = Some(address);
-
         let key = WorkloadKey::new(d.id.clone(), d.generation);
         let container_id = key.container_id();
         let etc_dir = support::etc_dir(&self.settings.run_dir, &container_id);
-        if let Err(e) = self.network.attach(&container_id, address).await {
-            if let Some(t) = self.trackers.get_mut(&d.id) {
-                t.fail(format!("network attach failed: {e}"), false);
+        let (network, address) = if d.spec.network == NetworkMode::Host {
+            if let Err(e) = support::write_host_etc_files(&etc_dir, &container_id, &self.settings.extra_hosts) {
+                t.fail(format!("cannot write instance files: {e}"), false);
+                return;
             }
-            return;
-        }
-        if let Err(e) = support::write_etc_files(&etc_dir, &container_id, address, &self.settings.instance_dns) {
-            self.abandon(&d.id, &container_id, address, format!("cannot write instance files: {e}"), false).await;
-            return;
+            t.set(InstanceState::Starting, None);
+            (WorkloadNetwork::Host, None)
+        } else {
+            let Some(subnet) = self.applied_network.as_ref().map(|n| n.instance_subnet) else {
+                let message = match &self.network_error {
+                    Some(e) => format!("waiting for the node network: {e}"),
+                    None => "waiting for the node network configuration".to_owned(),
+                };
+                t.set(InstanceState::Pending, Some(message));
+                return;
+            };
+            let Some(address) = support::allocate_address(&subnet, used) else {
+                t.fail(format!("no free address in {subnet}"), false);
+                return;
+            };
+            used.insert(address);
+            t.set(InstanceState::Starting, None);
+            t.address = Some(address);
+            if let Err(e) = self.network.attach(&container_id, address).await {
+                if let Some(t) = self.trackers.get_mut(&d.id) {
+                    t.fail(format!("network attach failed: {e}"), false);
+                }
+                return;
+            }
+            if let Err(e) = support::write_etc_files(
+                &etc_dir,
+                &container_id,
+                address,
+                &self.settings.instance_dns,
+                &self.settings.extra_hosts,
+            ) {
+                self.abandon(&d.id, &container_id, Some(address), format!("cannot write instance files: {e}"), false)
+                    .await;
+                return;
+            }
+            let netns_path = self.network.netns_path(&container_id);
+            (WorkloadNetwork::Bridge { address, netns_path }, Some(address))
+        };
+        let mut spec = d.spec.clone();
+        let mut mounts = Vec::new();
+        if d.spec.identity.is_some() {
+            mounts.push(BindMount {
+                source: self.identities.dir(&d.id),
+                destination: identity::MOUNT_PATH.to_owned(),
+                read_only: true,
+            });
+            spec.env.extend(self.identity_env(&d.id));
         }
         let request = CreateRequest {
             key,
-            spec: d.spec.clone(),
+            spec,
             spec_hash: spec_hash(d),
-            address,
-            netns_path: self.network.netns_path(&container_id),
+            network,
             hostname: container_id.clone(),
             etc_dir,
             pids_limit: self.settings.pids_limit,
+            kind: WorkloadKind::Container,
+            mounts,
+            user: None,
+            locked_down: false,
+            volume: None,
         };
-        tracing::info!(instance = %d.id, generation = d.generation, %address, image = %d.spec.image, "creating instance");
-        if let Err(e) = self.runtime.create(&request).await {
-            let permanent = e.is_permanent();
-            self.abandon(&d.id, &container_id, address, format!("create failed: {e}"), permanent).await;
+        tracing::info!(instance = %d.id, generation = d.generation, address = ?address, image = %d.spec.image, "creating instance");
+        let created = match self.runtime.create(&request).await {
+            Ok(created) => created,
+            Err(e) => {
+                let permanent = e.is_permanent();
+                self.abandon(&d.id, &container_id, address, format!("create failed: {e}"), permanent).await;
+                return;
+            }
+        };
+        if let Some(identity) = d.spec.identity
+            && let Err(e) = self.identities.ensure(&d.id, identity, (created.uid, created.gid)).await
+        {
+            self.abandon(&d.id, &container_id, address, format!("service certificate: {e}"), false).await;
             return;
         }
         self.start_workload(d, &container_id, address).await;
     }
 
+    /// Environment of workloads with a service identity.
+    fn identity_env(&self, instance_id: &str) -> Vec<(String, String)> {
+        let s = &self.settings;
+        let opt = |v: Option<String>| v.unwrap_or_default();
+        vec![
+            ("OXARIUM_NODE_ID".to_owned(), s.node_id.clone()),
+            ("OXARIUM_INSTANCE_ID".to_owned(), instance_id.to_owned()),
+            ("OXARIUM_OVERLAY_ADDRESS".to_owned(), opt(s.overlay_address.map(|a| a.to_string()))),
+            ("OXARIUM_ADVERTISE_ADDRESS".to_owned(), opt(s.advertise_address.map(|a| a.to_string()))),
+            ("OXARIUM_CONTROL_PLANE_URL".to_owned(), s.control_plane_url.clone()),
+            ("OXARIUM_IDENTITY_DIR".to_owned(), identity::MOUNT_PATH.to_owned()),
+        ]
+    }
+
     /// Undoes a half-created instance so its address is free again.
-    async fn abandon(&mut self, id: &str, container_id: &str, address: Ipv4Addr, message: String, permanent: bool) {
+    async fn abandon(
+        &mut self,
+        id: &str,
+        container_id: &str,
+        address: Option<Ipv4Addr>,
+        message: String,
+        permanent: bool,
+    ) {
         tracing::warn!(instance = id, error = %message, "instance could not be created");
         if let Err(e) = self.runtime.remove(container_id, self.settings.stop_timeout).await {
             tracing::warn!(container = container_id, error = %e, "cleanup of a failed create");
         }
-        if let Err(e) = self.network.detach(container_id, Some(address)).await {
+        if address.is_some()
+            && let Err(e) = self.network.detach(container_id, address).await
+        {
             tracing::warn!(container = container_id, error = %e, "network cleanup of a failed create");
         }
         support::remove_etc_files(&support::etc_dir(&self.settings.run_dir, container_id));
@@ -724,18 +945,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
 
     /// Ensures network and files, then starts the task. Returns whether it
     /// is running.
-    async fn start_workload(&mut self, d: &DesiredInstance, container_id: &str, address: Ipv4Addr) -> bool {
+    async fn start_workload(&mut self, d: &DesiredInstance, container_id: &str, address: Option<Ipv4Addr>) -> bool {
         if let Some(t) = self.trackers.get_mut(&d.id) {
             t.set(InstanceState::Starting, None);
         }
+        let etc_dir = support::etc_dir(&self.settings.run_dir, container_id);
         let prepared = async {
-            self.network.attach(container_id, address).await.map_err(|e| format!("network attach failed: {e}"))?;
-            support::write_etc_files(
-                &support::etc_dir(&self.settings.run_dir, container_id),
-                container_id,
-                address,
-                &self.settings.instance_dns,
-            )
+            match address {
+                Some(address) => {
+                    self.network
+                        .attach(container_id, address)
+                        .await
+                        .map_err(|e| format!("network attach failed: {e}"))?;
+                    support::write_etc_files(
+                        &etc_dir,
+                        container_id,
+                        address,
+                        &self.settings.instance_dns,
+                        &self.settings.extra_hosts,
+                    )
+                }
+                None => support::write_host_etc_files(&etc_dir, container_id, &self.settings.extra_hosts),
+            }
             .map_err(|e| format!("cannot write instance files: {e}"))
         }
         .await;
@@ -749,7 +980,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 t.last_pid = Some(pid);
                 t.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(OffsetDateTime::now_utc()));
                 t.set(InstanceState::Running, None);
-                t.address = Some(address);
+                t.address = address;
                 t.ever_running = true;
                 t.running_since = Some(Instant::now());
                 t.retry_at = None;
@@ -802,26 +1033,61 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             if self.ops.contains(&op.id) {
                 continue;
             }
+            let expired = op.deadline.is_some_and(|deadline| deadline < OffsetDateTime::now_utc());
             let outcome: Result<serde_json::Value, String> = match &op.kind {
                 OperationKind::Unsupported(kind) => {
                     tracing::warn!(operation = %op.id, kind = %kind, "unsupported operation");
                     Err("unsupported_operation".to_owned())
                 }
                 OperationKind::Invalid(message) => Err(format!("invalid_operation: {message}")),
-                OperationKind::InstanceRestart { .. }
-                    if op.deadline.is_some_and(|deadline| deadline < OffsetDateTime::now_utc()) =>
-                {
-                    Err("deadline_exceeded".to_owned())
-                }
+                _ if expired => Err("deadline_exceeded".to_owned()),
                 OperationKind::InstanceRestart { instance_id } => {
                     // Recorded as running before anything happens: a crash
                     // in between makes it `failed`, never a second run.
-                    if let Err(e) = self.ops.begin(&op.id) {
-                        tracing::error!(operation = %op.id, error = %e, "cannot record operation; not running it");
+                    if !self.begin_operation(&op.id) {
                         continue;
                     }
-                    self.publish();
                     self.restart_instance(desired, instance_id).await
+                }
+                OperationKind::PostgresBackup { instance_id } => {
+                    match self.dispatch_postgres(&op.id, instance_id, PgOp::Backup) {
+                        Some(result) => result,
+                        None => continue,
+                    }
+                }
+                OperationKind::PostgresSystemMigration { instance_id, name, sql } => {
+                    let op_kind = PgOp::SystemMigration { name: name.clone(), sql: sql.clone() };
+                    match self.dispatch_postgres(&op.id, instance_id, op_kind) {
+                        Some(result) => result,
+                        None => continue,
+                    }
+                }
+                OperationKind::PostgresExtensionDrop { instance_id, extension } => {
+                    match self.dispatch_postgres(&op.id, instance_id, PgOp::ExtensionDrop(*extension)) {
+                        Some(result) => result,
+                        None => continue,
+                    }
+                }
+                OperationKind::VolumeDelete { volume_id } => {
+                    let attached = desired.postgres.iter().any(|p| p.spec.volume.id == *volume_id)
+                        || self.pg.values().any(|e| e.volume_id == *volume_id)
+                        || self.pg_observed_volumes.contains(volume_id);
+                    if attached {
+                        Err("volume_attached".to_owned())
+                    } else {
+                        if !self.begin_operation(&op.id) {
+                            continue;
+                        }
+                        let result = self.storage.remove(volume_id).await;
+                        self.usage.refresh();
+                        match result {
+                            Ok(()) => {
+                                tracing::info!(volume = %volume_id, "volume deleted");
+                                Ok(serde_json::json!({}))
+                            }
+                            Err(e) => Err(format!("volume_delete_failed: {e}")),
+                        }
+                    }
                 }
             };
             let (ok, message, result) = match outcome {
@@ -838,6 +1104,248 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         }
     }
 
+    /// Records an operation as running; `false` if that failed (then it
+    /// must not run).
+    fn begin_operation(&mut self, id: &str) -> bool {
+        if let Err(e) = self.ops.begin(id) {
+            tracing::error!(operation = %id, error = %e, "cannot record operation; not running it");
+            return false;
+        }
+        self.publish();
+        true
+    }
+
+    /// Hands an operation to a postgres task. `None`: dispatched, the
+    /// result arrives as an event; `Some`: finished now.
+    fn dispatch_postgres(&mut self, op_id: &str, instance_id: &str, op: PgOp) -> Option<OpResult> {
+        let Some(entry) = self.pg.get(instance_id).filter(|e| !e.retiring) else {
+            return Some(Err("instance_not_found".to_owned()));
+        };
+        let sender = entry.spawned.ops.clone();
+        let Ok(permit) = sender.try_reserve() else {
+            return Some(Err("instance_busy".to_owned()));
+        };
+        if !self.begin_operation(op_id) {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        permit.send((op, tx));
+        let events = self.events_tx.clone();
+        let id = op_id.to_owned();
+        tokio::spawn(async move {
+            let result = rx.await.unwrap_or_else(|_| Err("interrupted".to_owned()));
+            let _ = events.send(Event::OperationDone { id, result }).await;
+        });
+        None
+    }
+
+    /// Addresses for desired `postgres` instances without a task yet: the
+    /// address label of an existing container, else a free address.
+    fn allocate_postgres(
+        &mut self,
+        desired: &DesiredState,
+        pg_by_instance: &mut HashMap<String, Vec<ObservedWorkload>>,
+        used: &mut HashSet<Ipv4Addr>,
+    ) -> Vec<(String, Ipv4Addr, Vec<ObservedWorkload>)> {
+        self.reap_postgres();
+        self.pg_waiting.clear();
+        let subnet = self.applied_network.as_ref().map(|n| n.instance_subnet);
+        let mut out = Vec::new();
+        for p in &desired.postgres {
+            if self.pg.contains_key(&p.id) {
+                continue;
+            }
+            let observed = pg_by_instance.remove(&p.id).unwrap_or_default();
+            let address = match observed.iter().find_map(|w| w.address) {
+                Some(a) => Some(a),
+                None => subnet.and_then(|s| support::allocate_address(&s, used)),
+            };
+            let Some(address) = address else {
+                let message = match (subnet, &self.network_error) {
+                    (Some(s), _) => format!("no free address in {s}"),
+                    (None, Some(e)) => format!("waiting for the node network: {e}"),
+                    (None, None) => "waiting for the node network configuration".to_owned(),
+                };
+                self.pg_waiting.insert(p.id.clone(), message);
+                pg_by_instance.insert(p.id.clone(), observed);
+                continue;
+            };
+            used.insert(address);
+            out.push((p.id.clone(), address, observed));
+        }
+        out
+    }
+
+    /// Instance-dependent firewall rules: postgres ingress, host ports,
+    /// the wake API. `false` if they could not be applied.
+    async fn apply_rules(
+        &mut self,
+        desired: &DesiredState,
+        new_pg: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
+    ) -> bool {
+        let mut rules = InstanceRules {
+            wake_port: self.settings.wake_port,
+            advertise_address: match self.settings.advertise_address {
+                Some(IpAddr::V4(a)) => Some(a),
+                _ => None,
+            },
+            ..Default::default()
+        };
+        for (id, entry) in &self.pg {
+            if entry.retiring {
+                continue;
+            }
+            if let Some(d) = entry.spawned.desired.borrow().as_ref() {
+                rules
+                    .postgres
+                    .push(PostgresIngress { address: entry.address, allow_from: d.spec.ingress_from.clone() });
+            } else {
+                tracing::debug!(instance = %id, "postgres task without spec");
+            }
+        }
+        for (id, address, _) in new_pg {
+            if let Some(p) = desired.postgres.iter().find(|p| &p.id == id) {
+                rules.postgres.push(PostgresIngress { address: *address, allow_from: p.spec.ingress_from.clone() });
+            }
+        }
+        // Specs changed this pass are applied to the tasks after the rules.
+        for p in &desired.postgres {
+            if let Some(entry) = self.pg.get(&p.id).filter(|e| !e.retiring)
+                && let Some(rule) = rules.postgres.iter_mut().find(|r| r.address == entry.address)
+            {
+                rule.allow_from = p.spec.ingress_from.clone();
+            }
+        }
+        rules.postgres.sort();
+        for d in &desired.instances {
+            if d.spec.network == NetworkMode::Host && d.desired == RunState::Running {
+                rules.host_ports.extend(d.spec.host_ports.iter().cloned());
+            }
+        }
+        if self.applied_network.is_none() {
+            return false;
+        }
+        match self.network.set_rules(&rules).await {
+            Ok(()) => true,
+            Err(e) => {
+                if self.network_error.as_deref() != Some(e.0.as_str()) {
+                    tracing::error!(error = %e, "cannot apply instance firewall rules");
+                }
+                self.network_error = Some(e.0);
+                false
+            }
+        }
+    }
+
+    fn spawn_postgres(
+        &mut self,
+        id: String,
+        address: Ipv4Addr,
+        volume_id: String,
+        desired: Option<PgDesired>,
+        observed: Vec<ObservedWorkload>,
+    ) {
+        let retiring = desired.is_none();
+        let spawned =
+            pg_instance::spawn(self.pg_ctx.clone(), id.clone(), address, volume_id.clone(), desired, observed);
+        if !retiring {
+            self.registry.insert(id.clone(), WakeHandle { view: spawned.view.clone(), wake: spawned.wake.clone() });
+        }
+        self.pg.insert(id, PgEntry { spawned, address, volume_id, retiring });
+    }
+
+    /// Hands every postgres task its spec, starts tasks for new instances
+    /// and retires instances (and orphan containers) no longer desired.
+    fn converge_postgres(
+        &mut self,
+        desired: &DesiredState,
+        new_pg: Vec<(String, Ipv4Addr, Vec<ObservedWorkload>)>,
+        pg_by_instance: HashMap<String, Vec<ObservedWorkload>>,
+        rules_ok: bool,
+    ) {
+        let node_sources: Vec<Ipv4Net> = self
+            .applied_network
+            .as_ref()
+            .and_then(NetworkConfig::bridge_gateway)
+            .and_then(|g| Ipv4Net::new(g, 32).ok())
+            .into_iter()
+            .collect();
+        let rejected: HashSet<&str> = desired.rejected.iter().map(|r| r.id.as_str()).collect();
+        let to_pg = |p: &crate::validate::DesiredPostgres| PgDesired {
+            generation: p.generation,
+            run: p.desired,
+            spec: p.spec.clone(),
+            node_sources: node_sources.clone(),
+        };
+        for (id, entry) in &mut self.pg {
+            match desired.postgres.iter().find(|p| &p.id == id) {
+                Some(p) if !entry.retiring => {
+                    let next = Some(to_pg(p));
+                    entry.spawned.desired.send_if_modified(|current| {
+                        if *current == next {
+                            false
+                        } else {
+                            *current = next;
+                            true
+                        }
+                    });
+                }
+                Some(_) => {}
+                // An invalid new spec never touches a running database: it
+                // keeps its last valid spec (the instance reports failed).
+                None if rejected.contains(id.as_str()) => {}
+                None => {
+                    if !entry.retiring {
+                        entry.retiring = true;
+                        self.registry.remove(id);
+                        entry.spawned.desired.send_replace(None);
+                    }
+                }
+            }
+        }
+        for (id, address, observed) in new_pg {
+            let Some(p) = desired.postgres.iter().find(|p| p.id == id) else { continue };
+            if !rules_ok {
+                self.pg_waiting.insert(id, "waiting for the firewall rules".to_owned());
+                continue;
+            }
+            let d = to_pg(p);
+            let volume = p.spec.volume.id.clone();
+            self.spawn_postgres(id, address, volume, Some(d), observed);
+        }
+        let keep: HashSet<&str> =
+            desired.postgres.iter().map(|p| p.id.as_str()).chain(rejected.iter().copied()).collect();
+        for (id, observed) in pg_by_instance {
+            if keep.contains(id.as_str()) || self.pg.contains_key(&id) || observed.is_empty() {
+                continue;
+            }
+            let address = observed.iter().find_map(|w| w.address).unwrap_or(Ipv4Addr::UNSPECIFIED);
+            let volume = observed.iter().find_map(|w| w.volume.clone()).unwrap_or_default();
+            tracing::info!(instance = %id, "retiring postgres instance that is no longer desired");
+            self.spawn_postgres(id, address, volume, None, observed);
+        }
+    }
+
+    /// Drops tasks that finished retiring. Returns whether any did.
+    fn reap_postgres(&mut self) -> bool {
+        let gone: Vec<String> = self
+            .pg
+            .iter()
+            .filter(|(_, e)| {
+                e.spawned.task.is_finished() || e.spawned.view.borrow().phase == crate::postgres::Phase::Gone
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone {
+            if let Some(e) = self.pg.remove(id)
+                && !e.retiring
+            {
+                self.registry.remove(id);
+            }
+        }
+        !gone.is_empty()
+    }
+
     async fn restart_instance(
         &mut self,
         desired: &DesiredState,
@@ -850,9 +1358,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         if d.desired != RunState::Running || !running {
             return Err("instance_not_running".to_owned());
         }
-        let Some(address) = self.trackers.get(instance_id).and_then(|t| t.address) else {
+        let address = self.trackers.get(instance_id).and_then(|t| t.address);
+        if address.is_none() && d.spec.network != NetworkMode::Host {
             return Err("instance_not_running".to_owned());
-        };
+        }
         let container_id = WorkloadKey::new(d.id.clone(), d.generation).container_id();
         tracing::info!(instance = instance_id, "restarting instance (operation)");
         self.runtime
@@ -879,7 +1388,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             if t.state != InstanceState::Running || t.generation != d.generation {
                 continue;
             }
-            let Some(address) = t.address else { continue };
+            let host = d.spec.network == NetworkMode::Host;
+            let Some(address) = t.address.or(host.then_some(Ipv4Addr::LOCALHOST)) else { continue };
             let interval = Duration::from_secs(u64::from(health.interval_s));
             let next_at = *t.health.next_at.get_or_insert(now + interval);
             if t.health.in_flight || next_at > now {
@@ -904,7 +1414,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             self.trackers.iter().filter(|(_, t)| t.health.restart_due).map(|(id, _)| id.clone()).collect();
         for id in due {
             let Some(d) = desired.instances.iter().find(|i| i.id == id) else { continue };
-            let Some(address) = self.trackers.get(&id).and_then(|t| t.address) else { continue };
+            let address = self.trackers.get(&id).and_then(|t| t.address);
+            if address.is_none() && d.spec.network != NetworkMode::Host {
+                continue;
+            }
             let reason = self.trackers.get(&id).and_then(|t| t.health.last_error.clone()).unwrap_or_default();
             let container_id = WorkloadKey::new(d.id.clone(), d.generation).container_id();
             tracing::warn!(instance = %id, reason = %reason, "restarting instance after failed health checks");
@@ -931,12 +1444,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 let cid = WorkloadKey::new(d.id.clone(), d.generation).container_id();
                 support::cap_log(&self.settings.log_dir, &cid, self.settings.max_log_bytes);
             }
+            for e in self.pg.values() {
+                if let Some(cid) = e.spawned.view.borrow().container_id.clone() {
+                    support::cap_log(&self.settings.log_dir, &cid, self.settings.max_log_bytes);
+                }
+            }
         }
         let pulls_idle = !self.pulls.values().any(|p| p.in_flight);
         if pulls_idle && self.last_gc.is_none_or(|at| now.duration_since(at) >= IMAGE_GC_INTERVAL) {
             self.last_gc = Some(now);
             let mut keep: HashSet<String> =
                 desired.instances.iter().map(|d| d.spec.image.as_str().to_owned()).collect();
+            keep.extend(desired.postgres.iter().map(|p| p.spec.image.as_str().to_owned()));
             if let Ok(list) = self.runtime.list().await {
                 keep.extend(list.into_iter().map(|w| w.image));
             } else {
@@ -958,6 +1477,36 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 instances.push(Tracker::new(d.generation, 0).report(&d.id));
             }
         }
+        for p in &desired.postgres {
+            let report = match self.pg.get(&p.id).filter(|e| !e.retiring) {
+                Some(e) => {
+                    let v = e.spawned.view.borrow();
+                    InstanceReport {
+                        id: p.id.clone(),
+                        generation: v.generation,
+                        state: v.phase.report_state(),
+                        message: v.message.clone(),
+                        restarts: v.restarts,
+                        started_at: v.started_at,
+                        healthy: None,
+                        address: v.address.map(|a| a.to_string()),
+                        postgres: Some(v.report.clone()),
+                    }
+                }
+                None => InstanceReport {
+                    id: p.id.clone(),
+                    generation: p.generation,
+                    state: InstanceState::Pending,
+                    message: self.pg_waiting.get(&p.id).cloned(),
+                    restarts: 0,
+                    started_at: None,
+                    healthy: None,
+                    address: None,
+                    postgres: Some(Default::default()),
+                },
+            };
+            instances.push(report);
+        }
         for r in &desired.rejected {
             let mut report = Tracker::new(r.generation, 0).report(&r.id);
             report.state = InstanceState::Failed;
@@ -965,12 +1514,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             instances.push(report);
         }
         let listed: Vec<String> = desired.operations.iter().map(|o| o.id.clone()).collect();
+        let attached: HashMap<&str, &str> =
+            self.pg.iter().filter(|(_, e)| !e.retiring).map(|(id, e)| (e.volume_id.as_str(), id.as_str())).collect();
+        let usage = self.usage.rx.borrow().clone();
+        let mut volumes: Vec<VolumeReport> = usage
+            .volumes
+            .values()
+            .map(|v| VolumeReport {
+                id: v.id.clone(),
+                driver: self.storage.name().to_owned(),
+                bytes_used: v.used_bytes,
+                quota_bytes: v.quota_bytes,
+                instance_id: attached.get(v.id.as_str()).map(|s| (*s).to_owned()),
+            })
+            .collect();
+        volumes.sort_by(|a, b| a.id.cmp(&b.id));
         let status = NodeStatus {
             observed_generation: self.observed_generation,
             instances,
             operations: self.ops.reports(&listed),
             network_error: self.network_error.clone(),
             runtime_error: self.runtime_error.clone(),
+            volumes,
         };
         self.status_tx.send_if_modified(|current| {
             if *current == status {
@@ -1002,7 +1567,9 @@ async fn remove_workload<R: RuntimeDriver, N: NetworkDriver>(
         tracing::warn!(container = %w.container_id, error = %e, "cannot remove container; will retry");
         return;
     }
-    if let Err(e) = network.detach(&w.container_id, w.address).await {
+    if w.address.is_some()
+        && let Err(e) = network.detach(&w.container_id, w.address).await
+    {
         tracing::warn!(container = %w.container_id, error = %e, "cannot detach container network");
     }
     support::remove_etc_files(&support::etc_dir(&settings.run_dir, &w.container_id));
