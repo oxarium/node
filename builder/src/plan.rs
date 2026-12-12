@@ -174,15 +174,15 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
     match builder {
         Builder::Dockerfile => {
             let path = m.dockerfile.as_deref().unwrap_or("Dockerfile");
-            let file = match checkout
-                .resolve(&root, path)
-                .map_err(|e| invalid(format!("service {name}: dockerfile {e}")))?
-            {
-                Some(file) if file.is_file() => file,
-                _ => {
-                    return Err(invalid(format!("service {name}: dockerfile {path:?} is not a file of the repository")));
-                }
-            };
+            let file =
+                match checkout.resolve(&root, path).map_err(|e| invalid(format!("service {name}: dockerfile {e}")))? {
+                    Some(file) if file.is_file() => file,
+                    _ => {
+                        return Err(invalid(format!(
+                            "service {name}: dockerfile {path:?} is not a file of the repository"
+                        )));
+                    }
+                };
             // Resolved: the directory is inside the checkout and the name is the real file's.
             match (file.parent(), file.file_name().and_then(|n| n.to_str())) {
                 (Some(dir), Some(file_name)) => {

@@ -499,6 +499,189 @@ flight. `OXARIUM_STATIC_SPA=1` answers paths without an extension that
 name no file with `/index.html` (client-side routing; off by default).
 `images/static/build.sh [registry]` builds (and pushes) it.
 
+### The builder image (`builder/`, `images/builder/`)
+
+`oxarium-builder` is the image of a `build` instance (contract:
+`fleet-protocol.md` "Build instances", `compute.md` "Build"). It is
+BuildKit rootless (`moby/buildkit:v0.35.2-rootless`, pinned by digest:
+buildkitd, buildctl, rootlesskit, git) plus one static binary,
+`oxarium-build` (crate `builder/`, no async runtime, no `unsafe`), and the
+framework Dockerfile templates (`images/builder/templates/`). It replaces
+the stand-in `dev/apps/builder-standin` and follows the same in-instance
+contract: `spec.json` in, `status.json` out, `/workspace`, exit code.
+
+What `oxarium-build` does, as PID 1 and uid 1000:
+
+1. **Spec.** Reads `/run/oxarium/build/spec.json` and checks it again
+   (the values become arguments of other programs): registry hosts,
+   repositories and the deployment id have the characters a BuildKit
+   option list cannot misread, URLs are http(s). No error quotes a value.
+   Unknown fields are ignored (a newer control plane does not break an
+   older image).
+2. **Fetching.** `archive`: the `tar.zst` is downloaded (no redirects, at
+   most 100 MiB), its SHA-256 compared, and unpacked entry by entry: only
+   regular files, directories and links that stay inside; no absolute
+   name, no `..`, nothing written through a link, no entry twice, the
+   unpacked size bounded by `disk_bytes`. `git`: `git init`, `fetch
+   --depth=1 origin <sha>`, `checkout`, and the commit id is compared. git
+   reads one configuration file (0600, on the instance's tmpfs, deleted
+   after the fetch) that holds the URL and the token (`Authorization:
+   Basic x-access-token:<token>`, bound to the clone URL's host), allows
+   only the URL's protocol, follows no redirect, runs no hook
+   (`core.hooksPath=/dev/null`, no template) and never fetches
+   submodules. `.git` is removed before anything is built.
+3. **Detecting.** `oxarium.toml` (at most 64 KiB; an unknown key or a
+   wrong type is `config_invalid` with the key) is merged with the spec's
+   `services[]`: the file wins field by field, a service only in the file
+   is built too and pushed to `<repository_prefix>/<name>`, no service
+   anywhere means one service `web` at the root. Detection follows the
+   contract's order. Every path of the repository (`root`, `dockerfile`,
+   `output`, `migrations`, `seed`, `package.json`…) is resolved with its
+   links and must end inside the checkout; a link out is refused or, for
+   a detection signal, counts as absent.
+4. **Building, pushing.** `rootlesskit buildkitd` with its state under
+   `/workspace/.oxarium`, then one `buildctl build` per service, in name
+   order: the template's Dockerfile (or the user's) with the service root
+   as context, `type=image,push=true` to `<repository>:d-<deployment id>`,
+   and with `cache: true` import from and export to
+   `<repository>:buildcache` (`mode=max`). The registry credentials are a
+   Docker `config.json` (0600) and the `build_env` values a BuildKit
+   secret file (`oxarium_build_env`, `KEY='value'` lines, the id the CLI's
+   templates use), both in `/run/oxarium/build/.secrets` (the tmpfs;
+   removed at the end). A service whose `oxarium.toml` entry has
+   `build_env` sees only the variables it lists. After the push the
+   registry is asked for the manifest under the reported digest (token
+   or basic authentication as the registry asks): its bytes must hash to
+   that digest, and `image_bytes` is the compressed size it lists
+   (configuration and layers). More than `max_image_bytes` is
+   `build_failed` (`image_too_large: …`).
+5. **Done.** The artefact archive (`result.json`, and from the source
+   `oxarium.toml`, `migrations/*.sql` in name order and `seed.sql`; at
+   most 2 MiB) is `PUT` to `artifacts_url`, then `status.json` says
+   `done` and the exit code is 0. After a failure the archive is uploaded
+   best effort with the failed result.
+
+- **Status.** `status.json` is written to a temporary file in the same
+  directory and renamed. Service states: `pending`, `building`,
+  `succeeded`, `failed`. Exit codes: 2 `config_invalid`, 3
+  `detection_failed`, 4 `start_command_required`, 5 `source_fetch_failed`,
+  6 `build_failed`, 7 `build_out_of_memory`, 8 `build_timeout`.
+- **Log.** Everything printed (its own lines and the output of git,
+  buildkitd and buildctl) passes a filter that replaces the spec's secret
+  values (the token and its Basic form, the URLs and their query values,
+  `build_env` values of 4 bytes and more) and drops control characters.
+- **Limits.** A watchdog ends the build a few seconds before `timeout_s`
+  (`build_timeout`); the agent's own limit stays the authority. When
+  `buildctl` fails and the cgroup's `memory.events` counted an `oom_kill`
+  meanwhile, the failure is `build_out_of_memory` (with
+  `memory.oom.group` the agent sees it first); `no space left on device`
+  in the output becomes `build_failed` (`no space left: …`).
+- **Plain-HTTP registries** exist only in development. The spec cannot
+  ask for one: the image is built with the list
+  (`HTTP_REGISTRIES=regauth:5000 images/builder/build.sh`, stored as
+  `OXARIUM_BUILD_HTTP_REGISTRIES`), which is empty in a release image.
+
+Templates (`images/builder/templates/<builder>/Dockerfile`, base images
+pinned by digest, the same Node and Alpine digests as the CLI's
+templates; all end in a non-root user and listen on `$PORT`):
+
+| Builder | Build | Runtime image | Start |
+| --- | --- | --- | --- |
+| `static` | none; context is `output` (default the root) | `static_base` | — |
+| `vite` | install by lockfile, `build` or `npm run build` | `static_base` with `output` (default `dist`) | — |
+| `nextjs` | install by lockfile, `build` or `npm run build` (standalone) | Alpine + the node binary, uid 10001 | `node server.js` |
+| `node` | install by lockfile, `build` or the build script if present, dev dependencies pruned | Alpine + the node binary, uid 10001 | `start`, else the `start` script |
+| `bun` | `bun install --frozen-lockfile`, `build` or the build script | the bun image, uid 10001 | `start`, else the `start` script |
+| `go` | `go build` of the main package in the root (`CGO_ENABLED=0`) | Alpine, uid 10001 | `start`, else `/app/server` |
+| `rust` | `cargo build --release`, the one binary of `target/release` | Alpine, uid 10001 | `start`, else `/app/server` |
+| `python` | venv, `requirements.txt` or `pip install .`, then `build` | `python:3.14-slim`, uid 10001 | `start` (required) |
+| `dockerfile` | the user's Dockerfile, context the service root | its own | its `CMD` |
+
+The start command is stored in the image (`OXARIUM_START`) and read by
+the shell at start (`eval "exec $OXARIUM_START"`), so quotes and `$PORT`
+in it work. `build`, `start`, `output` and `port` reach a template as
+build arguments, one argument each, never through a shell of the builder.
+`go` and `rust` do not take `build`, `nextjs` does not take `start`
+(`config_invalid` says so). Not implemented: the language version from
+`.node-version`, `engines`, `go.mod`, `rust-toolchain.toml`,
+`.python-version` (each template has one pinned version), and monorepo
+workspaces whose lockfile is above the service root.
+
+`images/builder/build.sh [registry]` builds (and pushes) the image;
+`dev/e2e-builder.sh` runs it against a local `registry:3` (see Tests).
+
+What a hostile build can and cannot do. Its steps run in BuildKit's
+containers as root of a user namespace that maps to uid 1000 of the
+instance, without a process sandbox (`--oci-worker-no-process-sandbox`,
+which the contract requires): they see the instance's processes in
+`/proc`, and they can signal those of the same uid (ending their own
+build). They cannot read the other processes' files, environment or
+memory: `dev/e2e-builder.sh` step 4 runs such a step and finds only its
+own shell readable, so `spec.json`, the registry credentials and the
+variables a service does not list stay out of reach. That was measured on
+a host with `kernel.yama.ptrace_scope` 1; the refusal should come from
+the kernel's capability check across user namespaces, which does not
+depend on that setting, but a host with 0 was not tested.
+What a build does receive by design is its own `build_env` variables, and
+BuildKit pulls and pushes with the project's token on its behalf.
+
+Readings of the contract, and what the control plane and the agent must
+provide (none of it is in the contract's text):
+
+1. **`static_base` must be pullable with the build's token.** The token
+   allows the repositories under `repository_prefix` only, and "nothing
+   is public". Either the token service also grants `pull` on the static
+   base's repository to `oxa-build`, or that one repository is
+   anonymous-pull. The builder uses whatever the registry accepts.
+2. **Image size is checked after the push.** BuildKit pushes while it
+   exports; the builder then reads the manifest and fails with
+   `image_too_large`. The oversized image stays in the registry under
+   `d-<deployment id>` until retention removes it (no deployment
+   references it). Checking before the push would need a second copy of
+   the image in the workspace.
+3. **Tag.** Images are pushed as `<repository>:d-<deployment id>`, so
+   `deployment_id` must be a valid tag (lowercase letters, digits,
+   dashes; a UUID is).
+4. **`build_env` of the spec is one map for all services.** A service
+   whose `oxarium.toml` entry has `build_env = [...]` gets only those
+   keys; a service without the key in the file (or without a file) gets
+   the whole map. If the control plane cannot read the file before the
+   build (git sources), it has to send every non-managed variable and
+   rely on this filter; a service that lists nothing then sees them all.
+   A per-service `build_env` list in the spec's `services[]` would close
+   that.
+5. **Git token.** Sent as HTTP Basic with user `x-access-token` (what
+   GitHub App installation tokens expect) to the clone URL's host only.
+   A clone URL with credentials in it works without `token`.
+6. **Artefact upload.** `PUT` with `Content-Type: application/zstd` and
+   no other header; a presigned URL that signs other headers will refuse
+   it. The archive is also uploaded (best effort) when the build failed.
+7. **Service states** in `status.json`: `pending`, `building`,
+   `succeeded`, `failed` (the contract shows `succeeded` only). The
+   services not reached after a failure stay `pending`.
+8. **Start commands.** `nextjs` reports `node server.js` (standalone
+   output, as the CLI's template), not the table's `next start -p $PORT`.
+   The CLI's node template starts with `exec ${OXARIUM_START}`, which
+   neither expands `$PORT` nor keeps quotes; the builder's templates use
+   `eval "exec $OXARIUM_START"`.
+9. **Plain HTTP** to a registry is a property of the image, not of the
+   spec (see above). The dev stack's builder image must be built with
+   `HTTP_REGISTRIES=<registry host:port>`; source and artefact URLs may
+   be `http://` as the agent already allows.
+10. **Language versions** are fixed per template (Node 24, Go 1.26, Rust
+    1.100, Python 3.14, Bun 1.3); the files the contract lists are not
+    read yet.
+11. **From the agent:** `/run/oxarium/build` writable by uid 1000 (the
+    builder keeps its credentials in `.secrets/` there, on the tmpfs, and
+    removes them), `/workspace` executable, the root filesystem writable
+    or not (nothing is written outside the two mounts), DNS and outbound
+    access to the registry, the source host and the package registries
+    and Docker Hub (base images of the templates). `dev/e2e-apps.sh`
+    still runs the stand-in image; this image was not run under the
+    agent's containerd profile yet, only under Docker with the same
+    settings (uid 1000, no capability held, no seccomp, no AppArmor,
+    `memory.max` without swap).
+
 ### Storage drivers
 
 - `dir` (default): one directory per volume under `storage.dir`, owned by
@@ -744,6 +927,34 @@ The scheduler does not overcommit CPU, so the stack sets
   (`dev/apps/builder-standin`, a shell script that follows the
   spec.json/status.json contract and builds nothing); 12 agent memory and
   secrets.
+- `cargo test -p oxarium-build`: the builder's unit tests (spec parsing
+  and its errors without secrets, `oxarium.toml` strictness, precedence
+  of file over spec, detection order, path resolution against links out
+  of the checkout, tar entries that try to leave the root, git
+  configuration, BuildKit arguments, redaction, status and artefact
+  files).
+- `dev/e2e-builder.sh`: the builder image with real containers, all
+  named `oxarium-builder-test-*` on a network of their own (one host
+  port, 127.0.0.1:55190, the registry). A `registry:3`, a file server for
+  the source archives and the artefact upload, a git server (busybox
+  httpd with basic authentication in front of `git http-backend`), and
+  the image run as the agent runs it (uid 1000, no capability held, no
+  seccomp, no AppArmor, memory limit without swap). Steps: 1 a static
+  site (the registry's digest for the tag equals `status.json`, the
+  artefact archive, the pushed image serves the files as uid 65532);
+  2 a Node service that exists only in `oxarium.toml`, with migrations,
+  a seed and a build variable (repository under the prefix, `image_bytes`
+  equals the manifest, archive content, the image runs as uid 10001 with
+  its start command intact, no secret in image history, configuration,
+  root filesystem, logs, status or artefacts); 3 a build over a 160 MiB
+  limit (`build_out_of_memory`, everything else keeps running); 4
+  timeout, no framework, a link out of the archive, an archive that
+  writes to `../`, a hostile build step looking for the spec through
+  `/proc`, a wrong checksum; 5 a git commit over smart HTTP with a token
+  (wrong token, a link out of the checkout used as a service root, a
+  submodule on another host that is never fetched, no `.git` in the
+  image); 6 BuildKit idle; 7 (`TEMPLATES="go python …"`) the framework
+  templates, built and started.
 
 ## Driver and crate choices
 
@@ -971,6 +1182,25 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
   `_platform.system_migrations` (superuser only).
 
 ## Measurements
+
+Builder (`dev/e2e-builder.sh`, 2026-12-12, the shared 4-CPU dev host
+under Docker; two runs, the second on a quieter disk):
+
+| | |
+| --- | --- |
+| `oxarium-build` (static-pie, stripped, musl) | 2,347,920 bytes |
+| `oxarium-builder:1` image (`docker image inspect`, unpacked) | 381.5 MiB, of which the BuildKit rootless base is all but 2.3 MiB |
+| `oxarium-build` RSS while a build runs | 1.9 MB |
+| BuildKit idle (rootlesskit ×2 + buildkitd), cgroup `memory.current` | 30 MiB (anon 27 MiB); RSS 21.6 + 20.2 + 48.1 MB with shared pages counted in each |
+| static site, limit 384 MiB / 1 CPU: wall | 1.6 s (37.0 s on the busy disk) |
+| …`memory.peak` (page cache included) / highest anon+shmem sampled | 40–125 MiB / 34 MiB |
+| Node service (npm install, build script, prune), 384 MiB / 1 CPU: wall | 28.2–55.9 s, base images pulled from Docker Hub each time |
+| …`memory.peak` / highest anon+shmem sampled | 384 MiB (the limit: page cache fills it and is reclaimed) / 82 MiB |
+| Node build that allocates without end, limit 160 MiB | `build_out_of_memory` (exit 7) after 14–52 s; registry, file server and the two running services untouched |
+
+The Node sample has no dependencies; a real `npm ci` or `next build`
+needs more than this shows. `memory.peak` at the limit is page cache, not
+a near miss: the anonymous memory of the sample stayed under 90 MiB.
 
 Binary (static-pie, stripped, musl): 5,657,296 bytes (iteration 2:
 5,115,120; the growth is the Postgres supervisor, the wake API server and
