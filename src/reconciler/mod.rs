@@ -365,6 +365,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let (exits_tx, exits_rx) = watch::channel(0u64);
         let pg_changed = Arc::new(Notify::new());
         let puller = Arc::new(Puller::new(runtime.clone()));
+        let pressure = Pressure::new(settings.wake_memory_reserve_bytes);
         let app_ctx = Arc::new(AppContext {
             runtime: runtime.clone(),
             network: network.clone(),
@@ -376,7 +377,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             pids_limit: settings.pids_limit,
             exits: exits_rx.clone(),
             changed: pg_changed.clone(),
-            pressure: Pressure::new(settings.wake_memory_reserve_bytes),
+            pressure: pressure.clone(),
             clock: Clock::system(),
             sample_interval: crate::app::idle::SAMPLE_INTERVAL,
         });
@@ -395,6 +396,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             changed: pg_changed.clone(),
             backup_slots: Arc::new(Semaphore::new(2)),
             init_slots: Arc::new(Semaphore::new(4)),
+            pressure,
         });
         let identities = Identities::new(&settings.run_dir, services.issuer.clone());
         let persisted = match state.read_json_opt(&state.runtime_path()) {

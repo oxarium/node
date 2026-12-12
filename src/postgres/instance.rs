@@ -90,6 +90,10 @@ pub struct PgContext<R, N> {
     /// New clusters initialising at once on this node (`initdb` and the
     /// first bootstrap are I/O heavy; wakes and restarts are not limited).
     pub init_slots: Arc<Semaphore>,
+    /// The memory-pressure rule shared with app instances: an idle
+    /// database that may sleep is a candidate when a wake finds memory
+    /// short.
+    pub pressure: crate::app::pressure::Pressure,
 }
 
 /// The reconciler's side of a running instance task.
@@ -181,6 +185,8 @@ struct Actor<R, N> {
     backoff: Backoff,
     next_tick: Instant,
     idle_since: Option<Instant>,
+    /// Asked to sleep now by the memory-pressure rule.
+    sleep_now: Arc<Notify>,
     wake_requested: bool,
     /// Woken for maintenance: sleep again as soon as nobody is connected.
     sleep_soon: bool,
@@ -248,6 +254,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300)),
         next_tick: Instant::now() + TICK,
         idle_since: None,
+        sleep_now: Arc::new(Notify::new()),
         wake_requested: false,
         sleep_soon: false,
         files_dirty: true,
@@ -311,6 +318,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         loop {
             self.step().await;
             self.publish();
+            if self.phase != Phase::Running {
+                self.ctx.pressure.remove(&self.id);
+            }
             if self.phase == Phase::Gone {
                 return;
             }
@@ -331,11 +341,20 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 result = backup_finished(&mut self.backup_job) => {
                     self.finish_backup(result).await;
                 }
+                () = self.sleep_now.notified() => {
+                    if self.phase == Phase::Running {
+                        // Memory is short and this database is the one idle
+                        // longest: it sleeps at the next look (if still idle).
+                        self.sleep_soon = true;
+                        self.next_tick = Instant::now();
+                    }
+                }
                 () = self.wake.notified() => {
                     if self.phase == Phase::Running {
                         // A router is about to connect: not idle. (Also the
                         // stored permit of wakes that came in while it started.)
                         self.idle_since = Some(Instant::now());
+                        self.ctx.pressure.set_idle(&self.id, None, &self.sleep_now);
                     } else {
                         self.wake_requested = true;
                     }
@@ -719,6 +738,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let Some(c) = self.container.clone() else { return };
         let began = Instant::now();
         let was_sleeping = self.phase == Phase::Sleeping;
+        if was_sleeping {
+            // Short of memory: the instance idle longest sleeps first.
+            self.ctx.pressure.make_room(&self.id, d.spec.resources.memory_bytes / 2).await;
+        }
         // A limit still lifted for the previous task is written back first.
         self.boost = None;
         if let Err(e) = self.write_files(d, false) {
@@ -1060,6 +1083,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         } else if self.idle_since.is_none() {
             self.idle_since = Some(Instant::now());
         }
+        let candidate = self.idle_since.filter(|_| d.spec.sleep_after_s.is_some() && self.backup_job.is_none());
+        self.ctx.pressure.set_idle(&self.id, candidate, &self.sleep_now);
         if self.backup_job.is_none() {
             if self.backup_due_at().is_some_and(|at| at <= Instant::now()) {
                 self.start_backup(d, None);

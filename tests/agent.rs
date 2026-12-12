@@ -3,8 +3,9 @@
 //! expiring tokens), long-poll, reports, adoption after an agent restart,
 //! offline convergence, generation replacement, at-most-once operations,
 //! removal, certificate renewal and fencing on revocation, service
-//! identities of host-network system workloads, and that Postgres secrets
-//! never reach logs, reports or the local status.
+//! identities of host-network system workloads, app instances (report,
+//! `instance.run`, `image.prune`), and that Postgres and app secrets never
+//! reach logs, reports or the local status.
 
 mod common;
 
@@ -474,6 +475,197 @@ async fn postgres_secrets_stay_out_of_logs_reports_and_status() {
         for secret in
             [SERVER_KEY, STORED_KEY, verifier.as_str(), S3_SECRET, ENC_KEY, "leaktest-invalid-verifier-marker"]
         {
+            assert!(!text.contains(secret), "{name} contains a secret");
+        }
+    }
+}
+
+const APP_SECRET: &str = "postgres://app:leaktest-app-Pa55w0rd@db.oxarium.internal/app";
+const APP_TOKEN: &str = "eyJhbGciOiJFUzI1NiJ9.bGVha3Rlc3QtcHVsbC10b2tlbg.c2lnbmF0dXJl";
+
+fn app_image(digest_char: char) -> String {
+    format!("registry.example.com/p4k9x2m7qa/api@sha256:{}", digest_char.to_string().repeat(64))
+}
+
+/// A tenant app instance without ports (a worker): the fake network has no
+/// instance to probe.
+fn app_instance(id: &str, generation: u64, extra: Value) -> Value {
+    let mut v = json!({
+        "id": id,
+        "workload_id": "0193aaaa-0000-7000-8000-000000000001",
+        "generation": generation,
+        "kind": "container",
+        "desired_state": "running",
+        "spec": {
+            "image": app_image('a'),
+            "image_pull": { "registry": "registry.example.com", "token": APP_TOKEN },
+            "sandbox": "runc",
+            "env": { "OXARIUM_SERVICE": "worker" },
+            "secret_env": { "DATABASE_URL": APP_SECRET },
+            "resources": { "cpu_millis": 100, "memory_bytes": 67108864 },
+            "ports": [],
+            "health": null,
+            "restart": "always",
+            "stop_grace_s": 5,
+            "sleep_after_s": null,
+            "service": { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000001",
+                         "environment_id": "0193aaaa-bbbb-7ccc-8ddd-000000000002",
+                         "deployment_id": "0193aaaa-bbbb-7ccc-8ddd-000000000003", "kind": "worker" },
+            "isolation": { "group": "0193aaaa-bbbb-7ccc-8ddd-000000000002", "ingress_from": ["10.90.0.3/32"],
+                           "egress_routers": ["10.90.0.3"] },
+            "hosts": { "db.oxarium.internal": "10.90.0.3" },
+            "schedule": null
+        }
+    });
+    if let (Some(spec), Some(extra)) = (v["spec"].as_object_mut(), extra.as_object()) {
+        for (k, value) in extra {
+            spec.insert(k.clone(), value.clone());
+        }
+    }
+    v
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_instances_report_run_prune_and_keep_their_secrets() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    runtime.require_token(&app_image('a'), APP_TOKEN);
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let worker = "0193ffff-0000-7000-8000-000000000001";
+    let cron = "0193ffff-0000-7000-8000-000000000002";
+    let build = "0193ffff-0000-7000-8000-000000000003";
+    let bad = "0193ffff-0000-7000-8000-000000000004";
+    let plain = "0193ffff-0000-7000-8000-000000000005";
+    // 03:17 on 1 January: a schedule that is not due while the test runs.
+    let job =
+        app_instance(cron, 1, json!({ "schedule": { "cron": "17 3 1 1 *", "timeout_s": 60 }, "isolation": null }));
+    let mut other_kind = app_instance(build, 1, json!({}));
+    other_kind["kind"] = json!("build");
+    let invalid = app_instance(bad, 1, json!({ "secret_env": { "BAD KEY": "leaktest-invalid-app-marker" } }));
+    // Two more images arrive with plain instances that are then removed.
+    let mut first = instance(plain, 1);
+    first["spec"]["image"] = json!(app_image('c'));
+    let mut second = instance("0193ffff-0000-7000-8000-000000000006", 1);
+    second["spec"]["image"] = json!(app_image('d'));
+    cp.set_instances(&node, vec![app_instance(worker, 1, json!({})), job.clone(), other_kind, invalid, first, second]);
+
+    // The worker runs and reports the app block; its secret is in the
+    // container's environment, its image was pulled with the token.
+    let w = eventually("worker running", WAIT, || {
+        reported_instance(&cp, &node, worker).filter(|i| i["state"] == "running")
+    })
+    .await;
+    assert!(w["app"].is_object(), "{w}");
+    assert_eq!((w["app"]["connections"].as_u64(), w["app"]["last_exit"].is_null()), (Some(0), true));
+    assert!(w["app"].get("runs").is_none(), "runs are reported for cron instances only: {w}");
+    let (_, container) = runtime.container(worker).unwrap_or_else(|| panic!("no container"));
+    assert_eq!(container.secret_env.get("DATABASE_URL").map(String::as_str), Some(APP_SECRET));
+    assert!(
+        runtime.pull_auth().iter().any(|(_, registry, token)| registry == "registry.example.com" && token == APP_TOKEN)
+    );
+
+    // Its isolation rules are applied with its address.
+    let rules = network.rules().unwrap_or_else(|| panic!("no rules"));
+    assert_eq!(rules.apps.len(), 1, "the cron instance asked for none: {:?}", rules.apps);
+    assert_eq!(Some(rules.apps[0].address.to_string()), w["address"].as_str().map(str::to_owned));
+    assert_eq!(rules.apps[0].group, "0193aaaa-bbbb-7ccc-8ddd-000000000002");
+    assert_eq!(rules.apps[0].egress_routers, vec![Ipv4Addr::new(10, 90, 0, 3)]);
+
+    // A cron instance between runs is `running` with no container; a kind
+    // or a field the agent does not know fails alone.
+    let c = eventually("cron armed", WAIT, || reported_instance(&cp, &node, cron).filter(|i| i["state"] == "running"))
+        .await;
+    assert_eq!(c["app"]["runs"], json!([]));
+    assert!(runtime.container(cron).is_none());
+    let b = reported_instance(&cp, &node, build).unwrap_or_default();
+    assert_eq!((b["state"].as_str(), b["message"].as_str()), (Some("failed"), Some("unsupported_kind")));
+    let i = reported_instance(&cp, &node, bad).unwrap_or_default();
+    assert!(i["message"].as_str().is_some_and(|m| m.starts_with("invalid_spec")), "{i}");
+
+    // instance.run starts a run now; a second one while it runs does not.
+    let run = |n: u32, target: &str| json!({ "id": format!("0193ffff-1111-7000-8000-00000000000{n}"), "kind": "instance.run", "params": { "instance_id": target } });
+    cp.set_operations(&node, vec![run(1, cron)]);
+    let done = eventually("run started", WAIT, || {
+        reported_operation(&cp, &node, "0193ffff-1111-7000-8000-000000000001").filter(|o| o["state"] == "succeeded")
+    })
+    .await;
+    assert_eq!(done["result"], json!({ "started": true }));
+    let (cid, _) = eventually("run container", WAIT, || runtime.container(cron)).await;
+    cp.set_operations(&node, vec![run(1, cron), run(2, cron), run(3, worker)]);
+    let again = eventually("second run refused", WAIT, || {
+        reported_operation(&cp, &node, "0193ffff-1111-7000-8000-000000000002").filter(|o| o["state"] == "succeeded")
+    })
+    .await;
+    assert_eq!(again["result"], json!({ "started": false }));
+    let not_cron = eventually("run of a service fails", WAIT, || {
+        reported_operation(&cp, &node, "0193ffff-1111-7000-8000-000000000003").filter(|o| o["state"] == "failed")
+    })
+    .await;
+    assert_eq!(not_cron["message"], "not_a_cron_instance");
+    assert_eq!(runtime.containers().iter().filter(|c| c.key.instance_id == cron).map(|c| c.starts).sum::<u32>(), 1);
+
+    // The run ends: reported once as succeeded, then (accepted) no more.
+    runtime.crash(&cid, 0);
+    let ended = eventually("run reported", WAIT, || {
+        reported_instance(&cp, &node, cron).filter(|i| i["app"]["runs"][0]["state"] == "succeeded")
+    })
+    .await;
+    assert_eq!(ended["app"]["runs"][0]["exit_code"], 0);
+    assert!(ended["app"]["runs"][0]["started_at"].is_string() && ended["app"]["runs"][0]["finished_at"].is_string());
+    assert_eq!(ended["state"], "running");
+    eventually("run acknowledged", WAIT, || {
+        reported_instance(&cp, &node, cron).filter(|i| i["app"]["runs"] == json!([]))
+    })
+    .await;
+
+    // image.prune: images nothing uses go, except the digests to keep.
+    cp.set_instances(&node, vec![app_instance(worker, 1, json!({})), job]);
+    eventually("plain instances removed", WAIT, || (runtime.containers().len() == 2).then_some(())).await;
+    assert!(runtime.images().contains(&app_image('c')) && runtime.images().contains(&app_image('d')));
+    let prune = json!({ "id": "0193ffff-2222-7000-8000-000000000001", "kind": "image.prune",
+                        "params": { "keep": [format!("sha256:{}", "d".repeat(64))] } });
+    cp.set_operations(&node, vec![prune]);
+    let pruned = eventually("images pruned", WAIT, || {
+        reported_operation(&cp, &node, "0193ffff-2222-7000-8000-000000000001").filter(|o| o["state"] == "succeeded")
+    })
+    .await;
+    assert_eq!(pruned["result"], json!({ "bytes_freed": 1_048_576 }));
+    let images = runtime.images();
+    assert!(!images.contains(&app_image('c')), "unused and not kept");
+    assert!(images.contains(&app_image('d')), "kept by digest");
+    assert!(images.contains(&app_image('a')), "in use");
+
+    // Removed from the desired state: containers and rules go.
+    cp.set_instances(&node, vec![]);
+    eventually("apps removed", WAIT, || {
+        (runtime.containers().is_empty() && network.rules().is_some_and(|r| r.apps.is_empty())).then_some(())
+    })
+    .await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+
+    // The secrets are in the cached desired state (0600) and nowhere else.
+    let desired = config.state_dir.join("desired.json");
+    assert_eq!(mode(&desired), 0o600);
+    let mut haystacks = vec![
+        ("logs".to_owned(), common::captured_logs()),
+        ("report".to_owned(), cp.node(&node).and_then(|n| n.last_report).map(|r| r.to_string()).unwrap_or_default()),
+    ];
+    for dir in [&config.state_dir, &config.run_dir, &config.log_dir] {
+        for entry in walk(dir) {
+            if entry != desired {
+                let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap_or_default()).into_owned();
+                haystacks.push((entry.to_string_lossy().into_owned(), text));
+            }
+        }
+    }
+    assert!(haystacks[0].1.contains(worker), "logs were captured");
+    for (name, text) in &haystacks {
+        for secret in [APP_SECRET, "leaktest-app-Pa55w0rd", APP_TOKEN, "leaktest-invalid-app-marker"] {
             assert!(!text.contains(secret), "{name} contains a secret");
         }
     }
