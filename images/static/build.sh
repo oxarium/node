@@ -17,7 +17,7 @@ trap 'rm -rf "$context"' EXIT
 
 if rustup target list --installed 2>/dev/null | grep -qx "$target"; then
   (cd "$root" && cargo build --locked --release --target "$target" -p oxarium-static >&2)
-  cp "$root/target/$target/release/oxarium-static" "$context/"
+  cp "${CARGO_TARGET_DIR:-$root/target}/$target/release/oxarium-static" "$context/"
 else
   docker run --rm -v "$root:/src:ro" -v oxarium-nodes-build-target:/target -v oxarium-nodes-build-cargo:/usr/local/cargo/registry \
     -e CARGO_TARGET_DIR=/target -w /src rust:1.100.1-alpine \

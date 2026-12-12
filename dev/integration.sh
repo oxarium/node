@@ -6,6 +6,8 @@
 #   dev/integration.sh                 build, run every scenario, tear down
 #   SCENARIOS=fleet dev/integration.sh only iteration 2 (join, mesh, workloads, failure, drain)
 #   SCENARIOS=db dev/integration.sh    only iteration 3 (managed databases)
+#   SCENARIOS=apps dev/integration.sh  only iteration 4 (compute: deploy, build, router, wake;
+#                                      dev/int-apps.sh; not part of the default `all`)
 #   KEEP=1 ...                         leave the stack running afterwards
 #   REUSE=1 SCENARIOS=db ...           run against the stack a KEEP=1 run left
 #   SKIP_BUILD=1 ...                   reuse dev/.bin and the images of the last run
@@ -26,6 +28,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=dev/int-lib.sh
 . "$here/int-lib.sh"
 SCENARIOS="${SCENARIOS:-all}"
+# Compute is switched on in the control plane only for the apps scenarios.
+if [ "$SCENARIOS" = apps ]; then export INT_APPS=1; fi
 FAIL_LOGS="backend"
 # whoami v1.11.0, pinned by its multi-arch index digest.
 IMAGE="docker.io/traefik/whoami:v1.11.0@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab"
@@ -73,7 +77,7 @@ jq -e '.features | index("fleet")' <<<"$meta" >/dev/null || fail "backend does n
 for n in 1 2 3; do IP[$n]=$(node_ip "$n"); done
 pass "0: stack up; operator session (setup or login with TOTP); features: $(jq -c .features <<<"$meta")"
 
-if [ "$SCENARIOS" != db ]; then
+if [ "$SCENARIOS" != db ] && [ "$SCENARIOS" != apps ]; then
 # ---------------------------------------------------------------------------
 say "1. join with admin-API tokens; reused token and wrong CA pin rejected; ready/healthy; mesh"
 new_token() { ok POST /v1/admin/join-tokens '{"pool":"compute"}'; }
@@ -356,16 +360,29 @@ done
 pass "4c: remove -> node$D fenced (exit 3, containers/credentials/oxarium0/nft gone) ${t_fence} s after the DELETE; peers dropped it within ${t_peers} s; audit has cordoned/uncordoned/draining/removed; both replicas still reachable"
 NID[$D]=""
 ok DELETE "/v1/admin/workloads/$WID" "{\"confirm_name\":\"$WORKLOAD\"}" >/dev/null
-fi # SCENARIOS != db
+fi # SCENARIOS != db, apps
 
-if [ "$SCENARIOS" != fleet ]; then
+if [ "$SCENARIOS" != fleet ] && [ "$SCENARIOS" != apps ]; then
   # shellcheck source=dev/int-db.sh
   . "$here/int-db.sh"
+fi
+APPS_FAILED=0
+if [ "$SCENARIOS" = apps ]; then
+  # shellcheck source=dev/int-apps.sh
+  . "$here/int-apps.sh"
 fi
 
 # ---------------------------------------------------------------------------
 say "backend log: no internal errors (e.g. deadlocks) or failed scheduler passes"
 errors=$(docker logs --since "$T0" "$(cname backend)" 2>&1 | grep -E 'ERROR|scheduler pass failed|deadlock' || true)
+if [ "$SCENARIOS" = apps ]; then
+  # Every scenario has reported; the log check is one more line, not the end.
+  if [ -z "$errors" ]; then RESULTS+=("PASS  backend: no ERROR, deadlock or failed scheduler pass in its log since the run started")
+  else RESULTS+=("FAIL  backend logged errors during the run: $(head -c 1500 <<<"$errors")"); APPS_FAILED=$((APPS_FAILED + 1)); fi
+  summary
+  [ "$APPS_FAILED" = 0 ] || exit 1
+  exit 0
+fi
 [ -z "$errors" ] || fail "backend logged errors during the run:
 $errors"
 pass "backend: no ERROR, deadlock or failed scheduler pass in its log since the run started"

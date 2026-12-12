@@ -6,6 +6,7 @@
 # Without a registry the image is only built (oxarium-builder:<tag>); with
 # one it is pushed as <registry>/oxarium-builder:<tag> and the pushed
 # reference with its digest is printed (what `image` of a build spec carries).
+#   BUILDER_LOCAL_IMAGE=name:tag   local name of the image (default oxarium-builder:1)
 #   HTTP_REGISTRIES=regauth:5000  registries the builder reaches over plain
 #                                 HTTP (development only; empty by default)
 set -euo pipefail
@@ -13,7 +14,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 REGISTRY="${1:-}"
 TAG="1"
-LOCAL="oxarium-builder:$TAG"
+LOCAL="${BUILDER_LOCAL_IMAGE:-oxarium-builder:$TAG}"
 target=x86_64-unknown-linux-musl
 context="$(mktemp -d)"
 trap 'rm -rf "$context"' EXIT

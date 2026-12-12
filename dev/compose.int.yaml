@@ -11,7 +11,7 @@
 #     -f ../backend/compose.yaml -f dev/compose.int.yaml --env-file dev/.integration/stack.env up -d
 #
 # Host ports (loopback): API 8580, agent listener 8590, control-plane Postgres
-# 5580, registry 5590. Use dev/int-stack.sh instead of calling compose yourself.
+# 5580, registry 5590 (and 5591, the token-checking registry of SCENARIOS=apps). Use dev/int-stack.sh instead of calling compose yourself.
 
 x-node: &node
   image: oxarium-nodes/node:dev
@@ -22,9 +22,21 @@ x-node: &node
     OXARIUM_NODE_SERVER: https://backend:8443
     OXARIUM_NODE_LOG_FORMAT: json
     OXARIUM_NODE_LOG_LEVEL: ${OXARIUM_NODE_LOG_LEVEL:-info}
-    OXARIUM_NODE_INSECURE_REGISTRIES: registry:5000
-    # Instances do not use Docker's DNS: give them the S3 store's address.
-    OXARIUM_NODE_INSTANCE_HOSTS: s3=${INT_S3_ADDRESS:-127.0.0.1}
+    OXARIUM_NODE_INSECURE_REGISTRIES: registry:5000,${INT_REGISTRY_HOST:-registry.localhost:5591}
+    # Instances do not use Docker's DNS: give them the S3 store's address (and
+    # build instances the address of the token-checking registry).
+    OXARIUM_NODE_INSTANCE_HOSTS: s3=${INT_S3_ADDRESS:-127.0.0.1},registry.localhost=${INT_NET_PREFIX:-172.30.158}.13
+
+# One subnet with fixed addresses for what must be named by address: build
+# instances and the host have no Docker DNS (backend .10: registry token realm;
+# s3 .11: presigned URLs; regauth .13). Everything else gets an address from the
+# upper half.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${INT_NET_PREFIX:-172.30.158}.0/24
+          ip_range: ${INT_NET_PREFIX:-172.30.158}.128/25
 
 services:
   postgres:
@@ -33,6 +45,11 @@ services:
 
   backend:
     image: oxarium-backend:int
+    networks:
+      default:
+        ipv4_address: ${INT_NET_PREFIX:-172.30.158}.10
+    volumes:
+      - apps-tls:/tls:ro
     ports: !override
       - "127.0.0.1:${INT_API_PORT:-8580}:8080"
       - "127.0.0.1:${INT_AGENT_PORT:-8590}:8443"
@@ -46,7 +63,7 @@ services:
       AGENT_JOIN_RATE_PER_MINUTE: 600
       POSTGRES_IMAGE: ${INT_POSTGRES_IMAGE:-}
       ROUTER_IMAGE: ${INT_ROUTER_IMAGE:-}
-      BACKUP_S3_ENDPOINT: http://s3:8333
+      BACKUP_S3_ENDPOINT: ${INT_S3_ENDPOINT:-http://s3:8333}
       BACKUP_S3_REGION: us-east-1
       BACKUP_S3_BUCKET: ${INT_BUCKET:-oxarium-int}
       BACKUP_S3_ACCESS_KEY_ID: oxarium-dev
@@ -59,6 +76,21 @@ services:
       DB_FREE_CPU_MILLIS: ${INT_DB_FREE_CPU_MILLIS:-50}
       DB_PAID_CPU_MILLIS: ${INT_DB_PAID_CPU_MILLIS:-250}
       DB_PAID_MEMORY_MB: ${INT_DB_PAID_MEMORY_MB:-512}
+      # Compute (iteration 4; SCENARIOS=apps): all empty, and compute off,
+      # unless dev/int-lib.sh `apps_prepare` filled them in.
+      APPS_DOMAIN: ${INT_APPS_DOMAIN:-}
+      HTTP_ROUTER_IMAGE: ${INT_HTTP_ROUTER_IMAGE:-}
+      APPS_TLS_CERT_FILE: ${INT_APPS_TLS_CERT_FILE:-}
+      APPS_TLS_KEY_FILE: ${INT_APPS_TLS_KEY_FILE:-}
+      COMPUTE_SANDBOX: runc
+      COMPUTE_DRAIN_S: ${INT_COMPUTE_DRAIN_S:-10}
+      APP_FREE_SLEEP_AFTER_S: ${INT_APP_FREE_SLEEP_AFTER_S:-60}
+      REGISTRY_HOST: ${INT_REGISTRY_HOST_SET:-}
+      BUILDER_IMAGE: ${INT_BUILDER_IMAGE:-}
+      STATIC_BASE_IMAGE: ${INT_STATIC_BASE_IMAGE:-}
+      BUILD_MEMORY_MB: ${INT_BUILD_MEMORY_MB:-512}
+      BUILD_TIMEOUT_S: ${INT_BUILD_TIMEOUT_S:-900}
+      BUILD_RATE_PER_HOUR: ${INT_BUILD_RATE_PER_HOUR:-100}
 
   registry:
     image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
@@ -67,10 +99,34 @@ services:
       REGISTRY_LOG_LEVEL: warn
     ports:
       - "127.0.0.1:${INT_REGISTRY_PORT:-5590}:5000"
+    networks:
+      default:
+        ipv4_address: ${INT_NET_PREFIX:-172.30.158}.12
     volumes:
       - registry-data:/var/lib/registry
 
+  # The same repositories behind the control plane's token service
+  # (REGISTRY_HOST): app images are pushed and pulled here with tokens of
+  # GET /v1/registry/token. `registry.localhost` is loopback on the host (so the
+  # host's Docker pushes over plain HTTP) and this container on the network.
+  # Started by `apps_registry_auth` once the signing key's JWKS is known.
+  regauth:
+    image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
+    profiles: [apps]
+    ports:
+      - "127.0.0.1:${INT_REGAUTH_PORT:-5591}:${INT_REGAUTH_PORT:-5591}"
+    networks:
+      default:
+        ipv4_address: ${INT_NET_PREFIX:-172.30.158}.13
+        aliases: [registry.localhost]
+    volumes:
+      - registry-data:/var/lib/registry
+      - ${INT_STATE_DIR:-../node/dev/.integration}/regauth:/etc/distribution:ro
+
   s3:
+    networks:
+      default:
+        ipv4_address: ${INT_NET_PREFIX:-172.30.158}.11
     image: chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
     environment:
       WEED_MASTER_VOLUME_GROWTH_COPY_1: "1"
@@ -85,7 +141,7 @@ services:
       - -s3.config=/etc/seaweedfs/s3.json
     volumes:
       - s3-data:/data
-      - ../node/dev/dataplane/s3.json:/etc/seaweedfs/s3.json:ro
+      - ${INT_DEV_DIR:-../node/dev}/dataplane/s3.json:/etc/seaweedfs/s3.json:ro
 
   # compute pool: the iteration-2 scenarios (join, mesh, workload, failure, drain).
   node1:
@@ -117,6 +173,7 @@ services:
     volumes: [/lib/modules:/lib/modules:ro, edge-containerd:/var/lib/containerd, edge-state:/var/lib/oxarium-node]
 
 volumes:
+  apps-tls:
   registry-data:
   s3-data:
   node1-containerd:
