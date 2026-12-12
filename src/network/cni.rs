@@ -1,5 +1,5 @@
 //! CNI plugin invocation (exec protocol, CNI spec 1.0): the `bridge` plugin
-//! with `static` IPAM. Plugins are executed directly (no shell) with a
+//! with `static` IPAM, and `loopback` for the namespace's `lo`. Plugins are executed directly (no shell) with a
 //! cleared environment; the network configuration is generated from
 //! validated, typed values only.
 
@@ -58,6 +58,14 @@ pub fn bridge_config(subnet: &Ipv4Net, gateway: Ipv4Addr, address: Ipv4Addr) -> 
     })
 }
 
+/// Configuration of the `loopback` plugin: it sets `lo` up and checks that
+/// 127.0.0.1 is there. A namespace the agent creates itself starts with
+/// `lo` down (runc only configures loopback in a namespace it creates), and
+/// without it an instance reaches neither 127.0.0.1 nor its own address.
+pub fn loopback_config() -> serde_json::Value {
+    json!({ "cniVersion": "1.0.0", "name": "lo", "type": "loopback" })
+}
+
 impl Cni {
     pub fn new(bin_dir: impl Into<PathBuf>) -> Self {
         Self { bin_dir: bin_dir.into() }
@@ -76,14 +84,33 @@ impl Cni {
         netns: Option<&Path>,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value, NetError> {
-        let plugin = self.bin_dir.join("bridge");
+        self.exec_plugin("bridge", "eth0", command, container_id, netns, config).await
+    }
+
+    /// Sets the loopback interface of a new namespace up (`loopback` plugin).
+    pub async fn loopback_up(&self, container_id: &str, netns: &Path) -> Result<(), NetError> {
+        self.exec_plugin("loopback", "lo", Command::Add, container_id, Some(netns), &loopback_config())
+            .await
+            .map(|_| ())
+    }
+
+    async fn exec_plugin(
+        &self,
+        plugin: &str,
+        ifname: &str,
+        command: Command,
+        container_id: &str,
+        netns: Option<&Path>,
+        config: &serde_json::Value,
+    ) -> Result<serde_json::Value, NetError> {
+        let plugin = self.bin_dir.join(plugin);
         let stdin = serde_json::to_vec(config).map_err(|e| NetError(e.to_string()))?;
         let mut child = tokio::process::Command::new(&plugin)
             .env_clear()
             .env("CNI_COMMAND", command.as_str())
             .env("CNI_CONTAINERID", container_id)
             .env("CNI_NETNS", netns.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
-            .env("CNI_IFNAME", "eth0")
+            .env("CNI_IFNAME", ifname)
             .env("CNI_PATH", &self.bin_dir)
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .stdin(Stdio::piped())
@@ -128,5 +155,35 @@ mod tests {
         assert_eq!(cfg.pointer("/ipMasq"), Some(&json!(false)));
         assert_eq!(cfg.pointer("/ipam/type"), Some(&json!("static")));
         assert_eq!(cfg.pointer("/ipam/addresses/0/address"), Some(&json!("10.96.7.9/24")));
+    }
+
+    /// The plugin is run with the interface name and configuration it is
+    /// given: `loopback_up` asks the `loopback` plugin to ADD `lo` in the
+    /// instance's namespace.
+    #[tokio::test]
+    async fn loopback_up_runs_the_loopback_plugin_on_lo() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oxarium-cni-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let seen = dir.join("seen");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s %s %s %s ' \"$CNI_COMMAND\" \"$CNI_IFNAME\" \"$CNI_NETNS\" \"$CNI_CONTAINERID\" > {seen}\ncat >> {seen}\necho '{{}}'\n",
+            seen = seen.display()
+        );
+        let plugin = dir.join("loopback");
+        std::fs::write(&plugin, script).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap_or_else(|e| panic!("{e}"));
+        let cni = Cni::new(&dir);
+        cni.loopback_up("i-x-g1", Path::new("/run/netns/i-x-g1")).await.unwrap_or_else(|e| panic!("{e}"));
+        let got = std::fs::read_to_string(&seen).unwrap_or_else(|e| panic!("{e}"));
+        let (head, config) = got.split_at(got.find('{').unwrap_or_else(|| panic!("no config in {got:?}")));
+        assert_eq!(head, "ADD lo /run/netns/i-x-g1 i-x-g1 ");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(config).ok(), Some(loopback_config()));
+        assert_eq!(loopback_config().pointer("/type"), Some(&json!("loopback")));
+        // Without the plugin the error names it.
+        let missing = Cni::new(dir.join("none"));
+        let err = missing.loopback_up("i-x-g1", Path::new("/run/netns/i-x-g1")).await;
+        assert!(matches!(err, Err(NetError(m)) if m.contains("loopback")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

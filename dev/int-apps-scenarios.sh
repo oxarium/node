@@ -102,12 +102,24 @@ approve_dep() { # DEPLOYMENT_ID: the human (operator session) approves
   [ -n "$a" ] && [ "$a" != null ] || fail "deployment $1 has no approval_id"
   ok POST "/v1/approvals/$a/approve" '{}' >/dev/null
 }
-# instance_where INSTANCE_ID -> "node address" from the nodes' desired state
+# instance_where INSTANCE_ID -> "node address" from the agents' status files
 instance_where() {
   local n a
   for n in node1 node2; do
-    a=$(nx "$n" cat /var/lib/oxarium-node/desired.json | jq -r --arg i "$1" '.instances[]? | select(.id == $i) | .address // empty' | head -1)
+    a=$(nx "$n" cat /var/lib/oxarium-node/status.json | jq -r --arg i "$1" '.instances[]? | select(.id == $i) | .address // empty' | head -1)
     [ -n "$a" ] && { echo "$n ${a%%/*}"; return 0; }
+  done
+  return 1
+}
+# running_instance ENV REF SERVICE -> id of its running instance (woken by a
+# request; the control plane learns the state from the node's next report)
+running_instance() {
+  local end=$((SECONDS + 40)) id
+  while [ "$SECONDS" -lt "$end" ]; do
+    hget "$(host_of "$3" "$2")" /healthz >/dev/null
+    id=$(runtimes "$1" | jq -r --arg s "$3" '.data[] | select(.service_name == $s) | [.instances[] | select(.state == "running")][0].id // empty')
+    [ -n "$id" ] && { echo "$id"; return 0; }
+    sleep 2
   done
   return 1
 }
@@ -359,11 +371,10 @@ a7_logs() {
 a9_isolation() {
   local a b wa wb ia ib
   [ -n "${shop_DEP1:-}" ] && [ -n "${built_DEP1:-}" ] || { notrun "A9: isolation between two projects: it needs both shop (A1) and built (A2) deployed"; return 0; }
-  hget "$(host_of api "$shop_REF")" /hello >/dev/null; hget "$(host_of api "$built_REF")" /hello >/dev/null
-  ia=$(runtimes "$shop_ENV" | jq -r '.data[] | select(.service_name == "api") | [.instances[] | select(.state == "running")][0].id')
-  ib=$(runtimes "$built_ENV" | jq -r '.data[] | select(.service_name == "api") | [.instances[] | select(.state == "running")][0].id')
-  wa=$(instance_where "$ia") || fail "instance $ia (shop/api) is in no node's desired state"
-  wb=$(instance_where "$ib") || fail "instance $ib (built/api) is in no node's desired state"
+  ia=$(running_instance "$shop_ENV" "$shop_REF" api) || fail "shop/api does not report a running instance after a request: $(inst_states "$shop_ENV")"
+  ib=$(running_instance "$built_ENV" "$built_REF" api) || fail "built/api does not report a running instance after a request: $(inst_states "$built_ENV")"
+  wa=$(instance_where "$ia") || fail "instance $ia (shop/api) is in no node's status file"
+  wb=$(instance_where "$ib") || fail "instance $ib (built/api) is in no node's status file"
   a=${wa#* }; b=${wb#* }
   # Control: the probe works (the instance reaches itself), and the router reaches both.
   in_instance "${wa% *}" "$ia" wget -q -T 3 -O - "http://127.0.0.1:8080/healthz" >/dev/null || fail "control: wget inside shop/api cannot reach its own port"
@@ -451,7 +462,7 @@ a11_build_oom() {
 # -----------------------------------------------------------------------------
 a12_idle_rss() {
   local r a c
-  r=$(nx edge sh -c 'grep VmRSS /proc/$(pgrep -x oxarium-http-router | head -1)/status 2>/dev/null || grep VmRSS /proc/$(pgrep -f "^/oxarium-http-router" | head -1)/status' | awk '{print $2}')
+  r=$(nx edge sh -c 'grep VmRSS /proc/$(pgrep -f "^/oxarium-http-router" | head -1)/status' | awk '{print $2}')
   a=$(for n in edge node1 node2 node3; do printf '%s %s kB, ' "$n" "$(rss_kb "$n" oxarium-node)"; done)
   c=$(docker stats --no-stream --format '{{.MemUsage}}' "$(cname backend)" | cut -d/ -f1)
   note "A12: memory at rest: http-router RSS ${r:-?} kB; agents ${a%, }; control plane container $c"
