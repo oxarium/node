@@ -458,7 +458,16 @@ impl Containerd {
         )
         .await
         {
-            Ok(_) | Err(RuntimeError::NotFound(_)) => Ok(()),
+            Ok(_) => {
+                // The shim unmounted the root filesystem. The kernel leaves
+                // its mark of a volatile mount behind also then; only a
+                // mount that nobody ended may keep it (see `start`).
+                if let Ok(mounts) = self.rootfs_mounts(container_id).await {
+                    clear_volatile_marker(&mounts, container_id);
+                }
+                Ok(())
+            }
+            Err(RuntimeError::NotFound(_)) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -1128,16 +1137,40 @@ fn make_volatile(mounts: &mut [api::containerd::types::Mount]) {
     }
 }
 
-/// Whether a volatile overlay was left mounted when the node went down:
-/// the kernel keeps `work/incompat/volatile` in the work directory while
-/// it is mounted, and refuses to mount the layer again while it exists.
-fn stale_volatile_marker(mounts: &[api::containerd::types::Mount]) -> bool {
+/// The kernel's mark of a volatile mount in the work directories of
+/// `mounts`.
+fn volatile_markers(mounts: &[api::containerd::types::Mount]) -> impl Iterator<Item = PathBuf> + '_ {
     mounts
         .iter()
         .filter(|m| m.r#type == "overlay")
         .flat_map(|m| m.options.iter())
         .filter_map(|o| o.strip_prefix("workdir="))
-        .any(|work| Path::new(work).join("work/incompat/volatile").exists())
+        .map(|work| Path::new(work).join("work/incompat/volatile"))
+}
+
+/// Removes the mark after the layer was unmounted in an orderly way (the
+/// task was deleted). The kernel creates `work/incompat/volatile` when it
+/// mounts a volatile overlay (with a file `dirty` in it) and never removes
+/// it: it leaves to whoever mounts the layer to know that nothing went down
+/// in between.
+fn clear_volatile_marker(mounts: &[api::containerd::types::Mount], container_id: &str) {
+    for marker in volatile_markers(mounts) {
+        match std::fs::remove_dir_all(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(container = container_id, error = %e, "cannot remove the mark of a volatile mount");
+            }
+        }
+    }
+}
+
+/// Whether a volatile overlay was left mounted when the node went down:
+/// the kernel refuses to mount a layer again while `work/incompat/volatile`
+/// exists in its work directory, and the agent removes that mark only
+/// after an orderly unmount ([`clear_volatile_marker`]).
+fn stale_volatile_marker(mounts: &[api::containerd::types::Mount]) -> bool {
+    volatile_markers(mounts).any(|marker| marker.exists())
 }
 
 /// The `volatile` overlay option exists since Linux 5.10.
@@ -1216,11 +1249,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let mounts = vec![overlay(dir.path())];
         assert!(!stale_volatile_marker(&mounts));
-        // What the kernel leaves in the work directory after a clean unmount.
         std::fs::create_dir_all(dir.path().join("work")).unwrap_or_else(|e| panic!("{e}"));
         assert!(!stale_volatile_marker(&mounts));
+        // What the kernel leaves in the work directory of a volatile mount.
         std::fs::create_dir_all(dir.path().join("work/incompat/volatile")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.path().join("work/incompat/volatile/dirty"), b"").unwrap_or_else(|e| panic!("{e}"));
         assert!(stale_volatile_marker(&mounts));
+        // After an orderly unmount the agent takes the mark away.
+        clear_volatile_marker(&mounts, "c");
+        clear_volatile_marker(&mounts, "c");
+        assert!(!stale_volatile_marker(&mounts));
+        assert!(dir.path().join("work/incompat").is_dir());
     }
 
     #[test]
