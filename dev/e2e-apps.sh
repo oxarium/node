@@ -543,11 +543,15 @@ wait_for "static server on a read-only root" 20 curl -fsS -m 2 "http://$sip:8080
 [ "$(docker inspect -f '{{.Config.User}}' "$P-static")" = "65532:65532" ] || fail "the static image does not name an unprivileged user"
 spid=$(docker inspect -f '{{.State.Pid}}' "$P-static")
 STATIC_IDLE_RSS_KB=$(awk '/^VmRSS/ {print $2}' "/proc/$spid/status")
+# The exit code tells whether SIGTERM ended it (137 = docker had to send
+# SIGKILL after 10 s); the duration of `docker stop` itself depends on how
+# busy the docker daemon of this shared machine is.
 t1=$(date +%s%N); docker stop -t 10 "$P-static" >/dev/null; stop_ms=$(( ($(date +%s%N) - t1) / 1000000 ))
+static_exit=$(docker inspect -f '{{.State.ExitCode}}' "$P-static")
 docker rm -f "$P-static" >/dev/null
-echo "static server RSS: $STATIC_IDLE_RSS_KB kB idle (docker, read-only root), $STATIC_RSS_KB kB after 1000 requests on the node (cgroup: $STATIC_CGROUP_BYTES bytes); docker stop took ${stop_ms} ms"
+echo "static server RSS: $STATIC_IDLE_RSS_KB kB idle (docker, read-only root), $STATIC_RSS_KB kB after 1000 requests on the node (cgroup: $STATIC_CGROUP_BYTES bytes); docker stop took ${stop_ms} ms, exit code $static_exit"
 [ "$STATIC_IDLE_RSS_KB" -le 8192 ] && [ "$STATIC_RSS_KB" -le 8192 ] || fail "static server RSS above 8 MiB"
-[ "$stop_ms" -le 5000 ] || fail "the static server does not end on SIGTERM"
+[ "$static_exit" != 137 ] || fail "the static server does not end on SIGTERM (exit code $static_exit after ${stop_ms} ms)"
 pass "6: static site served (types, index.html for directories, 301 for /docs, no listing, traversal 400, POST 405) as uid 65532; works on a read-only root; RSS ${STATIC_IDLE_RSS_KB} kB idle, ${STATIC_RSS_KB} kB after 1000 requests; image ${STATIC_IMAGE_BYTES} bytes"
 
 # ---------------------------------------------------------------------------
