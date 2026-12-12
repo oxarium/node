@@ -999,7 +999,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.running_since = Some(now);
         self.stable = false;
         self.idle.touch(now);
-        self.next_sample = now + self.ctx.sample_interval;
+        // The first look comes early, so that the first reports carry
+        // usage numbers; then every `sample_interval`.
+        self.next_sample = now + self.ctx.sample_interval.min(Duration::from_secs(1));
         self.wake_requested = false;
         self.persisted.last_active_at = Some(self.ctx.clock.now());
         tracing::info!(instance = %self.id, ready_ms = self.task_started.elapsed().as_millis() as u64, "app instance ready");

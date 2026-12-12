@@ -13,7 +13,10 @@
 //! certificates of instances with an `identity` (iteration 3).
 //!
 //! Admin extras for tests: `POST /admin/service-certificates` mints a key
-//! and service certificate (a stand-in DB router client).
+//! and service certificate (a stand-in router client). The node record
+//! (`GET /admin/nodes/{id}`) keeps what a control plane keeps from
+//! reports: final operation results and the finished runs of cron
+//! instances (`cron_runs`, iteration 4).
 
 pub mod pki;
 
@@ -107,10 +110,32 @@ pub struct Node {
     /// agent stops reporting an operation once it is no longer listed).
     #[serde(default)]
     pub operation_results: HashMap<String, Value>,
+    /// Finished cron runs accepted from reports, per instance id, in the
+    /// order they arrived (an agent lists a run until a report with it was
+    /// accepted; a run it lists again is recorded once).
+    #[serde(default)]
+    pub cron_runs: HashMap<String, Vec<Value>>,
 }
 
 /// Bound on `operation_results` per node (a test tool, but never unbounded).
 const MAX_OPERATION_RESULTS: usize = 10_000;
+/// Bound on `cron_runs` per instance.
+const MAX_CRON_RUNS: usize = 1_000;
+
+/// The finished runs of cron instances in a report: `(instance id, run)`.
+fn finished_runs(report: &Value) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for instance in report.get("instances").and_then(Value::as_array).into_iter().flatten() {
+        let Some(id) = instance.get("id").and_then(Value::as_str) else { continue };
+        let runs = instance.pointer("/app/runs").and_then(Value::as_array);
+        for run in runs.into_iter().flatten() {
+            if run.get("state").and_then(Value::as_str).is_some_and(|s| s != "running") {
+                out.push((id.to_owned(), run.clone()));
+            }
+        }
+    }
+    out
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Persisted {
@@ -333,6 +358,7 @@ async fn join(State(inner): State<AppState>, body: axum::body::Bytes) -> Respons
             instances: vec![],
             operations: vec![],
             operation_results: HashMap::new(),
+            cron_runs: HashMap::new(),
             last_report: None,
             last_report_at: None,
             reports: 0,
@@ -489,12 +515,19 @@ async fn report(State(inner): State<AppState>, Extension(peer): Extension<Peer>,
                 .collect()
         })
         .unwrap_or_default();
+    let runs = finished_runs(&body);
     let changed = inner.with(|d| {
         let Some(n) = d.nodes.iter_mut().find(|n| n.id == node.id) else { return false };
         if n.status == "joining" {
             n.status = "ready".into();
         }
         n.reports += 1;
+        for (id, run) in &runs {
+            let known = n.cron_runs.entry(id.clone()).or_default();
+            if known.len() < MAX_CRON_RUNS && !known.contains(run) {
+                known.push(run.clone());
+            }
+        }
         n.last_report = Some(body.clone());
         n.last_report_at = Some(OffsetDateTime::now_utc());
         for (id, op) in &finished {

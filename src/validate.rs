@@ -1484,6 +1484,39 @@ mod tests {
 
     const ID: &str = "0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";
 
+    /// Iteration-4 documents: members this agent does not act on
+    /// (`log_tails`) are ignored, a `build` instance fails alone, an app
+    /// instance next to them is accepted.
+    #[test]
+    fn iteration_4_documents_are_read() {
+        let app = "0193aaaa-bbbb-7ccc-8ddd-000000000021";
+        let build = "0193aaaa-bbbb-7ccc-8ddd-000000000022";
+        let mut document: serde_json::Value = serde_json::from_slice(&doc(
+            json!([
+                { "id": app, "generation": 3, "kind": "container", "desired_state": "running",
+                  "spec": crate::app::spec::tests::sample() },
+                { "id": build, "generation": 1, "kind": "build", "desired_state": "running",
+                  "spec": { "source_url": "https://example.com/source.tar.zst" } },
+            ]),
+            network(),
+            json!([
+                { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000030", "kind": "instance.run", "params": { "instance_id": app } },
+                { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000031", "kind": "image.prune",
+                  "params": { "keep": [format!("sha256:{}", "a".repeat(64))] } },
+            ]),
+        ))
+        .unwrap_or_default();
+        document["log_tails"] = json!([{ "instance_id": app, "until": "2026-12-12T18:00:00Z" }]);
+        let body = serde_json::to_vec(&document).unwrap_or_default();
+        let state = parse_desired_state(&body, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state.instances.len(), 1);
+        assert!(state.instances[0].spec.is_app());
+        assert_eq!(state.rejected.len(), 1);
+        assert_eq!((state.rejected[0].id.as_str(), state.rejected[0].message.as_str()), (build, "unsupported_kind"));
+        assert_eq!(state.operations[0].kind, OperationKind::InstanceRun { instance_id: app.to_owned() });
+        assert!(matches!(&state.operations[1].kind, OperationKind::ImagePrune { keep } if keep.len() == 1));
+    }
+
     #[test]
     fn desired_state_isolates_bad_entries() {
         let instances = json!([

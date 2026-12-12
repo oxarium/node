@@ -325,11 +325,13 @@ pub trait RuntimeDriver: Send + Sync + 'static {
 
 type PullWaiter = watch::Receiver<Option<Result<(), RuntimeError>>>;
 
-/// Coalesces concurrent pulls of the same image (many Postgres instances
-/// created at once share one pull).
+/// Coalesces concurrent pulls of the same image with the same credential
+/// (many instances created at once share one pull). Pulls with different
+/// credentials stay apart: one caller's bad token never fails another's
+/// pull.
 pub struct Puller<R> {
     runtime: Arc<R>,
-    inflight: Mutex<HashMap<ImageRef, PullWaiter>>,
+    inflight: Mutex<HashMap<(ImageRef, Option<[u8; 32]>), PullWaiter>>,
 }
 
 impl<R: RuntimeDriver> Puller<R> {
@@ -337,26 +339,36 @@ impl<R: RuntimeDriver> Puller<R> {
         Self { runtime, inflight: Mutex::new(HashMap::new()) }
     }
 
-    /// Ensures the image is present, pulling it (once) if needed. Pulls
-    /// that share an image share the credential of the first caller.
+    /// Ensures the image is present, pulling it (once per credential) if
+    /// needed. An image that is already on the node needs no credential.
     pub async fn ensure(self: &Arc<Self>, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
         if self.runtime.image_ready(image).await? {
             return Ok(());
         }
+        // The map is keyed by a digest of the token, not the token.
+        let credential: Option<[u8; 32]> = auth.map(|a| {
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(a.registry.as_bytes());
+            h.update([0u8]);
+            h.update(a.token.expose().as_bytes());
+            h.finalize().into()
+        });
+        let key = (image.clone(), credential);
         let mut rx = {
             let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-            match map.get(image) {
+            match map.get(&key) {
                 Some(rx) => rx.clone(),
                 None => {
                     let (tx, rx) = watch::channel(None);
-                    map.insert(image.clone(), rx.clone());
+                    map.insert(key.clone(), rx.clone());
                     let this = self.clone();
                     let image = image.clone();
                     let auth = auth.cloned();
                     tokio::spawn(async move {
                         tracing::info!(image = %image, authenticated = auth.is_some(), "pulling image");
                         let result = this.runtime.pull(&image, auth.as_ref()).await;
-                        this.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&image);
+                        this.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
                         let _ = tx.send(Some(result));
                     });
                     rx

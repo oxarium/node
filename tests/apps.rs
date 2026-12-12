@@ -302,6 +302,22 @@ async fn a_failed_pull_does_not_leak_the_token_and_gvisor_is_never_downgraded() 
     assert!(w.runtime.containers().is_empty());
     assert!(!common::captured_logs().contains(TOKEN));
 
+    // Another instance with the right token is not held back by it; and
+    // once the image is on the node, nobody needs a credential for it.
+    const THIRD: &str = "0193cccc-0000-7000-8000-000000000009";
+    let good = w.start(
+        THIRD,
+        Ipv4Addr::new(10, 96, 7, 29),
+        1,
+        &spec(json!({ "image_pull": { "registry": "registry.example.com", "token": "another-token" } })),
+    );
+    running(&good).await;
+    running(&s).await;
+    good.desired.send_replace(None);
+    s.desired.send_replace(None);
+    until(&good, "gone", |v| v.phase == Phase::Gone).await;
+    until(&s, "gone", |v| v.phase == Phase::Gone).await;
+
     // gVisor asked for, not installed: failed, nothing created.
     let s = w.start(OTHER, Ipv4Addr::new(10, 96, 7, 22), 1, &spec(json!({ "sandbox": "gvisor" })));
     let v = until(&s, "sandbox unavailable", |v| v.phase == Phase::Failed).await;
