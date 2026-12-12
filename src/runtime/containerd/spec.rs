@@ -248,8 +248,19 @@ pub fn build(
         WorkloadNetwork::Host => json!({}),
     };
 
+    // The runsc shim of gVisor 20261130 and later hands the sandbox the
+    // task's stdout and stderr only when the spec says what kind of
+    // container this is; without the annotation the workload gets a pipe
+    // nobody reads and dies at its first write (EPIPE). Each instance is a
+    // sandbox of its own, which is what `sandbox` means to the shim.
+    let annotations = match spec.sandbox {
+        crate::validate::Sandbox::Gvisor => json!({ "io.kubernetes.cri.container-type": "sandbox" }),
+        crate::validate::Sandbox::Runc => json!({}),
+    };
+
     Ok(json!({
         "ociVersion": "1.1.0",
+        "annotations": annotations,
         "process": {
             "terminal": false,
             "user": { "uid": user.uid, "gid": user.gid, "additionalGids": [user.gid] },
