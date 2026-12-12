@@ -25,8 +25,8 @@ describes the agent side.
 │  renewer (2/3 of lifetime, or on 401)        status ◄────────────┘ │     │
 │  reporter (interval from server, debounced 1/s on change)          │     │
 │  status writer (status.json for `oxarium-node status`)                 │     │
-│  wake API (overlay:8491, TLS 1.3, db-router certs) ──► postgres tasks ◄┘ │
-│  volume usage (every 60 s)                         (one per database)    │
+│  wake API (overlay:8491, TLS 1.3, router certs) ──► instance tasks ◄───┘ │
+│  volume usage (every 60 s)                   (one per database / app)    │
 │                                                                    ▼     │
 │        RuntimeDriver              NetworkDriver           StorageDriver  │
 │   containerd gRPC (unix sock)  WireGuard + CNI + nftables     dir | zfs  │
@@ -41,9 +41,12 @@ describes the agent side.
 | `state` | state dir (0700) with atomic 0600 writes: `node.json`, `node.key`, `node.crt`, `ca.crt`, `wireguard.key`, `desired.json`, `operations.json`, `runtime.json`, `status.json` |
 | `agent` | `join`, the daemon tasks, fencing, local status |
 | `reconciler` | level-triggered convergence loop, health checks, at-most-once operations, service identities of system workloads |
-| `postgres` | one supervisor task per `postgres` instance (`instance.rs`), the spec (`spec.rs`), rendered files (`files.rs`), idempotent SQL (`sql.rs`), a minimal wire-protocol client over the Unix socket (`wire.rs`), WAL-G commands (`walg.rs`), the wake API (`wake.rs`) |
+| `postgres` | one supervisor task per `postgres` instance (`instance.rs`), the spec (`spec.rs`), rendered files (`files.rs`), idempotent SQL (`sql.rs`), a minimal wire-protocol client over the Unix socket (`wire.rs`), WAL-G commands (`walg.rs`) |
+| `app` | one supervisor task per app instance (`instance.rs`), the iteration-4 spec fields (`spec.rs`), cron schedules (`cron.rs`), the idle rule (`idle.rs`), crash backoff and crash loops (`crash.rs`), the memory-pressure rule (`pressure.rs`), readiness and health probes (`probe.rs`), the hosts file (`files.rs`) |
+| `wake` | the wake API for databases and apps (`db-router` certificates wake `postgres`, `http-router` certificates wake `container`) |
+| `secret`, `cgroup` | the redacting secret type; the CPU boost of a starting task and the kernel's OOM counter |
 | `runtime::containerd` | containerd 2.x driver (gRPC over the unix socket) |
-| `network` | WireGuard (`oxarium0`) via netlink, per-container netns + CNI bridge (`oxarium-br0`), nftables table `inet oxarium_node` |
+| `network` | WireGuard (`oxarium0`) via netlink, per-container netns + CNI bridge (`oxarium-br0`), nftables tables `inet oxarium_node` and `bridge oxarium_node`, open connections per instance from conntrack (`conntrack.rs`) |
 | `storage` | storage driver trait, `dir` (directories, usage measured) and `zfs` (one dataset per volume, `zfs` CLI behind a trait) |
 | `metrics` | usage from `/proc` and cgroup v2 |
 
@@ -150,6 +153,20 @@ describes the agent side.
   (cloud metadata), may not open connections to any node's host services
   (bridge input, overlay addresses). Outbound traffic to non-fleet addresses is
   masqueraded; fleet traffic keeps its source address.
+- **App isolation** (`isolation` of an app instance; rules per instance
+  address in the same table, plus `table bridge oxarium_node` for frames
+  switched between two instances of one node, which never reach the `inet`
+  hooks):
+  - to the instance's ports: `ingress_from` and the node itself; everything
+    else to the instance is dropped;
+  - from the instance: its `egress_routers` on TCP 80 and 5432, DNS (UDP
+    and TCP 53 to the configured resolvers), replies, and addresses outside
+    the fleet (masqueraded). The overlay range, the instance range,
+    `169.254.0.0/16` and all IPv6 on the bridge are dropped. That also
+    keeps instances of different groups (and of the same group) from
+    reaching each other directly: they talk through a router;
+  - the agent's own probes carry the mark `0x6f787072`, copied to the
+    connection, which the idle count skips.
 
 ### Postgres instances (`kind: postgres`)
 
@@ -228,6 +245,143 @@ starts, merges its view into the report and hands it operations.
   `_platform.system_migrations`, result `{applied}`), `postgres.extension_drop`
   (no `CASCADE`; fails with the dependency error).
 
+### App instances (`kind: container` with the iteration-4 fields)
+
+A tenant container whose spec carries any of `image_pull`, `secret_env`,
+`restart`, `stop_grace_s`, `sleep_after_s`, `service`, `isolation`,
+`hosts`, `schedule` or `health.start_timeout_s` is an app instance. Like a
+database it gets one supervisor task (`src/app/instance.rs`), which is the
+only writer of its container; the reconciler allocates its address, puts
+its isolation rules in place before it starts, merges its view into the
+report and hands it operations. Containers without those fields (system
+workloads) stay on the reconciler's own path.
+
+- **Three kinds.** A *service* (`restart: always`) is started and kept
+  running. A *one-off* (`restart: never`) runs once per generation and
+  reports `stopped` with `exit_code`; it is not started again for that
+  generation, also not after an agent or node restart (a run the agent did
+  not see end reports `failed`, `interrupted`). A *cron instance*
+  (`schedule`) has no container between runs and reports `running`
+  meanwhile.
+- **Pull.** `image_pull.token` is sent to that registry as
+  `Authorization: Bearer` on the pull of this image (containerd's transfer
+  service, header on the resolver); nothing is stored. A failed pull
+  reports `failed`, `image_pull_failed: …` (token redacted) and is retried
+  with backoff (2 s → 5 min).
+- **Start and readiness.** `starting` until the health check passes once
+  (HTTP 2xx/3xx on `http_path`, or a TCP accept on `health.port`; without
+  `health`, a TCP accept on the first TCP port; without a port, at once).
+  The agent probes every 10 ms for the first 3 s (150 ms per connection
+  attempt), then every 50 ms, then every 250 ms. Not ready within
+  `start_timeout_s` (default 60) counts as a failure. While it starts the
+  CPU limit is lifted (`cgroup::StartBoost`, at most 15 s, until 2 s after
+  it is ready), the same optimisation as for Postgres.
+- **Health.** Every `interval_s`; `failure_threshold` failures in a row
+  stop the task and count as a failure. Probes come from sockets with a
+  firewall mark, so they do not count as clients.
+- **Failures.** An exit of a service, a failed health check or a start
+  timeout: restart after 1, 2, 4 … 60 s (reset after 60 s of running).
+  Five failures in 10 minutes report `failed` with `crash_loop: …`; the
+  agent keeps restarting at the capped backoff and the state stays
+  `failed` until the instance has run for 60 s, gets a new generation or an
+  `instance.restart`. A single failure reports `starting` with the reason
+  in `message`. The reason of the last exit is in `app.last_exit` (`oom`
+  when the cgroup's `oom_kill` counter moved, `signal` for exit codes above
+  128 or a vanished task, `error` otherwise) with `app.exit_code`. The
+  failure history survives an agent restart.
+- **Stop.** SIGTERM, SIGKILL after `stop_grace_s` (default 10).
+- **Sleep.** Every 15 s the agent counts the instance's open inbound TCP
+  connections in the kernel's connection tracking table (handshake or
+  established, destination = the instance's address and one of its TCP
+  ports, without the probe mark). After `sleep_after_s` without any, a
+  fresh count confirms it and the task is stopped: the container, its
+  address, its network namespace and its image stay, the report says
+  `sleeping`, health checks stop. An instance without a TCP port never
+  sleeps (nothing could wake it).
+- **Writable layer:** the overlay of an app container is mounted
+  `volatile` (Linux 5.10 and later). Unmounting an overlay otherwise syncs
+  the whole filesystem under it; on a node that is writing a lot this held
+  one stop for 3 minutes in the dev cluster, and a wake waits for a stop
+  in progress. The layer therefore does not survive a crash of the node.
+  The kernel marks a volatile layer (`work/incompat/volatile`) and refuses
+  to mount it again while the mark exists; the agent removes the mark when
+  it deletes the task (an orderly unmount). A mark found at a start means
+  the node went down with the layer mounted: the instance starts on an
+  empty layer. Postgres and system containers are mounted as before.
+- **Wake.** `POST /node/v1/instances/{id}/wake` on the overlay address
+  (see "Wake API" below) starts the task and answers when the instance is
+  ready as above, within 10 s. Concurrent wakes wait for the same start. A
+  wake of a running instance answers at once and restarts its idle clock.
+- **Memory pressure.** Before a wake starts a task, the agent compares
+  `MemAvailable` with what the instance used last time (half its limit if
+  unknown) plus a reserve (`wake_memory_reserve_bytes`, 64 MiB). If memory
+  is short, the idle instance that may sleep (an app or a database with
+  `sleep_after_s`) and has been idle longest is put to sleep first; the
+  wake waits at most 2 s for the memory and then goes on in any case.
+- **Cron.** Five fields, UTC, names and `*/n` steps, day-of-month OR
+  day-of-week as in cron. The agent compares the current minute with the
+  schedule and with the last minute it fired for, which it writes to disk
+  before the run starts: never two runs for one minute, also across agent
+  restarts. A due minute while a run is in progress is recorded as
+  `skipped_overlap`. A run gets a fresh container (the previous one is
+  kept until then, for its log), is stopped at `timeout_s` (default 900,
+  state `timeout`) and ends as `succeeded` or `failed` with its exit code.
+  Minutes missed while the agent was not running are not made up. The
+  schedule starts with the first minute after the instance arrived.
+  `app.runs` lists runs until a report that carried them was accepted (at
+  most 20).
+- **New container or in place.** The container's label holds a digest of
+  image, command, args, `env`, `secret_env`, resources, ports, sandbox and
+  `restart`. A new generation whose digest is the same converges in place
+  (`hosts`, `isolation`, `sleep_after_s`, `health`, `schedule`,
+  `stop_grace_s`, `image_pull`): the task keeps running. `hosts` is
+  rewritten in the bind-mounted file (same inode), the firewall rules are
+  replaced atomically. A different digest on the same id replaces the
+  container break-before-make at the same address (the control plane does
+  make-before-break with a new instance id).
+- **Isolation** (`isolation`, see "Network"): nftables rules per instance,
+  in place before the instance starts and kept until it is gone.
+- **State.** `<state>/apps/<id>.json` (0600): generation, restart count,
+  sleeping, one-off bookkeeping, last exit, failure times, last cron
+  minute, unreported runs. No part of the spec.
+- **Secrets.** `secret_env` is merged into the process environment in the
+  OCI spec handed to containerd and exists in the cached desired state
+  (0600); it is in no log, report, error message or state file of the
+  agent. `Secret` values print as `<redacted>`.
+
+`instance.run` starts a run of a cron instance now (`{ "started": true }`,
+`false` while a run is in progress). `image.prune` removes every image
+whose digest is not in `keep` and that no desired instance and no existing
+container uses, and answers `{ "bytes_freed" }` (content store plus
+unpacked snapshots).
+
+### Wake API
+
+`POST https://<overlay_address>:8491/node/v1/instances/{id}/wake`, TLS 1.3
+with the node certificate, client certificate from the fleet CA required.
+The SAN URI `urn:oxarium:service:<identity>:<uuid>` decides: `db-router`
+may wake `postgres` instances, `http-router` may wake app instances,
+every other combination (and every other certificate) gets `403`. Answers:
+`200 { address, port, woke, duration_ms }` (`port`: 5432, or the app's
+health port, else its first TCP port), `404 instance_not_found`,
+`409 instance_not_wakeable` (stopped, failed, a cron instance, being
+removed), `503 wake_timeout` (15 s for a database, 10 s for an app).
+
+### The static server (`images/static/`)
+
+`oxarium-static` is the base image of static services: one static binary
+(crate `images/static`, std only plus `nix` for signals) on an empty root
+filesystem, user 65532. It serves `/srv` on `$PORT` (default 8080): `GET`
+and `HEAD`, content type by extension, `index.html` for a directory (a
+directory without the final `/` redirects to it), no directory listing, no
+dot-files except `.well-known`, nothing outside `/srv` (`..` is refused
+with 400 before the filesystem is asked, and the resolved path, links
+included, must be inside the root). It writes nothing, so the root
+filesystem can be read-only, and it ends on SIGTERM after the responses in
+flight. `OXARIUM_STATIC_SPA=1` answers paths without an extension that
+name no file with `/index.html` (client-side routing; off by default).
+`images/static/build.sh [registry]` builds (and pushes) it.
+
 ### Storage drivers
 
 - `dir` (default): one directory per volume under `storage.dir`, owned by
@@ -254,6 +408,11 @@ renews it at `renew_after` (same key) and mounts
 `OXARIUM_ADVERTISE_ADDRESS`, `OXARIUM_CONTROL_PLANE_URL` and
 `OXARIUM_IDENTITY_DIR`.
 
+The system workload with identity `http-router` (uid 65532, binds 80 and
+443) is started with `CAP_NET_BIND_SERVICE` in its ambient and inheritable
+sets and nothing else there; no other workload, and no tenant container,
+has an ambient capability. `RLIMIT_NOFILE` is 65536 for every container.
+
 ## Configuration
 
 Precedence: defaults < `/etc/oxarium-node/config.toml` < `OXARIUM_NODE_*`
@@ -275,6 +434,7 @@ together.
 | `[storage] zfs_parent` | `OXARIUM_NODE_STORAGE_ZFS_PARENT` | — (required for `zfs`, e.g. `tank/oxarium`) |
 | `[storage] dir` (alias `storage_dir`) | `OXARIUM_NODE_STORAGE_DIR` | `/var/lib/oxarium-node/volumes` (`zfs`: mount root of the datasets) |
 | `wake_port` | — | `8491` (`0` disables the wake API) |
+| `wake_memory_reserve_bytes` | `OXARIUM_NODE_WAKE_MEMORY_RESERVE_BYTES` | 64 MiB (memory kept free when an instance wakes) |
 | `insecure_registries` (dev only) | `OXARIUM_NODE_INSECURE_REGISTRIES` (comma list) | — (`host:port` pulled over plain HTTP) |
 | `instance_hosts` (dev only) | `OXARIUM_NODE_INSTANCE_HOSTS` (comma list of `name=IPv4`) | — (extra `/etc/hosts` entries for instances) |
 | `disk_path` | `OXARIUM_NODE_DISK_PATH` | `/var/lib/containerd` |
@@ -326,6 +486,7 @@ admin API on `127.0.0.1:8491`).
 dev/build.sh          # static binaries -> dev/.bin, images oxarium-nodes/{node,fakecp}:dev
 dev/e2e.sh            # build, run the 8 scenarios, tear down (KEEP=1 keeps it running)
 dev/e2e-postgres.sh   # managed Postgres: data plane, 5 nodes, 12 scenarios + measurements
+dev/e2e-apps.sh       # app instances: its own project `oxarium-apps-e2e`, 3 nodes, a registry, 9 scenarios
 ```
 
 **Managed Postgres (iteration 3).** `dev/compose.dataplane.yaml` (project
@@ -435,6 +596,22 @@ The scheduler does not overcommit CPU, so the stack sets
   command only.
 - `dev/integration.sh`: the same dev nodes against the real control plane
   (`../backend`), see "Dev cluster".
+- `tests/apps.rs`: the app supervisor against the in-memory drivers
+  (secrets and pull token, hosts in place, replacement, crash backoff and
+  crash loop on a paused clock, OOM, one-offs, health checks, sleep and
+  wake, memory pressure, cron minutes, overlap, timeout, `instance.run`).
+- `dev/e2e-apps.sh`: app instances on real containerd, in a compose
+  project and network of its own (`oxarium-apps-e2e`; host ports
+  127.0.0.1:18791 and 127.0.0.1:15790 only). Two compute nodes, an edge
+  node whose system workload with identity `http-router` stands in for the
+  HTTP router, and a registry that runs twice on one volume: open for
+  pushes from the host, and with token authentication (RS256 tokens the
+  script signs) for the nodes. Scenarios: 1 start with a token pull,
+  `secret_env`, `hosts`; 2 isolation in both directions; 3 sleep, the wake
+  API with the router's certificate (other certificates 403), coalescing
+  and the timed wakes; 4 the memory-pressure rule; 5 one-offs, crash loop,
+  OOM; 6 the static image; 7 cron and `instance.run`; 8 agent restart and
+  `image.prune`; 9 agent memory and secrets.
 
 ## Driver and crate choices
 
@@ -448,6 +625,7 @@ The scheduler does not overcommit CPU, so the stack sets
 | TLS / PKI | `rustls` 0.23 (ring, TLS 1.3 only), `rcgen` 0.14, `x509-parser` 0.18, `rustls-webpki` | rustls-only like the backend; ring builds statically without cmake. |
 | HTTP | `hyper` 1 + `hyper-util` + `hyper-rustls` | no reqwest; HTTP/1.1 to the control plane. |
 | WireGuard keys | `x25519-dalek` 3 (static secrets, zeroize) | curve25519-dalek ≥ 5.1.0 (RUSTSEC-2026-0620 fixed). |
+| Open connections per instance | `netlink-sys` 0.9 (rust-netlink org), a ctnetlink dump parsed by hand (`network/conntrack.rs`) | the one view that covers runc and gVisor without entering the sandbox; no `conntrack` binary, no extra crate for a 150-line parser. |
 | CLI | hand-written parser | four subcommands do not justify clap's size. |
 
 `cargo deny check` (same policy as `backend/deny.toml`; `h2` is allowed
@@ -504,6 +682,45 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
      report `pending` ("waiting for an initialisation slot"). Wakes and
      restarts are not limited.
 
+7. **App instances (iteration 4):**
+   - `image_pull.token` is used as it is, as `Authorization: Bearer` for
+     the registry of the image; `image_pull.registry` must be the image's
+     registry (`host[:port]`), otherwise the spec is invalid. The agent
+     does not talk to a token endpoint.
+   - `sleep_after_s` is accepted from 10 s to 7 days; `stop_grace_s` 1–600
+     (default 10); `health.start_timeout_s` 1–3600 (default 60);
+     `schedule.timeout_s` 1–3600 (default 900).
+   - The app fields need `network: bridge` and no `identity`: a system
+     workload cannot carry them (invalid spec).
+   - A generation change of the same instance id whose image, command,
+     args, `env`, `secret_env`, resources, ports, sandbox or `restart`
+     changed replaces the container in place, break-before-make, at the
+     same address (the contract expects such changes under a new id).
+   - Crash loop: the instance is reported `failed` (`crash_loop: …`) and
+     still restarted every 60 s; it leaves `failed` after 60 s of running.
+     Between single failures it reports `starting` with the reason.
+   - A cron instance reports `running` between runs and `stopped` only when
+     the desired state says so. `restart`, `sleep_after_s` and `health`
+     have no effect on it. The first run is for the first due minute after
+     the instance arrived; missed minutes are not made up.
+   - Isolation is stricter than "different groups never reach each other":
+     besides the group rule, no instance with `isolation` reaches any
+     instance or node address directly, whatever the group (only its
+     routers). All IPv6 on the instance bridge is dropped (instances have
+     no IPv6 address).
+   - The idle rule counts connections in the kernel's connection tracking
+     table. A client that vanished without closing counts until the
+     kernel's timeout (or the app's keep-alive) ends the entry; requests
+     that open and close between two counts are not seen (a router that
+     wakes the instance resets the idle clock through the wake API).
+   - `secret_env` reaches the container through the OCI spec, which
+     containerd stores (root only) like every container's environment.
+   - The root filesystem of an app container is writable; the spec has no
+     field to ask for a read-only one.
+   - `image.prune` and the agent's own image collection (every 10 minutes,
+     images no desired instance uses) both exist; `bytes_freed` counts only
+     what the operation itself removed.
+
 ## What the backend must match
 
 - The agent listener must send the **fleet CA in its certificate chain**
@@ -536,6 +753,55 @@ because gRPC needs HTTP/2 — client-only, over the local socket) and
   with SAN `urn:oxarium:service:db-router:<id>`; it must verify the server
   certificate against the fleet CA and SAN `urn:oxarium:node:<node_id>`
   (the router in `../router` does).
+- App instances (`kind: "container"`):
+  - `image` by digest; `image_pull: { registry, token }` with `registry`
+    equal to the image's registry (`host[:port]`) and a `token` the
+    registry accepts as `Authorization: Bearer` for pulling that
+    repository (≤ 16 KiB; characters of a JWT). It is used when the node
+    pulls: on first start, after `image.prune` or a new node, so it must be
+    valid then; a sleeping or running instance needs none.
+  - `secret_env`: an object of strings; a name may not also be in `env`.
+  - Unknown members of the spec are an `invalid_spec` (the instance fails
+    alone).
+  - `ports`: the first TCP port (or `health.port`) is where a wake sends
+    the client; an instance with `sleep_after_s` needs a TCP port.
+  - `health`: `{ http_path | null, port, interval_s, timeout_s,
+    failure_threshold, start_timeout_s }`; `http_path: null` is a TCP
+    check.
+  - `isolation`: `group` 1–64 characters of `[A-Za-z0-9._:-]`,
+    `ingress_from` ≤ 64 CIDRs, `egress_routers` ≤ 16 IPv4 addresses.
+    Routers must listen on 80 (HTTP) and 5432 (databases) on those
+    addresses; `ingress_from` must cover the addresses the HTTP router
+    connects from (its node's overlay address).
+  - `hosts`: ≤ 64 lower-case names → IPv4 addresses.
+  - `schedule`: `{ cron, timeout_s }`, five fields, UTC.
+  - To change `env`, `secret_env`, `image`, `resources`, `ports` or
+    `sandbox`, list a new instance id and remove the old one after the
+    routes moved (the agent replaces a same-id instance break-before-make).
+  - `desired_state: "stopped"` stops the task and keeps the container.
+- App reports: `state` is `pending`, `pulling`, `starting`, `running`,
+  `sleeping`, `stopping`, `stopped` or `failed`; `message` starts with
+  `image_pull_failed`, `crash_loop`, `start_timeout`, `unhealthy`,
+  `sandbox_unavailable`, `invalid_spec` or describes the last exit. The
+  `app` block is in every report of an app instance; `runs` only for cron
+  instances. A finished run is listed until a report that contained it got
+  a `2xx`; record runs by `(instance, scheduled_for, state)` and expect to
+  see one more than once if an answer was lost. A manual run
+  (`instance.run`) has the second it started as `scheduled_for`.
+  Connection counts and usage numbers do not trigger a report of their
+  own; they travel with the next periodic one.
+- The HTTP router calls the wake API with `POST {}` and a client
+  certificate with SAN `urn:oxarium:service:http-router:<id>`, for app
+  instances only, and should call it for every request to an instance it
+  believes asleep or has not used for a while: the call is what resets the
+  instance's idle clock. `409 instance_not_wakeable` means the instance is
+  stopped, failed or a cron instance: do not retry it.
+- `instance.run { instance_id }` → `{ started }`; fails with
+  `not_a_cron_instance`, `instance_not_found`, `instance_not_running`
+  (desired state stopped) or `instance_not_ready` (image not pulled yet).
+  `image.prune { keep: ["sha256:…"] }` → `{ bytes_freed }`.
+  `instance.restart` works for app services (not for one-offs or cron
+  instances: `instance_not_running`).
 - Postgres operation params: `postgres.backup {instance_id}` → result
   `{backup}`; `postgres.system_migration {instance_id, name, sql}` →
   `{applied}`; `postgres.extension_drop {instance_id, name}` (fails with
