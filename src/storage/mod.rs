@@ -12,6 +12,7 @@
 //! records the quota and the owning instance and is out of their reach.
 
 pub mod dir;
+pub mod disk;
 pub mod zfs;
 
 use std::collections::HashMap;
