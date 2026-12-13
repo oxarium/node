@@ -187,7 +187,12 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
 /// `pg_hba.conf`: the superuser only over the socket (peer, mapped), the
 /// tenant roles only to `main`, with SCRAM, from `allow`. `locked` removes
 /// every network rule (before a move).
-pub fn pg_hba(allow: &[Ipv4Net], locked: bool) -> String {
+///
+/// `routers` are the DB routers' addresses (`ingress_from`, and the bridge
+/// gateway a router on this node connects from). The role `platform`
+/// (Unified Auth, created by a system migration) is admitted only from
+/// them and refused from anywhere else, whatever `allow` holds.
+pub fn pg_hba(allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
     let mut out = String::from(
         "# Managed by oxarium-node. Changes are overwritten.\n\
          local all postgres peer map=oxarium\n\
@@ -195,6 +200,12 @@ pub fn pg_hba(allow: &[Ipv4Net], locked: bool) -> String {
          host all postgres 0.0.0.0/0 reject\n\
          host all postgres ::/0 reject\n",
     );
+    if !locked {
+        for net in routers {
+            let _ = writeln!(out, "host main platform {net} scram-sha-256");
+        }
+    }
+    out.push_str("host all platform 0.0.0.0/0 reject\nhost all platform ::/0 reject\n");
     if !locked {
         for net in allow {
             let _ = writeln!(out, "host main all {net} scram-sha-256");
@@ -325,11 +336,45 @@ mod tests {
         assert!(conf.contains("max_connections = '20'"));
         assert!(conf.contains("wal-push %p"));
         assert!(!conf.contains(S3_SECRET));
-        let hba = pg_hba(&["10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"))], false);
+        let router: Ipv4Net = "10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"));
+        let hba = pg_hba(&[router], &[router], false);
         assert!(hba.contains("host main all 10.90.0.3/32 scram-sha-256"));
         assert!(hba.find("host all postgres 0.0.0.0/0 reject") < hba.find("host main all"));
-        let locked = pg_hba(&["10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"))], true);
+        let locked = pg_hba(&[router], &[router], true);
         assert!(!locked.contains("scram-sha-256"));
+        assert!(locked.contains("host all platform 0.0.0.0/0 reject"));
+    }
+
+    /// Postgres uses the first matching line: `platform` meets its router
+    /// lines and then its reject lines before any line for `all` users.
+    #[test]
+    fn hba_admits_platform_only_from_routers() {
+        let net = |s: &str| -> Ipv4Net { s.parse().unwrap_or_else(|e| panic!("{e}")) };
+        let routers = [net("10.90.0.3/32"), net("10.96.0.1/32")];
+        let allow = [net("10.90.0.3/32"), net("10.96.0.1/32"), net("10.90.0.0/16")];
+        let hba = pg_hba(&allow, &routers, false);
+        let first_platform = |addr: &str| -> Option<String> {
+            hba.lines()
+                .filter(|l| l.starts_with("host "))
+                .find(|l| {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    let user_matches = f[2] == "platform" || f[2] == "all";
+                    let ip: Ipv4Addr = addr.parse().unwrap_or_else(|e| panic!("{e}"));
+                    let net_matches = f[3].parse::<Ipv4Net>().is_ok_and(|n| n.contains(ip));
+                    user_matches && net_matches
+                })
+                .map(str::to_owned)
+        };
+        assert_eq!(first_platform("10.90.0.3").as_deref(), Some("host main platform 10.90.0.3/32 scram-sha-256"));
+        assert_eq!(first_platform("10.96.0.1").as_deref(), Some("host main platform 10.96.0.1/32 scram-sha-256"));
+        // Another address that `allow` admits for tenant roles: refused.
+        assert_eq!(first_platform("10.90.4.4").as_deref(), Some("host all platform 0.0.0.0/0 reject"));
+        assert!(
+            hba.find("host all platform 0.0.0.0/0 reject") < hba.find("host main all 10.90.0.0/16"),
+            "the platform reject precedes the tenant lines"
+        );
+        // Tenant roles still reach `main` from `allow`.
+        assert!(hba.contains("host main all 10.90.0.0/16 scram-sha-256"));
     }
 
     #[test]

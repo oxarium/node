@@ -622,14 +622,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let layout = self.layout()?.clone();
         let io = |e: std::io::Error| format!("cannot write instance files: {e}");
         let pg = Some((files::PG_UID, files::PG_GID));
+        // `ingress_from` holds the DB routers' overlay addresses and
+        // `node_sources` the bridge gateway a router on this node connects
+        // from: every source here is a router.
         let mut allow = d.spec.ingress_from.clone();
         allow.extend(d.node_sources.iter().copied());
         let mut changed = false;
         changed |= layout
             .write(&layout.conf("postgresql.conf"), &files::postgresql_conf(&d.spec, self.address), 0o644, None)
             .map_err(io)?;
-        changed |=
-            layout.write(&layout.conf("pg_hba.conf"), &files::pg_hba(&allow, locked), 0o644, None).map_err(io)?;
+        changed |= layout
+            .write(&layout.conf("pg_hba.conf"), &files::pg_hba(&allow, &allow, locked), 0o644, None)
+            .map_err(io)?;
         changed |= layout.write(&layout.conf("pg_ident.conf"), files::PG_IDENT, 0o644, None).map_err(io)?;
         layout.write(&layout.conf("bootstrap.env"), &files::bootstrap_env(&d.spec.init), 0o644, None).map_err(io)?;
         match &d.spec.backup {
