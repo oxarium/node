@@ -367,10 +367,14 @@ fn pg_time(t: OffsetDateTime) -> String {
 }
 
 /// `restore.conf`: archive recovery from the source prefix, promoted at
-/// the target.
+/// the target. A segment that was never archived in full is read from the
+/// `.partial` copy the agent shipped while it was written (RPO of paid
+/// databases, [`super::walg::wal_tail_push`]); its zero padding ends the
+/// replay there.
 pub fn restore_conf(target: &RestoreTarget) -> String {
     let mut out = String::from("# Managed by oxarium-node: archive recovery of a restore.\n");
-    let _ = writeln!(out, "restore_command = '{WALG} --config {WALG_RESTORE_CONFIG} wal-fetch %f %p'");
+    let fetch = format!("{WALG} --config {WALG_RESTORE_CONFIG} wal-fetch");
+    let _ = writeln!(out, "restore_command = '{fetch} %f %p || {fetch} %f.partial %p'");
     out.push_str("recovery_target_timeline = 'latest'\nrecovery_target_action = 'promote'\n");
     match target {
         RestoreTarget::Latest => {}
@@ -510,6 +514,14 @@ mod tests {
             restore_conf(&RestoreTarget::Time(t)).contains("recovery_target_time = '2025-12-06 05:46:40.000000+00'")
         );
         assert!(restore_conf(&RestoreTarget::Backup("base_x".into())).contains("recovery_target = 'immediate'"));
+        assert!(
+            restore_conf(&RestoreTarget::Latest).contains(
+                "restore_command = '/usr/local/bin/wal-g --config /var/lib/postgresql/secrets/walg-restore.json \
+                 wal-fetch %f %p || /usr/local/bin/wal-g --config /var/lib/postgresql/secrets/walg-restore.json \
+                 wal-fetch %f.partial %p'\n"
+            ),
+            "a segment never archived in full comes from the shipped partial"
+        );
         let env = bootstrap_env(&InitSpec::Restore {
             from_prefix: "databases/x/".into(),
             target: RestoreTarget::Time(t),

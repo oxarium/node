@@ -334,6 +334,12 @@ END $do$;",
 /// One row: client backends (tenant sessions), database size, archiver
 /// state, the next transaction id (moves only when something was written)
 /// and whether the server is still recovering.
+/// The segment and offset the server has flushed WAL to, and the segment
+/// size in bytes (fails during recovery: nothing to ship then).
+pub const WAL_POSITION: &str = "SELECT w.file_name, w.file_offset::text, \
+    (SELECT setting FROM pg_settings WHERE name = 'wal_segment_size') \
+    FROM pg_walfile_name_offset(pg_current_wal_flush_lsn()) w";
+
 pub const STATS: &str = "SELECT \
     (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND usename IS DISTINCT FROM 'postgres' AND pid <> pg_backend_pid())::text, \
     (SELECT pg_database_size(oid) FROM pg_database WHERE datname = 'main')::text, \

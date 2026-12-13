@@ -75,6 +75,10 @@ pub struct Config {
     pub backup_disk_rate_limit: u64,
     /// Bytes per second a base backup may upload (`WALG_NETWORK_RATE_LIMIT`).
     pub backup_network_rate_limit: u64,
+    /// Seconds between two shipments of the WAL a paid database is writing
+    /// (its RPO when the node is lost; database.md). 0 turns it off (RPO
+    /// back to `archive_timeout`); 1 to 60, default 3.
+    pub wal_tail_seconds: u64,
 }
 
 impl Default for Config {
@@ -116,6 +120,7 @@ impl Default for Config {
             insecure_upload_hosts: Vec::new(),
             wake_memory_reserve_bytes: crate::app::pressure::DEFAULT_RESERVE_BYTES,
             backup_disk_rate_limit: 64 * 1024 * 1024,
+            wal_tail_seconds: 3,
             backup_network_rate_limit: 32 * 1024 * 1024,
         }
     }
@@ -187,6 +192,7 @@ struct FileConfig {
     insecure_upload_hosts: Option<Vec<String>>,
     wake_memory_reserve_bytes: Option<u64>,
     backup_disk_rate_limit: Option<u64>,
+    wal_tail_seconds: Option<u64>,
     backup_network_rate_limit: Option<u64>,
     storage: Option<FileStorage>,
     insecure_registries: Option<Vec<String>>,
@@ -254,6 +260,14 @@ impl Config {
         match prefetch {
             Some(n) if (10..=95).contains(&n) => c.prefetch_disk_percent = n,
             _ => errors.push("prefetch_disk_percent must be between 10 and 95".to_owned()),
+        }
+        let wal_tail = match env("OXARIUM_NODE_WAL_TAIL_SECONDS") {
+            Some(v) => v.parse::<u64>().ok(),
+            None => Some(file.wal_tail_seconds.unwrap_or(c.wal_tail_seconds)),
+        };
+        match wal_tail {
+            Some(n) if n <= 60 => c.wal_tail_seconds = n,
+            _ => errors.push("wal_tail_seconds must be between 0 and 60".to_owned()),
         }
         let storage = file.storage.unwrap_or_default();
         set!(storage_dir, file.storage_dir.or(storage.dir), "OXARIUM_NODE_STORAGE_DIR");

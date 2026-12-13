@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use super::files::{PG_GID, PG_UID, PGDATA, WALG, WALG_CONFIG, walg_env};
+use super::files::{MOUNT, PG_GID, PG_UID, PGDATA, WALG, WALG_CONFIG, walg_env};
 use super::spec::BackupMode;
 use crate::protocol::types::BackupReport;
 use crate::runtime::ExecRequest;
@@ -53,6 +53,63 @@ pub fn backup_push(mode: BackupMode, limits: RateLimits) -> ExecRequest {
         request.env.push(format!("WALG_NETWORK_RATE_LIMIT={}", limits.network));
     }
     request
+}
+
+/// Ships the flushed part of the WAL segment being written (RPO of paid
+/// databases, database.md): its first `offset` bytes, zero-padded to the
+/// segment size, pushed as `<file>.partial` (overwriting the previous one;
+/// the zeros compress to nothing). A restore falls back to it when the
+/// segment was never archived in full ([`super::files::restore_conf`]). The
+/// copy lives on the volume, outside `PGDATA`, and is removed afterwards.
+/// The arguments come from the server itself and are checked by
+/// [`wal_position`].
+pub fn wal_tail_push(mode: BackupMode, at: &WalPosition) -> ExecRequest {
+    let script = format!(
+        "set -eu\n\
+         d={MOUNT}/state/wal-tail\n\
+         rm -rf \"$d\"; mkdir -m 700 \"$d\"\n\
+         head -c \"$2\" \"{PGDATA}/pg_wal/$1\" > \"$d/$1.partial\"\n\
+         truncate -s \"$3\" \"$d/$1.partial\"\n\
+         st=0; {WALG} --config {WALG_CONFIG} wal-push \"$d/$1.partial\" || st=$?\n\
+         rm -rf \"$d\"\n\
+         exit $st\n"
+    );
+    let mut request = exec(mode, &[], Duration::from_secs(60));
+    request.args = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        script,
+        "wal-tail".to_owned(),
+        at.file.clone(),
+        at.offset.to_string(),
+        at.segment_bytes.to_string(),
+    ];
+    request
+}
+
+/// Where the server has flushed WAL to: the segment file, the offset in it
+/// and the segment size ([`super::sql::WAL_POSITION`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalPosition {
+    pub file: String,
+    pub offset: u64,
+    pub segment_bytes: u64,
+}
+
+/// Checks a `WAL_POSITION` row: a 24-hex-digit segment name and an offset
+/// inside a segment of 1 MiB to 1 GiB (a power of two). `None` at the very
+/// start of a segment (nothing to ship) or for anything else.
+pub fn wal_position(file: Option<&str>, offset: Option<&str>, size: Option<&str>) -> Option<WalPosition> {
+    let file = file?;
+    let offset: u64 = offset?.parse().ok()?;
+    let segment_bytes: u64 = size?.parse().ok()?;
+    let name_ok = file.len() == 24 && file.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+    let size_ok = segment_bytes.is_power_of_two() && ((1 << 20)..=(1 << 30)).contains(&segment_bytes);
+    (name_ok && size_ok && offset > 0 && offset < segment_bytes).then(|| WalPosition {
+        file: file.to_owned(),
+        offset,
+        segment_bytes,
+    })
 }
 
 pub fn backup_list(mode: BackupMode) -> ExecRequest {
@@ -130,6 +187,33 @@ pub fn redact_tail(text: &str, secrets: &[&str], max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_positions_and_the_tail_push() {
+        let mib16 = Some("16777216");
+        let at = wal_position(Some("00000001000000000000002A"), Some("8192"), mib16);
+        assert_eq!(
+            at,
+            Some(WalPosition { file: "00000001000000000000002A".into(), offset: 8192, segment_bytes: 16_777_216 })
+        );
+        assert!(wal_position(Some("00000001000000000000002A"), Some("0"), mib16).is_none(), "nothing written yet");
+        assert!(wal_position(Some("00000001000000000000002A"), Some("16777216"), mib16).is_none());
+        assert!(wal_position(Some("0000000100000000000002a"), Some("1"), mib16).is_none(), "23 digits");
+        assert!(wal_position(Some("00000001000000000000002a"), Some("1"), mib16).is_none(), "lower case");
+        assert!(wal_position(Some("../../etc/passwd/000000000"), Some("1"), mib16).is_none());
+        assert!(wal_position(Some("00000001000000000000002A"), Some("1"), Some("1000")).is_none());
+        assert!(wal_position(Some("00000001000000000000002A"), None, mib16).is_none());
+        let Some(at) = at else { panic!("position") };
+        let r = wal_tail_push(BackupMode::Pitr, &at);
+        assert_eq!(r.args[..2], ["/bin/sh".to_owned(), "-c".to_owned()]);
+        assert_eq!(r.args[3..], ["wal-tail", "00000001000000000000002A", "8192", "16777216"].map(str::to_owned));
+        let script = &r.args[2];
+        assert!(script.contains("head -c \"$2\" \"/var/lib/postgresql/data/pg_wal/$1\""), "{script}");
+        assert!(script.contains("wal-push \"$d/$1.partial\""), "{script}");
+        assert!(script.contains("d=/var/lib/postgresql/state/wal-tail"), "on the volume, outside PGDATA");
+        assert!(!script.contains("00000001000000000000002A"), "values only as arguments");
+        assert_eq!((r.uid, r.gid), (PG_UID, PG_GID));
+    }
 
     #[test]
     fn backup_list_parsing() {

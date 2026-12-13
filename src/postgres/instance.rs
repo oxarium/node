@@ -34,7 +34,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::files::{self, Layout};
-use super::spec::{InitSpec, PostgresSpec};
+use super::spec::{BackupMode, InitSpec, PostgresSpec};
 use super::wire::{PgConn, PgError};
 use super::{OpResult, PgDesired, PgOp, PgView, Phase, sql, walg};
 use crate::backoff::Backoff;
@@ -96,6 +96,9 @@ pub struct PgContext<R, N> {
     pub budget: crate::budget::Budget,
     /// `backup-push` rate limits.
     pub backup_limits: walg::RateLimits,
+    /// How often a paid (PITR) database ships the WAL it is writing
+    /// ([`walg::wal_tail_push`]); `None` turns it off.
+    pub wal_tail: Option<Duration>,
     /// New clusters initialising at once on this node (`initdb` and the
     /// first bootstrap are I/O heavy; wakes and restarts are not limited).
     pub init_slots: Arc<Semaphore>,
@@ -347,6 +350,14 @@ struct Actor<R, N> {
     activity: Vec<OomActivity>,
     /// The previous CPU sample: when, and the cgroup's `usage_usec`.
     last_cpu: Option<(Instant, u64)>,
+    /// The next look at the WAL being written (paid databases).
+    wal_tail_at: Instant,
+    /// The push of the WAL being written, running next to the loop.
+    wal_tail_job: Option<JoinHandle<Result<String, String>>>,
+    /// What the last push started with (not shipped again).
+    wal_tail_sent: Option<walg::WalPosition>,
+    /// The last push failed (logged once until one succeeds).
+    wal_tail_failing: bool,
 }
 
 /// Starts the task of one instance. `desired: None` retires whatever
@@ -414,6 +425,10 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         boost: None,
         oom_seen: 0,
         activity: Vec::new(),
+        wal_tail_at: Instant::now(),
+        wal_tail_job: None,
+        wal_tail_sent: None,
+        wal_tail_failing: false,
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, task }
@@ -550,6 +565,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         if matches!(self.phase, Phase::Stopping | Phase::Retiring) || self.check_task {
             at = at.min(Instant::now() + Duration::from_secs(1));
+        }
+        if self.desired.as_ref().is_some_and(|d| self.wal_tail_every(d).is_some()) {
+            at = at.min(self.wal_tail_at);
         }
         at.max(Instant::now() + Duration::from_millis(5))
     }
@@ -1308,6 +1326,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             // The quota may have changed with the spec.
             self.check_quota().await;
         }
+        if Instant::now() >= self.wal_tail_at {
+            self.ship_wal_tail(d).await;
+        }
         if Instant::now() >= self.next_tick {
             self.tick(d).await;
         }
@@ -1777,6 +1798,58 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.persisted.catalogue_at = Some(OffsetDateTime::now_utc());
         self.save().await;
+    }
+
+    /// How often this instance ships the WAL it is writing: paid (PITR)
+    /// databases while they run, when the node does it at all.
+    fn wal_tail_every(&self, d: &PgDesired) -> Option<Duration> {
+        let every = self.ctx.wal_tail?;
+        let pitr = d.spec.archives().is_some_and(|b| b.mode == BackupMode::Pitr);
+        (pitr && self.phase == Phase::Running && self.container.is_some()).then_some(every)
+    }
+
+    /// Ships the WAL flushed since the last look (RPO of paid databases,
+    /// database.md): one push at a time, next to the loop; nothing when no
+    /// WAL was written.
+    async fn ship_wal_tail(&mut self, d: &PgDesired) {
+        let Some(every) = self.wal_tail_every(d) else { return };
+        self.wal_tail_at = Instant::now() + every;
+        if self.wal_tail_job.as_ref().is_some_and(|j| !j.is_finished()) {
+            return;
+        }
+        if let Some(job) = self.wal_tail_job.take() {
+            match job.await.unwrap_or_else(|e| Err(format!("wal tail task ended: {e}"))) {
+                Ok(_) if self.wal_tail_failing => {
+                    self.wal_tail_failing = false;
+                    tracing::info!(instance = %self.id, "shipping the WAL being written again");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.wal_tail_sent = None;
+                    if !self.wal_tail_failing {
+                        tracing::warn!(instance = %self.id, error = %e, "shipping the WAL being written failed");
+                    }
+                    self.wal_tail_failing = true;
+                }
+            }
+        }
+        let Ok(mut c) = self.connect("postgres").await else { return };
+        let rows = c.query(sql::WAL_POSITION, SQL_TIMEOUT).await;
+        c.close().await;
+        let Some(row) = rows.ok().and_then(|r| r.into_iter().next()) else { return };
+        let col = |i: usize| row.get(i).cloned().flatten();
+        let Some(at) = walg::wal_position(col(0).as_deref(), col(1).as_deref(), col(2).as_deref()) else { return };
+        if self.wal_tail_sent.as_ref() == Some(&at) {
+            return;
+        }
+        let (Some(b), Some(c)) = (d.spec.archives(), &self.container) else { return };
+        let request = walg::wal_tail_push(b.mode, &at);
+        let runtime = self.ctx.runtime.clone();
+        let container_id = c.id.clone();
+        let secrets = owned_secrets(&d.spec);
+        self.wal_tail_sent = Some(at);
+        self.wal_tail_job =
+            Some(tokio::spawn(async move { exec_walg(&*runtime, &container_id, request, &secrets).await }));
     }
 
     /// Starts a base backup unless one is running; `waiter` gets its result.

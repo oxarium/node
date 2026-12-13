@@ -190,6 +190,7 @@ fn reconciler_settings(config: &Config, node: &NodeRecord) -> Settings {
             disk: config.backup_disk_rate_limit,
             network: config.backup_network_rate_limit,
         },
+        wal_tail: (config.wal_tail_seconds > 0).then(|| std::time::Duration::from_secs(config.wal_tail_seconds)),
     }
 }
 

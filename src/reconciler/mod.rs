@@ -102,6 +102,8 @@ pub struct Settings {
     pub wake_memory_reserve_bytes: u64,
     /// `backup-push` rate limits (#38).
     pub backup_limits: crate::postgres::walg::RateLimits,
+    /// How often paid databases ship the WAL they are writing (`None`: off).
+    pub wal_tail: Option<Duration>,
     /// Workspaces of `build` instances.
     pub build_dir: PathBuf,
     /// The path whose disk the agent reports (images live there).
@@ -428,6 +430,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             // database and runs inside its 256 MiB limit on the free tier.
             budget,
             backup_limits: settings.backup_limits,
+            wal_tail: settings.wal_tail,
             init_slots: Arc::new(Semaphore::new(4)),
             pressure,
         });
