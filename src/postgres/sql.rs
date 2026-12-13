@@ -33,6 +33,26 @@ fn create_role_if_missing(out: &mut String, role: &str, login: bool) {
     );
 }
 
+/// An open transaction left idle this long is ended (it blocks DDL and
+/// pins the vacuum horizon).
+pub const IDLE_IN_TRANSACTION_MS: u32 = 60_000;
+/// Longest transaction of the runtime roles (`app`, `readonly`,
+/// `project_*`); never shorter than their `statement_timeout`.
+pub const TRANSACTION_TIMEOUT_MS: u32 = 300_000;
+
+/// Transaction timeouts of a runtime role. Role settings apply to new
+/// sessions only: existing sessions keep theirs until they reconnect.
+/// `migration` gets longer ones (bulk loads and DDL), and the platform's own
+/// sessions (superuser over the socket, `platform`) none.
+fn tenant_transaction_timeouts(out: &mut String, role: &str, statement_timeout_ms: u32) {
+    let _ = writeln!(out, "ALTER ROLE {role} SET idle_in_transaction_session_timeout = {IDLE_IN_TRANSACTION_MS};");
+    let _ = writeln!(
+        out,
+        "ALTER ROLE {role} SET transaction_timeout = {};",
+        TRANSACTION_TIMEOUT_MS.max(statement_timeout_ms)
+    );
+}
+
 const TENANT_ATTRIBUTES: &str = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT";
 
 /// Cluster-wide part, run on database `postgres`: platform and tenant roles
@@ -52,9 +72,12 @@ pub fn roles(spec: &PostgresSpec) -> String {
             TenantRole::Migration => {
                 let _ = writeln!(out, "ALTER ROLE migration SET lock_timeout = '10s';");
                 let _ = writeln!(out, "ALTER ROLE migration SET statement_timeout = '15min';");
+                let _ = writeln!(out, "ALTER ROLE migration SET idle_in_transaction_session_timeout = '10min';");
+                let _ = writeln!(out, "ALTER ROLE migration SET transaction_timeout = 0;");
             }
             TenantRole::App | TenantRole::Readonly => {
                 let _ = writeln!(out, "ALTER ROLE {name} SET statement_timeout = {};", spec.statement_timeout_ms);
+                tenant_transaction_timeouts(&mut out, &ident(name), spec.statement_timeout_ms);
             }
         }
     }
@@ -69,6 +92,7 @@ pub fn roles(spec: &PostgresSpec) -> String {
             literal(p.verifier.expose())
         );
         let _ = writeln!(out, "ALTER ROLE {} SET statement_timeout = {};", ident(&p.role), spec.statement_timeout_ms);
+        tenant_transaction_timeouts(&mut out, &ident(&p.role), spec.statement_timeout_ms);
     }
     out.push_str(
         "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;\nREVOKE CONNECT ON DATABASE template1 FROM PUBLIC;\n",
@@ -319,9 +343,23 @@ mod tests {
         assert!(sql.contains("ALTER ROLE app SET statement_timeout = 30000;"));
         assert!(sql.contains("ALTER ROLE readonly SET statement_timeout = 30000;"));
         assert!(sql.contains("ALTER ROLE migration SET lock_timeout = '10s';"));
+        assert!(sql.contains("ALTER ROLE \"app\" SET idle_in_transaction_session_timeout = 60000;"));
+        assert!(sql.contains("ALTER ROLE \"app\" SET transaction_timeout = 300000;"));
+        assert!(sql.contains("ALTER ROLE \"readonly\" SET transaction_timeout = 300000;"));
+        assert!(sql.contains("ALTER ROLE migration SET idle_in_transaction_session_timeout = '10min';"));
+        assert!(sql.contains("ALTER ROLE migration SET transaction_timeout = 0;"));
         assert!(sql.contains("GRANT pg_read_all_data TO readonly;"));
         assert!(!sql.contains("oxarium_system"), "project databases have no system role");
         assert!(!sql.to_ascii_uppercase().contains(" SUPERUSER "), "{sql}");
+    }
+
+    #[test]
+    fn transaction_timeout_never_undercuts_the_statement_timeout() {
+        let mut v = sample();
+        v["statement_timeout_ms"] = serde_json::json!(600_000);
+        let sql = roles(&spec(v));
+        assert!(sql.contains("ALTER ROLE \"app\" SET transaction_timeout = 600000;"), "{sql}");
+        assert!(sql.contains("ALTER ROLE \"app\" SET idle_in_transaction_session_timeout = 60000;"));
     }
 
     #[test]
@@ -355,6 +393,8 @@ mod tests {
         let r = roles(&s);
         assert!(r.contains("CREATE ROLE \"oxarium_system\" NOLOGIN"));
         assert!(r.contains("ALTER ROLE \"project_ab12\" SET statement_timeout = 30000;"));
+        assert!(r.contains("ALTER ROLE \"project_ab12\" SET idle_in_transaction_session_timeout = 60000;"));
+        assert!(r.contains("ALTER ROLE \"project_ab12\" SET transaction_timeout = 300000;"));
         let m = main(&s);
         assert!(m.contains("CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION oxarium_system;"));
         assert!(m.contains("CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;"));
