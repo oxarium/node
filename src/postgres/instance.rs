@@ -345,6 +345,8 @@ struct Actor<R, N> {
     oom_seen: u64,
     /// The last tick's activity snapshot (reported with the next kill).
     activity: Vec<OomActivity>,
+    /// The previous CPU sample: when, and the cgroup's `usage_usec`.
+    last_cpu: Option<(Instant, u64)>,
 }
 
 /// Starts the task of one instance. `desired: None` retires whatever
@@ -406,6 +408,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         check_task: false,
         init_permit: None,
         verify_permit: None,
+        last_cpu: None,
         backup_job: None,
         stop_backup_tried: false,
         boost: None,
@@ -594,6 +597,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     fn publish(&mut self) {
         let mut report = self.persisted.report.clone();
+        // Usage of a running server only: a sleeping one writes nothing.
+        if self.phase != Phase::Running {
+            report.cpu_millis = None;
+            report.memory_bytes = None;
+        }
         if let Some(spec) = self.spec()
             && let Some(b) = &spec.backup
         {
@@ -943,6 +951,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         // A limit still lifted for the previous task is written back first.
         self.boost = None;
+        self.last_cpu = None;
+        self.persisted.report.cpu_millis = None;
         if let Err(e) = self.write_files(d, false) {
             self.fail(e);
             return;
@@ -1363,6 +1373,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Some(rows) = activity {
             self.activity = parse_activity(rows);
         }
+        self.sample_usage();
         let Some(row) = row else {
             self.check_task = true;
             self.detect_exit().await;
@@ -1414,6 +1425,23 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         }
         self.maybe_sleep(d, clients).await;
+    }
+
+    /// CPU (since the previous tick) and memory of the running task's cgroup.
+    fn sample_usage(&mut self) {
+        let Some(c) = &self.container else { return };
+        let Some(usage) = self.ctx.runtime.cgroup_dir(&c.id).as_deref().and_then(crate::metrics::cgroup_usage) else {
+            return;
+        };
+        let now = Instant::now();
+        let r = &mut self.persisted.report;
+        r.memory_bytes = Some(usage.memory_bytes);
+        if let Some((at, before)) = self.last_cpu {
+            let wall = now.duration_since(at).as_micros().max(1) as u64;
+            let used = usage.cpu_usage_usec.saturating_sub(before);
+            r.cpu_millis = Some(u32::try_from(used.saturating_mul(1000) / wall).unwrap_or(u32::MAX));
+        }
+        self.last_cpu = Some((now, usage.cpu_usage_usec));
     }
 
     fn backup_due_at(&self) -> Option<Instant> {

@@ -168,7 +168,11 @@ impl InstanceReport {
             || self.started_at != new.started_at
             || self.healthy != new.healthy
             || self.address != new.address
-            || self.postgres != new.postgres
+            || match (&self.postgres, &new.postgres) {
+                (Some(old), Some(new)) => old.notable_change(new),
+                (None, None) => false,
+                _ => true,
+            }
             || self.build != new.build
     }
 }
@@ -289,6 +293,21 @@ pub struct PostgresReport {
     /// A restore verification copy's result (iteration 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationReport>,
+    /// CPU used since the previous sample (millicores) and memory in use, of
+    /// the instance's cgroup (insights.md "Metrics", OB-01). Not a reason
+    /// for a report of their own: they travel with the periodic one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millis: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+impl PostgresReport {
+    /// Whether `new` differs in more than the usage numbers.
+    pub fn notable_change(&self, new: &Self) -> bool {
+        let strip = |r: &Self| Self { cpu_millis: None, memory_bytes: None, ..r.clone() };
+        strip(self) != strip(new)
+    }
 }
 
 /// The checks of a restore verification copy (fleet-protocol "Restore
@@ -448,4 +467,20 @@ pub struct Problem {
     pub title: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_usage_alone_is_not_a_notable_change() {
+        let old = PostgresReport { cpu_millis: Some(10), memory_bytes: Some(1 << 20), ..PostgresReport::default() };
+        let usage = PostgresReport { cpu_millis: Some(250), memory_bytes: Some(2 << 20), ..old.clone() };
+        assert!(!old.notable_change(&usage));
+        let other = PostgresReport { oom_kills: 1, ..usage.clone() };
+        assert!(old.notable_change(&other));
+        let json = serde_json::to_value(PostgresReport::default()).unwrap_or_default();
+        assert!(json.get("cpu_millis").is_none(), "omitted while unknown: {json}");
+    }
 }
