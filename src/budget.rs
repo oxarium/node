@@ -25,6 +25,8 @@ pub const IO_FULL_MAX: f64 = 20.0;
 pub enum Defer {
     /// A restore or build is running.
     Busy,
+    /// Another background job has the node's turn.
+    Turn,
     Memory,
     Cpu,
     Io,
@@ -34,6 +36,7 @@ impl Defer {
     pub fn as_str(self) -> &'static str {
         match self {
             Defer::Busy => "a restore or build is running",
+            Defer::Turn => "another background job is running",
             Defer::Memory => "node memory is short",
             Defer::Cpu => "CPU pressure is high",
             Defer::Io => "I/O pressure is high",
@@ -90,6 +93,25 @@ impl Budget {
 
     pub fn is_busy(&self) -> bool {
         self.inner.busy.load(Ordering::Acquire) > 0
+    }
+
+    /// Takes the background turn now, under a scheduled job's rules, or
+    /// says why not (a restore verification, which must not block its
+    /// instance's task while it waits).
+    pub fn try_background(&self, memory_short: bool) -> Result<OwnedSemaphorePermit, Defer> {
+        let permit = self.inner.background.clone().try_acquire_owned().map_err(|_| Defer::Turn)?;
+        let dir = self.inner.pressure_dir.as_deref();
+        if self.is_busy() {
+            Err(Defer::Busy)
+        } else if memory_short {
+            Err(Defer::Memory)
+        } else if dir.and_then(|d| avg10(&d.join("cpu"), "some")).is_some_and(|v| v > CPU_SOME_MAX) {
+            Err(Defer::Cpu)
+        } else if dir.and_then(|d| avg10(&d.join("io"), "full")).is_some_and(|v| v > IO_FULL_MAX) {
+            Err(Defer::Io)
+        } else {
+            Ok(permit)
+        }
     }
 
     /// Waits for the background turn. A `scheduled` job is then refused
@@ -168,6 +190,15 @@ mod tests {
 
         // One background job at a time.
         std::fs::remove_file(dir.path().join("io")).unwrap_or_else(|e| panic!("{e}"));
+        {
+            let held = budget.try_background(false).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(budget.try_background(false).err(), Some(Defer::Turn), "a try does not wait");
+            drop(held);
+            let busy = budget.busy();
+            assert_eq!(budget.try_background(false).err(), Some(Defer::Busy));
+            drop(busy);
+            assert_eq!(budget.try_background(true).err(), Some(Defer::Memory));
+        }
         let first = budget.background(true, false).await.unwrap_or_else(|e| panic!("{e:?}"));
         let second = tokio::time::timeout(std::time::Duration::from_millis(50), budget.background(false, false)).await;
         assert!(second.is_err(), "the second waits");

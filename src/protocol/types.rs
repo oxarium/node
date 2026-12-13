@@ -286,7 +286,40 @@ pub struct PostgresReport {
     /// while it runs.
     #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
     pub restart_at: Option<OffsetDateTime>,
+    /// A restore verification copy's result (iteration 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationReport>,
 }
+
+/// The checks of a restore verification copy (fleet-protocol "Restore
+/// verification", iteration 8).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerificationReport {
+    /// `passed` or `failed`.
+    pub result: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub restore_ms: u64,
+    pub check_ms: u64,
+    pub size_bytes: Option<u64>,
+    pub tables: Option<u64>,
+    pub checksum_failures: Option<u64>,
+    /// At most [`VERIFY_TABLES_MAX`].
+    pub rows: Vec<TableRows>,
+    /// At most [`VERIFY_ERROR_MAX`] bytes.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableRows {
+    /// `schema.name`, at most [`VERIFY_TABLE_NAME_MAX`] bytes.
+    pub table: String,
+    pub rows: u64,
+}
+
+pub const VERIFY_TABLES_MAX: usize = 5;
+pub const VERIFY_TABLE_NAME_MAX: usize = 130;
+pub const VERIFY_ERROR_MAX: usize = 500;
 
 /// Exits in the window above which the server is in a crash loop.
 pub const CRASH_LOOP_EXITS: usize = 3;
