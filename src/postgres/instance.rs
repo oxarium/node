@@ -165,6 +165,13 @@ fn backup_memory_short(available: Option<u64>) -> bool {
     available.is_some_and(|a| a < BACKUP_MEMORY + crate::app::pressure::DEFAULT_RESERVE_BYTES)
 }
 
+/// The tenant warning (#45): on from 75 % of the quota, off under 70 %, so
+/// a volume near the line does not flap.
+fn disk_high(used: u64, quota: u64, was: bool) -> bool {
+    let percent = u128::from(used) * 100 / u128::from(quota.max(1));
+    if was { percent >= 70 } else { percent >= 75 }
+}
+
 /// The window of [`recent_exits`].
 const CRASH_WINDOW: time::Duration = time::Duration::minutes(10);
 /// Exits kept in the persisted state.
@@ -1734,6 +1741,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Some(v) => v.used_bytes,
             None => return,
         };
+        let high = disk_high(used, spec.volume.quota_bytes, self.persisted.report.disk_high);
+        if high != self.persisted.report.disk_high {
+            tracing::info!(instance = %self.id, used, quota = spec.volume.quota_bytes, high, "volume use crossed the warning level");
+            self.persisted.report.disk_high = high;
+            self.save().await;
+        }
         let over = used >= spec.volume.quota_bytes;
         if over == self.persisted.report.over_quota {
             return;
@@ -1865,6 +1878,15 @@ mod tests {
         assert_eq!(a[0], OomActivity { queryid: Some(-4_235_617_893_214), duration_ms: 8120, usename: "app".into() });
         assert_eq!((a[1].queryid, a[1].duration_ms, a[1].usename.len()), (None, 0, 63));
         assert_eq!(a[2].usename, "migration", "a row without a duration is skipped");
+    }
+
+    #[test]
+    fn disk_warning_starts_at_75_percent_and_ends_under_70() {
+        assert!(!disk_high(749, 1000, false));
+        assert!(disk_high(750, 1000, false));
+        assert!(disk_high(700, 1000, true), "stays on until under 70 %");
+        assert!(!disk_high(699, 1000, true));
+        assert!(disk_high(u64::MAX, u64::MAX, false) && !disk_high(0, 0, false));
     }
 
     #[test]

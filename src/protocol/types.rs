@@ -250,6 +250,10 @@ pub struct PostgresReport {
     pub last_archived_wal_at: Option<OffsetDateTime>,
     pub archive_failing: bool,
     pub over_quota: bool,
+    /// The volume holds 75 % of its quota or more (cleared under 70 %): the
+    /// tenant is warned before writes stop (YouTube P0 #45).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_high: bool,
     /// A setting changed in the configuration that takes effect only when
     /// the server starts next (it is never restarted for it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
