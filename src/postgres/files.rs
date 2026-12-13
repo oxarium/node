@@ -158,12 +158,51 @@ fn mkdir(path: &Path, mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
     Ok(())
 }
 
-/// `postgresql.conf`. `settings` changes need a restart (they are part of
-/// the restart hash); the rest is reloadable.
+/// Platform tuning on top of the image's base configuration, for every
+/// tier (`settings` from the spec come later in the file and win).
+///
+/// It lives here rather than in the image so that a new agent brings it to
+/// running databases with a reload: all of it is reloadable except the
+/// connection reservations ([`RESERVED_CONNECTIONS`]), which Postgres keeps
+/// at their old values (reported as `pending_restart`) until the
+/// database's next start, a wake included.
+pub const PLATFORM_CONF: &str = "\
+random_page_cost = 1.1
+default_toast_compression = 'lz4'
+hash_mem_multiplier = 1.0
+autovacuum_work_mem = '16MB'
+autovacuum_vacuum_scale_factor = 0.05
+autovacuum_analyze_scale_factor = 0.025
+autovacuum_vacuum_insert_scale_factor = 0.05
+log_lock_waits = on
+log_autovacuum_min_duration = '10s'
+log_temp_files = '4MB'
+tcp_keepalives_idle = 60
+tcp_keepalives_interval = 10
+tcp_keepalives_count = 6
+";
+
+/// Two slots for the superuser (the agent, WAL-G) and one for roles with
+/// `pg_use_reserved_connections` (the platform role): a tenant that uses
+/// every connection cannot lock the platform out. Restart-only.
+pub const RESERVED_CONNECTIONS: &str = "superuser_reserved_connections = 2\nreserved_connections = 1\n";
+
+/// Smallest `max_connections` that still leaves tenants slots next to the
+/// reservations (below it the image's defaults stay).
+const MIN_CONNECTIONS_FOR_RESERVATIONS: u32 = 8;
+
+/// `postgresql.conf`. Everything is reloadable; parameters that only take
+/// effect at server start (`max_connections`, `shared_buffers`, …) wait for
+/// the next start instead of forcing one.
 pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
-    let mut out = String::with_capacity(1024);
+    let mut out = String::with_capacity(1536);
     out.push_str("# Managed by oxarium-node. Changes are overwritten.\n");
     let _ = writeln!(out, "include '{BASE_CONF}'");
+    out.push_str(PLATFORM_CONF);
+    let max_connections = spec.settings.get("max_connections").and_then(|v| v.parse::<u32>().ok());
+    if max_connections.is_none_or(|n| n >= MIN_CONNECTIONS_FOR_RESERVATIONS) {
+        out.push_str(RESERVED_CONNECTIONS);
+    }
     let _ = writeln!(out, "listen_addresses = '{address}'");
     out.push_str("port = 5432\n");
     let _ = writeln!(out, "unix_socket_directories = '{SOCKET_DIR}'");
@@ -323,6 +362,14 @@ mod tests {
         assert!(conf.contains("listen_addresses = '10.96.7.12'"));
         assert!(conf.contains("shared_buffers = '32MB'"));
         assert!(conf.contains("max_connections = '20'"));
+        // Platform tuning comes before the tenant's settings, which win.
+        assert!(conf.contains("random_page_cost = 1.1\n"));
+        assert!(conf.contains("reserved_connections = 1\n"));
+        assert!(conf.find("random_page_cost") < conf.find("max_connections = '20'"));
+        assert!(conf.find(BASE_CONF) < conf.find("random_page_cost"));
+        let mut tiny = spec.clone();
+        tiny.settings.insert("max_connections".into(), "5".into());
+        assert!(!postgresql_conf(&tiny, Ipv4Addr::new(10, 96, 7, 12)).contains("reserved_connections"));
         assert!(conf.contains("wal-push %p"));
         assert!(!conf.contains(S3_SECRET));
         let hba = pg_hba(&["10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"))], false);

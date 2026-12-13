@@ -97,6 +97,12 @@ pub fn roles(spec: &PostgresSpec) -> String {
     out.push_str(
         "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;\nREVOKE CONNECT ON DATABASE template1 FROM PUBLIC;\n",
     );
+    // The platform role (created by a system migration in Workspace DBs)
+    // may use the slot kept by `reserved_connections`.
+    out.push_str(
+        "DO $do$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform') THEN \
+         GRANT pg_use_reserved_connections TO platform; END IF; END $do$;\n",
+    );
     out
 }
 
@@ -353,6 +359,7 @@ mod tests {
         assert!(sql.contains("ALTER ROLE migration SET idle_in_transaction_session_timeout = '10min';"));
         assert!(sql.contains("ALTER ROLE migration SET transaction_timeout = 0;"));
         assert!(sql.contains("GRANT pg_read_all_data TO readonly;"));
+        assert!(sql.contains("GRANT pg_use_reserved_connections TO platform;"));
         assert!(!sql.contains("oxarium_system"), "project databases have no system role");
         assert!(!sql.to_ascii_uppercase().contains(" SUPERUSER "), "{sql}");
     }
