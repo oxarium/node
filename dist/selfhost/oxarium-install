@@ -1,0 +1,604 @@
+#!/usr/bin/env bash
+# oxarium-install: the whole Oxarium platform on one server (contract/self-host.md).
+#
+#   oxarium-install install --domain example.com [--s3-endpoint https://<id>.r2.cloudflarestorage.com \
+#       --s3-bucket oxarium --s3-access-key-id <id> --s3-secret-access-key-file /root/s3-secret \
+#       [--s3-region auto] [--s3-path-style] [--s3-prefix <segments/>]] \
+#       [--smtp-url-file /root/smtp-url --mail-from "Oxarium <no-reply@example.com>"] \
+#       [--tls-cert fullchain.pem --tls-key key.pem | --tls self-signed] \
+#       [--version <v> [--base-url <url>] | --from <release dir>] [--sandbox gvisor|runc] \
+#       [--public-port <port>]   (443 is forwarded from another port: the console URL carries it;
+#                                 sign-in and app URLs stay port-less)
+#   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>)
+#   oxarium-install rollback
+#   oxarium-install status
+#   oxarium-install uninstall [--purge]
+#
+# A release is a directory (or oxarium-<v>-linux-amd64.tar.gz) holding oxarium-backend,
+# oxarium-node, dashboard/, db-roles.sql, selfhost/ (units, configs, this script) and
+# manifest.json ({"version", "images": {"router", "http_router", "postgres"}}).
+#
+# Development and tests only: --insecure-registry <host:port>, --insecure-upload-host <host:port>
+# and --instance-hosts <name=ip,...> are passed to the agent.
+set -euo pipefail
+umask 077
+
+PREFIX=/opt/oxarium
+ETC=/etc/oxarium
+UNITS=/etc/systemd/system
+BASE_URL_DEFAULT=https://github.com/oxarium/oxarium/releases/download
+
+# Pinned downloads (the versions node/dev/node/Dockerfile tests with).
+CONTAINERD_VERSION=2.3.8
+CONTAINERD_SHA256=d48f59cc73527a4f3f212e24004ff31e6819515ee0e96f289a3fbd7201c4fda6
+RUNC_VERSION=1.6.0
+RUNC_SHA256=84da88622bbfa6dcccf52262ef52e81847ff5831190be71fdc7db1358bd199a4
+CNI_VERSION=1.10.0
+CNI_SHA256=ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
+GVISOR_RELEASE=20261207.3
+GVISOR_SHA512=0cc9a088a613570655f801da5c6ca259d3c9581fa58bc2c52d50e058e5f50807e00a3ba3e5bdd9337e988363e569c8fe042256f220160c3d5a6bb81fd50a6f93
+# apt.postgresql.org signing key ("PostgreSQL Debian Repository").
+PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+PG_MAJOR=18
+
+die() { echo "oxarium-install: $*" >&2; exit 1; }
+log() { echo "==> $*"; }
+need_root() { [ "$(id -u)" = 0 ] || die "run as root"; }
+
+TMP=""
+cleanup() { if [ -n "$TMP" ]; then rm -rf "$TMP"; fi; }
+trap cleanup EXIT
+tmpdir() { [ -n "$TMP" ] || TMP=$(mktemp -d); }
+
+fetch() { # url dest
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$2" "$1" || die "download failed: $1"
+}
+check_sum() { # algo expected file
+  echo "$2  $3" | "${1}sum" -c --quiet - >/dev/null 2>&1 || die "checksum mismatch for $(basename "$3") (not installed)"
+}
+
+# --- release handling ---------------------------------------------------------
+
+# Puts the release into $PREFIX/releases/<version> and prints the version.
+stage_release() { # from version base_url
+  local from="$1" version="$2" base="$3" src
+  tmpdir
+  if [ -n "$from" ]; then
+    src="$from"
+  else
+    [ -n "$version" ] || die "give --version or --from"
+    local name="oxarium-$version-linux-amd64.tar.gz"
+    fetch "$base/v$version/SHA256SUMS" "$TMP/SHA256SUMS"
+    fetch "$base/v$version/$name" "$TMP/$name"
+    (cd "$TMP" && grep " $name\$" SHA256SUMS | sha256sum -c --quiet -) || die "checksum mismatch for $name"
+    mkdir -p "$TMP/release" && tar -C "$TMP/release" -xzf "$TMP/$name" --strip-components=1
+    src="$TMP/release"
+  fi
+  for f in oxarium-backend oxarium-node manifest.json db-roles.sql dashboard/index.html selfhost/oxarium-install; do
+    [ -e "$src/$f" ] || die "release is missing $f"
+  done
+  local v
+  v=$(jq -er .version "$src/manifest.json") || die "manifest.json has no version"
+  [[ "$v" =~ ^[0-9A-Za-z.+_-]+$ ]] || die "bad version in manifest.json: $v"
+  "$src/oxarium-backend" version >/dev/null || die "oxarium-backend does not run on this machine"
+  "$src/oxarium-node" version >/dev/null || die "oxarium-node does not run on this machine"
+  local dest="$PREFIX/releases/$v"
+  if [ ! -d "$dest" ]; then
+    install -d -m 0755 "$PREFIX/releases"
+    cp -a "$src" "$dest.partial"
+    chmod -R go-w "$dest.partial" && chmod 0755 "$dest.partial" "$dest.partial/oxarium-backend" "$dest.partial/oxarium-node"
+    find "$dest.partial/dashboard" -type d -exec chmod 0755 {} + && find "$dest.partial/dashboard" -type f -exec chmod 0644 {} +
+    mv -T "$dest.partial" "$dest"
+  fi
+  echo "$v"
+}
+
+# Points a link at a release atomically.
+point() { # link version
+  ln -sfn "releases/$2" "$PREFIX/.$1.new" && mv -T "$PREFIX/.$1.new" "$PREFIX/$1"
+}
+version_of() { # link
+  [ -L "$PREFIX/$1" ] && basename "$(readlink "$PREFIX/$1")"
+}
+
+# What changes with the release: the dashboard files and the pinned images.
+write_release_env() { # version
+  local m="$PREFIX/releases/$1/manifest.json"
+  cat > "$ETC/release.env.new" <<EOF
+# Written by oxarium-install for release $1.
+DASHBOARD_DIR=$PREFIX/releases/$1/dashboard
+ROUTER_IMAGE=$(jq -er .images.router "$m")
+HTTP_ROUTER_IMAGE=$(jq -er .images.http_router "$m")
+POSTGRES_IMAGE=$(jq -er .images.postgres "$m")
+EOF
+  chmod 0600 "$ETC/release.env.new" && mv -T "$ETC/release.env.new" "$ETC/release.env"
+}
+
+healthy() { # version timeout_s
+  local deadline=$((SECONDS + $2)) body
+  while [ $SECONDS -lt $deadline ]; do
+    if systemctl is-active --quiet oxarium-backend &&
+      body=$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null) && [ -n "$body" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Restarts the backend (sockets stay open: no refused connections) and the agent
+# (its workloads keep running), then waits for the health check.
+switch_to() { # version
+  write_release_env "$1"
+  point current "$1"
+  systemctl restart oxarium-backend
+  healthy "$1" 120 || return 1
+  systemctl restart oxarium-node
+}
+
+# --- install ------------------------------------------------------------------
+
+preflight() {
+  need_root
+  [ "$(uname -m)" = x86_64 ] || die "x86_64 only for now (other architectures need pinned checksums)"
+  [ -d /run/systemd/system ] || die "systemd is required"
+  [ -f /sys/fs/cgroup/cgroup.controllers ] || die "cgroup v2 is required"
+  local mem_kb limit
+  mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+  limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+  [ "$limit" != max ] && [ $((limit / 1024)) -lt "$mem_kb" ] && mem_kb=$((limit / 1024))
+  [ "$mem_kb" -ge $((900 * 1024)) ] || die "at least 900 MiB of memory is required ($((mem_kb / 1024)) MiB here)"
+  MEM_MB=$((mem_kb / 1024))
+  if command -v ss >/dev/null && ss -Htln | awk '{print $4}' | grep -Eq '(^|:)(80|443|8080|8081|8443)$'; then
+    die "one of the ports 80, 443, 8080, 8081, 8443 is in use"
+  fi
+  [ -e "$PREFIX/current" ] && die "already installed (use: oxarium-install upgrade)"
+  return 0
+}
+
+install_packages() {
+  log "packages"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -qq update
+  apt-get -qq install -y --no-install-recommends ca-certificates curl gnupg jq openssl nftables \
+    wireguard-tools iproute2 kmod zstd >/dev/null
+  modprobe wireguard 2>/dev/null || [ -d /sys/module/wireguard ] || die "the wireguard kernel module is missing"
+  if ! dpkg -s "postgresql-$PG_MAJOR" >/dev/null 2>&1; then
+    local codename key
+    codename=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
+    [ -n "$codename" ] || die "cannot tell the distribution's codename"
+    tmpdir
+    fetch https://www.postgresql.org/media/keys/ACCC4CF8.asc "$TMP/pgdg.asc"
+    key=$(gpg --show-keys --with-colons "$TMP/pgdg.asc" 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')
+    [ "$key" = "$PGDG_FINGERPRINT" ] || die "the PostgreSQL apt key has fingerprint $key, expected $PGDG_FINGERPRINT"
+    gpg --dearmor < "$TMP/pgdg.asc" > /usr/share/keyrings/oxarium-pgdg.gpg
+    chmod 0644 /usr/share/keyrings/oxarium-pgdg.gpg
+    echo "deb [signed-by=/usr/share/keyrings/oxarium-pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $codename-pgdg main" \
+      > /etc/apt/sources.list.d/oxarium-pgdg.list
+    chmod 0644 /etc/apt/sources.list.d/oxarium-pgdg.list
+    apt-get -qq update
+    apt-get -qq install -y --no-install-recommends "postgresql-$PG_MAJOR" >/dev/null
+    # Ours: --purge stops it again (a Postgres that was there before is left running).
+    install -d -m 0750 "$ETC" && touch "$ETC/.installed-postgres"
+  fi
+}
+
+install_runtime() { # sandbox
+  log "containerd $CONTAINERD_VERSION, runc $RUNC_VERSION, CNI $CNI_VERSION${1:+, }$([ "$1" = gvisor ] && echo "gVisor $GVISOR_RELEASE")"
+  tmpdir
+  fetch "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-amd64.tar.gz" "$TMP/containerd.tgz"
+  check_sum sha256 "$CONTAINERD_SHA256" "$TMP/containerd.tgz"
+  tar -C /usr/local -xzf "$TMP/containerd.tgz"
+  fetch "https://github.com/opencontainers/runc/releases/download/v$RUNC_VERSION/runc.amd64" "$TMP/runc"
+  check_sum sha256 "$RUNC_SHA256" "$TMP/runc"
+  install -m 0755 "$TMP/runc" /usr/local/sbin/runc
+  fetch "https://github.com/containernetworking/plugins/releases/download/v$CNI_VERSION/cni-plugins-linux-amd64-v$CNI_VERSION.tgz" "$TMP/cni.tgz"
+  check_sum sha256 "$CNI_SHA256" "$TMP/cni.tgz"
+  install -d -m 0755 /opt/cni/bin
+  tar -C /opt/cni/bin -xzf "$TMP/cni.tgz" ./bridge ./static ./loopback
+  if [ "$1" = gvisor ]; then
+    fetch "https://storage.googleapis.com/gvisor/releases/release/$GVISOR_RELEASE/x86_64/gvisor.tar.zstd" "$TMP/gvisor.tar.zst"
+    check_sum sha512 "$GVISOR_SHA512" "$TMP/gvisor.tar.zst"
+    mkdir -p "$TMP/gvisor" && tar -C "$TMP/gvisor" --zstd -xf "$TMP/gvisor.tar.zst"
+    install -m 0755 "$TMP/gvisor/runsc" "$TMP/gvisor/containerd-shim-runsc-v1" /usr/local/bin/
+    # runsc starts its sentry and gofers from gvisor-bin/ next to itself.
+    rm -rf /usr/local/bin/gvisor-bin
+    cp -a "$TMP/gvisor/gvisor-bin" /usr/local/bin/gvisor-bin
+    chown -R root:root /usr/local/bin/gvisor-bin
+  fi
+  install -d -m 0755 /etc/containerd
+  install -m 0644 "$RELEASE_DIR/selfhost/containerd.toml" /etc/containerd/config.toml
+  install -m 0644 "$RELEASE_DIR/selfhost/containerd.service" "$UNITS/containerd.service"
+  touch "$ETC/.installed-containerd"
+}
+
+setup_postgres() { # owner_pw app_pw
+  log "control-plane Postgres $PG_MAJOR"
+  local conf="/etc/postgresql/$PG_MAJOR/main/conf.d"
+  install -d -m 0755 "$conf"
+  install -m 0644 "$RELEASE_DIR/selfhost/postgresql.conf" "$conf/oxarium.conf"
+  systemctl restart "postgresql@$PG_MAJOR-main"
+  local i
+  for i in $(seq 1 30); do runuser -u postgres -- pg_isready -q && break; sleep 1; done
+  runuser -u postgres -- psql -qAt -c "SELECT 1 FROM pg_database WHERE datname = 'oxarium'" | grep -q 1 ||
+    runuser -u postgres -- createdb oxarium
+  runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 -d oxarium -v owner_password="$1" -v app_password="$2" \
+    -f - < "$RELEASE_DIR/db-roles.sql" >/dev/null
+}
+
+make_self_signed() { # domain
+  log "self-signed certificate for console.$1, *.apps.$1, *.auth.$1"
+  local d="$ETC/tls"
+  (
+    cd "$d"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+      -subj "/CN=Oxarium local CA ($1)" -keyout ca-key.pem -out ca.pem 2>/dev/null
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=console.$1" \
+      -keyout key.pem -out req.pem 2>/dev/null
+    printf 'subjectAltName=DNS:%s,DNS:console.%s,DNS:*.apps.%s,DNS:*.auth.%s\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
+      "$1" "$1" "$1" "$1" > ext.cnf
+    openssl x509 -req -in req.pem -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 825 -extfile ext.cnf \
+      -out cert.pem 2>/dev/null
+    rm -f req.pem ext.cnf ca.srl
+  )
+}
+
+# Runs a command with the backend's environment, read the way systemd reads EnvironmentFile=
+# (KEY=value per line, no shell parsing: values may hold spaces and <>).
+with_backend_env() {
+  (
+    local line
+    for f in "$ETC/backend.env" "$ETC/release.env"; do
+      while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in '' | '#'*) ;; *=*) export "${line?}" ;; esac
+      done < "$f"
+    done
+    "$@"
+  )
+}
+
+default_address() {
+  ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'
+}
+
+cmd_install() {
+  local domain="" s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
+  local tls="" tls_cert="" tls_key="" from="" version="" base="$BASE_URL_DEFAULT" address="" sandbox=gvisor
+  local smtp_url_file="" mail_from="" insecure_registries="" insecure_uploads="" instance_hosts="" public_port=443
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --domain) domain="$2" ;;
+      --s3-endpoint) s3_endpoint="$2" ;;
+      --s3-region) s3_region="$2" ;;
+      --s3-bucket) s3_bucket="$2" ;;
+      --s3-access-key-id) s3_key_id="$2" ;;
+      --s3-secret-access-key-file) s3_secret_file="$2" ;;
+      --s3-path-style) s3_path_style=true; shift; continue ;;
+      --s3-prefix) s3_prefix="$2" ;;
+      --tls) tls="$2" ;;
+      --tls-cert) tls_cert="$2" ;;
+      --tls-key) tls_key="$2" ;;
+      --from) from="$2" ;;
+      --version) version="$2" ;;
+      --base-url) base="$2" ;;
+      --advertise-address) address="$2" ;;
+      --sandbox) sandbox="$2" ;;
+      --smtp-url-file) smtp_url_file="$2" ;;
+      --mail-from) mail_from="$2" ;;
+      --insecure-registry) insecure_registries="${insecure_registries:+$insecure_registries,}$2" ;;
+      --insecure-upload-host) insecure_uploads="${insecure_uploads:+$insecure_uploads,}$2" ;;
+      --instance-hosts) instance_hosts="$2" ;;
+      --public-port) public_port="$2" ;;
+      *) die "unknown argument: $1" ;;
+    esac
+    [ $# -ge 2 ] || die "$1 needs a value"
+    shift 2
+  done
+  [[ "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || die "--domain must be a lowercase DNS name"
+  # Object storage (Cloudflare R2 or any S3) is optional: without it databases run without
+  # backups, WAL archive or point-in-time restore, and the platform says "storage not configured".
+  local storage=false
+  if [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; then
+    [ -n "$s3_endpoint" ] && [ -n "$s3_bucket" ] && [ -n "$s3_key_id" ] && [ -r "$s3_secret_file" ] ||
+      die "object storage needs all of --s3-endpoint, --s3-bucket, --s3-access-key-id, --s3-secret-access-key-file"
+    storage=true
+  fi
+  case "$tls" in
+    self-signed) ;;
+    "") [ -r "$tls_cert" ] && [ -r "$tls_key" ] || die "give --tls-cert and --tls-key, or --tls self-signed" ;;
+    *) die "--tls takes only self-signed" ;;
+  esac
+  case "$sandbox" in gvisor | runc) ;; *) die "--sandbox is gvisor or runc" ;; esac
+  # Behind a port forward (443 taken on the public address): the console URL carries the port.
+  [[ "$public_port" =~ ^[0-9]+$ ]] && [ "$public_port" -ge 1 ] && [ "$public_port" -le 65535 ] || die "--public-port is a port number"
+  local console="https://console.$domain"
+  [ "$public_port" = 443 ] || console="$console:$public_port"
+  [ -z "$smtp_url_file" ] || { [ -r "$smtp_url_file" ] && [ -n "$mail_from" ]; } ||
+    die "--smtp-url-file needs a readable file and --mail-from"
+
+  preflight
+  install_packages
+  [ -n "$address" ] || address=$(default_address)
+  [ -n "$address" ] || die "cannot tell this server's address; give --advertise-address"
+
+  install -d -m 0755 "$PREFIX" && install -d -m 0750 "$ETC" && install -d -m 0750 "$ETC/tls"
+  getent group oxarium >/dev/null || groupadd --system oxarium
+  getent passwd oxarium >/dev/null || useradd --system --gid oxarium --home-dir /nonexistent --shell /usr/sbin/nologin oxarium
+  chgrp oxarium "$ETC" "$ETC/tls"
+
+  local v
+  v=$(stage_release "$from" "$version" "$base")
+  RELEASE_DIR="$PREFIX/releases/$v"
+  log "release $v"
+  install_runtime "$sandbox"
+
+  if [ "$tls" = self-signed ]; then
+    make_self_signed "$domain"
+  else
+    install -m 0640 "$tls_cert" "$ETC/tls/cert.pem" && install -m 0640 "$tls_key" "$ETC/tls/key.pem"
+  fi
+  chgrp oxarium "$ETC/tls/cert.pem" "$ETC/tls/key.pem" && chmod 0640 "$ETC/tls/cert.pem" "$ETC/tls/key.pem"
+
+  local owner_pw app_pw setup_token
+  owner_pw=$(openssl rand -hex 24) app_pw=$(openssl rand -hex 24) setup_token=$(openssl rand -hex 24)
+  setup_postgres "$owner_pw" "$app_pw"
+
+  log "configuration in $ETC"
+  {
+    echo "# Written by oxarium-install. Secrets: keep this file 0600."
+    echo "DATABASE_URL=postgres://oxarium_app:$app_pw@127.0.0.1:5432/oxarium"
+    echo "MIGRATION_DATABASE_URL=postgres://oxarium_owner:$owner_pw@127.0.0.1:5432/oxarium"
+    echo "DB_MAX_CONNECTIONS=5"
+    echo "ENCRYPTION_KEY=$(openssl rand -base64 32)"
+    echo "ENCRYPTION_KEY_ID=k1"
+    echo "SETUP_TOKEN=$setup_token"
+    echo "LOG_FORMAT=json"
+    echo "BIND_ADDR=127.0.0.1:8080"
+    echo "PUBLIC_DASHBOARD_URL=$console"
+    echo "ALLOWED_ORIGINS=$console"
+    echo "CONSOLE_UPSTREAMS=127.0.0.1:8080"
+    echo "TRUSTED_PROXIES=127.0.0.1/32,$address/32"
+    echo "AGENT_BIND_ADDR=0.0.0.0:8443"
+    echo "AGENT_PUBLIC_URL=https://$address:8443"
+    echo "AGENT_PUBLIC_HOSTS=$address,127.0.0.1,localhost"
+    echo "APPS_DOMAIN=apps.$domain"
+    echo "APPS_TLS_CERT_FILE=$ETC/tls/cert.pem"
+    echo "APPS_TLS_KEY_FILE=$ETC/tls/key.pem"
+    echo "COMPUTE_SANDBOX=$sandbox"
+    echo "AUTH_DOMAIN=auth.$domain"
+    echo "AUTH_BIND_ADDR=127.0.0.1:8081"
+    echo "AUTH_UPSTREAMS=127.0.0.1:8081"
+    echo "AUTH_TLS_CERT_FILE=$ETC/tls/cert.pem"
+    echo "AUTH_TLS_KEY_FILE=$ETC/tls/key.pem"
+    if $storage; then
+      echo "BACKUP_S3_ENDPOINT=$s3_endpoint"
+      echo "BACKUP_S3_REGION=$s3_region"
+      echo "BACKUP_S3_BUCKET=$s3_bucket"
+      echo "BACKUP_S3_ACCESS_KEY_ID=$s3_key_id"
+      echo "BACKUP_S3_SECRET_ACCESS_KEY=$(tr -d '\n' < "$s3_secret_file")"
+      echo "BACKUP_S3_FORCE_PATH_STYLE=$s3_path_style"
+      # Several installations (or a demo next to development) can share one bucket.
+      [ -z "$s3_prefix" ] || echo "BACKUP_S3_PREFIX=$s3_prefix"
+    fi
+    if [ "$MEM_MB" -lt 2048 ]; then
+      # A small server: tiers that let a database, the Workspace DB and an app share it.
+      echo "DB_FREE_MEMORY_MB=128"
+      echo "DB_PAID_MEMORY_MB=256"
+      echo "APP_FREE_MEMORY_MB=128"
+      echo "APP_PAID_MEMORY_MB=256"
+    fi
+    if [ -n "$smtp_url_file" ]; then
+      echo "MAIL_SMTP_URL=$(tr -d '\n' < "$smtp_url_file")"
+      echo "MAIL_FROM=$mail_from"
+    fi
+  } > "$ETC/backend.env"
+  chmod 0600 "$ETC/backend.env"
+  write_release_env "$v"
+  point current "$v"
+
+  log "control plane"
+  local u
+  for u in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket; do
+    install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"
+  done
+  install -m 0755 "$RELEASE_DIR/selfhost/oxarium-install" /usr/local/sbin/oxarium-install
+  systemctl daemon-reload
+  systemctl enable -q --now containerd oxarium-api.socket oxarium-agent.socket oxarium-auth.socket
+  systemctl enable -q --now oxarium-backend
+  healthy "$v" 180 || die "the backend did not become healthy (journalctl -u oxarium-backend)"
+
+  log "node agent (pool system)"
+  # Workloads ask for huge pages only where they madvise it.
+  [ -w /sys/kernel/mm/transparent_hugepage/enabled ] && echo madvise > /sys/kernel/mm/transparent_hugepage/enabled || true
+  ln -sfn "$PREFIX/current/oxarium-node" /usr/local/bin/oxarium-node
+  install -m 0644 "$RELEASE_DIR/selfhost/oxarium-node.service" "$UNITS/oxarium-node.service"
+  install -d -m 0755 "$UNITS/oxarium-node.service.d" /etc/oxarium-node
+  install -d -m 0700 /var/lib/oxarium-node /var/log/oxarium-node
+  {
+    echo "OXARIUM_NODE_ADVERTISE_ADDRESS=$address"
+    [ -z "$insecure_registries" ] || echo "OXARIUM_NODE_INSECURE_REGISTRIES=$insecure_registries"
+    [ -z "$insecure_uploads" ] || echo "OXARIUM_NODE_INSECURE_UPLOAD_HOSTS=$insecure_uploads"
+    [ -z "$instance_hosts" ] || echo "OXARIUM_NODE_INSTANCE_HOSTS=$instance_hosts"
+  } > "$ETC/node.env"
+  printf '[Service]\nEnvironmentFile=%s/node.env\n' "$ETC" > "$UNITS/oxarium-node.service.d/oxarium.conf"
+  if [ ! -f /var/lib/oxarium-node/node.json ]; then
+    local join
+    join=$(with_backend_env "$PREFIX/current/oxarium-backend" join-token --pool system --minutes 15) ||
+      die "could not make a join token"
+    OXARIUM_NODE_ADVERTISE_ADDRESS="$address" OXARIUM_NODE_JOIN_TOKEN=$(jq -er .token <<<"$join") \
+      oxarium-node join --server "$(jq -er .server <<<"$join")" --ca-pin "$(jq -er .ca_pin <<<"$join")" \
+      --advertise-address "$address" >/dev/null || die "the node did not join"
+  fi
+  systemctl daemon-reload
+  systemctl enable -q --now oxarium-node
+
+  log "waiting for the edge (the agent pulls and starts the HTTP router)"
+  local deadline=$((SECONDS + 300))
+  until curl -ksf -m 5 --resolve "console.$domain:443:$address" -o /dev/null "https://console.$domain/healthz"; do
+    [ $SECONDS -lt $deadline ] || die "the console is not reachable through the edge after 5 minutes (journalctl -u oxarium-node)"
+    sleep 2
+  done
+
+  echo
+  echo "Oxarium $v is running."
+  echo "  Point console.$domain, *.apps.$domain and *.auth.$domain at $address."
+  [ "$tls" = self-signed ] && echo "  Self-signed: browsers warn until they trust $ETC/tls/ca.pem (sha256 $(openssl x509 -in "$ETC/tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
+  $storage || echo "  Object storage is not configured: databases have no backups, WAL archive or restore. Add R2 keys with --s3-* (reinstall) or BACKUP_S3_* in $ETC/backend.env."
+  [ -n "$smtp_url_file" ] || echo "  Mail is not configured: sign-in codes and invitations are not sent; owner sign-in is by password."
+  echo "  Create the owner account (the link works once):"
+  echo "    $console/setup#token=$setup_token"
+}
+
+# --- upgrade, rollback --------------------------------------------------------
+
+cmd_upgrade() {
+  need_root
+  local from="" version="" base="$BASE_URL_DEFAULT"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) from="$2" ;;
+      --version) version="$2" ;;
+      --base-url) base="$2" ;;
+      *) die "unknown argument: $1" ;;
+    esac
+    [ $# -ge 2 ] || die "$1 needs a value"
+    shift 2
+  done
+  local old new
+  old=$(version_of current) || die "not installed"
+  new=$(stage_release "$from" "$version" "$base")
+  [ "$new" != "$old" ] || die "release $new is already running"
+  RELEASE_DIR="$PREFIX/releases/$new"
+  log "upgrade $old -> $new"
+  local u
+  for u in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket; do
+    install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"
+  done
+  systemctl daemon-reload
+  if ! switch_to "$new"; then
+    log "release $new is not healthy: back to $old"
+    switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"
+    die "upgrade to $new failed; $old runs again"
+  fi
+  point previous "$old"
+  install -m 0755 "$RELEASE_DIR/selfhost/oxarium-install" /usr/local/sbin/oxarium-install
+  # Keep the running release and the one before it.
+  local r
+  for r in "$PREFIX"/releases/*; do
+    case "$(basename "$r")" in "$new" | "$old") ;; *) rm -rf "$r" ;; esac
+  done
+  log "release $new is running ($old kept for rollback)"
+}
+
+cmd_rollback() {
+  need_root
+  local cur prev
+  cur=$(version_of current) || die "not installed"
+  prev=$(version_of previous) || die "no previous release to go back to"
+  log "rollback $cur -> $prev"
+  switch_to "$prev" || die "release $prev is not healthy (journalctl -u oxarium-backend)"
+  point previous "$cur"
+  log "release $prev is running ($cur kept)"
+}
+
+# --- status, uninstall --------------------------------------------------------
+
+cmd_status() {
+  local cur prev u
+  cur=$(version_of current || echo "-") prev=$(version_of previous || echo "-")
+  echo "release: $cur (previous: $prev)"
+  for u in postgresql@$PG_MAJOR-main containerd oxarium-backend oxarium-node; do
+    printf '  %-24s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
+  done
+  printf '  %-24s %s\n' health "$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null || echo unreachable)"
+  echo "memory (RSS, MiB):"
+  ps -eo rss=,args= | awk '
+    { name = $2; sub(".*/", "", name)
+      if (name ~ /^postgres/) name = "postgres (all processes)"
+      if (name ~ /^containerd-shim/) name = "containerd-shim (all)"
+      rss[name] += $1; total += $1 }
+    END { for (n in rss) if (rss[n] >= 1024) printf "  %-32s %7.1f\n", n, rss[n] / 1024
+          printf "  %-32s %7.1f\n", "total (all processes)", total / 1024 }' | sort -k2 -t$'\t'
+}
+
+# Removes a directory; one that is a mount point (a separate disk) is emptied and left.
+remove_dir() {
+  [ -d "$1" ] || return 0
+  findmnt -rno TARGET | awk -v d="$1/" 'index($0, d) == 1' | sort -r | while read -r m; do umount -l "$m" 2>/dev/null || true; done
+  if findmnt -M "$1" >/dev/null 2>&1; then
+    find "$1" -mindepth 1 -delete 2>/dev/null || rm -rf "${1:?}"/* 2>/dev/null || true
+  else
+    rm -rf "$1"
+  fi
+}
+
+cmd_uninstall() {
+  need_root
+  local purge=false
+  [ "${1:-}" = --purge ] && purge=true
+  log "stopping Oxarium"
+  systemctl disable -q --now oxarium-node 2>/dev/null || true
+  # Sockets first: a connection to a socket would start the backend again.
+  systemctl disable -q --now oxarium-api.socket oxarium-agent.socket oxarium-auth.socket oxarium-backend 2>/dev/null || true
+  if [ -S /run/containerd/containerd.sock ] && command -v ctr >/dev/null; then
+    local ns c
+    for ns in $(ctr namespaces ls -q 2>/dev/null); do
+      for c in $(ctr -n "$ns" tasks ls -q 2>/dev/null); do ctr -n "$ns" tasks kill -s SIGKILL "$c" 2>/dev/null || true; done
+      sleep 1
+      for c in $(ctr -n "$ns" tasks ls -q 2>/dev/null); do ctr -n "$ns" tasks rm -f "$c" >/dev/null 2>&1 || true; done
+      for c in $(ctr -n "$ns" containers ls -q 2>/dev/null); do ctr -n "$ns" containers rm "$c" >/dev/null 2>&1 || true; done
+    done
+  fi
+  # What the agent set up on the host: network namespace pins, nftables tables, WireGuard link.
+  remove_dir /run/oxarium-node
+  nft list tables 2>/dev/null | awk '/oxarium/ {print $2, $3}' | while read -r family table; do nft delete table "$family" "$table"; done
+  ip -o link show 2>/dev/null | awk -F': ' '/oxa/ {print $2}' | cut -d@ -f1 | while read -r link; do ip link delete "$link" 2>/dev/null || true; done
+  if [ -f "$ETC/.installed-containerd" ]; then
+    systemctl disable -q --now containerd 2>/dev/null || true
+    rm -f "$UNITS/containerd.service" /usr/local/bin/containerd /usr/local/bin/containerd-shim-runc-v2 \
+      /usr/local/bin/containerd-stress /usr/local/bin/ctr /usr/local/bin/runsc /usr/local/bin/containerd-shim-runsc-v1 \
+      /usr/local/sbin/runc /opt/cni/bin/bridge /opt/cni/bin/static /opt/cni/bin/loopback
+    rm -rf /usr/local/bin/gvisor-bin
+  fi
+  rm -rf "$UNITS/oxarium-node.service.d"
+  rm -f "$UNITS"/oxarium-backend.service "$UNITS"/oxarium-{api,agent,auth}.socket "$UNITS/oxarium-node.service"
+  rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install
+  systemctl daemon-reload
+  rm -rf "$PREFIX"
+  if $purge; then
+    log "purging data: control-plane database, $ETC, agent state, containerd data"
+    if command -v psql >/dev/null; then
+      runuser -u postgres -- dropdb --if-exists oxarium 2>/dev/null || true
+      runuser -u postgres -- psql -q -c "DROP ROLE IF EXISTS oxarium_app" -c "DROP ROLE IF EXISTS oxarium_owner" 2>/dev/null || true
+    fi
+    rm -f "/etc/postgresql/$PG_MAJOR/main/conf.d/oxarium.conf"
+    local pg_note=""
+    if [ -f "$ETC/.installed-postgres" ]; then
+      systemctl disable -q --now "postgresql@$PG_MAJOR-main" postgresql 2>/dev/null || true
+      pg_note=" (Postgres stopped and disabled)"
+    else
+      systemctl restart "postgresql@$PG_MAJOR-main" 2>/dev/null || true   # without our settings
+    fi
+    if [ -f "$ETC/.installed-containerd" ]; then
+      remove_dir /var/lib/containerd
+      rm -rf /etc/containerd
+    fi
+    remove_dir /var/lib/oxarium-node
+    rm -rf "$ETC" /var/log/oxarium-node /etc/oxarium-node
+    userdel oxarium 2>/dev/null || true
+    groupdel oxarium 2>/dev/null || true
+    echo "Removed. Packages (Postgres, nftables, wireguard-tools) stay installed$pg_note; object storage was not touched."
+  else
+    echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC and /var/lib/oxarium-node (uninstall --purge removes them)."
+  fi
+}
+
+case "${1:-}" in
+  install) shift; cmd_install "$@" ;;
+  upgrade) shift; cmd_upgrade "$@" ;;
+  rollback) shift; cmd_rollback ;;
+  status) shift; cmd_status ;;
+  uninstall) shift; cmd_uninstall "$@" ;;
+  -h | --help | "") sed -n '2,18p' "$0" ;;
+  *) die "unknown command: $1 (install, upgrade, rollback, status, uninstall)" ;;
+esac
