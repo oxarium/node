@@ -404,7 +404,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             usage: services.usage.rx.clone(),
             exits: exits_rx,
             changed: pg_changed.clone(),
-            backup_slots: Arc::new(Semaphore::new(2)),
+            // One base backup at a time per node: each reads the whole
+            // database and runs inside its 256 MiB limit on the free tier.
+            backup_slots: Arc::new(Semaphore::new(1)),
             init_slots: Arc::new(Semaphore::new(4)),
             pressure,
         });
