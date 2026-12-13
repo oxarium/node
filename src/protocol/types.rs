@@ -250,6 +250,10 @@ pub struct PostgresReport {
     pub last_archived_wal_at: Option<OffsetDateTime>,
     pub archive_failing: bool,
     pub over_quota: bool,
+    /// A setting changed in the configuration that takes effect only when
+    /// the server starts next (it is never restarted for it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_restart: bool,
     pub backups: Vec<BackupReport>,
 }
 

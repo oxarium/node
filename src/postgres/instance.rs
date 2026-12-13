@@ -105,9 +105,26 @@ pub struct Spawned {
     pub task: JoinHandle<()>,
 }
 
-/// `settings`, `resources`, `image` and the volume: what needs a new
-/// container (recorded as the container's spec-hash label).
+/// `resources`, `image` and the volume: what needs a new container
+/// (recorded as the container's spec-hash label).
+///
+/// `settings` are not part of it: they live in `postgresql.conf`, which is
+/// reloaded. A setting that only takes effect at server start waits for the
+/// next start (a wake, an image or resource change) and is reported as
+/// `pending_restart` meanwhile; a settings change never restarts a database
+/// by itself.
 pub fn restart_hash(spec: &PostgresSpec) -> String {
+    let mut h = Sha256::new();
+    h.update(b"pg-v2\0");
+    h.update(spec.image.as_str().as_bytes());
+    h.update(format!("\0{}\0{}\0{}\0", spec.resources.cpu_millis, spec.resources.memory_bytes, spec.volume.id));
+    data_encoding::HEXLOWER.encode(&h.finalize()[..16])
+}
+
+/// The label of containers created by agents before `pg-v2` (it covered
+/// `settings` too). An adopted container with this label for the current
+/// spec is current: upgrading the agent restarts nothing.
+fn restart_hash_v1(spec: &PostgresSpec) -> String {
     let mut h = Sha256::new();
     h.update(b"pg-v1\0");
     h.update(spec.image.as_str().as_bytes());
@@ -116,6 +133,11 @@ pub fn restart_hash(spec: &PostgresSpec) -> String {
         h.update(format!("{k}={v}\0"));
     }
     data_encoding::HEXLOWER.encode(&h.finalize()[..16])
+}
+
+/// The restart hash an adopted container stands for under the current spec.
+fn adopted_hash(label: &str, spec: &PostgresSpec) -> String {
+    if label == restart_hash_v1(spec) { restart_hash(spec) } else { label.to_owned() }
 }
 
 /// Deterministic per-instance jitter in `[0, max)`.
@@ -479,7 +501,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.stale.push(current);
             return;
         }
-        self.container = Some(Current { id: current.container_id.clone(), hash: current.spec_hash.clone() });
+        let hash = match &self.desired {
+            Some(d) => adopted_hash(&current.spec_hash, &d.spec),
+            None => current.spec_hash.clone(),
+        };
+        self.container = Some(Current { id: current.container_id.clone(), hash });
         match current.task.as_ref().map(|t| (t.status, t.pid)) {
             Some((TaskStatus::Running | TaskStatus::Paused, pid)) => {
                 tracing::info!(instance = %self.id, container = %current.container_id, "adopted running postgres");
@@ -533,8 +559,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Some(c) = self.container.clone()
             && c.hash != restart_hash(&d.spec)
         {
-            tracing::info!(instance = %self.id, "postgres settings, resources or image changed; restarting");
-            self.set(Phase::Starting, Some("restarting for new settings".into()));
+            tracing::info!(instance = %self.id, "postgres resources or image changed; restarting");
+            self.set(Phase::Starting, Some("restarting for new resources or image".into()));
             self.publish();
             if let Err(e) = self.remove_container(&c.id, true).await {
                 self.fail(e);
@@ -767,6 +793,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         };
         self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(OffsetDateTime::now_utc()));
+        // A fresh server reads every setting.
+        self.persisted.report.pending_restart = false;
         let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
         let timeout = if restoring { RESTORE_TIMEOUT } else { READY_TIMEOUT };
         let task_ms = began.elapsed().as_millis() as u64;
@@ -994,8 +1022,22 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     self.files_dirty = false;
                     if changed && let Ok(mut c) = self.connect("postgres").await {
                         let _ = c.query(sql::RELOAD, SQL_TIMEOUT).await;
+                        // The reload is signalled; give the postmaster a moment
+                        // to read the files before asking what is pending.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let pending = c.query_one(sql::PENDING_RESTART, SQL_TIMEOUT).await;
                         c.close().await;
-                        tracing::info!(instance = %self.id, "postgres configuration reloaded");
+                        let pending: Vec<String> = pending
+                            .ok()
+                            .flatten()
+                            .map(|names| names.split(',').filter(|n| !n.is_empty()).map(str::to_owned).collect())
+                            .unwrap_or_default();
+                        if pending.is_empty() {
+                            tracing::info!(instance = %self.id, "postgres configuration reloaded");
+                        } else {
+                            tracing::info!(instance = %self.id, pending = %pending.join(","), "postgres configuration reloaded; some settings apply at the next start");
+                        }
+                        self.persisted.report.pending_restart = !pending.is_empty();
                     }
                 }
                 Err(e) => self.message = Some(e),
@@ -1647,11 +1689,28 @@ mod tests {
         let same = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(restart_hash(&same), h, "convergeable fields must not restart");
         v["settings"]["work_mem"] = serde_json::json!("4MB");
-        let changed = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
-        assert_ne!(restart_hash(&changed), h);
+        v["settings"]["max_connections"] = serde_json::json!(15);
+        let settings = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(restart_hash(&settings), h, "settings are reloaded, never a restart by themselves");
+        v = sample();
+        v["image"] = serde_json::json!("oxarium-registry:5000/oxarium-postgres:18.8-1");
+        assert_ne!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
         v = sample();
         v["resources"]["memory_bytes"] = serde_json::json!(536_870_912u64);
         assert_ne!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
+    }
+
+    #[test]
+    fn containers_of_older_agents_are_adopted_without_a_restart() {
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        // Labelled by an agent before pg-v2, for this very spec: current.
+        assert_eq!(adopted_hash(&restart_hash_v1(&spec), &spec), restart_hash(&spec));
+        assert_eq!(adopted_hash(&restart_hash(&spec), &spec), restart_hash(&spec));
+        // Created for another image: still recreated.
+        let mut v = sample();
+        v["image"] = serde_json::json!("oxarium-registry:5000/oxarium-postgres:18.6-1");
+        let old = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(adopted_hash(&restart_hash_v1(&old), &spec), restart_hash(&spec));
     }
 
     #[test]

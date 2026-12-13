@@ -291,6 +291,10 @@ pub const SWITCH_WAL: &str = "SELECT pg_walfile_name(pg_switch_wal())";
 pub const CHECKPOINT: &str = "CHECKPOINT";
 pub const READY_SEGMENTS: &str = "SELECT count(*)::text FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready'";
 pub const RELOAD: &str = "SELECT pg_reload_conf()";
+/// Settings in the configuration files that wait for a server start
+/// (comma-separated names; empty when none).
+pub const PENDING_RESTART: &str =
+    "SELECT coalesce(string_agg(name, ',' ORDER BY name), '') FROM pg_settings WHERE pending_restart";
 
 /// Closes every tenant session (used before a move and when the quota is
 /// exceeded, so sessions pick up the new defaults).
