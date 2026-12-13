@@ -7,41 +7,36 @@ use std::time::Duration;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use super::files::{PG_GID, PG_UID, PGDATA, WALG, WALG_CONFIG};
+use super::files::{PG_GID, PG_UID, PGDATA, WALG, WALG_CONFIG, walg_env};
+use super::spec::BackupMode;
 use crate::protocol::types::BackupReport;
 use crate::runtime::ExecRequest;
 
 const MAX_OUTPUT: usize = 256 * 1024;
 
-fn exec(args: &[&str], timeout: Duration) -> ExecRequest {
+fn exec(mode: BackupMode, args: &[&str], timeout: Duration) -> ExecRequest {
     let mut argv = vec![WALG.to_owned(), "--config".to_owned(), WALG_CONFIG.to_owned()];
     argv.extend(args.iter().map(|a| (*a).to_owned()));
-    ExecRequest {
-        args: argv,
-        env: vec![
-            "PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin".to_owned(),
-            "HOME=/tmp".to_owned(),
-            "TMPDIR=/tmp".to_owned(),
-        ],
-        uid: PG_UID,
-        gid: PG_GID,
-        cwd: "/tmp".to_owned(),
-        timeout,
-        max_output: MAX_OUTPUT,
-    }
+    let mut env = vec![
+        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin".to_owned(),
+        "HOME=/tmp".to_owned(),
+        "TMPDIR=/tmp".to_owned(),
+    ];
+    env.extend(walg_env(mode).iter().map(|v| (*v).to_owned()));
+    ExecRequest { args: argv, env, uid: PG_UID, gid: PG_GID, cwd: "/tmp".to_owned(), timeout, max_output: MAX_OUTPUT }
 }
 
-pub fn backup_push() -> ExecRequest {
-    exec(&["backup-push", PGDATA], Duration::from_secs(6 * 3600))
+pub fn backup_push(mode: BackupMode) -> ExecRequest {
+    exec(mode, &["backup-push", PGDATA], Duration::from_secs(6 * 3600))
 }
 
-pub fn backup_list() -> ExecRequest {
-    exec(&["backup-list", "--json", "--detail"], Duration::from_secs(120))
+pub fn backup_list(mode: BackupMode) -> ExecRequest {
+    exec(mode, &["backup-list", "--json", "--detail"], Duration::from_secs(120))
 }
 
-pub fn delete_retain(retain_full: u32) -> ExecRequest {
+pub fn delete_retain(mode: BackupMode, retain_full: u32) -> ExecRequest {
     let n = retain_full.to_string();
-    exec(&["delete", "retain", "FULL", &n, "--confirm"], Duration::from_secs(600))
+    exec(mode, &["delete", "retain", "FULL", &n, "--confirm"], Duration::from_secs(600))
 }
 
 #[derive(Deserialize)]
@@ -126,8 +121,11 @@ mod tests {
 
     #[test]
     fn commands_are_fixed() {
-        let r = delete_retain(7);
+        let r = delete_retain(BackupMode::Pitr, 7);
         assert_eq!(r.args[3..], ["delete", "retain", "FULL", "7", "--confirm"]);
         assert_eq!((r.uid, r.gid), (999, 999));
+        assert!(!r.env.iter().any(|v| v.starts_with("GOMEMLIMIT=")));
+        let free = backup_push(BackupMode::Daily);
+        assert!(free.env.contains(&"GOMEMLIMIT=48MiB".to_owned()) && free.env.contains(&"GOMAXPROCS=1".to_owned()));
     }
 }

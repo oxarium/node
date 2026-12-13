@@ -1460,7 +1460,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     async fn refresh_catalogue(&mut self, d: &PgDesired) {
         let Some(b) = &d.spec.backup else { return };
         let secrets = owned_secrets(&d.spec);
-        match self.exec(walg::backup_list(), &secrets).await {
+        match self.exec(walg::backup_list(b.mode), &secrets).await {
             Ok(out) => {
                 let json = out.lines().find(|l| l.trim_start().starts_with('[') || l.trim() == "null").unwrap_or("");
                 match walg::parse_backup_list(json, b.retain_full as usize + 2) {
@@ -1490,13 +1490,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let slots = self.ctx.backup_slots.clone();
         let container_id = c.id.clone();
         let secrets = owned_secrets(&d.spec);
-        let retain = b.retain_full;
+        let (retain, mode) = (b.retain_full, b.mode);
         let id = self.id.clone();
         let task = tokio::spawn(async move {
             let _permit = slots.acquire_owned().await.map_err(|e| e.to_string())?;
             tracing::info!(instance = %id, "base backup started");
-            let out = exec_walg(&*runtime, &container_id, walg::backup_push(), &secrets).await?;
-            if let Err(e) = exec_walg(&*runtime, &container_id, walg::delete_retain(retain), &secrets).await {
+            let out = exec_walg(&*runtime, &container_id, walg::backup_push(mode), &secrets).await?;
+            if let Err(e) = exec_walg(&*runtime, &container_id, walg::delete_retain(mode, retain), &secrets).await {
                 tracing::warn!(instance = %id, error = %e, "backup retention failed");
             }
             Ok(out)
