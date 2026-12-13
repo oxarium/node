@@ -22,6 +22,10 @@ new_app() {
   eval "${name}_PID=\$pid ${name}_REF=\$ref ${name}_ENV=\$env ${name}_DIR=\$dir"
 }
 host_of() { echo "$1-$2.$APPS_DOMAIN"; } # SERVICE REF
+# The template mounts api under /api of web's hostnames with public = false
+# (iteration 5): it has no hostname of its own, its paths start with /api.
+API_PATH=/api
+api_host() { host_of web "$1"; } # REF
 # The CLI path. `oxa deploy --build local` cannot run in this stack: the
 # host's Docker daemon speaks plain HTTP only to loopback registries (its
 # configuration is root's), and the registry name nodes and builders use
@@ -45,7 +49,7 @@ build_push() {
   mkdir -p "$cfg" && chmod 0700 "$cfg"
   DOCKER_CONFIG="$cfg" docker login --username oxa --password-stdin "127.0.0.1:$REGAUTH_PORT" <"$APPS/token" >/dev/null 2>&1 \
     || fail "docker login 127.0.0.1:$REGAUTH_PORT as oxa with the API token (token service $API/v1/registry/token)"
-  (umask 077 && printf 'VITE_API_URL=https://%s\n' "$(host_of api "$ref")" >"$APPS/build.env")
+  (umask 077 && printf 'VITE_API_URL=https://%s\n' "$(api_host "$ref")" >"$APPS/build.env")
   for svc in web api; do
     local_ref="127.0.0.1:$REGAUTH_PORT/$ref/$svc:$tag"
     open_ref="127.0.0.1:$REGISTRY_PORT/$ref/$svc:$tag"
@@ -77,7 +81,7 @@ build_push() {
 }
 # set_version DIR TEXT: what GET /hello of the API answers
 set_version() { sed -i -E "s/message: '[^']*'/message: '$2'/" "$1/api/src/index.js"; grep -q "message: '$2'" "$1/api/src/index.js" || fail "template changed: no message line in api/src/index.js"; }
-hello() { hget "$(host_of api "$1")" /hello | jq -r .message; }
+hello() { hget "$(api_host "$1")" "$API_PATH/hello" | jq -r .message; }
 # held_deploy DIR ENV ARGS...: `oxa deploy ARGS` by the token on production must
 # be held (exit 10); sets DEP (id) and DEP_N (number), prints the CLI's output tail.
 held_deploy() {
@@ -116,7 +120,7 @@ instance_where() {
 running_instance() {
   local end=$((SECONDS + 40)) id
   while [ "$SECONDS" -lt "$end" ]; do
-    hget "$(host_of "$3" "$2")" /healthz >/dev/null
+    if [ "$3" = api ]; then hget "$(api_host "$2")" "$API_PATH/hello" >/dev/null; else hget "$(host_of "$3" "$2")" /healthz >/dev/null; fi
     id=$(runtimes "$1" | jq -r --arg s "$3" '.data[] | select(.service_name == $s) | [.instances[] | select(.state == "running")][0].id // empty')
     [ -n "$id" ] && { echo "$id"; return 0; }
     sleep 2
@@ -129,7 +133,7 @@ inst_states() { runtimes "$1" | jq -r '[.data[] | .service_name + "=" + ([.insta
 a1_cli_deploy() {
   local t t_build t_push code web api before out
   new_app shop
-  web=$(host_of web "$shop_REF"); api=$(host_of api "$shop_REF")
+  web=$(host_of web "$shop_REF"); api=$(api_host "$shop_REF")
   set_version "$shop_DIR" "shop v1"
   # What --build local answers here (recorded, not hidden).
   set +e
@@ -162,9 +166,10 @@ a1_cli_deploy() {
   keep shop_T_RELEASE "$(since "$t")"; keep shop_T_BUILD "$t_build"; keep shop_DEP1 "$DEP_N"
   hget "$web" / | grep -qi '<!doctype html' || fail "https://$web/ is not the Vite page"
   [ "$(hget "$web" /healthz | head -c 2)" = ok ] || fail "https://$web/healthz"
-  [ "$(hello "$shop_REF")" = "shop v1" ] || fail "https://$api/hello answered $(hget "$api" /hello)"
-  [ "$(hget "$api" /hello | jq -r .environment)" = production ] || fail "OXARIUM_ENVIRONMENT is not production"
-  pass "A1: vite-hono deployed end to end by the CLI: docker build of both template Dockerfiles and push ($t_push s; see A1c for the push with the token), 'oxa deploy --image web=…@sha256 --image api=…@sha256' held and planned ($t_build s in all), release after the approval $(since "$t") s ('oxa deployments wait' exit 0); https://$web/ and https://$api/hello answer through the router; nodes pulled with minted pull tokens ($(deployment "$DEP" | jq -r '[.builds[].image // empty | sub("@sha256:(?<d>.{8}).*"; "@\(.d)…")] | join(", ")'))"
+  [ "$(hello "$shop_REF")" = "shop v1" ] || fail "https://$api$API_PATH/hello answered $(hget "$api" "$API_PATH/hello")"
+  [ "$(hget "$api" "$API_PATH/hello" | jq -r .environment)" = production ] || fail "OXARIUM_ENVIRONMENT is not production"
+  [ "$(hcode "$(host_of api "$shop_REF")" "$API_PATH/hello")" != 200 ] || fail "api (public = false) answers on a hostname of its own"
+  pass "A1: vite-hono deployed end to end by the CLI: docker build of both template Dockerfiles and push ($t_push s; see A1c for the push with the token), 'oxa deploy --image web=…@sha256 --image api=…@sha256' held and planned ($t_build s in all), release after the approval $(since "$t") s ('oxa deployments wait' exit 0); https://$web/ and https://$api$API_PATH/hello (api mounted at /api, no hostname of its own) answer through the router; nodes pulled with minted pull tokens ($(deployment "$DEP" | jq -r '[.builds[].image // empty | sub("@sha256:(?<d>.{8}).*"; "@\(.d)…")] | join(", ")'))"
 }
 
 # -----------------------------------------------------------------------------
@@ -185,7 +190,7 @@ a2s_build_deploy_shim() {
 build_deploy() {
   local label=$1 remark=$2 t t_build code web api peak b
   new_app built
-  web=$(host_of web "$built_REF"); api=$(host_of api "$built_REF")
+  web=$(host_of web "$built_REF"); api=$(api_host "$built_REF")
   set_version "$built_DIR" "built v1"
   # Highest memory.peak of any cgroup of the builder node while the build runs.
   nx node3 rm -f /tmp/int-stop-sampler
@@ -208,18 +213,19 @@ build_deploy() {
   [ "$code" = 0 ] || fail "oxa deployments wait $DEP_N: exit $code; $(deployment "$DEP" | jq -c '{status, status_message, status_detail}')"
   keep built_DEP1 "$DEP_N"; keep built_DEP1_ID "$DEP"; keep built_T_BUILD "$t_build"; keep built_PEAK_MIB "$peak"
   hget "$web" / | grep -qi '<!doctype html' || fail "https://$web/ is not the Vite page"
-  [ "$(hello "$built_REF")" = "built v1" ] || fail "https://$api/hello answered $(hget "$api" /hello)"
+  [ "$(hello "$built_REF")" = "built v1" ] || fail "https://$api$API_PATH/hello answered $(hget "$api" "$API_PATH/hello")"
   pass "$label: vite-hono deployed by the on-platform build$remark: source upload -> build instance (real builder image under the agent's build profile) on the builder node -> registry -> release. Upload + build + plan $t_build s (both services), release after the approval $(since "$t") s; cgroup memory.peak of the build $peak MiB (limit ${INT_BUILD_MEMORY_MB:-512} MiB); builds $b"
 }
 
 # -----------------------------------------------------------------------------
 # One timed wake per sleeping public service and round, one after the other.
 a3_wake() {
-  local targets=() envs=() h e round=0 n=0 ms code out all=() web=() api=() t deadline after=0 after_bad=0 after_codes=""
-  [ -n "${shop_REF:-}" ] && { targets+=("$(host_of web "$shop_REF")" "$(host_of api "$shop_REF")"); envs+=("$shop_ENV"); }
-  [ -n "${built_REF:-}" ] && [ -n "${built_DEP1:-}" ] && { targets+=("$(host_of web "$built_REF")" "$(host_of api "$built_REF")"); envs+=("$built_ENV"); }
+  # Targets are "HOST PATH": web's health check and api's under its mount.
+  local targets=() envs=() h p tg e round=0 n=0 ms code out all=() web=() api=() t deadline after=0 after_bad=0 after_codes=""
+  [ -n "${shop_REF:-}" ] && { targets+=("$(host_of web "$shop_REF") /healthz" "$(api_host "$shop_REF") $API_PATH/hello"); envs+=("$shop_ENV"); }
+  [ -n "${built_REF:-}" ] && [ -n "${built_DEP1:-}" ] && { targets+=("$(host_of web "$built_REF") /healthz" "$(api_host "$built_REF") $API_PATH/hello"); envs+=("$built_ENV"); }
   [ "${#targets[@]}" -gt 0 ] || { notrun "A3: wake through the router: no app was deployed (A1 and A2 failed)"; return 0; }
-  for h in "${targets[@]}"; do [ "$(hcode "$h" /healthz)" = 200 ] || fail "https://$h/healthz does not answer 200 before the benchmark"; done
+  for tg in "${targets[@]}"; do [ "$(hcode "${tg% *}" "${tg#* }")" = 200 ] || fail "https://${tg% *}${tg#* } does not answer 200 before the benchmark"; done
   all_asleep() { for e in "${envs[@]}"; do runtimes "$e" | jq -e '[.data[].instances[].state] | length > 0 and all(. == "sleeping")' >/dev/null || return 1; done; }
   while [ "$n" -lt "$WAKES" ]; do
     round=$((round + 1))
@@ -230,15 +236,16 @@ a3_wake() {
       sleep 2
     done
     [ "$round" = 1 ] && echo "  all ${#targets[@]} services asleep $(since "$t") s after their last request"
-    for h in "${targets[@]}"; do
-      out=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' -m 30 --cacert "$CA" --resolve "$h:443:$(edge_ip)" "https://$h/healthz" || true)
+    for tg in "${targets[@]}"; do
+      h=${tg% *}; p=${tg#* }
+      out=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' -m 30 --cacert "$CA" --resolve "$h:443:$(edge_ip)" "https://$h$p" || true)
       code=${out%% *}; ms=$(awk -v s="${out##* }" 'BEGIN { printf "%d", s * 1000 }')
-      [ "$code" = 200 ] || fail "wake of $h: HTTP $code after $ms ms (round $round, sample $((n + 1)))"
-      all+=("$ms"); case "$h" in web-*) web+=("$ms") ;; *) api+=("$ms") ;; esac
+      [ "$code" = 200 ] || fail "wake of $h$p: HTTP $code after $ms ms (round $round, sample $((n + 1)))"
+      all+=("$ms"); case "$p" in "$API_PATH"/*) api+=("$ms") ;; *) web+=("$ms") ;; esac
       n=$((n + 1))
       # The requests right behind the one that woke it (a page's assets).
       for _ in 1 2 3 4 5 6 7 8; do
-        code=$(hcode "$h" /healthz); after=$((after + 1))
+        code=$(hcode "$h" "$p"); after=$((after + 1))
         [ "$code" = 200 ] || { after_bad=$((after_bad + 1)); after_codes="$after_codes $code"; }
         sleep 0.1
       done
@@ -275,7 +282,7 @@ probe_bad() { awk '$2 != 200 { n++ } END { print n + 0 }' "$1"; }
 a4_rollback_and_zero_downtime() {
   local web api code t bad total v2 t_roll badr totalr
   [ -n "${shop_DEP1:-}" ] || { notrun "A4/A5: rollback and zero-downtime release: project shop was not deployed (A1 failed)"; return 0; }
-  web=$(host_of web "$shop_REF"); api=$(host_of api "$shop_REF")
+  web=$(host_of web "$shop_REF"); api=$(api_host "$shop_REF")
   [ "$(hello "$shop_REF")" = "shop v1" ] || fail "shop does not serve v1 before the release"
   set_version "$shop_DIR" "shop v2"
   build_push "$shop_DIR" "$shop_REF" v2
@@ -284,7 +291,7 @@ a4_rollback_and_zero_downtime() {
   EDGE_IP=$(edge_ip)
   # Awake and known as running before the probes start: this measures the release, not a wake.
   running_instance "$shop_ENV" "$shop_REF" api >/dev/null && running_instance "$shop_ENV" "$shop_REF" web >/dev/null || fail "shop is not running before the release: $(inst_states "$shop_ENV")"
-  probe_start "$api" /hello "$APPS/probe-api.txt"
+  probe_start "$api" "$API_PATH/hello" "$APPS/probe-api.txt"
   probe_start "$web" /healthz "$APPS/probe-web.txt"
   sleep 3
   t=$(now)
@@ -303,7 +310,7 @@ a4_rollback_and_zero_downtime() {
     echo "FAIL  A5: zero-downtime release: $bad of $total requests failed during the release of deployment $v2 (statuses: api $(awk '{ c[$2]++ } END { for (k in c) printf "%s x%d ", k, c[k] }' "$APPS/probe-api.txt"); web $(awk '{ c[$2]++ } END { for (k in c) printf "%s x%d ", k, c[k] }' "$APPS/probe-web.txt"))" >>"$ARESULTS"
   fi
   # Rollback: one command, by the token, not held.
-  probe_start "$api" /hello "$APPS/probe-rb.txt"
+  probe_start "$api" "$API_PATH/hello" "$APPS/probe-rb.txt"
   t=$(now)
   set +e
   (cd "$shop_DIR" && oxa rollback --wait >"$APPS/rollback.out" 2>&1)
@@ -348,7 +355,7 @@ a6_preview() {
 a7_logs() {
   local out pid n lines
   [ -n "${shop_DEP1:-}" ] || { notrun "A7: logs: project shop was not deployed (A1 failed)"; return 0; }
-  hget "$(host_of api "$shop_REF")" /hello >/dev/null
+  hget "$(api_host "$shop_REF")" "$API_PATH/hello" >/dev/null
   # Query: the API's start line, shipped by the agent as a chunk.
   have_line() { out=$(cd "$shop_DIR" && oxa logs --service api --since 60m -n 500 2>&1) && grep -q "api listening on :8080" <<<"$out"; }
   local end=$((SECONDS + 90))
@@ -467,7 +474,7 @@ a11_build_oom() {
   fi
   [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:$REGAUTH_PORT/v2/")" = 401 ] || fail "the registry no longer answers"
   curl -fsS -m 5 "http://127.0.0.1:$REGISTRY_PORT/v2/_catalog" >/dev/null || fail "the registry no longer lists its repositories"
-  if [ -n "${shop_REF:-}" ]; then [ "$(hcode "$(host_of api "$shop_REF")" /hello)" = 200 ] || fail "shop/api no longer answers after the build"; fi
+  if [ -n "${shop_REF:-}" ]; then [ "$(hcode "$(api_host "$shop_REF")" "$API_PATH/hello")" = 200 ] || fail "shop/api no longer answers after the build"; fi
   local oomk
   oomk=$(nx node3 sh -c 'dmesg 2>/dev/null | grep -c "Memory cgroup out of memory" || true' | tail -1)
   pass "A11: a build over its memory limit (${INT_BUILD_MEMORY_MB:-512} MiB) failed as build_out_of_memory $(since "$t") s after 'oxa deploy' (exit $code); the builder node stayed ready/healthy, agent and containerd kept their pids${sys_pid:+, the neighbour instance on the same node kept its pid and answers}, both registry fronts answer, shop/api still serves"
