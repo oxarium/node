@@ -187,6 +187,22 @@ tcp_keepalives_count = 6
 /// every connection cannot lock the platform out. Restart-only.
 pub const RESERVED_CONNECTIONS: &str = "superuser_reserved_connections = 2\nreserved_connections = 1\n";
 
+/// Warm cache after a start (YouTube #36, database.md): autoprewarm saves
+/// the list of cached blocks (`autoprewarm.blocks` in the data directory)
+/// every 5 minutes and at shutdown, and after the next start (a wake, a
+/// restart, a move) reloads it in the background, at most `shared_buffers`.
+/// One background worker while the database runs; with too few
+/// `max_worker_processes` Postgres starts without it. Restart-only: it
+/// arrives at the database's next start. The image keeps `pg_prewarm.so`
+/// (only the extension's control file is removed, so tenants cannot create
+/// it). Overrides the image's `shared_preload_libraries`, which must stay
+/// in this list.
+pub const PREWARM_CONF: &str = "\
+shared_preload_libraries = 'pg_stat_statements,pg_prewarm'
+pg_prewarm.autoprewarm = on
+pg_prewarm.autoprewarm_interval = '300s'
+";
+
 /// Smallest `max_connections` that still leaves tenants slots next to the
 /// reservations (below it the image's defaults stay).
 const MIN_CONNECTIONS_FOR_RESERVATIONS: u32 = 8;
@@ -199,6 +215,7 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
     out.push_str("# Managed by oxarium-node. Changes are overwritten.\n");
     let _ = writeln!(out, "include '{BASE_CONF}'");
     out.push_str(PLATFORM_CONF);
+    out.push_str(PREWARM_CONF);
     let max_connections = spec.settings.get("max_connections").and_then(|v| v.parse::<u32>().ok());
     if max_connections.is_none_or(|n| n >= MIN_CONNECTIONS_FOR_RESERVATIONS) {
         out.push_str(RESERVED_CONNECTIONS);
@@ -410,6 +427,10 @@ mod tests {
         assert!(conf.contains("reserved_connections = 1\n"));
         assert!(conf.find("random_page_cost") < conf.find("max_connections = '20'"));
         assert!(conf.find(BASE_CONF) < conf.find("random_page_cost"));
+        // The image's preload stays, pg_prewarm joins it, after the base file.
+        assert!(conf.contains("shared_preload_libraries = 'pg_stat_statements,pg_prewarm'\n"));
+        assert!(conf.contains("pg_prewarm.autoprewarm = on\n"));
+        assert!(conf.find(BASE_CONF) < conf.find("shared_preload_libraries"));
         let mut tiny = spec.clone();
         tiny.settings.insert("max_connections".into(), "5".into());
         assert!(!postgresql_conf(&tiny, Ipv4Addr::new(10, 96, 7, 12)).contains("reserved_connections"));
