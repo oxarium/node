@@ -207,6 +207,13 @@ fi # D3
 # ---------------------------------------------------------------------------
 if ! skip D4; then
 say "D4. sleep after idle; the first connection through the router wakes it; console wakes it too"
+# A database goes to sleep only once its first base backup is stored, and that
+# backup took 330 s on a loaded host (claude2-17 B3): wait for the backup (it is
+# listed once finished), then time the sleep from there.
+t=$(now)
+first_backup() { [ "$(ok GET "/v1/databases/$D1/backups" | jq '.data | length')" -ge 1 ]; }
+wait_for "the first base backup of $D1" "${D4_BACKUP_WAIT_S:-900}" first_backup
+t_backup=$(since "$t")
 t=$(now)
 wait_db "$D1" sleeping 240
 t_sleep=$(since "$t")
@@ -220,7 +227,7 @@ wait_db "$D1" sleeping 240
 t=$(now)
 [ "$(scalar "$D1" "SELECT count(*)::int FROM items")" = 3 ] || fail "console query on a sleeping database"
 console_wake_ms=$(ms_since "$t")
-pass "D4: idle database slept ${t_sleep} s after its last connection (sleep_after_s $(db "$D1" | jq .sleep_after_s)): no task, port closed; a client connection through the router woke it (${first_wake_ms} ms incl. docker exec + psql), status ready again; a console query woke it too (${console_wake_ms} ms)"
+pass "D4: first base backup stored ${t_backup} s into D4; idle database slept ${t_sleep} s after that (sleep_after_s $(db "$D1" | jq .sleep_after_s)): no task, port closed; a client connection through the router woke it (${first_wake_ms} ms incl. docker exec + psql), status ready again; a console query woke it too (${console_wake_ms} ms)"
 fi # D4
 
 # ---------------------------------------------------------------------------
