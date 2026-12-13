@@ -823,6 +823,39 @@ It deliberately does **not** use options that create a private mount namespace
 (`ProtectSystem=`, `PrivateTmp=` …): the agent's netns pins are bind mounts that
 runc, started by containerd outside the unit, must see.
 
+## The whole platform on one server (`dist/selfhost/`)
+
+`dist/selfhost/oxarium-install` installs a complete self-host Oxarium on one
+server (design: `contract/self-host.md`): control-plane Postgres 18 (PGDG,
+tuned for 1 GB), the backend as `oxarium-backend.service` with three systemd
+socket units (`api`, `agent`, `auth`), containerd, runc, CNI and gVisor from
+the pinned downloads above, and this agent joined as the one `system` node. The
+dashboard and API are published through the HTTP router (platform service
+`console`), so ports 80 and 443 belong to the edge. It prints the first-run
+owner setup link.
+
+```sh
+sudo ./selfhost/oxarium-install install --domain example.com --from <release dir> \
+  --tls-cert fullchain.pem --tls-key key.pem      # or: --tls self-signed
+  # optional: --s3-endpoint https://<account>.r2.cloudflarestorage.com --s3-bucket oxarium
+  #   --s3-region auto --s3-path-style --s3-access-key-id <id> --s3-secret-access-key-file <file>
+  #   [--s3-prefix <segments/>]; --smtp-url-file <file> --mail-from "Oxarium <no-reply@…>";
+  #   --public-port <port> when 443 is forwarded from another port; --sandbox runc
+sudo oxarium-install upgrade --from <newer release>   # no refused connections
+sudo oxarium-install rollback | status | uninstall [--purge]
+```
+
+Without object storage, databases run without backups, WAL archive or
+restore (the platform says "storage not configured"); without SMTP, sign-in
+codes and invitations are not mailed (the owner signs in with a password).
+Under 2 GB of memory the installer sets 128/256 MB database and app tiers so a
+database, the Workspace DB and an app fit next to the control plane.
+
+`dist/selfhost/make-release.sh` assembles a release directory from built
+binaries, the dashboard build and digest-pinned image references; CI publishes
+it as `oxarium-<version>-linux-amd64.tar.gz` with `SHA256SUMS`
+(`install --version <v>` downloads and checks it).
+
 ## Dev cluster (`dev/`)
 
 Compose project `oxarium-nodes`, docker network `oxarium-fleet`, three privileged
