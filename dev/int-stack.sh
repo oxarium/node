@@ -19,6 +19,9 @@
 #   NO_SETUP=1               start and stop before first-run setup: the caller
 #                            does setup itself and then runs `dev/int-stack.sh join`
 #   SKIP_BUILD=1             reuse the images of the last run
+#   INT_APPS=1               compute: the edge's HTTP router, builds, apps
+#   INT_SIGNIN=1             end-user sign-in on <workspace>.auth.int.test
+#                            (needs INT_APPS=1), mail caught on 127.0.0.1:5592
 #
 #   dev/int-stack.sh join    (after NO_SETUP=1) sign in with INT_EMAIL /
 #                            INT_PASSWORD [/ INT_TOTP_SECRET] and join the nodes
@@ -51,6 +54,10 @@ API:          $API   (Origin $ORIGIN)
 setup token:  SETUP_TOKEN in $ENVFILE
 operator:     $CREDS (email, password, totp_secret)
 edge node:    $(cname edge) ($(node_ip edge)); DB router pg listener on its overlay address :5432
+$(if [ -n "$(env_value INT_AUTH_DOMAIN)" ]; then
+    echo "sign-in:      https://<workspace slug>.$(env_value INT_AUTH_DOMAIN) on the edge ($(node_ip edge):443), certificate from $STATE/tls/ca.pem"
+    echo "mail:         http://127.0.0.1:$(env_value INT_MAIL_PORT)/mail (what the backend sent)"
+  fi)
 remove:       dev/int-stack.sh down
 TXT
 }
@@ -79,5 +86,5 @@ case "${1:-}" in
     ;;
   info) info ;;
   down) stack_down; echo "stack $PROJECT removed" ;;
-  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

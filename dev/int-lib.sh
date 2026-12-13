@@ -19,6 +19,9 @@ REGAUTH_PORT="${INT_REGAUTH_PORT:-5591}"
 REGISTRY_HOST="registry.localhost:$REGAUTH_PORT"
 NET_PREFIX="${INT_NET_PREFIX:-172.30.158}"
 APPS_DOMAIN="${INT_APPS_DOMAIN:-apps.oxarium.test}"
+# End-user sign-in (INT_SIGNIN=1): see signin_prepare.
+AUTH_DOMAIN="${INT_AUTH_DOMAIN:-auth.int.test}"
+MAIL_PORT="${INT_MAIL_PORT:-5592}"
 API="http://127.0.0.1:$API_PORT"
 ORIGIN="http://127.0.0.1:$API_PORT"
 SERVER="https://backend:8443"
@@ -208,6 +211,7 @@ stack_up() {
   env_set INT_ROUTER_IMAGE "registry:5000/$ref"
   env_set INT_S3_ADDRESS "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname s3)")"
   if [ "${INT_APPS:-0}" = 1 ]; then apps_prepare; fi
+  if [ "${INT_SIGNIN:-0}" = 1 ]; then signin_prepare; fi
   compose up -d --wait postgres backend >/dev/null 2>&1 || { docker logs --tail 20 "$(cname backend)" >&2; fail "control plane did not start"; }
   compose up -d node1 node2 node3 db dbp edge >/dev/null 2>&1 || fail "docker compose up (nodes)"
   local n
@@ -217,7 +221,7 @@ stack_up() {
 
 stack_down() {
   [ -f "$ENVFILE" ] || { mkdir -p "$STATE"; : >"$ENVFILE"; }
-  compose --profile apps down -v --remove-orphans >/dev/null 2>&1 || true
+  compose --profile apps --profile signin down -v --remove-orphans >/dev/null 2>&1 || true
   # Whatever compose could not remove (e.g. without the env file): by label.
   docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker rm -fv >/dev/null 2>&1 || true
   docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker volume rm >/dev/null 2>&1 || true
@@ -284,6 +288,37 @@ apps_prepare() {
   env_set INT_APPS_TLS_KEY_FILE /tls/key.pem
   env_set INT_REGISTRY_HOST_SET "$REGISTRY_HOST"
   env_set INT_S3_ENDPOINT "http://$NET_PREFIX.11:8333"
+}
+
+# signin_prepare (INT_SIGNIN=1, inside stack_up after apps_prepare): end-user
+# sign-in on <workspace>.$AUTH_DOMAIN, served by the edge's HTTP router with a
+# certificate from the stack's CA (beside the apps certificate, in the same
+# volume), and `mailcatch` (dev/int-mail.js) as the instance's mail sender.
+signin_prepare() {
+  local tls="$STATE/tls" vol="${PROJECT}_apps-tls" digest
+  [ "${INT_APPS:-0}" = 1 ] || fail "INT_SIGNIN=1 needs INT_APPS=1: the edge's HTTP router serves the sign-in hosts"
+  if [ "${STACK_FRESH:-1}" = 1 ] || [ ! -s "$tls/auth-cert.pem" ]; then
+    (
+      umask 077 && cd "$tls" &&
+        openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=*.$AUTH_DOMAIN" -keyout auth-key.pem -out auth-req.pem 2>/dev/null &&
+        printf 'subjectAltName=DNS:*.%s\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' "$AUTH_DOMAIN" >auth-ext.cnf &&
+        openssl x509 -req -in auth-req.pem -CA ca.pem -CAkey ca.key -CAcreateserial -days 7 -extfile auth-ext.cnf -out auth-cert.pem 2>/dev/null
+    ) || fail "openssl: certificate for *.$AUTH_DOMAIN"
+    tar -C "$tls" -cf - auth-cert.pem auth-key.pem | docker run --rm -i --name "$PROJECT-tlsinit" --entrypoint sh -v "$vol:/tls" oxarium-nodes/node:dev \
+      -c 'tar -C /tls -xf - && chown 65532:65532 /tls/auth-cert.pem /tls/auth-key.pem && chmod 0400 /tls/auth-key.pem' || fail "copy of the sign-in certificate into $vol"
+  fi
+  docker image inspect node:22-alpine >/dev/null 2>&1 || docker pull -q node:22-alpine >/dev/null || fail "docker pull node:22-alpine"
+  digest=$(docker image inspect node:22-alpine --format '{{range .RepoDigests}}{{println .}}{{end}}' | sed -n 's/^node@//p' | head -1)
+  [ -n "$digest" ] || fail "node:22-alpine has no repository digest"
+  env_set INT_NODE_IMAGE_DIGEST "$digest"
+  env_set INT_AUTH_DOMAIN "$AUTH_DOMAIN"
+  env_set INT_AUTH_TLS_CERT_FILE /tls/auth-cert.pem
+  env_set INT_AUTH_TLS_KEY_FILE /tls/auth-key.pem
+  env_set INT_MAIL_SMTP_URL "smtp://mailcatch:1025?tls=none"
+  env_set INT_MAIL_FROM "Oxarium <no-reply@$AUTH_DOMAIN>"
+  env_set INT_MAIL_PORT "$MAIL_PORT"
+  compose --profile signin up -d mailcatch >/dev/null 2>&1 || fail "docker compose up mailcatch"
+  wait_for "the mail catcher" 30 curl -fsS -o /dev/null "http://127.0.0.1:$MAIL_PORT/mail"
 }
 
 # apps_registry_auth API_TOKEN: start `regauth`, the registry front that
