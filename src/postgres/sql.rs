@@ -148,6 +148,9 @@ DO $do$ DECLARE r record; BEGIN
 END $do$;
 "#,
     );
+    if spec.kind == DbKind::Workspace {
+        out.push_str(WORKSPACE_READONLY);
+    }
     for ext in &spec.extensions {
         let _ = writeln!(out, "CREATE EXTENSION IF NOT EXISTS {} WITH SCHEMA extensions;", ident(ext.as_str()));
     }
@@ -176,6 +179,43 @@ CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;
     projects(&mut out, spec);
     out
 }
+
+/// `readonly` of a Workspace DB is to lose `pg_read_all_data` (`roles`):
+/// it reads every schema `migration` owns instead (`auth.md`, "Workspace DB
+/// changes"). Usage of schemas created later comes from the event trigger
+/// `oxarium_grant_schema_usage_readonly`, tables and sequences created later from the
+/// default privileges; what exists is granted here, every convergence.
+const WORKSPACE_READONLY: &str = r#"ALTER DEFAULT PRIVILEGES FOR ROLE migration GRANT SELECT ON TABLES TO readonly;
+ALTER DEFAULT PRIVILEGES FOR ROLE migration GRANT SELECT ON SEQUENCES TO readonly;
+CREATE OR REPLACE FUNCTION _platform.grant_schema_usage_readonly() RETURNS event_trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog AS $f$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN SELECT n.nspname FROM pg_event_trigger_ddl_commands() c
+             JOIN pg_namespace n ON n.oid = c.objid
+             WHERE c.object_type = 'schema' AND n.nspowner = 'migration'::regrole
+    LOOP
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO readonly', r.nspname);
+    END LOOP;
+END
+$f$;
+ALTER FUNCTION _platform.grant_schema_usage_readonly() OWNER TO postgres;
+REVOKE ALL ON FUNCTION _platform.grant_schema_usage_readonly() FROM PUBLIC;
+DO $do$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'oxarium_grant_schema_usage_readonly') THEN
+        CREATE EVENT TRIGGER oxarium_grant_schema_usage_readonly ON ddl_command_end WHEN TAG IN ('CREATE SCHEMA')
+            EXECUTE FUNCTION _platform.grant_schema_usage_readonly();
+    END IF;
+END $do$;
+DO $do$ DECLARE r record; BEGIN
+    FOR r IN SELECT nspname FROM pg_namespace WHERE nspowner = 'migration'::regrole LOOP
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO readonly', r.nspname);
+        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO readonly', r.nspname);
+        EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO readonly', r.nspname);
+    END LOOP;
+END $do$;
+"#;
 
 /// Project roles of a Workspace DB: default access, listed table grants
 /// (everything else revoked), and removal of roles no longer listed.
@@ -341,6 +381,7 @@ mod tests {
             assert!(sql.contains(needle), "missing {needle}");
         }
         assert!(!sql.contains("CREATE SCHEMA IF NOT EXISTS auth"));
+        assert!(!sql.contains("grant_schema_usage_readonly"), "project databases keep pg_read_all_data");
         assert!(!sql.contains(VERIFIER));
     }
 
@@ -357,6 +398,9 @@ mod tests {
         assert!(r.contains("ALTER ROLE \"project_ab12\" SET statement_timeout = 30000;"));
         let m = main(&s);
         assert!(m.contains("CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION oxarium_system;"));
+        assert!(m.contains("ALTER DEFAULT PRIVILEGES FOR ROLE migration GRANT SELECT ON TABLES TO readonly;"));
+        assert!(m.contains("CREATE EVENT TRIGGER oxarium_grant_schema_usage_readonly"));
+        assert!(m.contains("GRANT SELECT ON ALL TABLES IN SCHEMA %I TO readonly"));
         assert!(m.contains("CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;"));
         assert!(m.contains("to_regclass('\"shared\".\"Orders\"')"));
         assert!(
