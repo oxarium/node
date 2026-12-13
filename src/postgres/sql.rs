@@ -427,6 +427,31 @@ mod tests {
         assert!(m.contains("ARRAY['project_ab12']::text[]"));
     }
 
+    /// The role `platform` (Unified Auth) belongs to the control plane's
+    /// system migration: convergence never creates, alters, grants to,
+    /// revokes from or drops it, and the spec cannot name it.
+    #[test]
+    fn convergence_leaves_the_platform_role_alone() {
+        let mut v = sample();
+        v["kind"] = serde_json::json!("workspace");
+        v["workspace"] =
+            serde_json::json!({ "projects": [ { "role": "project_ab12", "verifier": VERIFIER, "grants": [] } ] });
+        let s = spec(v.clone());
+        for sql in [roles(&s), main(&s)] {
+            let without_schema = sql.replace("_platform", "");
+            assert!(!without_schema.contains("platform"), "{sql}");
+        }
+        // Project-role removal only ever matches `project_…` names.
+        assert!(main(&s).contains("WHERE rolname ~ '^project_[a-z0-9]{1,54}$'"));
+
+        let mut named = v.clone();
+        named["roles"][0]["name"] = serde_json::json!("platform");
+        assert!(parse_postgres_spec(&named).is_err());
+        let mut project = v;
+        project["workspace"]["projects"][0]["role"] = serde_json::json!("platform");
+        assert!(parse_postgres_spec(&project).is_err());
+    }
+
     #[test]
     fn operations() {
         assert_eq!(drop_extension(Extension::Vector), "DROP EXTENSION IF EXISTS \"vector\" RESTRICT");
