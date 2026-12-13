@@ -1,0 +1,12 @@
+[Unit]
+Description=Oxarium agent listener (mTLS; other servers join here)
+
+[Socket]
+ListenStream=0.0.0.0:8443
+FileDescriptorName=agent
+Service=oxarium-backend.service
+NoDelay=yes
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target

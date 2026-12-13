@@ -1,0 +1,12 @@
+[Unit]
+Description=Oxarium sign-in runtime (reached through the HTTP router)
+
+[Socket]
+ListenStream=127.0.0.1:8081
+FileDescriptorName=auth
+Service=oxarium-backend.service
+NoDelay=yes
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target

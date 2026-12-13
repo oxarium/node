@@ -1,0 +1,53 @@
+[Unit]
+Description=Oxarium control plane (API, dashboard, agent listener, sign-in runtime)
+Documentation=https://github.com/oxarium/contract/blob/main/self-host.md
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+# The three listening sockets belong to systemd (LISTEN_FDNAMES api:agent:auth):
+# a restart queues new connections in the kernel instead of refusing them.
+Requires=oxarium-api.socket oxarium-agent.socket oxarium-auth.socket
+After=oxarium-api.socket oxarium-agent.socket oxarium-auth.socket
+
+[Service]
+Type=exec
+User=oxarium
+Group=oxarium
+EnvironmentFile=/etc/oxarium/backend.env
+EnvironmentFile=/etc/oxarium/release.env
+ExecStart=/opt/oxarium/current/oxarium-backend serve
+Sockets=oxarium-api.socket oxarium-agent.socket oxarium-auth.socket
+Restart=always
+RestartSec=2
+# Graceful shutdown drains in-flight requests for up to 30 s.
+TimeoutStopSec=40
+KillMode=mixed
+OOMScoreAdjust=-300
+MemoryMax=256M
+TasksMax=256
+LimitNOFILE=65536
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Oxarium API and dashboard (reached through the HTTP router)
+
+[Socket]
+ListenStream=127.0.0.1:8080
+FileDescriptorName=api
+Service=oxarium-backend.service
+NoDelay=yes
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target
