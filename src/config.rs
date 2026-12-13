@@ -67,6 +67,11 @@ pub struct Config {
     /// Memory kept free when an instance wakes (`MemAvailable` below the
     /// instance's need plus this puts the longest-idle instance to sleep).
     pub wake_memory_reserve_bytes: u64,
+    /// Bytes per second a base backup may read (`WALG_DISK_RATE_LIMIT`;
+    /// 0 = no limit). Background work shares the node (#38).
+    pub backup_disk_rate_limit: u64,
+    /// Bytes per second a base backup may upload (`WALG_NETWORK_RATE_LIMIT`).
+    pub backup_network_rate_limit: u64,
 }
 
 impl Default for Config {
@@ -106,6 +111,8 @@ impl Default for Config {
             log_chunk_seconds: 60,
             insecure_upload_hosts: Vec::new(),
             wake_memory_reserve_bytes: crate::app::pressure::DEFAULT_RESERVE_BYTES,
+            backup_disk_rate_limit: 64 * 1024 * 1024,
+            backup_network_rate_limit: 32 * 1024 * 1024,
         }
     }
 }
@@ -174,6 +181,8 @@ struct FileConfig {
     log_chunk_seconds: Option<u64>,
     insecure_upload_hosts: Option<Vec<String>>,
     wake_memory_reserve_bytes: Option<u64>,
+    backup_disk_rate_limit: Option<u64>,
+    backup_network_rate_limit: Option<u64>,
     storage: Option<FileStorage>,
     insecure_registries: Option<Vec<String>>,
     instance_hosts: Option<Vec<String>>,
@@ -342,6 +351,30 @@ impl Config {
         };
         if let Some(n) = reserve {
             c.wake_memory_reserve_bytes = n;
+        }
+        for (name, env_name, file_value, target) in [
+            (
+                "backup_disk_rate_limit",
+                "OXARIUM_NODE_BACKUP_DISK_RATE_LIMIT",
+                file.backup_disk_rate_limit,
+                &mut c.backup_disk_rate_limit,
+            ),
+            (
+                "backup_network_rate_limit",
+                "OXARIUM_NODE_BACKUP_NETWORK_RATE_LIMIT",
+                file.backup_network_rate_limit,
+                &mut c.backup_network_rate_limit,
+            ),
+        ] {
+            match env(env_name).map(|v| v.parse::<u64>()) {
+                Some(Ok(n)) => *target = n,
+                Some(Err(_)) => errors.push(format!("{name} must be a number of bytes per second")),
+                None => {
+                    if let Some(n) = file_value {
+                        *target = n;
+                    }
+                }
+            }
         }
         if let Some(m) = file.max_log_bytes {
             c.max_log_bytes = m.clamp(1024 * 1024, 1024 * 1024 * 1024);

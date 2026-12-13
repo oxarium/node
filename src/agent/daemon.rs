@@ -184,6 +184,10 @@ fn reconciler_settings(config: &Config, node: &NodeRecord) -> Settings {
         control_plane_url: node.server_url.clone(),
         wake_port: (config.wake_port != 0).then_some(config.wake_port),
         wake_memory_reserve_bytes: config.wake_memory_reserve_bytes,
+        backup_limits: crate::postgres::walg::RateLimits {
+            disk: config.backup_disk_rate_limit,
+            network: config.backup_network_rate_limit,
+        },
     }
 }
 

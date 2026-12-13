@@ -96,6 +96,8 @@ pub struct Settings {
     pub wake_port: Option<u16>,
     /// See [`crate::app::pressure`].
     pub wake_memory_reserve_bytes: u64,
+    /// `backup-push` rate limits (#38).
+    pub backup_limits: crate::postgres::walg::RateLimits,
     /// Workspaces of `build` instances.
     pub build_dir: PathBuf,
     /// `build` instances that run at the same time.
@@ -373,6 +375,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let pg_changed = Arc::new(Notify::new());
         let puller = Arc::new(Puller::new(runtime.clone()));
         let pressure = Pressure::new(settings.wake_memory_reserve_bytes);
+        // One background-work budget for the node (#38).
+        let budget = crate::budget::Budget::system();
         let app_ctx = Arc::new(AppContext {
             runtime: runtime.clone(),
             network: network.clone(),
@@ -390,6 +394,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             logs: services.logs.clone(),
             build_dir: settings.build_dir.clone(),
             build_slots: Arc::new(tokio::sync::Semaphore::new(settings.max_builds.max(1))),
+            budget: budget.clone(),
         });
         let (acks_tx, acks_rx) = mpsc::unbounded_channel();
         let pg_ctx = Arc::new(PgContext {
@@ -406,7 +411,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             changed: pg_changed.clone(),
             // One base backup at a time per node: each reads the whole
             // database and runs inside its 256 MiB limit on the free tier.
-            backup_slots: Arc::new(Semaphore::new(1)),
+            budget,
+            backup_limits: settings.backup_limits,
             init_slots: Arc::new(Semaphore::new(4)),
             pressure,
         });

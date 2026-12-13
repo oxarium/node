@@ -73,6 +73,7 @@ impl World {
             logs,
             build_dir: tmp.path().join("builds"),
             build_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            budget: oxarium_node::budget::Budget::new(None),
         });
         Self { _tmp: tmp, runtime, network, ctx, exits, log_events: std::sync::Mutex::new(log_events) }
     }

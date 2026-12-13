@@ -88,8 +88,11 @@ pub struct PgContext<R, N> {
     pub exits: watch::Receiver<u64>,
     /// Notified whenever a view changes (the reconciler republishes).
     pub changed: Arc<Notify>,
-    /// Base backups running at once on this node.
-    pub backup_slots: Arc<Semaphore>,
+    /// The node's background-work budget (#38): base backups take their
+    /// turn from it; restores mark it busy.
+    pub budget: crate::budget::Budget,
+    /// `backup-push` rate limits.
+    pub backup_limits: walg::RateLimits,
     /// New clusters initialising at once on this node (`initdb` and the
     /// first bootstrap are I/O heavy; wakes and restarts are not limited).
     pub init_slots: Arc<Semaphore>,
@@ -157,7 +160,7 @@ fn jitter(id: &str, salt: &str, max: Duration) -> Duration {
 const BACKUP_MEMORY: u64 = 96 * 1024 * 1024;
 /// When a deferred scheduled backup is tried again.
 const BACKUP_DEFER_RETRY: time::Duration = time::Duration::minutes(10);
-const BACKUP_DEFERRED: &str = "deferred: node memory is short";
+const BACKUP_DEFERRED: &str = "deferred: the node is busy";
 
 /// Whether the node is too short of memory (`MemAvailable`) to start a
 /// scheduled base backup. Unknown counts as enough.
@@ -903,6 +906,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.persisted.report.pending_restart = false;
         let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
         let timeout = if restoring { RESTORE_TIMEOUT } else { READY_TIMEOUT };
+        // A restore is foreground work: base backups wait while it runs (#38).
+        let _busy = restoring.then(|| self.ctx.budget.busy());
         let task_ms = began.elapsed().as_millis() as u64;
         // Starting Postgres needs a burst of CPU (100-200 ms of it), and so
         // does its first backend. Under a small CFS quota that burst is
@@ -1648,18 +1653,24 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return;
         };
         let runtime = self.ctx.runtime.clone();
-        let slots = self.ctx.backup_slots.clone();
+        let budget = self.ctx.budget.clone();
+        let limits = self.ctx.backup_limits;
         let container_id = c.id.clone();
         let secrets = owned_secrets(&d.spec);
         let (retain, mode) = (b.retain_full, b.mode);
         let id = self.id.clone();
         let task = tokio::spawn(async move {
-            let _permit = slots.acquire_owned().await.map_err(|e| e.to_string())?;
-            if deferrable && backup_memory_short(crate::metrics::mem_available()) {
-                return Err(BACKUP_DEFERRED.to_owned());
-            }
+            // One background job per node; a scheduled one yields (#38).
+            let short = backup_memory_short(crate::metrics::mem_available());
+            let _permit = match budget.background(deferrable, short).await {
+                Ok(permit) => permit,
+                Err(why) => {
+                    tracing::info!(instance = %id, reason = why.as_str(), "base backup deferred");
+                    return Err(BACKUP_DEFERRED.to_owned());
+                }
+            };
             tracing::info!(instance = %id, "base backup started");
-            let out = exec_walg(&*runtime, &container_id, walg::backup_push(mode), &secrets).await?;
+            let out = exec_walg(&*runtime, &container_id, walg::backup_push(mode, limits), &secrets).await?;
             let retention =
                 exec_walg(&*runtime, &container_id, walg::delete_retain(mode, retain), &secrets).await.map(|_| ());
             if let Err(e) = &retention {
@@ -1695,12 +1706,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
             Err(e) if e == BACKUP_DEFERRED => {
                 let retry = now + BACKUP_DEFER_RETRY;
-                tracing::info!(instance = %self.id, retry_at = %retry, "node memory is short; base backup deferred");
+                tracing::info!(instance = %self.id, retry_at = %retry, "base backup deferred");
                 self.persisted.next_backup_at = Some(retry);
                 self.save().await;
                 // An operation that joined the deferred backup is told to retry.
                 for w in job.waiters {
-                    let _ = w.send(Err("backup_failed: node memory is short, retry later".into()));
+                    let _ = w.send(Err("backup_failed: the node is busy, retry later".into()));
                 }
                 return;
             }

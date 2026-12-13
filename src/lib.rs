@@ -26,6 +26,7 @@
 pub mod agent;
 pub mod app;
 pub mod backoff;
+pub mod budget;
 pub mod cgroup;
 pub mod cli;
 pub mod config;

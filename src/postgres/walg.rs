@@ -34,9 +34,25 @@ pub fn backup_user_data() -> String {
     serde_json::json!({ "arch": std::env::consts::ARCH }).to_string()
 }
 
-pub fn backup_push(mode: BackupMode) -> ExecRequest {
+/// Bytes per second a base backup may read from disk and send (#38); 0 is
+/// no limit. WAL archiving is never limited: slow WAL fills the tenant disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateLimits {
+    pub disk: u64,
+    pub network: u64,
+}
+
+pub fn backup_push(mode: BackupMode, limits: RateLimits) -> ExecRequest {
     let user_data = backup_user_data();
-    exec(mode, &["backup-push", PGDATA, "--add-user-data", &user_data], Duration::from_secs(6 * 3600))
+    let mut request =
+        exec(mode, &["backup-push", PGDATA, "--add-user-data", &user_data], Duration::from_secs(6 * 3600));
+    if limits.disk > 0 {
+        request.env.push(format!("WALG_DISK_RATE_LIMIT={}", limits.disk));
+    }
+    if limits.network > 0 {
+        request.env.push(format!("WALG_NETWORK_RATE_LIMIT={}", limits.network));
+    }
+    request
 }
 
 pub fn backup_list(mode: BackupMode) -> ExecRequest {
@@ -135,7 +151,7 @@ mod tests {
 
     #[test]
     fn backups_carry_their_architecture() {
-        let push = backup_push(BackupMode::Pitr);
+        let push = backup_push(BackupMode::Pitr, RateLimits { disk: 0, network: 0 });
         let at = push.args.iter().position(|a| a == "--add-user-data").unwrap_or_else(|| panic!("no user data"));
         let data: serde_json::Value = serde_json::from_str(&push.args[at + 1]).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(data["arch"], std::env::consts::ARCH);
@@ -162,7 +178,12 @@ mod tests {
         assert_eq!(r.args[3..], ["delete", "retain", "FULL", "7", "--confirm"]);
         assert_eq!((r.uid, r.gid), (999, 999));
         assert!(!r.env.iter().any(|v| v.starts_with("GOMEMLIMIT=")));
-        let free = backup_push(BackupMode::Daily);
+        let free = backup_push(BackupMode::Daily, RateLimits { disk: 0, network: 0 });
         assert!(free.env.contains(&"GOMEMLIMIT=48MiB".to_owned()) && free.env.contains(&"GOMAXPROCS=1".to_owned()));
+        assert!(!free.env.iter().any(|v| v.contains("RATE_LIMIT")), "0 is no limit");
+        let limited = backup_push(BackupMode::Pitr, RateLimits { disk: 64 << 20, network: 32 << 20 });
+        assert!(limited.env.contains(&"WALG_DISK_RATE_LIMIT=67108864".to_owned()));
+        assert!(limited.env.contains(&"WALG_NETWORK_RATE_LIMIT=33554432".to_owned()));
+        assert!(!delete_retain(BackupMode::Pitr, 7).env.iter().any(|v| v.contains("RATE_LIMIT")));
     }
 }

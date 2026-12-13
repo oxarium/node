@@ -128,6 +128,9 @@ pub struct AppContext<R, N> {
     pub build_dir: PathBuf,
     /// One permit per `build` instance that runs.
     pub build_slots: Arc<Semaphore>,
+    /// The node's background-work budget: a running build marks it busy
+    /// so base backups wait (#38).
+    pub budget: crate::budget::Budget,
 }
 
 /// The reconciler's side of a running instance task.
@@ -257,6 +260,8 @@ struct Actor<R, N> {
     run_deadline: Option<Instant>,
     /// Held while this instance's build runs.
     build_permit: Option<OwnedSemaphorePermit>,
+    /// Held while a build runs: base backups on the node wait (#38).
+    build_busy: Option<crate::budget::Busy>,
     /// A limit of the agent ended the build.
     build_verdict: Option<(BuildFailure, String)>,
     /// The builder's last `status.json`.
@@ -356,6 +361,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         armed_image: None,
         run_deadline: None,
         build_permit: None,
+        build_busy: None,
         build_verdict: None,
         build_status: None,
         next_build_poll: now,
@@ -750,6 +756,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.health_failures = 0;
         self.boost = None;
         self.build_permit = None;
+        self.build_busy = None;
         self.run_deadline = None;
         self.ctx.pressure.remove(&self.id);
     }
@@ -1354,6 +1361,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.persisted.oneoff_started = Some(d.generation);
         self.save().await;
         if self.start(d, app, false).await {
+            self.build_busy = permit.as_ref().map(|_| self.ctx.budget.busy());
             self.build_permit = permit;
             self.set(Phase::Running, None);
         } else {
@@ -1388,6 +1396,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.build_permit.is_none() {
             // Adopted after an agent restart.
             self.build_permit = self.ctx.build_slots.clone().try_acquire_owned().ok();
+        }
+        if self.build_busy.is_none() {
+            self.build_busy = Some(self.ctx.budget.busy());
         }
         let deadline = match self.run_deadline {
             Some(deadline) => deadline,

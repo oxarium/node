@@ -770,6 +770,8 @@ together.
 | `insecure_registries` (dev only) | `OXARIUM_NODE_INSECURE_REGISTRIES` (comma list) | — (`host:port` pulled over plain HTTP) |
 | `build_dir` | `OXARIUM_NODE_BUILD_DIR` | `/var/lib/oxarium-node/builds` (workspaces of `build` instances) |
 | `max_builds` | `OXARIUM_NODE_MAX_BUILDS` | `2` (1 to 16; `build` instances running at the same time) |
+| `backup_disk_rate_limit` | `OXARIUM_NODE_BACKUP_DISK_RATE_LIMIT` | 64 MiB (bytes/s a base backup reads; `0` = no limit; WAL archiving is never limited) |
+| `backup_network_rate_limit` | `OXARIUM_NODE_BACKUP_NETWORK_RATE_LIMIT` | 32 MiB (bytes/s a base backup uploads; `0` = no limit) |
 | `log_chunk_seconds` | `OXARIUM_NODE_LOG_CHUNK_SECONDS` | `60` (1 to 60; age at which a log chunk is closed) |
 | `insecure_upload_hosts` (dev only) | `OXARIUM_NODE_INSECURE_UPLOAD_HOSTS` (comma list) | — (`host[:port]` log chunks may be uploaded to over plain HTTP) |
 | `instance_hosts` (dev only) | `OXARIUM_NODE_INSTANCE_HOSTS` (comma list of `name=IPv4`) | — (extra `/etc/hosts` entries for instances) |
