@@ -255,7 +255,33 @@ pub struct PostgresReport {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_restart: bool,
     pub backups: Vec<BackupReport>,
+    /// The instance cgroup's `oom_kill` count since the instance was created
+    /// (fleet-protocol "Out-of-memory kills").
+    #[serde(default)]
+    pub oom_kills: u64,
+    /// The activity snapshot taken before the last kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_oom: Option<OomReport>,
 }
+
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OomReport {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// At most [`OOM_ACTIVITY_MAX`] entries; never query text.
+    pub activity: Vec<OomActivity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OomActivity {
+    pub queryid: Option<i64>,
+    pub duration_ms: i64,
+    pub usename: String,
+}
+
+/// Entries of [`OomReport::activity`] the control plane accepts.
+pub const OOM_ACTIVITY_MAX: usize = 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupReport {

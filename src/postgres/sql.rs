@@ -345,6 +345,13 @@ pub const STATS: &str = "SELECT \
     (SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready')::text \
     FROM pg_stat_archiver a";
 
+/// What runs now, for the report of a later OOM kill: query id, duration
+/// and role of the longest-running client backends. Never query text.
+pub const ACTIVITY: &str = "SELECT queryid::text, \
+    floor(extract(epoch FROM (clock_timestamp() - query_start)) * 1000)::bigint::text, usename \
+    FROM pg_stat_activity WHERE backend_type = 'client backend' AND state <> 'idle' \
+    AND pid <> pg_backend_pid() AND query_start IS NOT NULL ORDER BY query_start LIMIT 10";
+
 pub const IN_RECOVERY: &str = "SELECT pg_is_in_recovery()::text";
 pub const SWITCH_WAL: &str = "SELECT pg_walfile_name(pg_switch_wal())";
 pub const CHECKPOINT: &str = "CHECKPOINT";

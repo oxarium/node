@@ -38,9 +38,9 @@ use super::spec::{InitSpec, PostgresSpec};
 use super::wire::{PgConn, PgError};
 use super::{OpResult, PgDesired, PgOp, PgView, Phase, sql, walg};
 use crate::backoff::Backoff;
-use crate::cgroup::StartBoost;
+use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
-use crate::protocol::types::{BackupReport, PostgresReport};
+use crate::protocol::types::{BackupReport, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport};
 use crate::reconciler::support;
 use crate::runtime::{
     BindMount, CreateRequest, ObservedWorkload, Puller, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind,
@@ -162,6 +162,24 @@ fn backup_memory_short(available: Option<u64>) -> bool {
     available.is_some_and(|a| a < BACKUP_MEMORY + crate::app::pressure::DEFAULT_RESERVE_BYTES)
 }
 
+/// Rows of [`sql::ACTIVITY`]: query id, duration in ms, role name.
+fn parse_activity(rows: Vec<super::wire::Row>) -> Vec<OomActivity> {
+    rows.into_iter()
+        .filter_map(|row| {
+            let mut cells = row.into_iter();
+            let queryid = cells.next().flatten().and_then(|v| v.parse::<i64>().ok());
+            let duration_ms = cells.next().flatten().and_then(|v| v.parse::<i64>().ok())?.max(0);
+            let mut usename = cells.next().flatten().unwrap_or_default();
+            // Role names are at most 63 bytes; never more in the report.
+            while usename.len() > 63 {
+                usename.pop();
+            }
+            Some(OomActivity { queryid, duration_ms, usename })
+        })
+        .take(OOM_ACTIVITY_MAX)
+        .collect()
+}
+
 fn backup_interval(spec: &PostgresSpec) -> Option<(time::Duration, Duration)> {
     let b = spec.backup.as_ref()?;
     let interval = Duration::from_secs(u64::from(b.base_backup_interval_h) * 3600);
@@ -235,6 +253,10 @@ struct Actor<R, N> {
     stop_backup_tried: bool,
     /// The CPU limit of the running task is lifted while it starts.
     boost: Option<StartBoost>,
+    /// `oom_kill` of the running task's cgroup already counted.
+    oom_seen: u64,
+    /// The last tick's activity snapshot (reported with the next kill).
+    activity: Vec<OomActivity>,
 }
 
 /// Starts the task of one instance. `desired: None` retires whatever
@@ -298,6 +320,8 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         backup_job: None,
         stop_backup_tried: false,
         boost: None,
+        oom_seen: 0,
+        activity: Vec::new(),
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, task }
@@ -819,7 +843,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // does its first backend. Under a small CFS quota that burst is
         // stretched over many periods and a waiting client pays for it: lift
         // the limit until shortly after the server accepts connections.
-        self.boost = Some(StartBoost::begin(self.ctx.runtime.cgroup_dir(&c.id), START_BOOST));
+        let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
+        // A new task has a new cgroup: its kills count from here.
+        self.oom_seen = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
+        self.activity.clear();
+        self.boost = Some(StartBoost::begin(cgroup, START_BOOST));
         // Waking from a clean sleep: the status line is enough, the first
         // connection is the client's.
         let trust_status = was_sleeping && !restoring;
@@ -1086,7 +1114,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         let Some(c) = self.container.clone() else { return };
         if self.task_running(&c.id).await == Some(false) {
+            let killed = self.count_oom_kills(&c.id);
             let reason = self.exit_reason(&c.id).await;
+            let reason = if killed { format!("oom_killed: {reason}") } else { reason };
             self.persisted.restarts = self.persisted.restarts.saturating_add(1);
             self.save().await;
             self.started_at = None;
@@ -1094,16 +1124,48 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
+    /// Adds the kills of the running task's cgroup since the last look to
+    /// the report (with the activity snapshot taken before them). Returns
+    /// whether there were any.
+    fn count_oom_kills(&mut self, container_id: &str) -> bool {
+        let Some(now) = self.ctx.runtime.cgroup_dir(container_id).as_deref().and_then(oom_kills) else {
+            return false;
+        };
+        if now <= self.oom_seen {
+            // A smaller count is a new cgroup.
+            self.oom_seen = now;
+            return false;
+        }
+        let rise = now - self.oom_seen;
+        self.oom_seen = now;
+        let r = &mut self.persisted.report;
+        r.oom_kills = r.oom_kills.saturating_add(rise);
+        r.last_oom = Some(OomReport { at: OffsetDateTime::now_utc(), activity: self.activity.clone() });
+        tracing::warn!(instance = %self.id, kills = rise, total = r.oom_kills, "postgres was killed for memory");
+        true
+    }
+
     async fn tick(&mut self, d: &PgDesired) {
         self.next_tick = Instant::now() + TICK;
-        let row = match self.connect("postgres").await {
+        let (row, activity) = match self.connect("postgres").await {
             Ok(mut c) => {
                 let r = c.query(sql::STATS, SQL_TIMEOUT).await;
+                let a = c.query(sql::ACTIVITY, SQL_TIMEOUT).await;
                 c.close().await;
-                r.ok().and_then(|rows| rows.into_iter().next())
+                (r.ok().and_then(|rows| rows.into_iter().next()), a.ok())
             }
-            Err(_) => None,
+            Err(_) => (None, None),
         };
+        // A backend killed for memory takes the server through crash
+        // recovery; the task keeps running, so the count is read here too.
+        if let Some(c) = self.container.clone()
+            && self.count_oom_kills(&c.id)
+        {
+            self.save().await;
+        }
+        if let Some(rows) = activity {
+            self.activity = parse_activity(rows);
+        }
         let Some(row) = row else {
             self.check_task = true;
             self.detect_exit().await;
@@ -1708,6 +1770,38 @@ mod tests {
     use super::*;
     use crate::postgres::spec::parse_postgres_spec;
     use crate::postgres::spec::tests::sample;
+
+    #[test]
+    fn activity_snapshots_keep_ids_durations_and_roles_only() {
+        let row = |q: Option<&str>, ms: Option<&str>, user: Option<&str>| {
+            vec![q.map(str::to_owned), ms.map(str::to_owned), user.map(str::to_owned)]
+        };
+        let long = "r".repeat(70);
+        let mut rows = vec![
+            row(Some("-4235617893214"), Some("8120"), Some("app")),
+            row(None, Some("-5"), Some(&long)),
+            row(Some("1"), None, Some("app")),
+        ];
+        rows.extend((0..20).map(|i| row(Some("7"), Some(&i.to_string()), Some("migration"))));
+        let a = parse_activity(rows);
+        assert_eq!(a.len(), OOM_ACTIVITY_MAX);
+        assert_eq!(a[0], OomActivity { queryid: Some(-4_235_617_893_214), duration_ms: 8120, usename: "app".into() });
+        assert_eq!((a[1].queryid, a[1].duration_ms, a[1].usename.len()), (None, 0, 63));
+        assert_eq!(a[2].usename, "migration", "a row without a duration is skipped");
+    }
+
+    #[test]
+    fn reports_persisted_before_oom_counting_still_load() {
+        let old = serde_json::json!({
+            "size_bytes": 1, "connections": 0, "last_active_at": null, "last_archived_wal": null,
+            "last_archived_wal_at": null, "archive_failing": false, "over_quota": false, "backups": []
+        });
+        let report: PostgresReport = serde_json::from_value(old).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((report.oom_kills, report.last_oom.is_none()), (0, true));
+        let sent = serde_json::to_value(&report).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sent["oom_kills"], 0);
+        assert!(sent.get("last_oom").is_none());
+    }
 
     #[test]
     fn restart_hash_tracks_restart_fields_only() {
