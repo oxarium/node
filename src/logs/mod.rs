@@ -245,6 +245,9 @@ pub async fn run<U: Upstream>(
 }
 
 enum UploadError {
+    /// The control plane keeps no logs for this instance (`404`: a system
+    /// workload or a database, contract "Logs"); its output stays local.
+    NotTaken,
     /// The control plane will never take this chunk.
     Rejected(String),
     Retry(String),
@@ -277,8 +280,9 @@ async fn upload_one<U: Upstream>(
                 upstream.error("logs/chunks", &e);
             }
             return Err(match e {
-                // The instance is unknown or the chunk is refused for good.
-                ApiError::Http { status: 400 | 404 | 410 | 413 | 422, .. } => UploadError::Rejected(e.to_string()),
+                ApiError::Http { status: 404, .. } => UploadError::NotTaken,
+                // The chunk is refused for good.
+                ApiError::Http { status: 400 | 410 | 413 | 422, .. } => UploadError::Rejected(e.to_string()),
                 _ => UploadError::Retry(e.to_string()),
             });
         }
@@ -299,17 +303,43 @@ async fn upload_one<U: Upstream>(
     }
 }
 
+/// How long an instance whose chunks got `404` is not asked about again
+/// (an app instance the control plane did not know yet gets its logs back).
+const NOT_TAKEN_FOR: Duration = Duration::from_secs(3600);
+
+/// Instances the control plane keeps no logs for, with when it said so.
+#[derive(Default)]
+struct NotTaken(std::collections::HashMap<String, Instant>);
+
+impl NotTaken {
+    fn insert(&mut self, instance_id: String, now: Instant) {
+        self.0.retain(|_, at| now.duration_since(*at) < NOT_TAKEN_FOR);
+        self.0.insert(instance_id, now);
+    }
+
+    fn contains(&self, instance_id: &str, now: Instant) -> bool {
+        self.0.get(instance_id).is_some_and(|at| now.duration_since(*at) < NOT_TAKEN_FOR)
+    }
+}
+
 /// Uploads closed chunks, oldest first, one at a time.
 async fn upload_loop<U: Upstream>(store: ChunkStore, uploader: Uploader, upstream: Arc<U>, wake: Arc<Notify>) {
     let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(300));
     let mut failing = false;
     let mut rejected = 0u64;
+    let mut not_taken = NotTaken::default();
     loop {
         tokio::select! {
             () = wake.notified() => {}
             () = tokio::time::sleep(UPLOAD_IDLE) => {}
         }
         while let Some(chunk) = store.next_to_upload(&[]) {
+            // Asked once: later chunks of such an instance are not offered.
+            if not_taken.contains(&chunk.meta.instance_id, Instant::now()) {
+                let (store, name) = (store.clone(), chunk.name.clone());
+                let _ = tokio::task::spawn_blocking(move || store.discard(&name)).await;
+                continue;
+            }
             match upload_one(&store, &uploader, upstream.as_ref(), &chunk).await {
                 Ok(()) => {
                     if failing {
@@ -317,6 +347,15 @@ async fn upload_loop<U: Upstream>(store: ChunkStore, uploader: Uploader, upstrea
                     }
                     failing = false;
                     backoff.reset();
+                }
+                Err(UploadError::NotTaken) => {
+                    tracing::debug!(
+                        instance = %chunk.meta.instance_id,
+                        "the control plane keeps no logs for this instance; its output stays in the local log"
+                    );
+                    not_taken.insert(chunk.meta.instance_id.clone(), Instant::now());
+                    let (store, name) = (store.clone(), chunk.name.clone());
+                    let _ = tokio::task::spawn_blocking(move || store.discard(&name)).await;
                 }
                 Err(UploadError::Rejected(why)) => {
                     // Said once: a control plane without log storage
@@ -348,6 +387,19 @@ async fn upload_loop<U: Upstream>(store: ChunkStore, uploader: Uploader, upstrea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instances_without_log_storage_are_skipped_for_an_hour() {
+        let mut skip = NotTaken::default();
+        let t = Instant::now();
+        assert!(!skip.contains("pg-1", t));
+        skip.insert("pg-1".into(), t);
+        assert!(skip.contains("pg-1", t + Duration::from_secs(60)));
+        assert!(!skip.contains("app-1", t));
+        assert!(!skip.contains("pg-1", t + NOT_TAKEN_FOR), "asked again after an hour");
+        skip.insert("router-1".into(), t + NOT_TAKEN_FOR);
+        assert_eq!(skip.0.len(), 1, "old entries are dropped");
+    }
 
     #[test]
     fn chunk_ids() {
