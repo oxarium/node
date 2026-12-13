@@ -271,6 +271,28 @@ pub struct PostgresReport {
     pub retention_failed_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub retention_error: Option<String>,
+    /// More than [`CRASH_LOOP_EXITS`] unexpected exits in the last 10 min
+    /// (fleet-protocol "Crash loops", YouTube P0 #39).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crash_loop: bool,
+    /// Unexpected exits of the last 10 minutes, oldest first (at most 10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_exits: Vec<ExitRecord>,
+    /// When the server is started again (the restart backoff); `None`
+    /// while it runs.
+    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    pub restart_at: Option<OffsetDateTime>,
+}
+
+/// Exits in the window above which the server is in a crash loop.
+pub const CRASH_LOOP_EXITS: usize = 3;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExitRecord {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// `oom_killed`, `signal` or `error`.
+    pub reason: String,
 }
 
 /// Characters of a retention error the control plane accepts.

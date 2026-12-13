@@ -41,7 +41,8 @@ use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
 use crate::protocol::types::{
-    BackupReport, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport, RETENTION_ERROR_MAX,
+    BackupReport, CRASH_LOOP_EXITS, ExitRecord, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport,
+    RETENTION_ERROR_MAX,
 };
 use crate::reconciler::support;
 use crate::runtime::{
@@ -164,6 +165,23 @@ fn backup_memory_short(available: Option<u64>) -> bool {
     available.is_some_and(|a| a < BACKUP_MEMORY + crate::app::pressure::DEFAULT_RESERVE_BYTES)
 }
 
+/// The window of [`recent_exits`].
+const CRASH_WINDOW: time::Duration = time::Duration::minutes(10);
+/// Exits kept in the persisted state.
+const EXITS_KEPT: usize = 10;
+
+/// Records an unexpected exit; keeps the last [`EXITS_KEPT`].
+fn record_exit(exits: &mut Vec<ExitRecord>, reason: &str, at: OffsetDateTime) {
+    exits.push(ExitRecord { at, reason: reason.to_owned() });
+    let extra = exits.len().saturating_sub(EXITS_KEPT);
+    exits.drain(..extra);
+}
+
+/// The exits of the last 10 minutes, oldest first.
+fn recent_exits(exits: &[ExitRecord], now: OffsetDateTime) -> Vec<ExitRecord> {
+    exits.iter().filter(|e| e.at > now - CRASH_WINDOW).cloned().collect()
+}
+
 /// Reports how deleting backups past the retention went (#33): a success
 /// clears the failures, a failure counts one more with its time and the
 /// start of its (redacted) error.
@@ -225,6 +243,8 @@ struct Persisted {
     #[serde(with = "time::serde::rfc3339::option")]
     catalogue_at: Option<OffsetDateTime>,
     report: PostgresReport,
+    /// Unexpected exits of the server, the last [`EXITS_KEPT`] (#39).
+    exits: Vec<ExitRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -530,6 +550,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         {
             report.backups.truncate(b.retain_full as usize + 2);
         }
+        let now = OffsetDateTime::now_utc();
+        report.recent_exits = recent_exits(&self.persisted.exits, now);
+        report.crash_loop = report.recent_exits.len() > CRASH_LOOP_EXITS;
+        report.restart_at = match (self.phase, self.retry_at) {
+            (Phase::Failed, Some(at)) => {
+                let wait = at.saturating_duration_since(Instant::now());
+                // Whole seconds: the view only changes when the time does.
+                let at = now + time::Duration::try_from(wait).unwrap_or(time::Duration::ZERO);
+                at.replace_nanosecond(0).ok()
+            }
+            _ => None,
+        };
         let view = PgView {
             generation: self.desired.as_ref().map_or(self.persisted.generation, |d| d.generation),
             phase: self.phase,
@@ -907,7 +939,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.persisted.sleeping = false;
         self.persisted.stopped = false;
         self.save().await;
-        self.backoff.reset();
+        // In a crash loop the next restart waits longer each time (#39).
+        if recent_exits(&self.persisted.exits, OffsetDateTime::now_utc()).len() <= CRASH_LOOP_EXITS {
+            self.backoff.reset();
+        }
         self.idle_since = Some(Instant::now());
         self.next_tick = Instant::now() + if self.sleep_soon { Duration::from_secs(1) } else { TICK };
         tracing::info!(
@@ -941,6 +976,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Ok(Some(w)) => Some(w.is_running()),
             Ok(None) => Some(false),
             Err(_) => None,
+        }
+    }
+
+    /// `signal` (killed, or exit code above 128) or `error`.
+    async fn exit_kind(&self, container_id: &str) -> &'static str {
+        match self.ctx.runtime.inspect(container_id).await {
+            Ok(Some(w)) => match w.task.map(|t| t.status) {
+                Some(TaskStatus::Stopped { exit_code }) if exit_code <= 128 => "error",
+                _ => "signal",
+            },
+            _ => "signal",
         }
     }
 
@@ -1141,9 +1187,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let Some(c) = self.container.clone() else { return };
         if self.task_running(&c.id).await == Some(false) {
             let killed = self.count_oom_kills(&c.id);
+            let kind = if killed { "oom_killed" } else { self.exit_kind(&c.id).await };
             let reason = self.exit_reason(&c.id).await;
             let reason = if killed { format!("oom_killed: {reason}") } else { reason };
             self.persisted.restarts = self.persisted.restarts.saturating_add(1);
+            record_exit(&mut self.persisted.exits, kind, OffsetDateTime::now_utc());
             self.save().await;
             self.started_at = None;
             self.fail(format!("{reason}; restarting"));
@@ -1817,6 +1865,29 @@ mod tests {
         assert_eq!(a[0], OomActivity { queryid: Some(-4_235_617_893_214), duration_ms: 8120, usename: "app".into() });
         assert_eq!((a[1].queryid, a[1].duration_ms, a[1].usename.len()), (None, 0, 63));
         assert_eq!(a[2].usename, "migration", "a row without a duration is skipped");
+    }
+
+    #[test]
+    fn more_than_three_exits_in_ten_minutes_is_a_crash_loop() {
+        let t0 = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let mut exits = Vec::new();
+        for i in 0..4 {
+            record_exit(&mut exits, if i == 0 { "oom_killed" } else { "signal" }, t0 + time::Duration::minutes(i));
+        }
+        let now = t0 + time::Duration::minutes(4);
+        assert_eq!(recent_exits(&exits, now).len(), 4, "4 > 3: a crash loop");
+        assert_eq!(recent_exits(&exits, now)[0].reason, "oom_killed");
+        // Ten minutes after the first, it has left the window.
+        assert_eq!(recent_exits(&exits, t0 + time::Duration::minutes(10)).len(), 3);
+        assert!(recent_exits(&exits, t0 + time::Duration::minutes(30)).is_empty());
+        for i in 0..20 {
+            record_exit(&mut exits, "error", t0 + time::Duration::seconds(i));
+        }
+        assert_eq!(exits.len(), EXITS_KEPT);
+        let sent = serde_json::to_value(PostgresReport::default()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            sent.get("crash_loop").is_none() && sent.get("recent_exits").is_none() && sent.get("restart_at").is_none()
+        );
     }
 
     #[test]
