@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
 
-use super::spec::{BackupSpec, InitSpec, PostgresSpec, RestoreTarget};
+use super::spec::{BackupMode, BackupSpec, InitSpec, PostgresSpec, RestoreTarget};
 use crate::state::write_atomic_owned;
 use crate::validate::Ipv4Net;
 
@@ -158,21 +158,62 @@ fn mkdir(path: &Path, mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
     Ok(())
 }
 
-/// `postgresql.conf`. `settings` changes need a restart (they are part of
-/// the restart hash); the rest is reloadable.
+/// Platform tuning on top of the image's base configuration, for every
+/// tier (`settings` from the spec come later in the file and win).
+///
+/// It lives here rather than in the image so that a new agent brings it to
+/// running databases with a reload: all of it is reloadable except the
+/// connection reservations ([`RESERVED_CONNECTIONS`]), which Postgres keeps
+/// at their old values (reported as `pending_restart`) until the
+/// database's next start, a wake included.
+pub const PLATFORM_CONF: &str = "\
+random_page_cost = 1.1
+default_toast_compression = 'lz4'
+hash_mem_multiplier = 1.0
+autovacuum_work_mem = '16MB'
+autovacuum_vacuum_scale_factor = 0.05
+autovacuum_analyze_scale_factor = 0.025
+autovacuum_vacuum_insert_scale_factor = 0.05
+log_lock_waits = on
+log_autovacuum_min_duration = '10s'
+log_temp_files = '4MB'
+tcp_keepalives_idle = 60
+tcp_keepalives_interval = 10
+tcp_keepalives_count = 6
+";
+
+/// Two slots for the superuser (the agent, WAL-G) and one for roles with
+/// `pg_use_reserved_connections` (the platform role): a tenant that uses
+/// every connection cannot lock the platform out. Restart-only.
+pub const RESERVED_CONNECTIONS: &str = "superuser_reserved_connections = 2\nreserved_connections = 1\n";
+
+/// Smallest `max_connections` that still leaves tenants slots next to the
+/// reservations (below it the image's defaults stay).
+const MIN_CONNECTIONS_FOR_RESERVATIONS: u32 = 8;
+
+/// `postgresql.conf`. Everything is reloadable; parameters that only take
+/// effect at server start (`max_connections`, `shared_buffers`, …) wait for
+/// the next start instead of forcing one.
 pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
-    let mut out = String::with_capacity(1024);
+    let mut out = String::with_capacity(1536);
     out.push_str("# Managed by oxarium-node. Changes are overwritten.\n");
     let _ = writeln!(out, "include '{BASE_CONF}'");
+    out.push_str(PLATFORM_CONF);
+    let max_connections = spec.settings.get("max_connections").and_then(|v| v.parse::<u32>().ok());
+    if max_connections.is_none_or(|n| n >= MIN_CONNECTIONS_FOR_RESERVATIONS) {
+        out.push_str(RESERVED_CONNECTIONS);
+    }
     let _ = writeln!(out, "listen_addresses = '{address}'");
     out.push_str("port = 5432\n");
     let _ = writeln!(out, "unix_socket_directories = '{SOCKET_DIR}'");
     out.push_str("unix_socket_permissions = 0700\n");
     let _ = writeln!(out, "hba_file = '{MOUNT}/conf/pg_hba.conf'");
     let _ = writeln!(out, "ident_file = '{MOUNT}/conf/pg_ident.conf'");
-    out.push_str("archive_mode = on\narchive_timeout = 60\n");
-    if spec.backup.is_some() {
-        let _ = writeln!(out, "archive_command = '{WALG} --config {WALG_CONFIG} wal-push %p'");
+    let _ = writeln!(out, "archive_mode = on\narchive_timeout = {}", archive_timeout_s(spec));
+    if let Some(b) = &spec.backup {
+        let env: String = walg_env(b.mode).iter().map(|v| format!("{v} ")).collect();
+        let prefix = if env.is_empty() { String::new() } else { format!("/usr/bin/env {env}") };
+        let _ = writeln!(out, "archive_command = '{prefix}{WALG} --config {WALG_CONFIG} wal-push %p'");
     } else {
         // No storage: segments are recycled instead of piling up.
         out.push_str("archive_command = '/bin/true'\n");
@@ -182,6 +223,17 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
     }
     let _ = writeln!(out, "include_if_exists = '{MOUNT}/conf/restore.conf'");
     out
+}
+
+/// `archive_timeout` in seconds. PITR (paid) bounds the data a lost node
+/// takes with it to a minute; daily backups (free) restore to a base backup
+/// only, so a forced segment switch every five minutes is enough and
+/// archives (and uploads) a fifth of the mostly empty segments.
+pub fn archive_timeout_s(spec: &PostgresSpec) -> u32 {
+    match spec.backup.as_ref().map(|b| b.mode) {
+        Some(BackupMode::Pitr) => 60,
+        Some(BackupMode::Daily) | None => 300,
+    }
 }
 
 /// `pg_hba.conf`: the superuser only over the socket (peer, mapped), the
@@ -218,6 +270,25 @@ pub fn pg_hba(allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
 /// Peer map: the agent (root) and WAL-G (postgres) log in as `postgres`.
 pub const PG_IDENT: &str = "# Managed by oxarium-node.\noxarium root postgres\noxarium postgres postgres\n";
 
+/// Go runtime limits for WAL-G. It runs inside the database's memory limit
+/// (as `archive_command` and for base backups); on the free tier's 256 MiB
+/// an unbounded Go heap next to Postgres risks an OOM kill of the database,
+/// so the heap is held near 48 MiB on one OS thread there.
+pub fn walg_env(mode: BackupMode) -> &'static [&'static str] {
+    match mode {
+        BackupMode::Daily => &["GOMEMLIMIT=48MiB", "GOMAXPROCS=1"],
+        BackupMode::Pitr => &[],
+    }
+}
+
+/// Parallel uploads of WAL-G (each buffers a part in memory).
+fn upload_concurrency(mode: BackupMode) -> &'static str {
+    match mode {
+        BackupMode::Daily => "1",
+        BackupMode::Pitr => "4",
+    }
+}
+
 /// WAL-G configuration (JSON, read with `--config`). Secret: 0600, owned
 /// by postgres.
 pub fn walg_config(backup: &BackupSpec, prefix: &str) -> String {
@@ -232,7 +303,7 @@ pub fn walg_config(backup: &BackupSpec, prefix: &str) -> String {
         "WALG_LIBSODIUM_KEY": backup.encryption_key.expose(),
         "WALG_LIBSODIUM_KEY_TRANSFORM": "base64",
         "WALG_PREVENT_WAL_OVERWRITE": "true",
-        "WALG_UPLOAD_CONCURRENCY": "4",
+        "WALG_UPLOAD_CONCURRENCY": upload_concurrency(backup.mode),
         "WALG_DOWNLOAD_CONCURRENCY": "4",
         "PGHOST": SOCKET_DIR,
         "PGPORT": "5432",
@@ -334,7 +405,28 @@ mod tests {
         assert!(conf.contains("listen_addresses = '10.96.7.12'"));
         assert!(conf.contains("shared_buffers = '32MB'"));
         assert!(conf.contains("max_connections = '20'"));
+        // Platform tuning comes before the tenant's settings, which win.
+        assert!(conf.contains("random_page_cost = 1.1\n"));
+        assert!(conf.contains("reserved_connections = 1\n"));
+        assert!(conf.find("random_page_cost") < conf.find("max_connections = '20'"));
+        assert!(conf.find(BASE_CONF) < conf.find("random_page_cost"));
+        let mut tiny = spec.clone();
+        tiny.settings.insert("max_connections".into(), "5".into());
+        assert!(!postgresql_conf(&tiny, Ipv4Addr::new(10, 96, 7, 12)).contains("reserved_connections"));
         assert!(conf.contains("wal-push %p"));
+        assert!(conf.contains("archive_timeout = 60\n"), "pitr keeps a one-minute RPO");
+        let mut daily = spec.clone();
+        if let Some(b) = daily.backup.as_mut() {
+            b.mode = BackupMode::Daily;
+        }
+        let daily_conf = postgresql_conf(&daily, Ipv4Addr::new(10, 96, 7, 12));
+        assert!(daily_conf.contains("archive_timeout = 300\n"));
+        assert!(
+            daily_conf.contains(
+                "archive_command = '/usr/bin/env GOMEMLIMIT=48MiB GOMAXPROCS=1 /usr/local/bin/wal-g --config"
+            )
+        );
+        assert!(conf.contains("archive_command = '/usr/local/bin/wal-g --config"), "paid unchanged");
         assert!(!conf.contains(S3_SECRET));
         let router: Ipv4Net = "10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"));
         let hba = pg_hba(&[router], &[router], false);
@@ -386,6 +478,12 @@ mod tests {
         assert_eq!(json["WALG_S3_PREFIX"], "s3://oxarium-backups/databases/0193aaaa-bbbb-7ccc-8ddd-000000000001");
         assert_eq!(json["AWS_SECRET_ACCESS_KEY"], S3_SECRET);
         assert_eq!(json["WALG_LIBSODIUM_KEY"], ENC_KEY);
+        assert_eq!(json["WALG_UPLOAD_CONCURRENCY"], "4");
+        let mut daily = backup.clone();
+        daily.mode = BackupMode::Daily;
+        let json: serde_json::Value =
+            serde_json::from_str(&walg_config(&daily, &daily.storage.prefix)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(json["WALG_UPLOAD_CONCURRENCY"], "1");
         let t = OffsetDateTime::from_unix_timestamp(1_765_000_000).unwrap_or_else(|e| panic!("{e}"));
         assert!(
             restore_conf(&RestoreTarget::Time(t)).contains("recovery_target_time = '2025-12-06 05:46:40.000000+00'")

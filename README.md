@@ -723,6 +723,8 @@ provide (none of it is in the contract's text):
   It has not run against a real pool yet.
 - Volumes are reported in `volumes[]` (`id`, `instance_id`, `used_bytes`,
   `quota_bytes`); `volume.delete` refuses a volume that is attached.
+- `storage/disk.rs`: the start-up disk check and the 85 % usage warning (see
+  "How a real server joins").
 
 ### System workloads (`network: host`, `identity`)
 
@@ -789,6 +791,18 @@ Prerequisites (not installed by the agent): Linux with cgroup v2, the
 uses its own namespace), runc ≥ 1.6.0, CNI plugins ≥ 1.10.0 (`bridge`,
 `static`) in `/opt/cni/bin`, nftables. Optional: gVisor (`runsc` +
 `containerd-shim-runsc-v1`) for `sandbox: gvisor`. Versions: see SECURITY.md.
+
+**Database storage must be local SSD or NVMe.** Tenant databases run with
+small `shared_buffers` (32 MB on the free tier), so most reads miss Postgres'
+cache and go to disk: about 50 µs each on local NVMe, 0.25–1 ms on network
+block storage (cloud volumes, Ceph/RBD, iSCSI, NBD), more on spinning disks.
+Put `storage.dir` (or the ZFS pool of `storage.zfs_parent`) on a local
+solid-state disk, and keep that filesystem below 80 % full: SSDs and ZFS slow
+down sharply near full. At start-up the agent names the disks behind the
+volumes and warns when one is rotational, looks network-attached (NBD, RBD,
+iSCSI, EBS/Persistent Disk models) or is a virtio/Xen disk whose backing it
+cannot see; every 5 minutes it warns when the volumes' filesystem is over
+85 % full.
 
 ```sh
 # 1. install (checksum from the release notes)

@@ -33,6 +33,26 @@ fn create_role_if_missing(out: &mut String, role: &str, login: bool) {
     );
 }
 
+/// An open transaction left idle this long is ended (it blocks DDL and
+/// pins the vacuum horizon).
+pub const IDLE_IN_TRANSACTION_MS: u32 = 60_000;
+/// Longest transaction of the runtime roles (`app`, `readonly`,
+/// `project_*`); never shorter than their `statement_timeout`.
+pub const TRANSACTION_TIMEOUT_MS: u32 = 300_000;
+
+/// Transaction timeouts of a runtime role. Role settings apply to new
+/// sessions only: existing sessions keep theirs until they reconnect.
+/// `migration` gets longer ones (bulk loads and DDL), and the platform's own
+/// sessions (superuser over the socket, `platform`) none.
+fn tenant_transaction_timeouts(out: &mut String, role: &str, statement_timeout_ms: u32) {
+    let _ = writeln!(out, "ALTER ROLE {role} SET idle_in_transaction_session_timeout = {IDLE_IN_TRANSACTION_MS};");
+    let _ = writeln!(
+        out,
+        "ALTER ROLE {role} SET transaction_timeout = {};",
+        TRANSACTION_TIMEOUT_MS.max(statement_timeout_ms)
+    );
+}
+
 const TENANT_ATTRIBUTES: &str = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT";
 
 /// Cluster-wide part, run on database `postgres`: platform and tenant roles
@@ -52,9 +72,12 @@ pub fn roles(spec: &PostgresSpec) -> String {
             TenantRole::Migration => {
                 let _ = writeln!(out, "ALTER ROLE migration SET lock_timeout = '10s';");
                 let _ = writeln!(out, "ALTER ROLE migration SET statement_timeout = '15min';");
+                let _ = writeln!(out, "ALTER ROLE migration SET idle_in_transaction_session_timeout = '10min';");
+                let _ = writeln!(out, "ALTER ROLE migration SET transaction_timeout = 0;");
             }
             TenantRole::App | TenantRole::Readonly => {
                 let _ = writeln!(out, "ALTER ROLE {name} SET statement_timeout = {};", spec.statement_timeout_ms);
+                tenant_transaction_timeouts(&mut out, &ident(name), spec.statement_timeout_ms);
             }
         }
     }
@@ -84,9 +107,16 @@ pub fn roles(spec: &PostgresSpec) -> String {
             literal(p.verifier.expose())
         );
         let _ = writeln!(out, "ALTER ROLE {} SET statement_timeout = {};", ident(&p.role), spec.statement_timeout_ms);
+        tenant_transaction_timeouts(&mut out, &ident(&p.role), spec.statement_timeout_ms);
     }
     out.push_str(
         "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;\nREVOKE CONNECT ON DATABASE template1 FROM PUBLIC;\n",
+    );
+    // The platform role (created by a system migration in Workspace DBs)
+    // may use the slot kept by `reserved_connections`.
+    out.push_str(
+        "DO $do$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform') THEN \
+         GRANT pg_use_reserved_connections TO platform; END IF; END $do$;\n",
     );
     out
 }
@@ -322,6 +352,10 @@ pub const SWITCH_WAL: &str = "SELECT pg_walfile_name(pg_switch_wal())";
 pub const CHECKPOINT: &str = "CHECKPOINT";
 pub const READY_SEGMENTS: &str = "SELECT count(*)::text FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready'";
 pub const RELOAD: &str = "SELECT pg_reload_conf()";
+/// Settings in the configuration files that wait for a server start
+/// (comma-separated names; empty when none).
+pub const PENDING_RESTART: &str =
+    "SELECT coalesce(string_agg(name, ',' ORDER BY name), '') FROM pg_settings WHERE pending_restart";
 
 /// Closes every tenant session (used before a move and when the quota is
 /// exceeded, so sessions pick up the new defaults).
@@ -374,9 +408,24 @@ mod tests {
         assert!(sql.contains("ALTER ROLE app SET statement_timeout = 30000;"));
         assert!(sql.contains("ALTER ROLE readonly SET statement_timeout = 30000;"));
         assert!(sql.contains("ALTER ROLE migration SET lock_timeout = '10s';"));
+        assert!(sql.contains("ALTER ROLE \"app\" SET idle_in_transaction_session_timeout = 60000;"));
+        assert!(sql.contains("ALTER ROLE \"app\" SET transaction_timeout = 300000;"));
+        assert!(sql.contains("ALTER ROLE \"readonly\" SET transaction_timeout = 300000;"));
+        assert!(sql.contains("ALTER ROLE migration SET idle_in_transaction_session_timeout = '10min';"));
+        assert!(sql.contains("ALTER ROLE migration SET transaction_timeout = 0;"));
         assert!(sql.contains("GRANT pg_read_all_data TO readonly;"));
+        assert!(sql.contains("GRANT pg_use_reserved_connections TO platform;"));
         assert!(!sql.contains("oxarium_system"), "project databases have no system role");
         assert!(!sql.to_ascii_uppercase().contains(" SUPERUSER "), "{sql}");
+    }
+
+    #[test]
+    fn transaction_timeout_never_undercuts_the_statement_timeout() {
+        let mut v = sample();
+        v["statement_timeout_ms"] = serde_json::json!(600_000);
+        let sql = roles(&spec(v));
+        assert!(sql.contains("ALTER ROLE \"app\" SET transaction_timeout = 600000;"), "{sql}");
+        assert!(sql.contains("ALTER ROLE \"app\" SET idle_in_transaction_session_timeout = 60000;"));
     }
 
     #[test]
@@ -413,6 +462,8 @@ mod tests {
         assert!(r.contains("REVOKE pg_read_all_data FROM readonly;"));
         assert!(!r.contains("GRANT pg_read_all_data"), "a Workspace DB's readonly never gets it (back)");
         assert!(r.contains("ALTER ROLE \"project_ab12\" SET statement_timeout = 30000;"));
+        assert!(r.contains("ALTER ROLE \"project_ab12\" SET idle_in_transaction_session_timeout = 60000;"));
+        assert!(r.contains("ALTER ROLE \"project_ab12\" SET transaction_timeout = 300000;"));
         let m = main(&s);
         assert!(m.contains("CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION oxarium_system;"));
         assert!(m.contains("ALTER DEFAULT PRIVILEGES FOR ROLE migration GRANT SELECT ON TABLES TO readonly;"));

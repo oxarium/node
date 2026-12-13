@@ -105,9 +105,26 @@ pub struct Spawned {
     pub task: JoinHandle<()>,
 }
 
-/// `settings`, `resources`, `image` and the volume: what needs a new
-/// container (recorded as the container's spec-hash label).
+/// `resources`, `image` and the volume: what needs a new container
+/// (recorded as the container's spec-hash label).
+///
+/// `settings` are not part of it: they live in `postgresql.conf`, which is
+/// reloaded. A setting that only takes effect at server start waits for the
+/// next start (a wake, an image or resource change) and is reported as
+/// `pending_restart` meanwhile; a settings change never restarts a database
+/// by itself.
 pub fn restart_hash(spec: &PostgresSpec) -> String {
+    let mut h = Sha256::new();
+    h.update(b"pg-v2\0");
+    h.update(spec.image.as_str().as_bytes());
+    h.update(format!("\0{}\0{}\0{}\0", spec.resources.cpu_millis, spec.resources.memory_bytes, spec.volume.id));
+    data_encoding::HEXLOWER.encode(&h.finalize()[..16])
+}
+
+/// The label of containers created by agents before `pg-v2` (it covered
+/// `settings` too). An adopted container with this label for the current
+/// spec is current: upgrading the agent restarts nothing.
+fn restart_hash_v1(spec: &PostgresSpec) -> String {
     let mut h = Sha256::new();
     h.update(b"pg-v1\0");
     h.update(spec.image.as_str().as_bytes());
@@ -118,6 +135,11 @@ pub fn restart_hash(spec: &PostgresSpec) -> String {
     data_encoding::HEXLOWER.encode(&h.finalize()[..16])
 }
 
+/// The restart hash an adopted container stands for under the current spec.
+fn adopted_hash(label: &str, spec: &PostgresSpec) -> String {
+    if label == restart_hash_v1(spec) { restart_hash(spec) } else { label.to_owned() }
+}
+
 /// Deterministic per-instance jitter in `[0, max)`.
 fn jitter(id: &str, salt: &str, max: Duration) -> Duration {
     let digest = Sha256::digest(format!("{id}\0{salt}").as_bytes());
@@ -125,6 +147,19 @@ fn jitter(id: &str, salt: &str, max: Duration) -> Duration {
     bytes.copy_from_slice(&digest[..8]);
     let max_ms = max.as_millis().max(1) as u64;
     Duration::from_millis(u64::from_be_bytes(bytes) % max_ms)
+}
+
+/// Memory a base backup needs next to the node's reserve: WAL-G's heap is
+/// capped near 48 MiB on the free tier, plus its stack and buffers.
+const BACKUP_MEMORY: u64 = 96 * 1024 * 1024;
+/// When a deferred scheduled backup is tried again.
+const BACKUP_DEFER_RETRY: time::Duration = time::Duration::minutes(10);
+const BACKUP_DEFERRED: &str = "deferred: node memory is short";
+
+/// Whether the node is too short of memory (`MemAvailable`) to start a
+/// scheduled base backup. Unknown counts as enough.
+fn backup_memory_short(available: Option<u64>) -> bool {
+    available.is_some_and(|a| a < BACKUP_MEMORY + crate::app::pressure::DEFAULT_RESERVE_BYTES)
 }
 
 fn backup_interval(spec: &PostgresSpec) -> Option<(time::Duration, Duration)> {
@@ -479,7 +514,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.stale.push(current);
             return;
         }
-        self.container = Some(Current { id: current.container_id.clone(), hash: current.spec_hash.clone() });
+        let hash = match &self.desired {
+            Some(d) => adopted_hash(&current.spec_hash, &d.spec),
+            None => current.spec_hash.clone(),
+        };
+        self.container = Some(Current { id: current.container_id.clone(), hash });
         match current.task.as_ref().map(|t| (t.status, t.pid)) {
             Some((TaskStatus::Running | TaskStatus::Paused, pid)) => {
                 tracing::info!(instance = %self.id, container = %current.container_id, "adopted running postgres");
@@ -533,8 +572,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Some(c) = self.container.clone()
             && c.hash != restart_hash(&d.spec)
         {
-            tracing::info!(instance = %self.id, "postgres settings, resources or image changed; restarting");
-            self.set(Phase::Starting, Some("restarting for new settings".into()));
+            tracing::info!(instance = %self.id, "postgres resources or image changed; restarting");
+            self.set(Phase::Starting, Some("restarting for new resources or image".into()));
             self.publish();
             if let Err(e) = self.remove_container(&c.id, true).await {
                 self.fail(e);
@@ -771,6 +810,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         };
         self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(OffsetDateTime::now_utc()));
+        // A fresh server reads every setting.
+        self.persisted.report.pending_restart = false;
         let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
         let timeout = if restoring { RESTORE_TIMEOUT } else { READY_TIMEOUT };
         let task_ms = began.elapsed().as_millis() as u64;
@@ -998,8 +1039,22 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     self.files_dirty = false;
                     if changed && let Ok(mut c) = self.connect("postgres").await {
                         let _ = c.query(sql::RELOAD, SQL_TIMEOUT).await;
+                        // The reload is signalled; give the postmaster a moment
+                        // to read the files before asking what is pending.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let pending = c.query_one(sql::PENDING_RESTART, SQL_TIMEOUT).await;
                         c.close().await;
-                        tracing::info!(instance = %self.id, "postgres configuration reloaded");
+                        let pending: Vec<String> = pending
+                            .ok()
+                            .flatten()
+                            .map(|names| names.split(',').filter(|n| !n.is_empty()).map(str::to_owned).collect())
+                            .unwrap_or_default();
+                        if pending.is_empty() {
+                            tracing::info!(instance = %self.id, "postgres configuration reloaded");
+                        } else {
+                            tracing::info!(instance = %self.id, pending = %pending.join(","), "postgres configuration reloaded; some settings apply at the next start");
+                        }
+                        self.persisted.report.pending_restart = !pending.is_empty();
                     }
                 }
                 Err(e) => self.message = Some(e),
@@ -1092,7 +1147,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.ctx.pressure.set_idle(&self.id, candidate, &self.sleep_now);
         if self.backup_job.is_none() {
             if self.backup_due_at().is_some_and(|at| at <= Instant::now()) {
-                self.start_backup(d, None);
+                self.start_backup(d, None, true);
             } else if d.spec.backup.is_some()
                 && self.persisted.catalogue_at.is_none_or(|at| now - at >= CATALOGUE_INTERVAL)
             {
@@ -1339,7 +1394,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             if self.persisted.last_backup_at.is_none() && !self.stop_backup_tried {
                 tracing::info!(instance = %self.id, "no base backup yet: taking one before stopping");
                 self.stop_backup_tried = true;
-                self.start_backup(d, None);
+                self.start_backup(d, None, false);
                 self.message = Some("taking the first base backup before stopping".into());
                 return;
             }
@@ -1422,7 +1477,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     async fn refresh_catalogue(&mut self, d: &PgDesired) {
         let Some(b) = &d.spec.backup else { return };
         let secrets = owned_secrets(&d.spec);
-        match self.exec(walg::backup_list(), &secrets).await {
+        match self.exec(walg::backup_list(b.mode), &secrets).await {
             Ok(out) => {
                 let json = out.lines().find(|l| l.trim_start().starts_with('[') || l.trim() == "null").unwrap_or("");
                 match walg::parse_backup_list(json, b.retain_full as usize + 2) {
@@ -1437,7 +1492,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     /// Starts a base backup unless one is running; `waiter` gets its result.
-    fn start_backup(&mut self, d: &PgDesired, waiter: Option<oneshot::Sender<OpResult>>) {
+    /// A `deferrable` (scheduled) backup is put off while node memory is short.
+    fn start_backup(&mut self, d: &PgDesired, waiter: Option<oneshot::Sender<OpResult>>, deferrable: bool) {
         if let Some(job) = &mut self.backup_job {
             job.waiters.extend(waiter);
             return;
@@ -1452,13 +1508,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let slots = self.ctx.backup_slots.clone();
         let container_id = c.id.clone();
         let secrets = owned_secrets(&d.spec);
-        let retain = b.retain_full;
+        let (retain, mode) = (b.retain_full, b.mode);
         let id = self.id.clone();
         let task = tokio::spawn(async move {
             let _permit = slots.acquire_owned().await.map_err(|e| e.to_string())?;
+            if deferrable && backup_memory_short(crate::metrics::mem_available()) {
+                return Err(BACKUP_DEFERRED.to_owned());
+            }
             tracing::info!(instance = %id, "base backup started");
-            let out = exec_walg(&*runtime, &container_id, walg::backup_push(), &secrets).await?;
-            if let Err(e) = exec_walg(&*runtime, &container_id, walg::delete_retain(retain), &secrets).await {
+            let out = exec_walg(&*runtime, &container_id, walg::backup_push(mode), &secrets).await?;
+            if let Err(e) = exec_walg(&*runtime, &container_id, walg::delete_retain(mode, retain), &secrets).await {
                 tracing::warn!(instance = %id, error = %e, "backup retention failed");
             }
             Ok(out)
@@ -1487,6 +1546,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 pushed
                     .or_else(|| self.persisted.report.backups.first().map(|b: &BackupReport| b.name.clone()))
                     .ok_or_else(|| "backup_failed: no backup name".to_owned())
+            }
+            Err(e) if e == BACKUP_DEFERRED => {
+                let retry = now + BACKUP_DEFER_RETRY;
+                tracing::info!(instance = %self.id, retry_at = %retry, "node memory is short; base backup deferred");
+                self.persisted.next_backup_at = Some(retry);
+                self.save().await;
+                // An operation that joined the deferred backup is told to retry.
+                for w in job.waiters {
+                    let _ = w.send(Err("backup_failed: node memory is short, retry later".into()));
+                }
+                return;
             }
             Err(e) => Err(format!("backup_failed: {e}")),
         };
@@ -1564,7 +1634,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         let result = match op {
             PgOp::Backup => {
-                self.start_backup(&d, Some(reply));
+                self.start_backup(&d, Some(reply), false);
                 return;
             }
             PgOp::SystemMigration { name, sql: script } => {
@@ -1651,11 +1721,28 @@ mod tests {
         let same = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(restart_hash(&same), h, "convergeable fields must not restart");
         v["settings"]["work_mem"] = serde_json::json!("4MB");
-        let changed = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
-        assert_ne!(restart_hash(&changed), h);
+        v["settings"]["max_connections"] = serde_json::json!(15);
+        let settings = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(restart_hash(&settings), h, "settings are reloaded, never a restart by themselves");
+        v = sample();
+        v["image"] = serde_json::json!("oxarium-registry:5000/oxarium-postgres:18.8-1");
+        assert_ne!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
         v = sample();
         v["resources"]["memory_bytes"] = serde_json::json!(536_870_912u64);
         assert_ne!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
+    }
+
+    #[test]
+    fn containers_of_older_agents_are_adopted_without_a_restart() {
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        // Labelled by an agent before pg-v2, for this very spec: current.
+        assert_eq!(adopted_hash(&restart_hash_v1(&spec), &spec), restart_hash(&spec));
+        assert_eq!(adopted_hash(&restart_hash(&spec), &spec), restart_hash(&spec));
+        // Created for another image: still recreated.
+        let mut v = sample();
+        v["image"] = serde_json::json!("oxarium-registry:5000/oxarium-postgres:18.6-1");
+        let old = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(adopted_hash(&restart_hash_v1(&old), &spec), restart_hash(&spec));
     }
 
     #[test]
@@ -1664,5 +1751,12 @@ mod tests {
         assert_eq!(a, jitter("x", "backup", Duration::from_secs(3600)));
         assert!(a < Duration::from_secs(3600));
         assert_ne!(a, jitter("y", "backup", Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn scheduled_backups_wait_for_memory() {
+        assert!(backup_memory_short(Some(100 << 20)));
+        assert!(!backup_memory_short(Some(1 << 30)));
+        assert!(!backup_memory_short(None), "unknown memory never blocks backups");
     }
 }

@@ -487,10 +487,13 @@ const SETTINGS: &[(&str, SettingKind)] = &[
     ("default_statistics_target", SettingKind::Integer { min: 1, max: 10_000 }),
     ("effective_io_concurrency", SettingKind::Integer { min: 0, max: 1000 }),
     ("max_locks_per_transaction", SettingKind::Integer { min: 10, max: 10_000 }),
+    // Reloadable in Postgres 18 up to `autovacuum_worker_slots` (16).
+    ("autovacuum_max_workers", SettingKind::Integer { min: 1, max: 16 }),
     ("random_page_cost", SettingKind::Real { min: 0.0, max: 1000.0 }),
     ("seq_page_cost", SettingKind::Real { min: 0.0, max: 1000.0 }),
     ("checkpoint_completion_target", SettingKind::Real { min: 0.0, max: 1.0 }),
     ("checkpoint_timeout", SettingKind::Duration { allow_disable: false }),
+    ("autovacuum_naptime", SettingKind::Duration { allow_disable: false }),
     ("idle_in_transaction_session_timeout", SettingKind::Duration { allow_disable: false }),
     ("log_min_duration_statement", SettingKind::Duration { allow_disable: true }),
     ("jit", SettingKind::Bool),
@@ -868,6 +871,22 @@ pub mod tests {
         assert_eq!(spec.sleep_after_s, Some(600));
         assert_eq!(spec.init, InitSpec::New);
         assert_eq!(spec.secrets().len(), 5);
+    }
+
+    #[test]
+    fn paid_tier_settings_are_accepted() {
+        let v = with(
+            sample(),
+            "/settings",
+            json!({ "shared_buffers": "256MB", "effective_cache_size": "614MB", "maintenance_work_mem": "64MB",
+                    "max_wal_size": "1GB", "autovacuum_max_workers": 3, "autovacuum_naptime": "30s",
+                    "max_connections": 42, "work_mem": "4MB" }),
+        );
+        let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.settings.get("autovacuum_naptime").map(String::as_str), Some("30s"));
+        assert_eq!(spec.settings.get("autovacuum_max_workers").map(String::as_str), Some("3"));
+        let bad = with(sample(), "/settings", json!({ "autovacuum_max_workers": 64 }));
+        assert!(parse_postgres_spec(&bad).is_err());
     }
 
     #[test]

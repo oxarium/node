@@ -7,41 +7,45 @@ use std::time::Duration;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use super::files::{PG_GID, PG_UID, PGDATA, WALG, WALG_CONFIG};
+use super::files::{PG_GID, PG_UID, PGDATA, WALG, WALG_CONFIG, walg_env};
+use super::spec::BackupMode;
 use crate::protocol::types::BackupReport;
 use crate::runtime::ExecRequest;
 
 const MAX_OUTPUT: usize = 256 * 1024;
 
-fn exec(args: &[&str], timeout: Duration) -> ExecRequest {
+fn exec(mode: BackupMode, args: &[&str], timeout: Duration) -> ExecRequest {
     let mut argv = vec![WALG.to_owned(), "--config".to_owned(), WALG_CONFIG.to_owned()];
     argv.extend(args.iter().map(|a| (*a).to_owned()));
-    ExecRequest {
-        args: argv,
-        env: vec![
-            "PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin".to_owned(),
-            "HOME=/tmp".to_owned(),
-            "TMPDIR=/tmp".to_owned(),
-        ],
-        uid: PG_UID,
-        gid: PG_GID,
-        cwd: "/tmp".to_owned(),
-        timeout,
-        max_output: MAX_OUTPUT,
-    }
+    let mut env = vec![
+        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin".to_owned(),
+        "HOME=/tmp".to_owned(),
+        "TMPDIR=/tmp".to_owned(),
+    ];
+    env.extend(walg_env(mode).iter().map(|v| (*v).to_owned()));
+    ExecRequest { args: argv, env, uid: PG_UID, gid: PG_GID, cwd: "/tmp".to_owned(), timeout, max_output: MAX_OUTPUT }
 }
 
-pub fn backup_push() -> ExecRequest {
-    exec(&["backup-push", PGDATA], Duration::from_secs(6 * 3600))
+/// User data stored with every base backup: the CPU architecture that
+/// wrote the data files. A cluster restored on another architecture can
+/// misread `char`-dependent indexes (pg_trgm), so restores and moves stay on
+/// the lineage's architecture.
+pub fn backup_user_data() -> String {
+    serde_json::json!({ "arch": std::env::consts::ARCH }).to_string()
 }
 
-pub fn backup_list() -> ExecRequest {
-    exec(&["backup-list", "--json", "--detail"], Duration::from_secs(120))
+pub fn backup_push(mode: BackupMode) -> ExecRequest {
+    let user_data = backup_user_data();
+    exec(mode, &["backup-push", PGDATA, "--add-user-data", &user_data], Duration::from_secs(6 * 3600))
 }
 
-pub fn delete_retain(retain_full: u32) -> ExecRequest {
+pub fn backup_list(mode: BackupMode) -> ExecRequest {
+    exec(mode, &["backup-list", "--json", "--detail"], Duration::from_secs(120))
+}
+
+pub fn delete_retain(mode: BackupMode, retain_full: u32) -> ExecRequest {
     let n = retain_full.to_string();
-    exec(&["delete", "retain", "FULL", &n, "--confirm"], Duration::from_secs(600))
+    exec(mode, &["delete", "retain", "FULL", &n, "--confirm"], Duration::from_secs(600))
 }
 
 #[derive(Deserialize)]
@@ -55,6 +59,16 @@ struct RawBackup {
     compressed_size: Option<u64>,
     #[serde(default)]
     uncompressed_size: Option<u64>,
+    #[serde(default)]
+    user_data: Option<serde_json::Value>,
+}
+
+/// The architecture recorded in a backup's user data (`None` for backups
+/// taken before it was recorded, or anything that is not a plain name).
+fn recorded_arch(user_data: Option<&serde_json::Value>) -> Option<String> {
+    let arch = user_data?.get("arch")?.as_str()?;
+    let plain = !arch.is_empty() && arch.len() <= 32 && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    plain.then(|| arch.to_owned())
 }
 
 /// `backup-list --json --detail` → newest first, at most `limit`.
@@ -69,7 +83,9 @@ pub fn parse_backup_list(stdout: &str, limit: usize) -> Result<Vec<BackupReport>
         .into_iter()
         .filter(|b| super::spec::valid_backup_name(&b.backup_name))
         .filter_map(|b| {
+            let arch = recorded_arch(b.user_data.as_ref());
             Some(BackupReport {
+                arch,
                 name: b.backup_name,
                 started_at: b.start_time?,
                 finished_at: b.finish_time?,
@@ -111,9 +127,25 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "base_000000010000000000000009");
         assert_eq!(list[1].size_bytes, 4_194_304);
+        assert_eq!(list[0].arch, None, "taken before the architecture was recorded");
         assert_eq!(parse_backup_list(out, 1).map(|l| l.len()), Ok(1));
         assert_eq!(parse_backup_list("null\n", 5), Ok(vec![]));
         assert!(parse_backup_list("garbage", 5).is_err());
+    }
+
+    #[test]
+    fn backups_carry_their_architecture() {
+        let push = backup_push(BackupMode::Pitr);
+        let at = push.args.iter().position(|a| a == "--add-user-data").unwrap_or_else(|| panic!("no user data"));
+        let data: serde_json::Value = serde_json::from_str(&push.args[at + 1]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(data["arch"], std::env::consts::ARCH);
+        let out = r#"[{"backup_name":"base_000000010000000000000002","start_time":"2026-12-11T10:00:00Z",
+            "finish_time":"2026-12-11T10:00:05Z","user_data":{"arch":"aarch64"}},
+           {"backup_name":"base_000000010000000000000003","start_time":"2026-12-11T11:00:00Z",
+            "finish_time":"2026-12-11T11:00:05Z","user_data":{"arch":"x86_64; rm -rf"}}]"#;
+        let list = parse_backup_list(out, 5).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(list[1].arch.as_deref(), Some("aarch64"));
+        assert_eq!(list[0].arch, None, "not a plain name");
     }
 
     #[test]
@@ -126,8 +158,11 @@ mod tests {
 
     #[test]
     fn commands_are_fixed() {
-        let r = delete_retain(7);
+        let r = delete_retain(BackupMode::Pitr, 7);
         assert_eq!(r.args[3..], ["delete", "retain", "FULL", "7", "--confirm"]);
         assert_eq!((r.uid, r.gid), (999, 999));
+        assert!(!r.env.iter().any(|v| v.starts_with("GOMEMLIMIT=")));
+        let free = backup_push(BackupMode::Daily);
+        assert!(free.env.contains(&"GOMEMLIMIT=48MiB".to_owned()) && free.env.contains(&"GOMAXPROCS=1".to_owned()));
     }
 }

@@ -350,6 +350,11 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
     let (status_tx, status_rx) = watch::channel(NodeStatus::default());
     let settings = reconciler_settings(&config, &node);
     let storage = Arc::new(storage(&config)?);
+    let zpool = match config.storage_driver {
+        StorageKind::Zfs => config.zfs_parent.as_deref().and_then(|p| p.split('/').next()).map(str::to_owned),
+        StorageKind::Dir => None,
+    };
+    tokio::spawn(crate::storage::disk::watch(config.storage_dir.clone(), zpool));
     let registry = Registry::default();
     let services = Services {
         storage: storage.clone(),

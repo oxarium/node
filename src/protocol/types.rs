@@ -250,6 +250,10 @@ pub struct PostgresReport {
     pub last_archived_wal_at: Option<OffsetDateTime>,
     pub archive_failing: bool,
     pub over_quota: bool,
+    /// A setting changed in the configuration that takes effect only when
+    /// the server starts next (it is never restarted for it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_restart: bool,
     pub backups: Vec<BackupReport>,
 }
 
@@ -261,6 +265,10 @@ pub struct BackupReport {
     #[serde(with = "time::serde::rfc3339")]
     pub finished_at: OffsetDateTime,
     pub size_bytes: u64,
+    /// CPU architecture that took the backup (`x86_64`, `aarch64`), when
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
