@@ -60,6 +60,9 @@ pub struct Config {
     pub build_dir: PathBuf,
     /// `build` instances that run at the same time (1 to 16).
     pub max_builds: usize,
+    /// No image prefetch at or above this disk use of `disk_path`, percent
+    /// (10 to 95, default 70; fleet-protocol.md "Image prefetch").
+    pub prefetch_disk_percent: u8,
     pub log_chunk_seconds: u64,
     /// Storage hosts (`host:port`) chunks may be uploaded to over plain
     /// HTTP. Dev only.
@@ -108,6 +111,7 @@ impl Default for Config {
             max_log_bytes: 16 * 1024 * 1024,
             build_dir: PathBuf::from("/var/lib/oxarium-node/builds"),
             max_builds: 2,
+            prefetch_disk_percent: 70,
             log_chunk_seconds: 60,
             insecure_upload_hosts: Vec::new(),
             wake_memory_reserve_bytes: crate::app::pressure::DEFAULT_RESERVE_BYTES,
@@ -178,6 +182,7 @@ struct FileConfig {
     max_log_bytes: Option<u64>,
     build_dir: Option<PathBuf>,
     max_builds: Option<usize>,
+    prefetch_disk_percent: Option<u8>,
     log_chunk_seconds: Option<u64>,
     insecure_upload_hosts: Option<Vec<String>>,
     wake_memory_reserve_bytes: Option<u64>,
@@ -241,6 +246,14 @@ impl Config {
         match max_builds {
             Some(n) if (1..=16).contains(&n) => c.max_builds = n,
             _ => errors.push("max_builds must be between 1 and 16".to_owned()),
+        }
+        let prefetch = match env("OXARIUM_NODE_PREFETCH_DISK_PERCENT") {
+            Some(v) => v.parse::<u8>().ok(),
+            None => Some(file.prefetch_disk_percent.unwrap_or(c.prefetch_disk_percent)),
+        };
+        match prefetch {
+            Some(n) if (10..=95).contains(&n) => c.prefetch_disk_percent = n,
+            _ => errors.push("prefetch_disk_percent must be between 10 and 95".to_owned()),
         }
         let storage = file.storage.unwrap_or_default();
         set!(storage_dir, file.storage_dir.or(storage.dir), "OXARIUM_NODE_STORAGE_DIR");

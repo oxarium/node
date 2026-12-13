@@ -74,9 +74,6 @@ const CRASH_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const CRASH_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const PULL_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const IMAGE_GC_INTERVAL: Duration = Duration::from_secs(600);
-/// No prefetch pull while the volume disk is this full (fleet-protocol.md
-/// "Image prefetch").
-const PREFETCH_DISK_MAX: f64 = 0.70;
 /// Above this, image GC keeps only `postgres` prefetch entries.
 const PREFETCH_KEEP_DISK_MAX: f64 = 0.80;
 /// A prefetch that failed is tried again after this.
@@ -107,8 +104,10 @@ pub struct Settings {
     pub backup_limits: crate::postgres::walg::RateLimits,
     /// Workspaces of `build` instances.
     pub build_dir: PathBuf,
-    /// The volume path whose disk the agent reports (prefetch stops at 70 %).
+    /// The path whose disk the agent reports (images live there).
     pub disk_path: PathBuf,
+    /// No prefetch pull at or above this share of it (default 0.70).
+    pub prefetch_disk_max: f64,
     /// `build` instances that run at the same time.
     pub max_builds: usize,
 }
@@ -1200,7 +1199,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
     fn prefetch(&mut self, desired: &DesiredState, disk: f64) {
         let now = Instant::now();
         self.prefetch_failed.retain(|_, at| now.duration_since(*at) < PREFETCH_RETRY);
-        if self.prefetch_in_flight || disk >= PREFETCH_DISK_MAX {
+        if self.prefetch_in_flight || disk >= self.settings.prefetch_disk_max {
             return;
         }
         let Some(next) = desired
