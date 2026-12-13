@@ -59,7 +59,7 @@ use crate::protocol::types::{
     InstanceReport, InstanceState, OperationReport, RunReport, RunState as RunOutcome, VolumeReport,
 };
 use crate::runtime::{
-    BindMount, CreateRequest, ObservedWorkload, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
+    BindMount, CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
     WorkloadKind, WorkloadNetwork,
 };
 use crate::state::StateDir;
@@ -74,6 +74,13 @@ const CRASH_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const CRASH_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const PULL_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const IMAGE_GC_INTERVAL: Duration = Duration::from_secs(600);
+/// No prefetch pull while the volume disk is this full (fleet-protocol.md
+/// "Image prefetch").
+const PREFETCH_DISK_MAX: f64 = 0.70;
+/// Above this, image GC keeps only `postgres` prefetch entries.
+const PREFETCH_KEEP_DISK_MAX: f64 = 0.80;
+/// A prefetch that failed is tried again after this.
+const PREFETCH_RETRY: Duration = Duration::from_secs(600);
 const LOG_CAP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
@@ -100,6 +107,8 @@ pub struct Settings {
     pub backup_limits: crate::postgres::walg::RateLimits,
     /// Workspaces of `build` instances.
     pub build_dir: PathBuf,
+    /// The volume path whose disk the agent reports (prefetch stops at 70 %).
+    pub disk_path: PathBuf,
     /// `build` instances that run at the same time.
     pub max_builds: usize,
 }
@@ -209,6 +218,7 @@ impl NodeStatus {
 #[derive(Debug)]
 enum Event {
     Pulled { image: ImageRef, result: Result<(), RuntimeError> },
+    Prefetched { image: ImageRef, result: Result<(), RuntimeError> },
     Health { instance_id: String, generation: u64, epoch: u64, result: Result<(), String> },
     OperationDone { id: String, result: OpResult },
 }
@@ -340,6 +350,10 @@ pub struct Reconciler<R, N> {
     last_gc: Option<Instant>,
     /// The Postgres image this node last ran: kept by image GC (see [`keep_postgres_image`]).
     last_postgres_image: Option<String>,
+    /// Image prefetch: one pull at a time, images already held, failures.
+    prefetch_in_flight: bool,
+    prefetched: HashSet<ImageRef>,
+    prefetch_failed: HashMap<ImageRef, Instant>,
     last_log_cap: Option<Instant>,
     observed_generation: u64,
     storage: Arc<AnyStorage>,
@@ -448,6 +462,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             last_network_apply: None,
             last_gc: None,
             last_postgres_image: None,
+            prefetch_in_flight: false,
+            prefetched: HashSet::new(),
+            prefetch_failed: HashMap::new(),
             last_log_cap: None,
             observed_generation: 0,
             storage: services.storage,
@@ -564,6 +581,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
 
     fn handle_event(&mut self, event: Event) {
         match event {
+            Event::Prefetched { image, result } => {
+                self.prefetch_in_flight = false;
+                match result {
+                    Ok(()) => {
+                        tracing::info!(image = %image, "image prefetched");
+                        self.prefetched.insert(image);
+                    }
+                    Err(e) => {
+                        tracing::warn!(image = %image, error = %e, "image prefetch failed");
+                        self.prefetch_failed.insert(image, Instant::now());
+                    }
+                }
+            }
             Event::Pulled { image, result } => match result {
                 Ok(()) => {
                     tracing::info!(image = %image, "image pulled");
@@ -1163,6 +1193,34 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 false
             }
         }
+    }
+
+    /// Pulls the first listed image the node does not hold, in the node's
+    /// background turn (#38), one at a time, never on a full disk.
+    fn prefetch(&mut self, desired: &DesiredState, disk: f64) {
+        let now = Instant::now();
+        self.prefetch_failed.retain(|_, at| now.duration_since(*at) < PREFETCH_RETRY);
+        if self.prefetch_in_flight || disk >= PREFETCH_DISK_MAX {
+            return;
+        }
+        let Some(next) = desired
+            .prefetch
+            .iter()
+            .find(|p| !self.prefetched.contains(&p.image) && !self.prefetch_failed.contains_key(&p.image))
+        else {
+            return;
+        };
+        let Ok(permit) = self.app_ctx.budget.try_background(false) else { return };
+        self.prefetch_in_flight = true;
+        let puller = self.app_ctx.puller.clone();
+        let events = self.events_tx.clone();
+        let image = next.image.clone();
+        let auth = next.pull.as_ref().map(|p| PullAuth { registry: p.registry.clone(), token: p.token.clone() });
+        tokio::spawn(async move {
+            let result = puller.ensure(&image, auth.as_ref()).await;
+            drop(permit);
+            let _ = events.send(Event::Prefetched { image, result }).await;
+        });
     }
 
     fn start_pull(&mut self, image: &ImageRef) {
@@ -1843,13 +1901,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             self.last_postgres_image.take(),
             desired.postgres.iter().map(|p| p.spec.image.as_str()),
         );
-        let pulls_idle = !self.pulls.values().any(|p| p.in_flight);
+        let disk = disk_share(&self.settings.disk_path);
+        self.prefetch(desired, disk);
+        let pulls_idle = !self.pulls.values().any(|p| p.in_flight) && !self.prefetch_in_flight;
         if pulls_idle && self.last_gc.is_none_or(|at| now.duration_since(at) >= IMAGE_GC_INTERVAL) {
             self.last_gc = Some(now);
             let mut keep: HashSet<String> =
                 desired.instances.iter().map(|d| d.spec.image.as_str().to_owned()).collect();
             keep.extend(desired.postgres.iter().map(|p| p.spec.image.as_str().to_owned()));
             keep.extend(self.last_postgres_image.clone());
+            keep.extend(prefetch_keep(&desired.prefetch, disk));
+            // Re-checked after GC: what it removed is pulled again when there is room.
+            self.prefetched.clear();
             if let Ok(list) = self.runtime.list().await {
                 keep.extend(list.into_iter().map(|w| w.image));
             } else {
@@ -2024,6 +2087,19 @@ pub async fn fence<R: RuntimeDriver, N: NetworkDriver>(
     if left == 0 { Ok(()) } else { Err(format!("{left} containers could not be removed")) }
 }
 
+/// The volume disk's used share (0 when unknown).
+fn disk_share(path: &std::path::Path) -> f64 {
+    let (used, available) = crate::metrics::disk_usage(path);
+    let total = used.saturating_add(available);
+    if total == 0 { 0.0 } else { used as f64 / total as f64 }
+}
+
+/// Prefetched images image GC keeps: all of them under 80 % disk, above it
+/// only `postgres` ones (a restore needs them; apps can pull again).
+fn prefetch_keep(list: &[crate::validate::Prefetch], disk: f64) -> Vec<String> {
+    list.iter().filter(|p| p.postgres || disk < PREFETCH_KEEP_DISK_MAX).map(|p| p.image.as_str().to_owned()).collect()
+}
+
 /// The Postgres image a node keeps through image GC: the one it runs now, or
 /// the last one it ran. Only database nodes run Postgres, and their next
 /// restore, move or verification needs that image: the recovery drill
@@ -2048,5 +2124,19 @@ mod tests {
         let upgraded = keep_postgres_image(kept, ["registry/postgres:18.8-1@sha256:b"].into_iter());
         assert_eq!(upgraded.as_deref(), Some("registry/postgres:18.8-1@sha256:b"));
         assert_eq!(keep_postgres_image(None, std::iter::empty()), None, "app nodes keep nothing extra");
+    }
+
+    #[test]
+    fn prefetched_images_are_kept_by_disk_use() {
+        use crate::validate::Prefetch;
+        let (Ok(pg), Ok(web)) = ("registry:5000/oxarium/postgres:18.7-1".parse(), "registry:5000/acme/web:1".parse())
+        else {
+            panic!("image refs")
+        };
+        let list =
+            [Prefetch { image: pg, postgres: true, pull: None }, Prefetch { image: web, postgres: false, pull: None }];
+        assert_eq!(super::prefetch_keep(&list, 0.5).len(), 2);
+        let high = super::prefetch_keep(&list, 0.85);
+        assert_eq!(high, ["registry:5000/oxarium/postgres:18.7-1"], "above 80 %: only Postgres");
     }
 }

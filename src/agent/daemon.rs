@@ -174,6 +174,7 @@ fn reconciler_settings(config: &Config, node: &NodeRecord) -> Settings {
         instance_dns: config.instance_dns.clone(),
         max_log_bytes: config.max_log_bytes,
         build_dir: config.build_dir.clone(),
+        disk_path: config.disk_path.clone(),
         max_builds: config.max_builds,
         resync_interval: config.resync_interval,
         extra_hosts: config.instance_hosts.clone(),

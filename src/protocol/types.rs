@@ -95,6 +95,9 @@ pub struct RawDesiredState {
     pub operations: Vec<serde_json::Value>,
     #[serde(default)]
     pub log_tails: Vec<serde_json::Value>,
+    /// Images to hold before they are needed (iteration 8).
+    #[serde(default)]
+    pub prefetch: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]

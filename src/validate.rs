@@ -943,6 +943,36 @@ pub struct DesiredState {
     pub operations: Vec<Operation>,
     /// Instances whose new log lines are posted live, each until its time.
     pub log_tails: Vec<LogTail>,
+    /// Images to hold before they are needed, most important first.
+    pub prefetch: Vec<Prefetch>,
+}
+
+/// `prefetch[]` (iteration 8): an image the node should already hold when a
+/// restore, move or reschedule needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prefetch {
+    pub image: ImageRef,
+    /// `postgres` (kept through GC even when the disk is high) or an app.
+    pub postgres: bool,
+    pub pull: Option<crate::app::spec::ImagePull>,
+}
+
+pub const MAX_PREFETCH: usize = 12;
+
+/// A malformed entry is skipped; a credential for another registry than the
+/// image's is dropped (never sent elsewhere).
+fn parse_prefetch(value: &serde_json::Value) -> Option<Prefetch> {
+    let image: ImageRef = value.get("image")?.as_str().filter(|s| s.len() <= 512)?.parse().ok()?;
+    let postgres = match value.get("kind")?.as_str()? {
+        "postgres" => true,
+        "app" => false,
+        _ => return None,
+    };
+    let pull = value
+        .get("image_pull")
+        .and_then(|p| crate::app::spec::parse_image_pull(p).ok())
+        .filter(|p| p.registry == image.registry());
+    Some(Prefetch { image, postgres, pull })
 }
 
 /// `log_tails[]`: a subscriber is following this instance's output.
@@ -973,6 +1003,7 @@ impl DesiredState {
             network_error: None,
             operations: vec![],
             log_tails: vec![],
+            prefetch: vec![],
         }
     }
 }
@@ -1051,6 +1082,7 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
 
     // A malformed entry only costs that one live view.
     let log_tails = raw.log_tails.iter().take(MAX_LOG_TAILS).filter_map(parse_log_tail).collect();
+    let prefetch = raw.prefetch.iter().take(MAX_PREFETCH).filter_map(parse_prefetch).collect();
 
     Ok(DesiredState {
         generation: raw.generation,
@@ -1062,6 +1094,7 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
         network_error,
         operations,
         log_tails,
+        prefetch,
     })
 }
 
@@ -1727,5 +1760,25 @@ mod tests {
         assert!(parse_uuid("0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeee").is_err());
         assert!(parse_uuid("0193aaaa_bbbb-7ccc-8ddd-eeeeeeeeeeee").is_err());
         assert!(parse_uuid("../../../../etc/passwd/xxxxxxxxxxxxxxx").is_err());
+    }
+
+    #[test]
+    fn prefetch_entries() {
+        let pg = parse_prefetch(
+            &serde_json::json!({ "image": "registry:5000/oxarium/postgres:18.7-1", "kind": "postgres" }),
+        );
+        assert!(pg.is_some_and(|p| p.postgres && p.pull.is_none()));
+        let app = parse_prefetch(&serde_json::json!({
+            "image": "registry.example/acme/web@sha256:".to_owned() + &"ab".repeat(32), "kind": "app",
+            "image_pull": { "registry": "registry.example", "token": "t0k" } }));
+        assert!(app.is_some_and(|p| !p.postgres && p.pull.is_some()));
+        let elsewhere = parse_prefetch(&serde_json::json!({
+            "image": "registry.example/acme/web:1", "kind": "app",
+            "image_pull": { "registry": "evil.example", "token": "t0k" } }));
+        assert!(elsewhere.is_some_and(|p| p.pull.is_none()), "a credential is only sent to the image's registry");
+        assert!(
+            parse_prefetch(&serde_json::json!({ "image": "registry.example/acme/web:1", "kind": "other" })).is_none()
+        );
+        assert!(parse_prefetch(&serde_json::json!({ "image": "NOT AN IMAGE", "kind": "app" })).is_none());
     }
 }

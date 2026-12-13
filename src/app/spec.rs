@@ -164,7 +164,7 @@ pub struct RawSchedule {
 }
 
 /// `{ "registry": "host[:port]", "token": "…" }`. Errors never quote values.
-fn parse_image_pull(value: &serde_json::Value) -> Result<ImagePull, ValidationError> {
+pub(crate) fn parse_image_pull(value: &serde_json::Value) -> Result<ImagePull, ValidationError> {
     let shape = || invalid("image_pull must be { \"registry\": <host[:port]>, \"token\": <string> }");
     let object = value.as_object().ok_or_else(shape)?;
     if object.keys().any(|k| k != "registry" && k != "token") {
