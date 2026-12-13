@@ -272,6 +272,7 @@ fn projects(out: &mut String, spec: &PostgresSpec) {
             "DO $do$ BEGIN
     IF to_regnamespace('auth') IS NOT NULL THEN EXECUTE 'GRANT USAGE ON SCHEMA auth TO ' || quote_ident({role_lit}); END IF;
     IF to_regclass('auth.users_view') IS NOT NULL THEN EXECUTE 'GRANT SELECT ON auth.users_view TO ' || quote_ident({role_lit}); END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_reader') THEN EXECUTE 'GRANT auth_reader TO ' || quote_ident({role_lit}); END IF;
     IF to_regnamespace('shared') IS NOT NULL THEN EXECUTE 'GRANT USAGE ON SCHEMA shared TO ' || quote_ident({role_lit}); END IF;
 END $do$;"
         );
@@ -472,6 +473,11 @@ mod tests {
                 || m.contains("GRANT SELECT, INSERT ON TABLE \"shared\".\"Orders\" TO \"project_ab12\";")
         );
         assert!(m.contains("ARRAY['project_ab12']::text[]"));
+        // auth.md: every project role reads the auth views through the
+        // `auth_reader` group, once the auth migration has created it.
+        assert!(
+            m.contains("rolname = 'auth_reader') THEN EXECUTE 'GRANT auth_reader TO ' || quote_ident('project_ab12')")
+        );
     }
 
     /// The role `platform` (Unified Auth) belongs to the control plane's
