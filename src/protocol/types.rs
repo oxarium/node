@@ -262,8 +262,19 @@ pub struct PostgresReport {
     /// The activity snapshot taken before the last kill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_oom: Option<OomReport>,
+    /// Consecutive failures of deleting backups past the retention (0 after
+    /// a success), the last one's time and its error (fleet-protocol
+    /// "Retention", YouTube P0 #33).
+    #[serde(default)]
+    pub retention_failures: u32,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub retention_failed_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    pub retention_error: Option<String>,
 }
 
+/// Characters of a retention error the control plane accepts.
+pub const RETENTION_ERROR_MAX: usize = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OomReport {

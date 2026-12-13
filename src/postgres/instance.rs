@@ -40,7 +40,9 @@ use super::{OpResult, PgDesired, PgOp, PgView, Phase, sql, walg};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
-use crate::protocol::types::{BackupReport, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport};
+use crate::protocol::types::{
+    BackupReport, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport, RETENTION_ERROR_MAX,
+};
 use crate::reconciler::support;
 use crate::runtime::{
     BindMount, CreateRequest, ObservedWorkload, Puller, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind,
@@ -160,6 +162,24 @@ const BACKUP_DEFERRED: &str = "deferred: node memory is short";
 /// scheduled base backup. Unknown counts as enough.
 fn backup_memory_short(available: Option<u64>) -> bool {
     available.is_some_and(|a| a < BACKUP_MEMORY + crate::app::pressure::DEFAULT_RESERVE_BYTES)
+}
+
+/// Reports how deleting backups past the retention went (#33): a success
+/// clears the failures, a failure counts one more with its time and the
+/// start of its (redacted) error.
+fn record_retention(report: &mut PostgresReport, retention: Result<(), String>, now: OffsetDateTime) {
+    match retention {
+        Ok(()) => {
+            report.retention_failures = 0;
+            report.retention_failed_at = None;
+            report.retention_error = None;
+        }
+        Err(e) => {
+            report.retention_failures = report.retention_failures.saturating_add(1);
+            report.retention_failed_at = Some(now);
+            report.retention_error = Some(e.trim().chars().take(RETENTION_ERROR_MAX).collect());
+        }
+    }
 }
 
 /// Rows of [`sql::ACTIVITY`]: query id, duration in ms, role name.
@@ -330,14 +350,20 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
 /// `wal-g backup-push` and retention, run as their own task: a base backup
 /// can take hours, and the database keeps converging meanwhile.
 struct BackupJob {
-    task: JoinHandle<Result<String, String>>,
+    task: JoinHandle<Result<Pushed, String>>,
     began: Instant,
     /// `postgres.backup` operations answered when this backup ends.
     waiters: Vec<oneshot::Sender<OpResult>>,
 }
 
+/// A base backup that was pushed, and how its retention went.
+struct Pushed {
+    out: String,
+    retention: Result<(), String>,
+}
+
 /// Resolves when the running backup ends; never without one.
-async fn backup_finished(job: &mut Option<BackupJob>) -> Result<String, String> {
+async fn backup_finished(job: &mut Option<BackupJob>) -> Result<Pushed, String> {
     match job {
         Some(j) => (&mut j.task).await.unwrap_or_else(|e| Err(format!("backup task ended: {e}"))),
         None => std::future::pending().await,
@@ -1579,24 +1605,27 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
             tracing::info!(instance = %id, "base backup started");
             let out = exec_walg(&*runtime, &container_id, walg::backup_push(mode), &secrets).await?;
-            if let Err(e) = exec_walg(&*runtime, &container_id, walg::delete_retain(mode, retain), &secrets).await {
+            let retention =
+                exec_walg(&*runtime, &container_id, walg::delete_retain(mode, retain), &secrets).await.map(|_| ());
+            if let Err(e) = &retention {
                 tracing::warn!(instance = %id, error = %e, "backup retention failed");
             }
-            Ok(out)
+            Ok(Pushed { out, retention })
         });
         self.backup_job = Some(BackupJob { task, began: Instant::now(), waiters: waiter.into_iter().collect() });
     }
 
     /// Records a finished base backup (name, catalogue, schedule) and
     /// answers the operations that waited for it.
-    async fn finish_backup(&mut self, result: Result<String, String>) {
+    async fn finish_backup(&mut self, result: Result<Pushed, String>) {
         let Some(job) = self.backup_job.take() else { return };
         let now = OffsetDateTime::now_utc();
         let spec = self.spec();
         let (interval, spread) =
             spec.as_deref().and_then(backup_interval).unwrap_or((time::Duration::DAY, Duration::ZERO));
         let outcome = match result {
-            Ok(out) => {
+            Ok(Pushed { out, retention }) => {
+                record_retention(&mut self.persisted.report, retention, now);
                 let pushed = out
                     .lines()
                     .find_map(|l| l.split("backup with name ").nth(1))
@@ -1788,6 +1817,22 @@ mod tests {
         assert_eq!(a[0], OomActivity { queryid: Some(-4_235_617_893_214), duration_ms: 8120, usename: "app".into() });
         assert_eq!((a[1].queryid, a[1].duration_ms, a[1].usename.len()), (None, 0, 63));
         assert_eq!(a[2].usename, "migration", "a row without a duration is skipped");
+    }
+
+    #[test]
+    fn retention_failures_count_until_a_success() {
+        let mut r = PostgresReport::default();
+        let t = OffsetDateTime::UNIX_EPOCH;
+        record_retention(&mut r, Err(format!("  delete: AccessDenied {}", "x".repeat(300))), t);
+        record_retention(&mut r, Err("timeout".into()), t);
+        assert_eq!(
+            (r.retention_failures, r.retention_failed_at, r.retention_error.as_deref()),
+            (2, Some(t), Some("timeout"))
+        );
+        record_retention(&mut r, Err(format!("delete: {}", "x".repeat(300))), t);
+        assert_eq!(r.retention_error.as_ref().map(|e| e.chars().count()), Some(RETENTION_ERROR_MAX));
+        record_retention(&mut r, Ok(()), t);
+        assert_eq!((r.retention_failures, r.retention_failed_at, r.retention_error), (0, None, None));
     }
 
     #[test]
