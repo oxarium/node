@@ -149,6 +149,19 @@ fn jitter(id: &str, salt: &str, max: Duration) -> Duration {
     Duration::from_millis(u64::from_be_bytes(bytes) % max_ms)
 }
 
+/// Memory a base backup needs next to the node's reserve: WAL-G's heap is
+/// capped near 48 MiB on the free tier, plus its stack and buffers.
+const BACKUP_MEMORY: u64 = 96 * 1024 * 1024;
+/// When a deferred scheduled backup is tried again.
+const BACKUP_DEFER_RETRY: time::Duration = time::Duration::minutes(10);
+const BACKUP_DEFERRED: &str = "deferred: node memory is short";
+
+/// Whether the node is too short of memory (`MemAvailable`) to start a
+/// scheduled base backup. Unknown counts as enough.
+fn backup_memory_short(available: Option<u64>) -> bool {
+    available.is_some_and(|a| a < BACKUP_MEMORY + crate::app::pressure::DEFAULT_RESERVE_BYTES)
+}
+
 fn backup_interval(spec: &PostgresSpec) -> Option<(time::Duration, Duration)> {
     let b = spec.backup.as_ref()?;
     let interval = Duration::from_secs(u64::from(b.base_backup_interval_h) * 3600);
@@ -1130,7 +1143,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.ctx.pressure.set_idle(&self.id, candidate, &self.sleep_now);
         if self.backup_job.is_none() {
             if self.backup_due_at().is_some_and(|at| at <= Instant::now()) {
-                self.start_backup(d, None);
+                self.start_backup(d, None, true);
             } else if d.spec.backup.is_some()
                 && self.persisted.catalogue_at.is_none_or(|at| now - at >= CATALOGUE_INTERVAL)
             {
@@ -1377,7 +1390,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             if self.persisted.last_backup_at.is_none() && !self.stop_backup_tried {
                 tracing::info!(instance = %self.id, "no base backup yet: taking one before stopping");
                 self.stop_backup_tried = true;
-                self.start_backup(d, None);
+                self.start_backup(d, None, false);
                 self.message = Some("taking the first base backup before stopping".into());
                 return;
             }
@@ -1475,7 +1488,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     /// Starts a base backup unless one is running; `waiter` gets its result.
-    fn start_backup(&mut self, d: &PgDesired, waiter: Option<oneshot::Sender<OpResult>>) {
+    /// A `deferrable` (scheduled) backup is put off while node memory is short.
+    fn start_backup(&mut self, d: &PgDesired, waiter: Option<oneshot::Sender<OpResult>>, deferrable: bool) {
         if let Some(job) = &mut self.backup_job {
             job.waiters.extend(waiter);
             return;
@@ -1494,6 +1508,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let id = self.id.clone();
         let task = tokio::spawn(async move {
             let _permit = slots.acquire_owned().await.map_err(|e| e.to_string())?;
+            if deferrable && backup_memory_short(crate::metrics::mem_available()) {
+                return Err(BACKUP_DEFERRED.to_owned());
+            }
             tracing::info!(instance = %id, "base backup started");
             let out = exec_walg(&*runtime, &container_id, walg::backup_push(mode), &secrets).await?;
             if let Err(e) = exec_walg(&*runtime, &container_id, walg::delete_retain(mode, retain), &secrets).await {
@@ -1525,6 +1542,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 pushed
                     .or_else(|| self.persisted.report.backups.first().map(|b: &BackupReport| b.name.clone()))
                     .ok_or_else(|| "backup_failed: no backup name".to_owned())
+            }
+            Err(e) if e == BACKUP_DEFERRED => {
+                let retry = now + BACKUP_DEFER_RETRY;
+                tracing::info!(instance = %self.id, retry_at = %retry, "node memory is short; base backup deferred");
+                self.persisted.next_backup_at = Some(retry);
+                self.save().await;
+                // An operation that joined the deferred backup is told to retry.
+                for w in job.waiters {
+                    let _ = w.send(Err("backup_failed: node memory is short, retry later".into()));
+                }
+                return;
             }
             Err(e) => Err(format!("backup_failed: {e}")),
         };
@@ -1602,7 +1630,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         let result = match op {
             PgOp::Backup => {
-                self.start_backup(&d, Some(reply));
+                self.start_backup(&d, Some(reply), false);
                 return;
             }
             PgOp::SystemMigration { name, sql: script } => {
@@ -1719,5 +1747,12 @@ mod tests {
         assert_eq!(a, jitter("x", "backup", Duration::from_secs(3600)));
         assert!(a < Duration::from_secs(3600));
         assert_ne!(a, jitter("y", "backup", Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn scheduled_backups_wait_for_memory() {
+        assert!(backup_memory_short(Some(100 << 20)));
+        assert!(!backup_memory_short(Some(1 << 30)));
+        assert!(!backup_memory_short(None), "unknown memory never blocks backups");
     }
 }
