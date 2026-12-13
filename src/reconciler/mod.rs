@@ -338,6 +338,8 @@ pub struct Reconciler<R, N> {
     runtime_error: Option<String>,
     last_network_apply: Option<Instant>,
     last_gc: Option<Instant>,
+    /// The Postgres image this node last ran: kept by image GC (see [`keep_postgres_image`]).
+    last_postgres_image: Option<String>,
     last_log_cap: Option<Instant>,
     observed_generation: u64,
     storage: Arc<AnyStorage>,
@@ -445,6 +447,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             runtime_error: None,
             last_network_apply: None,
             last_gc: None,
+            last_postgres_image: None,
             last_log_cap: None,
             observed_generation: 0,
             storage: services.storage,
@@ -1836,12 +1839,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 }
             }
         }
+        self.last_postgres_image = keep_postgres_image(
+            self.last_postgres_image.take(),
+            desired.postgres.iter().map(|p| p.spec.image.as_str()),
+        );
         let pulls_idle = !self.pulls.values().any(|p| p.in_flight);
         if pulls_idle && self.last_gc.is_none_or(|at| now.duration_since(at) >= IMAGE_GC_INTERVAL) {
             self.last_gc = Some(now);
             let mut keep: HashSet<String> =
                 desired.instances.iter().map(|d| d.spec.image.as_str().to_owned()).collect();
             keep.extend(desired.postgres.iter().map(|p| p.spec.image.as_str().to_owned()));
+            keep.extend(self.last_postgres_image.clone());
             if let Ok(list) = self.runtime.list().await {
                 keep.extend(list.into_iter().map(|w| w.image));
             } else {
@@ -2014,4 +2022,31 @@ pub async fn fence<R: RuntimeDriver, N: NetworkDriver>(
         tracing::warn!(error = %e, "network teardown incomplete");
     }
     if left == 0 { Ok(()) } else { Err(format!("{left} containers could not be removed")) }
+}
+
+/// The Postgres image a node keeps through image GC: the one it runs now, or
+/// the last one it ran. Only database nodes run Postgres, and their next
+/// restore, move or verification needs that image: the recovery drill
+/// (order 05) lost 206 s of a 217 s restore pulling it again after GC had
+/// removed it from the node that had just run a verification copy.
+fn keep_postgres_image<'a>(last: Option<String>, running: impl Iterator<Item = &'a str>) -> Option<String> {
+    running.max().map(str::to_owned).or(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_postgres_image;
+
+    #[test]
+    fn the_last_postgres_image_outlives_its_instances() {
+        let ran = keep_postgres_image(None, ["registry/postgres:18.7-1@sha256:a"].into_iter());
+        assert_eq!(ran.as_deref(), Some("registry/postgres:18.7-1@sha256:a"));
+        // The verification copy is gone: the image is still kept.
+        let kept = keep_postgres_image(ran, std::iter::empty());
+        assert_eq!(kept.as_deref(), Some("registry/postgres:18.7-1@sha256:a"));
+        // A newer image replaces it; the old one may be collected.
+        let upgraded = keep_postgres_image(kept, ["registry/postgres:18.8-1@sha256:b"].into_iter());
+        assert_eq!(upgraded.as_deref(), Some("registry/postgres:18.8-1@sha256:b"));
+        assert_eq!(keep_postgres_image(None, std::iter::empty()), None, "app nodes keep nothing extra");
+    }
 }
