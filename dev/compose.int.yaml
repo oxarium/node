@@ -45,6 +45,10 @@ services:
   postgres:
     ports: !override
       - "127.0.0.1:${INT_PG_PORT:-5580}:5432"
+    # Statements over 500 ms and lock waits over 500 ms go to the container
+    # log (`docker compose -p oxarium-int logs postgres`): slow COMMITs seen
+    # under load in an e2e run could not be explained afterwards (e2e B6).
+    command: [postgres, -c, log_min_duration_statement=500, -c, log_lock_waits=on, -c, deadlock_timeout=500ms]
 
   backend:
     image: oxarium-backend:int
