@@ -163,10 +163,29 @@ push_image() {
 
 # stack_up: build what is missing, start the data plane, push the images,
 # start the control plane and the node containers (not joined yet).
+# stack_running: a stack of this project is up (env file, operator, control plane).
+stack_running() {
+  [ -f "$ENVFILE" ] && [ -f "$CREDS" ] &&
+    [ -n "$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=backend)" ]
+}
+
+# stack_up [fresh]: with `fresh`, or when no stack is running, remove whatever is
+# left and start from nothing (new secrets, database, CA). Otherwise update the
+# running stack in place: same env file, operator, volumes and certificates;
+# images are pushed again and compose recreates what changed (e.g. a new
+# INT_COMPOSE_EXTRA setting or image). The settings stack_env writes
+# (REQUIRE_MFA, INT_BACKEND_LOG_LEVEL) keep their first values: change them
+# with a fresh start. Sets STACK_FRESH=1 for a clean start.
 stack_up() {
   local t ref
-  stack_env
-  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  STACK_FRESH=0
+  if [ "${1:-}" = fresh ] || ! stack_running; then
+    STACK_FRESH=1
+    stack_env
+    compose down -v --remove-orphans >/dev/null 2>&1 || true
+  else
+    echo "stack $PROJECT is running: updating it in place (--fresh starts over)"
+  fi
   if [ "${SKIP_BUILD:-0}" != "1" ]; then
     t=$(now)
     "$here/build.sh" >/dev/null || fail "dev/build.sh"
@@ -181,7 +200,8 @@ stack_up() {
   compose up -d registry s3 >/dev/null 2>&1 || fail "docker compose up registry s3"
   wait_for "registry" 60 curl -fsS "http://127.0.0.1:$REGISTRY_PORT/v2/"
   wait_for "S3 store" 120 docker exec "$(cname s3)" sh -c "echo 's3.bucket.list' | weed shell"
-  docker exec "$(cname s3)" sh -c "echo 's3.bucket.create -name $BUCKET' | weed shell" >/dev/null || fail "bucket $BUCKET"
+  docker exec "$(cname s3)" sh -c "echo 's3.bucket.list' | weed shell" 2>/dev/null | grep -qw "$BUCKET" ||
+    docker exec "$(cname s3)" sh -c "echo 's3.bucket.create -name $BUCKET' | weed shell" >/dev/null || fail "bucket $BUCKET"
   ref=$(push_image oxarium-postgres:int oxarium/postgres:18.7-1) || fail "push of the Postgres image"
   env_set INT_POSTGRES_IMAGE "registry:5000/$ref"
   ref=$(push_image oxarium-router:int oxarium/router:int) || fail "push of the router image"
@@ -240,6 +260,10 @@ apps_prepare() {
   ref=$(push_image oxarium-static:1 oxarium/static:1) || fail "push of the static base image"
   env_set INT_STATIC_BASE_IMAGE "$REGISTRY_HOST/$ref"
   # CA and a certificate for *.<APPS_DOMAIN>; the keys stay in dev/.integration/tls (0600).
+  # An update in place keeps them: certificates signed by this CA stay valid.
+  if [ "${STACK_FRESH:-1}" = 0 ] && [ -s "$tls/cert.pem" ] && docker volume inspect "$vol" >/dev/null 2>&1; then
+    echo "certificate for *.$APPS_DOMAIN kept"
+  else
   rm -rf "$tls" && mkdir -p "$tls" && chmod 0700 "$tls"
   (
     umask 077 && cd "$tls" &&
@@ -254,6 +278,7 @@ apps_prepare() {
   docker volume create --label "com.docker.compose.project=$PROJECT" --label com.docker.compose.volume=apps-tls "$vol" >/dev/null || fail "volume $vol"
   tar -C "$tls" -cf - cert.pem key.pem | docker run --rm -i --name "$PROJECT-tlsinit" --entrypoint sh -v "$vol:/tls" oxarium-nodes/node:dev \
     -c 'tar -C /tls -xf - && chown 65532:65532 /tls/cert.pem /tls/key.pem && chmod 0400 /tls/key.pem' || fail "copy of the certificate into $vol"
+  fi
   env_set INT_APPS_DOMAIN "$APPS_DOMAIN"
   env_set INT_APPS_TLS_CERT_FILE /tls/cert.pem
   env_set INT_APPS_TLS_KEY_FILE /tls/key.pem

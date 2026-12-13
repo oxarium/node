@@ -4,7 +4,11 @@
 # repositories (../cli, ../dashboard) and for manual work.
 #
 #   dev/int-stack.sh up      build, start, first-run setup, join edge/db/dbp/node1,
-#                            wait for the DB router; prints how to reach it
+#                            wait for the DB router; prints how to reach it.
+#                            On a running stack: update it in place (images,
+#                            compose settings) and keep its data, operator and
+#                            certificates
+#   dev/int-stack.sh up --fresh   remove the running stack first, then as above
 #   dev/int-stack.sh info    the same summary for a running stack
 #   dev/int-stack.sh down    remove everything (containers, volumes, secrets)
 #
@@ -35,6 +39,11 @@ join_all() {
   wait_for "the db-router workload running on edge" 300 router_running
   curl -fsS "$API/v1/meta" | jq -e '.features | index("databases")' >/dev/null || fail "the backend does not offer databases"
 }
+# joined: the control plane already has four ready, healthy nodes (a stack
+# updated in place keeps its nodes; their state volumes keep the identities).
+joined() {
+  ok GET /v1/admin/nodes | jq -e '[.data[] | select(.status == "ready" and .health == "healthy")] | length >= 4' >/dev/null
+}
 info() {
   cat <<TXT
 stack:        compose project $PROJECT
@@ -48,10 +57,14 @@ TXT
 
 case "${1:-}" in
   up)
-    stack_up
+    case "${2:-}" in
+      --fresh) stack_up fresh ;;
+      '') stack_up ;;
+      *) fail "unknown option ${2}: dev/int-stack.sh up [--fresh]" ;;
+    esac
     if [ "${NO_SETUP:-0}" = 1 ]; then info; exit 0; fi
     operator_session
-    join_all
+    if [ "$STACK_FRESH" = 1 ] || ! joined; then join_all; fi
     info
     ;;
   join)

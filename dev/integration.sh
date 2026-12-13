@@ -67,7 +67,7 @@ say "stack: control plane, registry, S3 store, nodes (compose project $PROJECT)"
 if [ "${REUSE:-0}" = "1" ]; then
   [ -f "$ENVFILE" ] || fail "REUSE=1 but there is no stack (dev/.integration/stack.env is missing)"
 else
-  stack_up
+  stack_up fresh
 fi
 T0=$(date -u +%Y-%m-%dT%H:%M:%SZ) # backend log window checked at the end
 operator_session
