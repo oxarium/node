@@ -776,6 +776,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 true
             }
             Err(why) => {
+                tracing::info!(instance = %self.id, reason = why.as_str(), "restore verification waits for the background turn");
                 self.set(Phase::Pending, Some(format!("verification waits: {}", why.as_str())));
                 self.publish();
                 self.retry_at = Some(Instant::now() + VERIFY_RETRY);
