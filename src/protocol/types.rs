@@ -265,6 +265,10 @@ pub struct BackupReport {
     #[serde(with = "time::serde::rfc3339")]
     pub finished_at: OffsetDateTime,
     pub size_bytes: u64,
+    /// CPU architecture that took the backup (`x86_64`, `aarch64`), when
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
