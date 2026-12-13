@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Assembles a self-host release directory (contract/self-host.md) from built parts. CI runs it
+# with release binaries and publishes oxarium-<version>-linux-amd64.tar.gz plus SHA256SUMS;
+# locally it takes debug binaries for tests.
+#
+#   make-release.sh --version 0.1.0 --out DIR --backend BIN --node BIN --dashboard DIR \
+#       --router-image REF@sha256:… --http-router-image REF@sha256:… --postgres-image REF@sha256:… [--tar]
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../../.." && pwd)"
+version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" tar=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) version="$2" ;;
+    --out) out="$2" ;;
+    --backend) backend="$2" ;;
+    --node) node="$2" ;;
+    --dashboard) dashboard="$2" ;;
+    --router-image) router="$2" ;;
+    --http-router-image) http_router="$2" ;;
+    --postgres-image) postgres="$2" ;;
+    --tar) tar=true; shift; continue ;;
+    *) echo "make-release.sh: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift 2
+done
+for v in version out backend node dashboard router http_router postgres; do
+  [ -n "${!v}" ] || { echo "make-release.sh: --${v//_/-} is required" >&2; exit 2; }
+done
+for ref in "$router" "$http_router" "$postgres"; do
+  [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "make-release.sh: images are pinned by digest: $ref" >&2; exit 2; }
+done
+[ -f "$dashboard/index.html" ] || { echo "make-release.sh: $dashboard has no index.html" >&2; exit 2; }
+
+rm -rf "$out" && mkdir -p "$out/selfhost"
+install -m 0755 "$backend" "$out/oxarium-backend"
+install -m 0755 "$node" "$out/oxarium-node"
+cp -a "$dashboard" "$out/dashboard"
+install -m 0644 "$root/backend/scripts/db-roles.sql" "$out/db-roles.sql"
+install -m 0755 "$here/oxarium-install" "$out/selfhost/oxarium-install"
+for f in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket \
+  containerd.service containerd.toml postgresql.conf; do
+  install -m 0644 "$here/$f" "$out/selfhost/$f"
+done
+install -m 0644 "$here/../oxarium-node.service" "$out/selfhost/oxarium-node.service"
+jq -n --arg v "$version" --arg r "$router" --arg h "$http_router" --arg p "$postgres" \
+  '{version: $v, images: {router: $r, http_router: $h, postgres: $p}}' > "$out/manifest.json"
+if $tar; then
+  name="oxarium-$version-linux-amd64"
+  tar -C "$(dirname "$out")" --transform "s,^$(basename "$out"),$name," -czf "$(dirname "$out")/$name.tar.gz" "$(basename "$out")"
+  (cd "$(dirname "$out")" && sha256sum "$name.tar.gz" >> SHA256SUMS)
+fi
+echo "release $version in $out"
