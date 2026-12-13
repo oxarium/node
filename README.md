@@ -194,7 +194,11 @@ starts, merges its view into the report and hands it operations.
 - **Network:** `listen_addresses` is the instance address only. `pg_hba`:
   `scram-sha-256` from each `ingress_from` CIDR and the node (bridge
   gateway), `reject` otherwise; the superuser `postgres` is reachable only
-  over the local socket (peer auth, mapped). nftables: TCP 5432 only from
+  over the local socket (peer auth, mapped). The role `platform` (Unified
+  Auth, iteration 5) has its own lines before the tenant ones: admitted
+  from the DB routers' addresses only (every `ingress_from` entry is a
+  router's overlay address, and a router on this node arrives from the
+  bridge gateway), rejected from anywhere else. nftables: TCP 5432 only from
   `ingress_from` and the node (routed and bridged traffic), nothing else.
 - **Convergence** over the socket (minimal wire-protocol client, no libpq):
   roles `app`/`migration`/`readonly` get the given SCRAM verifiers (never
@@ -203,6 +207,20 @@ starts, merges its view into the report and hands it operations.
   usage on new schemas, the `extensions` list (created in schema
   `extensions`; dropped only by `postgres.extension_drop`), settings with
   `pg_reload_conf()`.
+  - `readonly` is a member of `pg_read_all_data` in a project database. In
+    a Workspace DB (iteration 5) it is not: every convergence runs
+    `REVOKE pg_read_all_data FROM readonly` when it is granted (also on a running database:
+    it is plain SQL, no restart, open sessions stay) and grants `SELECT`
+    on what `migration` owns instead (usage of its schemas, existing
+    tables and sequences, default privileges, and a second event trigger
+    `oxarium_grant_schema_usage_readonly` for schemas created later). The
+    console keeps working before the control plane's `auth_0002` system
+    migration has run, and that migration's grants are left in place.
+  - The role `platform` is never touched: it is created and given its
+    verifier by the control plane's system migration
+    (`auth_0001_platform_role`); the spec cannot name it (`roles` takes
+    `app`/`migration`/`readonly`, project roles match `project_…`), and
+    project-role removal only matches `project_…` names.
   Restart only when a restart-only setting, the resources or the image change.
 - **Sleep and wake:** with `sleep_after_s`, the task checks
   `pg_stat_activity` for client sessions; idle for that long →
