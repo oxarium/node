@@ -58,7 +58,22 @@ pub fn roles(spec: &PostgresSpec) -> String {
             }
         }
     }
-    let _ = writeln!(out, "GRANT pg_read_all_data TO readonly;");
+    // A Workspace DB holds the end users' password hashes (Unified Auth):
+    // its `readonly` reads what `migration` owns and the views it is
+    // granted, never everything. Re-convergence takes a membership given
+    // by mistake (or by an older agent) away again.
+    match spec.kind {
+        DbKind::Project => {
+            let _ = writeln!(out, "GRANT pg_read_all_data TO readonly;");
+        }
+        DbKind::Workspace => {
+            // Only when granted: a plain REVOKE warns on every convergence.
+            let _ = writeln!(
+                out,
+                "DO $do$ BEGIN IF pg_has_role('readonly', 'pg_read_all_data', 'MEMBER') THEN REVOKE pg_read_all_data FROM readonly; END IF; END $do$;"
+            );
+        }
+    }
     let _ = writeln!(out, "ALTER ROLE readonly SET default_transaction_read_only = on;");
     for p in spec.workspace.iter().flatten() {
         create_role_if_missing(&mut out, &p.role, true);
@@ -180,7 +195,7 @@ CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;
     out
 }
 
-/// `readonly` of a Workspace DB is to lose `pg_read_all_data` (`roles`):
+/// `readonly` of a Workspace DB has no `pg_read_all_data` (see [`roles`]):
 /// it reads every schema `migration` owns instead (`auth.md`, "Workspace DB
 /// changes"). Usage of schemas created later comes from the event trigger
 /// `oxarium_grant_schema_usage_readonly`, tables and sequences created later from the
@@ -395,6 +410,8 @@ mod tests {
         let s = spec(v);
         let r = roles(&s);
         assert!(r.contains("CREATE ROLE \"oxarium_system\" NOLOGIN"));
+        assert!(r.contains("REVOKE pg_read_all_data FROM readonly;"));
+        assert!(!r.contains("GRANT pg_read_all_data"), "a Workspace DB's readonly never gets it (back)");
         assert!(r.contains("ALTER ROLE \"project_ab12\" SET statement_timeout = 30000;"));
         let m = main(&s);
         assert!(m.contains("CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION oxarium_system;"));
