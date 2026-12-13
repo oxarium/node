@@ -198,6 +198,9 @@ pub fn write_atomic_owned(path: &Path, bytes: &[u8], mode: u32, owner: Option<(u
     let tmp = dir.join(format!(".{name}.{}.tmp", data_encoding::HEXLOWER.encode(&suffix)));
     let result = (|| {
         let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        // `mode` above is filtered by the umask (`UMask=0077` in oxarium-node.service): files
+        // Postgres must read (0644) would end up 0600. fchmod is not.
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(bytes)?;
         if let Some((uid, gid)) = owner {
             std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
@@ -230,6 +233,16 @@ fn shred_and_remove(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_writes_keep_the_mode_whatever_the_umask() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = tmp.path().join("shared.conf");
+        // 0666 is what any umask but 000 would cut down.
+        write_atomic_owned(&path, b"x", 0o666, None).unwrap_or_else(|e| panic!("{e}"));
+        let mode = fs::metadata(&path).unwrap_or_else(|e| panic!("{e}")).permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+    }
 
     #[test]
     fn atomic_writes_use_0600_and_dir_is_0700() {
