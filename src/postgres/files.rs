@@ -227,7 +227,7 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
     let _ = writeln!(out, "hba_file = '{MOUNT}/conf/pg_hba.conf'");
     let _ = writeln!(out, "ident_file = '{MOUNT}/conf/pg_ident.conf'");
     let _ = writeln!(out, "archive_mode = on\narchive_timeout = {}", archive_timeout_s(spec));
-    if let Some(b) = &spec.backup {
+    if let Some(b) = spec.archives() {
         let env: String = walg_env(b.mode).iter().map(|v| format!("{v} ")).collect();
         let prefix = if env.is_empty() { String::new() } else { format!("/usr/bin/env {env}") };
         let _ = writeln!(out, "archive_command = '{prefix}{WALG} --config {WALG_CONFIG} wal-push %p'");
@@ -510,8 +510,11 @@ mod tests {
             restore_conf(&RestoreTarget::Time(t)).contains("recovery_target_time = '2025-12-06 05:46:40.000000+00'")
         );
         assert!(restore_conf(&RestoreTarget::Backup("base_x".into())).contains("recovery_target = 'immediate'"));
-        let env =
-            bootstrap_env(&InitSpec::Restore { from_prefix: "databases/x/".into(), target: RestoreTarget::Time(t) });
+        let env = bootstrap_env(&InitSpec::Restore {
+            from_prefix: "databases/x/".into(),
+            target: RestoreTarget::Time(t),
+            verify: false,
+        });
         assert!(env.contains("OXARIUM_RESTORE_BEFORE='1765000000'"));
     }
 }

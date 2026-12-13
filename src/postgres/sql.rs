@@ -388,6 +388,28 @@ pub fn drop_extension(ext: Extension) -> String {
     format!("DROP EXTENSION IF EXISTS {} RESTRICT", ident(ext.as_str()))
 }
 
+// ------------------------------------------------------------ verification
+
+/// Tables of a restored database (fleet-protocol "Restore verification").
+pub const VERIFY_TABLES: &str = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+       AND n.nspname NOT LIKE 'pg\\_toast%'";
+
+/// The 5 largest tables, quoted by the server.
+pub const VERIFY_LARGEST: &str = "SELECT format('%I.%I', n.nspname, c.relname), n.nspname || '.' || c.relname \
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+       AND n.nspname NOT LIKE 'pg\\_toast%' \
+     ORDER BY pg_relation_size(c.oid) DESC, c.oid LIMIT 5";
+
+pub const VERIFY_SIZE: &str = "SELECT pg_database_size(current_database())";
+
+/// Pages whose checksum did not match, since the server started.
+pub const VERIFY_CHECKSUMS: &str = "SELECT coalesce(sum(checksum_failures), 0) FROM pg_stat_database";
+
+/// Each count reads every heap page (and so checks its checksum).
+pub const VERIFY_STATEMENT_TIMEOUT: &str = "SET statement_timeout = '60s'";
+
 #[cfg(test)]
 mod tests {
     use super::*;

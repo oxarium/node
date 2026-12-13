@@ -42,7 +42,7 @@ use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
 use crate::protocol::types::{
     BackupReport, CRASH_LOOP_EXITS, ExitRecord, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport,
-    RETENTION_ERROR_MAX,
+    RETENTION_ERROR_MAX, TableRows, VERIFY_ERROR_MAX, VERIFY_TABLE_NAME_MAX, VERIFY_TABLES_MAX, VerificationReport,
 };
 use crate::reconciler::support;
 use crate::runtime::{
@@ -71,6 +71,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PIDS_LIMIT: u32 = 1024;
 /// How often a database waiting for an initialisation slot retries.
 const INIT_SLOT_POLL: Duration = Duration::from_millis(500);
+/// When a restore verification that could not take the node's background
+/// turn tries again.
+const VERIFY_RETRY: Duration = Duration::from_secs(60);
 
 /// Shared by every instance task of the node.
 pub struct PgContext<R, N> {
@@ -228,8 +231,40 @@ fn parse_activity(rows: Vec<super::wire::Row>) -> Vec<OomActivity> {
         .collect()
 }
 
+/// Fills `report`; an error ends the checks (the verification failed).
+async fn verify_checks(c: &mut PgConn, report: &mut VerificationReport) -> Result<(), String> {
+    let num = |v: Option<String>| v.and_then(|v| v.parse::<u64>().ok());
+    c.query(sql::VERIFY_STATEMENT_TIMEOUT, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+    report.tables = num(c.query_one(sql::VERIFY_TABLES, SQL_TIMEOUT).await.map_err(|e| format!("tables: {e}"))?);
+    report.size_bytes = num(c.query_one(sql::VERIFY_SIZE, SQL_TIMEOUT).await.map_err(|e| format!("size: {e}"))?);
+    let largest = c.query(sql::VERIFY_LARGEST, SQL_TIMEOUT).await.map_err(|e| format!("largest tables: {e}"))?;
+    for row in largest.into_iter().take(VERIFY_TABLES_MAX) {
+        let mut cells = row.into_iter();
+        let (Some(quoted), Some(mut name)) = (cells.next().flatten(), cells.next().flatten()) else { continue };
+        truncate(&mut name, VERIFY_TABLE_NAME_MAX);
+        // `quoted` comes from the server's format('%I.%I').
+        let counted = c.query_one(&format!("SELECT count(*) FROM {quoted}"), SQL_TIMEOUT).await;
+        let rows = num(counted.map_err(|e| format!("count of {name}: {e}"))?).unwrap_or(0);
+        report.rows.push(TableRows { table: name, rows });
+    }
+    let failures = num(c.query_one(sql::VERIFY_CHECKSUMS, SQL_TIMEOUT).await.map_err(|e| format!("checksums: {e}"))?);
+    report.checksum_failures = failures;
+    match failures {
+        Some(0) => Ok(()),
+        Some(n) => Err(format!("{n} data pages failed their checksum")),
+        None => Err("checksum failures unreadable".into()),
+    }
+}
+
+/// Cuts `s` to at most `max` bytes on a character boundary.
+fn truncate(s: &mut String, max: usize) {
+    while s.len() > max {
+        s.pop();
+    }
+}
+
 fn backup_interval(spec: &PostgresSpec) -> Option<(time::Duration, Duration)> {
-    let b = spec.backup.as_ref()?;
+    let b = spec.archives()?;
     let interval = Duration::from_secs(u64::from(b.base_backup_interval_h) * 3600);
     let spread = (interval / 10).min(Duration::from_secs(3600));
     Some((time::Duration::try_from(interval).unwrap_or(time::Duration::DAY), spread))
@@ -297,6 +332,9 @@ struct Actor<R, N> {
     check_task: bool,
     /// Held while a new cluster initialises.
     init_permit: Option<OwnedSemaphorePermit>,
+    /// The node's background turn, held by a restore verification from its
+    /// restore to the end of its checks (#38).
+    verify_permit: Option<OwnedSemaphorePermit>,
     /// A base backup running next to the supervisor loop.
     backup_job: Option<BackupJob>,
     /// A first base backup was started for this stop (tried once per stop).
@@ -367,6 +405,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         files_dirty: true,
         check_task: false,
         init_permit: None,
+        verify_permit: None,
         backup_job: None,
         stop_backup_tried: false,
         boost: None,
@@ -703,7 +742,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 _ => {
                     self.wake_requested = false;
-                    if !self.take_init_slot(&d) {
+                    if !self.take_verify_turn(&d) || !self.take_init_slot(&d) {
                         return;
                     }
                     if self.container.is_some() || self.create(&d).await {
@@ -712,6 +751,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     self.init_permit = None;
                 }
             },
+        }
+    }
+
+    /// A restore verification is background work: it waits for the node's
+    /// background turn (a scheduled job's rules) before its restore.
+    fn take_verify_turn(&mut self, d: &PgDesired) -> bool {
+        if !d.spec.verifying() || self.persisted.restore_done || self.verify_permit.is_some() {
+            return true;
+        }
+        let reserve = d.spec.resources.memory_bytes + crate::app::pressure::DEFAULT_RESERVE_BYTES;
+        let short = crate::metrics::mem_available().is_some_and(|a| a < reserve);
+        match self.ctx.budget.try_background(short) {
+            Ok(permit) => {
+                self.verify_permit = Some(permit);
+                true
+            }
+            Err(why) => {
+                self.set(Phase::Pending, Some(format!("verification waits: {}", why.as_str())));
+                self.publish();
+                self.retry_at = Some(Instant::now() + VERIFY_RETRY);
+                false
+            }
         }
     }
 
@@ -736,6 +797,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     fn fail(&mut self, message: String) {
+        // A verification does not keep the background turn while it backs off.
+        self.verify_permit = None;
         let delay = self.backoff.next_delay();
         tracing::warn!(instance = %self.id, error = %message, retry_in_s = delay.as_secs(), "postgres instance failed");
         self.set(Phase::Failed, Some(message));
@@ -767,7 +830,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             .map_err(io)?;
         changed |= layout.write(&layout.conf("pg_ident.conf"), files::PG_IDENT, 0o644, None).map_err(io)?;
         layout.write(&layout.conf("bootstrap.env"), &files::bootstrap_env(&d.spec.init), 0o644, None).map_err(io)?;
-        match &d.spec.backup {
+        match d.spec.archives() {
             Some(b) => {
                 changed |= layout
                     .write(&layout.secret("walg.json"), &files::walg_config(b, &b.storage.prefix), 0o600, pg)
@@ -778,7 +841,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         }
         match (&d.spec.init, &d.spec.backup) {
-            (InitSpec::Restore { from_prefix, target }, Some(b)) if restoring => {
+            (InitSpec::Restore { from_prefix, target, .. }, Some(b)) if restoring => {
                 layout
                     .write(&layout.secret("walg-restore.json"), &files::walg_config(b, from_prefix), 0o600, pg)
                     .map_err(io)?;
@@ -906,8 +969,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.persisted.report.pending_restart = false;
         let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
         let timeout = if restoring { RESTORE_TIMEOUT } else { READY_TIMEOUT };
-        // A restore is foreground work: base backups wait while it runs (#38).
-        let _busy = restoring.then(|| self.ctx.budget.busy());
+        // A restore is foreground work: base backups wait while it runs
+        // (#38). A verification's is background work and holds the turn.
+        let _busy = (restoring && !d.spec.verifying()).then(|| self.ctx.budget.busy());
         let task_ms = began.elapsed().as_millis() as u64;
         // Starting Postgres needs a burst of CPU (100-200 ms of it), and so
         // does its first backend. Under a small CFS quota that burst is
@@ -957,6 +1021,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.idle_since = Some(Instant::now());
         self.next_tick = Instant::now() + if self.sleep_soon { Duration::from_secs(1) } else { TICK };
+        if d.spec.verifying() && self.persisted.report.verification.is_none() {
+            let restore_ms = began.elapsed().as_millis() as u64;
+            let report = self.verify(restore_ms).await;
+            tracing::info!(instance = %self.id, result = %report.result, error = ?report.error, "restore verification done");
+            self.persisted.report.verification = Some(report);
+            self.save().await;
+            self.publish();
+        }
+        self.verify_permit = None;
         tracing::info!(
             instance = %self.id,
             woke = was_sleeping,
@@ -969,7 +1042,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         );
         // A fresh database gets its first base backup right away (also the
         // first one in its own prefix after a restore).
-        if self.persisted.next_backup_at.is_none() && d.spec.backup.is_some() {
+        if self.persisted.next_backup_at.is_none() && d.spec.archives().is_some() {
             let delay = jitter(&self.id, "first", Duration::from_secs(30));
             self.persisted.next_backup_at =
                 Some(OffsetDateTime::now_utc() + time::Duration::try_from(delay).unwrap_or(time::Duration::ZERO));
@@ -1113,9 +1186,47 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         Ok(())
     }
 
+    /// The checks of a restore verification copy (fleet-protocol "Restore
+    /// verification").
+    async fn verify(&self, restore_ms: u64) -> VerificationReport {
+        let began = Instant::now();
+        let mut report = VerificationReport {
+            result: "failed".into(),
+            at: OffsetDateTime::now_utc(),
+            restore_ms,
+            check_ms: 0,
+            size_bytes: None,
+            tables: None,
+            checksum_failures: None,
+            rows: Vec::new(),
+            error: None,
+        };
+        let outcome = match self.connect("main").await {
+            Ok(mut c) => {
+                let r = verify_checks(&mut c, &mut report).await;
+                c.close().await;
+                r
+            }
+            Err(e) => Err(format!("cannot connect to the restored database main: {e}")),
+        };
+        match outcome {
+            Ok(()) => report.result = "passed".into(),
+            Err(mut e) => {
+                truncate(&mut e, VERIFY_ERROR_MAX);
+                report.error = Some(e);
+            }
+        }
+        report.check_ms = began.elapsed().as_millis() as u64;
+        report
+    }
+
     /// Bootstraps or converges roles, schemas and extensions when the
     /// rendered SQL changed.
     async fn converge_sql(&mut self, d: &PgDesired) -> Result<(), String> {
+        // A verification copy checks the backup as it was restored.
+        if d.spec.verifying() {
+            return Ok(());
+        }
         let roles = sql::roles(&d.spec);
         let main = sql::main(&d.spec);
         let mut h = Sha256::new();
@@ -1277,7 +1388,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 r.last_archived_wal_at = archived_at;
             }
             let ready = num(7).unwrap_or(0);
-            r.archive_failing = d.spec.backup.is_some()
+            r.archive_failing = d.spec.archives().is_some()
                 && match (failed_at, archived_at) {
                     (Some(f), Some(a)) => f > a,
                     (Some(_), None) => true,
@@ -1296,7 +1407,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.backup_job.is_none() {
             if self.backup_due_at().is_some_and(|at| at <= Instant::now()) {
                 self.start_backup(d, None, true);
-            } else if d.spec.backup.is_some()
+            } else if d.spec.archives().is_some()
                 && self.persisted.catalogue_at.is_none_or(|at| now - at >= CATALOGUE_INTERVAL)
             {
                 self.refresh_catalogue(d).await;
@@ -1307,7 +1418,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     fn backup_due_at(&self) -> Option<Instant> {
         let d = self.desired.as_ref()?;
-        d.spec.backup.as_ref()?;
+        d.spec.archives()?;
         let next = self.persisted.next_backup_at?;
         let wait = Duration::try_from(next - OffsetDateTime::now_utc()).unwrap_or(Duration::ZERO);
         Some(Instant::now() + wait)
@@ -1352,7 +1463,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let segment = c.query_one(sql::SWITCH_WAL, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
         tracing::debug!(instance = %self.id, segment = ?segment, "WAL switched");
         let began = Instant::now();
-        let mut done = d.spec.backup.is_none();
+        let mut done = d.spec.archives().is_none();
         while !done {
             let ready = c.query_one(sql::READY_SEGMENTS, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
             if ready.as_deref() == Some("0") {
@@ -1534,7 +1645,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // drain), and that needs a base backup: let the one in flight finish,
         // and take the first one if the database never had any (a move right
         // after its creation). Tried once; a failure does not block the stop.
-        if self.phase == Phase::Running && d.spec.backup.is_some() {
+        if self.phase == Phase::Running && d.spec.archives().is_some() {
             if self.backup_job.is_some() {
                 self.message = Some("waiting for the base backup in flight before stopping".into());
                 return;
@@ -1623,7 +1734,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     async fn refresh_catalogue(&mut self, d: &PgDesired) {
-        let Some(b) = &d.spec.backup else { return };
+        let Some(b) = d.spec.archives() else { return };
         let secrets = owned_secrets(&d.spec);
         match self.exec(walg::backup_list(b.mode), &secrets).await {
             Ok(out) => {
@@ -1646,7 +1757,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             job.waiters.extend(waiter);
             return;
         }
-        let (Some(b), Some(c)) = (&d.spec.backup, &self.container) else {
+        let (Some(b), Some(c)) = (d.spec.archives(), &self.container) else {
             if let Some(w) = waiter {
                 let _ = w.send(Err("backup_not_configured".into()));
             }

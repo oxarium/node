@@ -175,7 +175,13 @@ pub enum RestoreTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitSpec {
     New,
-    Restore { from_prefix: String, target: RestoreTarget },
+    /// `verify`: a throwaway copy that checks a backup restores
+    /// (fleet-protocol "Restore verification"); it never archives.
+    Restore {
+        from_prefix: String,
+        target: RestoreTarget,
+        verify: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,6 +213,17 @@ pub struct PostgresSpec {
 }
 
 impl PostgresSpec {
+    /// A restore verification copy (iteration 8).
+    pub fn verifying(&self) -> bool {
+        matches!(self.init, InitSpec::Restore { verify: true, .. })
+    }
+
+    /// The backup settings to archive and back up with: none for a
+    /// verification copy, whose `backup` only serves its restore.
+    pub fn archives(&self) -> Option<&BackupSpec> {
+        if self.verifying() { None } else { self.backup.as_ref() }
+    }
+
     pub fn verifier(&self, role: TenantRole) -> Option<&Secret> {
         self.roles.iter().find(|r| r.role == role).map(|r| &r.verifier)
     }
@@ -785,17 +802,17 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
     let init = match raw.init.mode.as_str() {
         "new" if raw.init.from_prefix.is_none() && raw.init.target.is_none() => InitSpec::New,
         "new" => return Err(invalid("init: from_prefix and target are only for mode restore")),
-        "restore" => {
+        mode @ ("restore" | "verify") => {
             let from_prefix = raw.init.from_prefix.ok_or_else(|| invalid("init.from_prefix is required"))?;
             if !valid_prefix(&from_prefix) {
                 return Err(invalid("init.from_prefix must be path segments ending with '/'"));
             }
             if backup.is_none() {
-                return Err(invalid("init.mode restore needs the backup storage settings"));
+                return Err(invalid(format!("init.mode {mode} needs the backup storage settings")));
             }
-            InitSpec::Restore { from_prefix, target: parse_target(raw.init.target)? }
+            InitSpec::Restore { from_prefix, target: parse_target(raw.init.target)?, verify: mode == "verify" }
         }
-        _ => return Err(invalid("init.mode must be new or restore")),
+        _ => return Err(invalid("init.mode must be new, restore or verify")),
     };
 
     Ok(PostgresSpec {
@@ -947,6 +964,23 @@ pub mod tests {
     }
 
     #[test]
+    fn a_verification_copy_restores_but_never_archives() {
+        let doc =
+            with(sample(), "/init", json!({ "mode": "verify", "from_prefix": "databases/x/", "target": "latest" }));
+        let spec = parse_postgres_spec(&doc).unwrap_or_else(|e| panic!("{e}"));
+        assert!(spec.verifying());
+        assert!(spec.backup.is_some(), "the restore needs the storage");
+        assert!(spec.archives().is_none());
+        let conf = crate::postgres::files::postgresql_conf(&spec, std::net::Ipv4Addr::new(10, 0, 0, 2));
+        assert!(conf.contains("archive_command = '/bin/true'"), "{conf}");
+        let normal = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!normal.verifying());
+        assert_eq!(normal.archives().is_some(), normal.backup.is_some());
+        let unknown = with(sample(), "/init", json!({ "mode": "verify" }));
+        assert!(parse_postgres_spec(&unknown).is_err(), "from_prefix is required");
+    }
+
+    #[test]
     fn restore_targets_and_workspace() {
         for (target, expected) in [
             (json!("latest"), RestoreTarget::Latest),
@@ -961,7 +995,10 @@ pub mod tests {
                 json!({ "mode": "restore", "from_prefix": "databases/other/", "target": target }),
             );
             let spec = parse_postgres_spec(&doc).unwrap_or_else(|e| panic!("{e}"));
-            assert_eq!(spec.init, InitSpec::Restore { from_prefix: "databases/other/".into(), target: expected });
+            assert_eq!(
+                spec.init,
+                InitSpec::Restore { from_prefix: "databases/other/".into(), target: expected, verify: false }
+            );
         }
         let doc = with(
             sample(),
