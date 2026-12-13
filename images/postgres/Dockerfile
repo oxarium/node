@@ -8,6 +8,8 @@ FROM postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8b
 
 ARG PGVECTOR_VERSION=1.0.0-1.pgdg13+1
 ARG JQ_VERSION=1.7.1-6+deb13u4
+# WAL-G verifies HTTPS storage (Cloudflare R2) against the system roots.
+ARG CA_CERTIFICATES_VERSION=20250419+deb13u1
 ARG WALG_VERSION=v3.0.10
 ARG WALG_SHA256=481204eec9ca4418be345eea39da8dc6ff9cbcb16c7c259294b50477dc62f377
 
@@ -15,7 +17,8 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         "postgresql-18-pgvector=${PGVECTOR_VERSION}" \
-        "jq=${JQ_VERSION}"; \
+        "jq=${JQ_VERSION}" \
+        "ca-certificates=${CA_CERTIFICATES_VERSION}"; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*; \
     # Root-to-postgres switching is not needed (the container starts as
