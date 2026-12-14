@@ -7,7 +7,8 @@
 #       [--smtp-url-file /root/smtp-url --mail-from "Oxarium <no-reply@example.com>"] \
 #       [--tls-cert fullchain.pem --tls-key key.pem | --tls self-signed] \
 #       [--acme-email <address> [--acme-directory <url>]]   (custom domains get certificates by
-#                                 HTTP-01 from Let's Encrypt, whose terms this accepts) \
+#                                 HTTP-01 from Let's Encrypt, whose terms this accepts; with
+#                                 --tls self-signed the platform's own hosts get them too) \
 #       [--version <v> [--base-url <url>] | --from <release dir>] [--sandbox gvisor|runc] \
 #       [--public-port <port>]   (443 is forwarded from another port: the console, sign-in and
 #                                 app URLs carry it; PUBLIC_EDGE_PORT)
@@ -434,6 +435,8 @@ cmd_install() {
       # Certificates for custom domains (HTTP-01; port 80 must be reachable).
       echo "ACME_DIRECTORY_URL=$acme_directory"
       echo "ACME_CONTACT_EMAIL=$acme_email"
+      # The self-signed certificate is only a fallback: the console, app and sign-in hosts get their own.
+      [ "$tls" != self-signed ] || echo "ACME_HOSTS=true"
     fi
     if [ -n "$smtp_url_file" ]; then
       echo "MAIL_SMTP_URL=$(tr -d '\n' < "$smtp_url_file")"
