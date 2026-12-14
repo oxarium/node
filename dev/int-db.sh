@@ -8,6 +8,7 @@
 # the passwords of the `app` / `migration` roles.
 
 SLEEPERS="${SLEEPERS:-50}"
+# D6 creates them at most CREATE_PARALLEL (2) at a time, while host IO avg10 < CREATE_IO_MAX (20) %.
 WAKE_TARGET_MS=1500
 # SKIP="D3 D4 D5": leave sections out (D1 and D2 always run; for reruns with REUSE=1).
 skip() { case " ${SKIP:-} " in *" $1 "*) echo "skipped: $1"; return 0 ;; esac; return 1; }
@@ -319,32 +320,50 @@ if ! skip D6; then
 say "D6. $SLEEPERS sleeping databases on one node: wake through the router, one by one"
 declare -a SID=()
 t=$(now)
+CREDS_FILE=$(mktemp)
+chmod 600 "$CREDS_FILE"
+# Creation is paced: at most CREATE_PARALLEL databases initialise at once, and the next one
+# starts only while host IO pressure (avg10) is under CREATE_IO_MAX %. 50 at once on a shared
+# disk drove host IO pressure to ~80 % (initdb, first base backups) and skewed every wake after.
+CREATE_PARALLEL=${CREATE_PARALLEL:-2}
+CREATE_IO_MAX=${CREATE_IO_MAX:-20}
+io_avg10() { awk -F'[= ]' '/^some/ { print int($3) }' /proc/pressure/io; }
+# A login is created while its database is ready (before it falls asleep).
+declare -A HAVE=()
+pending=0
+collect() { # logins for the databases that became ready; sets pending
+  local page st i
+  page=$(admin_dbs "node_id=${NODE_ID[db]}")
+  [ "$(jq '[.data[] | select(.status == "failed")] | length' <<<"$page")" = 0 ] || fail "databases failed: $(jq -c '[.data[] | select(.status == "failed") | {ref, status_message}]' <<<"$page")"
+  pending=0
+  for i in "${!SID[@]}"; do
+    [ -z "${HAVE[$i]:-}" ] || continue
+    st=$(jq -r --arg id "${SID[$i]}" '.data[] | select(.id == $id) | .status' <<<"$page")
+    case "$st" in
+      ready | sleeping) login "${SID[$i]}" app >>"$CREDS_FILE"; HAVE[$i]=1 ;;
+      *) pending=$((pending + 1)) ;;
+    esac
+  done
+}
+end=$((SECONDS + 5400))
 # A project has at most 10 preview environments (PREVIEW_LIMIT): one project per ten sleepers.
 for i in $(seq 1 "$SLEEPERS"); do
+  while collect; [ "$pending" -ge "$CREATE_PARALLEL" ] || [ "$(io_avg10)" -ge "$CREATE_IO_MAX" ]; do
+    [ "$SECONDS" -lt "$end" ] || fail "only ${#HAVE[@]} of $SLEEPERS databases ready in 5400 s"
+    sleep 3
+  done
   [ $(((i - 1) % 10)) = 0 ] && PS=$(new_project "int-sleepers-$(rand_hex 3)")
   SID[$i]=$(new_db "$(new_env "$PS" "$(printf 's%03d' "$i")")")
 done
 t_posted=$(since "$t")
-CREDS_FILE=$(mktemp)
-chmod 600 "$CREDS_FILE"
-# A login is created while its database is ready (before it falls asleep).
-declare -A HAVE=()
-end=$((SECONDS + 2700))
-while [ "${#HAVE[@]}" -lt "$SLEEPERS" ]; do
-  [ "$SECONDS" -lt "$end" ] || fail "only ${#HAVE[@]} of $SLEEPERS databases became ready in 2700 s"
-  page=$(admin_dbs "node_id=${NODE_ID[db]}")
-  [ "$(jq '[.data[] | select(.status == "failed")] | length' <<<"$page")" = 0 ] || fail "databases failed: $(jq -c '[.data[] | select(.status == "failed") | {ref, status_message}]' <<<"$page")"
-  for i in $(seq 1 "$SLEEPERS"); do
-    [ -z "${HAVE[$i]:-}" ] || continue
-    st=$(jq -r --arg id "${SID[$i]}" '.data[] | select(.id == $id) | .status' <<<"$page")
-    case "$st" in ready | sleeping) login "${SID[$i]}" app >>"$CREDS_FILE"; HAVE[$i]=1 ;; esac
-  done
-  sleep 2
+while collect; [ "${#HAVE[@]}" -lt "$SLEEPERS" ]; do
+  [ "$SECONDS" -lt "$end" ] || fail "only ${#HAVE[@]} of $SLEEPERS databases ready in 5400 s"
+  sleep 3
 done
 t_ready=$(since "$t")
 [ "$(wc -l <"$CREDS_FILE")" = "$SLEEPERS" ] || fail "expected $SLEEPERS logins"
 on_db=$(admin_dbs "node_id=${NODE_ID[db]}" | jq '.data | length')
-echo "$SLEEPERS databases requested in ${t_posted} s, all ready after ${t_ready} s; db node now hosts $on_db databases"
+echo "$SLEEPERS databases created at most $CREATE_PARALLEL at a time (io avg10 < $CREATE_IO_MAX %), last requested at ${t_posted} s, all ready after ${t_ready} s; db node now hosts $on_db databases"
 asleep() { [ "$(admin_dbs "node_id=${NODE_ID[db]}&status=sleeping" | jq '.data | length')" -ge "$1" ]; }
 wait_for "$SLEEPERS databases asleep" 600 asleep "$SLEEPERS"
 t_asleep=$(since "$t")
