@@ -22,6 +22,8 @@
 #   INT_APPS=1               compute: the edge's HTTP router, builds, apps
 #   INT_SIGNIN=1             end-user sign-in on <workspace>.auth.int.test
 #                            (needs INT_APPS=1), mail caught on 127.0.0.1:5592
+#   INT_S3=external          no SeaweedFS: R2 (or any S3) from BACKUP_S3_* in the
+#                            environment, under INT_S3_PREFIX; see dev/int-lib.sh
 #
 #   dev/int-stack.sh join    (after NO_SETUP=1) sign in with INT_EMAIL /
 #                            INT_PASSWORD [/ INT_TOTP_SECRET] and join the nodes

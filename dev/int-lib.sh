@@ -30,6 +30,20 @@ ENVFILE="$STATE/stack.env"
 CREDS="$STATE/admin.json"
 JAR="$STATE/cookies"
 BUCKET="${INT_BUCKET:-oxarium-int}"
+# INT_S3=external: no SeaweedFS; the stack keeps its files in the caller's bucket under
+# INT_S3_PREFIX (e.g. dev/<session>/int/), from BACKUP_S3_ENDPOINT, BACKUP_S3_REGION,
+# BACKUP_S3_BUCKET, BACKUP_S3_ACCESS_KEY_ID and BACKUP_S3_SECRET_ACCESS_KEY in the environment
+# (`set -a; . ../backend/.env; set +a`). Pass them to every `up`: the keys reach compose
+# through the environment only, never the env file. `down` deletes what is under the prefix.
+s3_external() { [ "${INT_S3:-}" = external ]; }
+if s3_external; then
+  for v in BACKUP_S3_ENDPOINT BACKUP_S3_BUCKET BACKUP_S3_ACCESS_KEY_ID BACKUP_S3_SECRET_ACCESS_KEY INT_S3_PREFIX; do
+    [ -n "${!v:-}" ] || { echo "INT_S3=external needs $v in the environment" >&2; exit 1; }
+  done
+  [[ "$INT_S3_PREFIX" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/$ ]] || { echo "INT_S3_PREFIX must be segments of [A-Za-z0-9._-] ending in /" >&2; exit 1; }
+  BUCKET="$BACKUP_S3_BUCKET"
+  export INT_S3_ACCESS_KEY_ID="$BACKUP_S3_ACCESS_KEY_ID" INT_S3_SECRET_ACCESS_KEY="$BACKUP_S3_SECRET_ACCESS_KEY"
+fi
 RESULTS=()
 IN_TEARDOWN=0
 
@@ -200,16 +214,25 @@ stack_up() {
   for image in oxarium-nodes/node:dev oxarium-postgres:int oxarium-router:int oxarium-backend:int; do
     docker image inspect "$image" >/dev/null 2>&1 || fail "image $image is missing (run without SKIP_BUILD=1)"
   done
-  compose up -d registry s3 >/dev/null 2>&1 || fail "docker compose up registry s3"
-  wait_for "registry" 60 curl -fsS "http://127.0.0.1:$REGISTRY_PORT/v2/"
-  wait_for "S3 store" 120 docker exec "$(cname s3)" sh -c "echo 's3.bucket.list' | weed shell"
-  docker exec "$(cname s3)" sh -c "echo 's3.bucket.list' | weed shell" 2>/dev/null | grep -qw "$BUCKET" ||
-    docker exec "$(cname s3)" sh -c "echo 's3.bucket.create -name $BUCKET' | weed shell" >/dev/null || fail "bucket $BUCKET"
+  if s3_external; then
+    env_set INT_S3_ENDPOINT "$BACKUP_S3_ENDPOINT"
+    env_set INT_S3_REGION "${BACKUP_S3_REGION:-auto}"
+    env_set INT_BUCKET "$BUCKET"
+    env_set INT_S3_PREFIX "$INT_S3_PREFIX"
+    compose up -d registry >/dev/null 2>&1 || fail "docker compose up registry"
+    wait_for "registry" 60 curl -fsS "http://127.0.0.1:$REGISTRY_PORT/v2/"
+  else
+    compose up -d registry s3 >/dev/null 2>&1 || fail "docker compose up registry s3"
+    wait_for "registry" 60 curl -fsS "http://127.0.0.1:$REGISTRY_PORT/v2/"
+    wait_for "S3 store" 120 docker exec "$(cname s3)" sh -c "echo 's3.bucket.list' | weed shell"
+    docker exec "$(cname s3)" sh -c "echo 's3.bucket.list' | weed shell" 2>/dev/null | grep -qw "$BUCKET" ||
+      docker exec "$(cname s3)" sh -c "echo 's3.bucket.create -name $BUCKET' | weed shell" >/dev/null || fail "bucket $BUCKET"
+  fi
   ref=$(push_image oxarium-postgres:int oxarium/postgres:18.7-1) || fail "push of the Postgres image"
   env_set INT_POSTGRES_IMAGE "registry:5000/$ref"
   ref=$(push_image oxarium-router:int oxarium/router:int) || fail "push of the router image"
   env_set INT_ROUTER_IMAGE "registry:5000/$ref"
-  env_set INT_S3_ADDRESS "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname s3)")"
+  s3_external || env_set INT_S3_ADDRESS "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname s3)")"
   if [ "${INT_APPS:-0}" = 1 ]; then apps_prepare; fi
   if [ "${INT_SIGNIN:-0}" = 1 ]; then signin_prepare; fi
   compose up -d --wait postgres backend >/dev/null 2>&1 || { docker logs --tail 20 "$(cname backend)" >&2; fail "control plane did not start"; }
@@ -231,6 +254,7 @@ stack_down() {
   # Images the apps scenarios built and tagged for the stack's registry.
   if [ -f "$STATE/apps/local-images" ]; then sort -u "$STATE/apps/local-images" | xargs -r docker image rm >/dev/null 2>&1 || true; fi
   rm -rf "$ENVFILE" "$CREDS" "$JAR" "$STATE/tls" "$STATE/regauth" "$STATE/apps"
+  if s3_external; then node "$here/s3-prefix.mjs" delete "$INT_S3_PREFIX" || echo "objects under $INT_S3_PREFIX were not all deleted: node dev/s3-prefix.mjs delete $INT_S3_PREFIX" >&2; fi
 }
 
 # ---------------------------------------------------------------- compute (SCENARIOS=apps)
@@ -287,7 +311,7 @@ apps_prepare() {
   env_set INT_APPS_TLS_CERT_FILE /tls/cert.pem
   env_set INT_APPS_TLS_KEY_FILE /tls/key.pem
   env_set INT_REGISTRY_HOST_SET "$REGISTRY_HOST"
-  env_set INT_S3_ENDPOINT "http://$NET_PREFIX.11:8333"
+  s3_external || env_set INT_S3_ENDPOINT "http://$NET_PREFIX.11:8333"
 }
 
 # signin_prepare (INT_SIGNIN=1, inside stack_up after apps_prepare): end-user

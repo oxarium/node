@@ -70,12 +70,15 @@ services:
       AGENT_JOIN_RATE_PER_MINUTE: 600
       POSTGRES_IMAGE: ${INT_POSTGRES_IMAGE:-}
       ROUTER_IMAGE: ${INT_ROUTER_IMAGE:-}
+      # The stack's SeaweedFS, or with INT_S3=external (dev/int-lib.sh) the caller's bucket
+      # under INT_S3_PREFIX; its keys come from the caller's environment, never the env file.
       BACKUP_S3_ENDPOINT: ${INT_S3_ENDPOINT:-http://s3:8333}
-      BACKUP_S3_REGION: us-east-1
+      BACKUP_S3_REGION: ${INT_S3_REGION:-us-east-1}
       BACKUP_S3_BUCKET: ${INT_BUCKET:-oxarium-int}
-      BACKUP_S3_ACCESS_KEY_ID: oxarium-dev
-      BACKUP_S3_SECRET_ACCESS_KEY: oxarium-dev-secret-key
+      BACKUP_S3_ACCESS_KEY_ID: ${INT_S3_ACCESS_KEY_ID:-oxarium-dev}
+      BACKUP_S3_SECRET_ACCESS_KEY: ${INT_S3_SECRET_ACCESS_KEY:-oxarium-dev-secret-key}
       BACKUP_S3_FORCE_PATH_STYLE: "true"
+      BACKUP_S3_PREFIX: ${INT_S3_PREFIX:-}
       # Shortest idle time the API accepts, so the sleep scenarios are quick.
       DB_FREE_SLEEP_AFTER_S: ${INT_DB_FREE_SLEEP_AFTER_S:-60}
       # The scheduler does not overcommit CPU: with the default 250 m a 4-core
