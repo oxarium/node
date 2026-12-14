@@ -6,6 +6,8 @@
 #       [--s3-region auto] [--s3-path-style] [--s3-prefix <segments/>]] \
 #       [--smtp-url-file /root/smtp-url --mail-from "Oxarium <no-reply@example.com>"] \
 #       [--tls-cert fullchain.pem --tls-key key.pem | --tls self-signed] \
+#       [--acme-email <address> [--acme-directory <url>]]   (custom domains get certificates by
+#                                 HTTP-01 from Let's Encrypt, whose terms this accepts) \
 #       [--version <v> [--base-url <url>] | --from <release dir>] [--sandbox gvisor|runc] \
 #       [--public-port <port>]   (443 is forwarded from another port: the console, sign-in and
 #                                 app URLs carry it; PUBLIC_EDGE_PORT)
@@ -298,6 +300,7 @@ cmd_install() {
   local domain="" s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
   local tls="" tls_cert="" tls_key="" from="" version="" base="$BASE_URL_DEFAULT" address="" sandbox=gvisor
   local smtp_url_file="" mail_from="" insecure_registries="" insecure_uploads="" instance_hosts="" public_port=443
+  local acme_email="" acme_directory=https://acme-v02.api.letsencrypt.org/directory
   while [ $# -gt 0 ]; do
     case "$1" in
       --domain) domain="$2" ;;
@@ -322,6 +325,8 @@ cmd_install() {
       --insecure-upload-host) insecure_uploads="${insecure_uploads:+$insecure_uploads,}$2" ;;
       --instance-hosts) instance_hosts="$2" ;;
       --public-port) public_port="$2" ;;
+      --acme-email) acme_email="$2" ;;
+      --acme-directory) acme_directory="$2" ;;
       *) die "unknown argument: $1" ;;
     esac
     [ $# -ge 2 ] || die "$1 needs a value"
@@ -342,6 +347,9 @@ cmd_install() {
     *) die "--tls takes only self-signed" ;;
   esac
   case "$sandbox" in gvisor | runc) ;; *) die "--sandbox is gvisor or runc" ;; esac
+  [ -z "$acme_email" ] || [[ "$acme_email" =~ ^[^@[:space:],]+@[^@[:space:],]+\.[^@[:space:],]+$ ]] ||
+    die "--acme-email must be an email address"
+  [[ "$acme_directory" =~ ^https?://[^[:space:]]+$ ]] || die "--acme-directory must be an http(s) URL"
   # Behind a port forward (443 taken on the public address): the console URL carries the port.
   [[ "$public_port" =~ ^[0-9]+$ ]] && [ "$public_port" -ge 1 ] && [ "$public_port" -le 65535 ] || die "--public-port is a port number"
   local console="https://console.$domain"
@@ -422,6 +430,11 @@ cmd_install() {
       echo "APP_FREE_MEMORY_MB=128"
       echo "APP_PAID_MEMORY_MB=256"
     fi
+    if [ -n "$acme_email" ]; then
+      # Certificates for custom domains (HTTP-01; port 80 must be reachable).
+      echo "ACME_DIRECTORY_URL=$acme_directory"
+      echo "ACME_CONTACT_EMAIL=$acme_email"
+    fi
     if [ -n "$smtp_url_file" ]; then
       echo "MAIL_SMTP_URL=$(tr -d '\n' < "$smtp_url_file")"
       echo "MAIL_FROM=$mail_from"
@@ -489,6 +502,7 @@ cmd_install() {
   echo "  Point console.$domain, *.apps.$domain and *.auth.$domain at $address."
   [ "$tls" = self-signed ] && echo "  Self-signed: browsers warn until they trust $ETC/tls/ca.pem (sha256 $(openssl x509 -in "$ETC/tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
   $storage || echo "  Object storage is not configured: databases have no backups, WAL archive or restore. Add R2 keys with --s3-* (reinstall) or BACKUP_S3_* in $ETC/backend.env."
+  [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
   [ -n "$smtp_url_file" ] || echo "  Mail is not configured: sign-in codes and invitations are not sent; owner sign-in is by password."
   echo "  Create the owner account (the link works once):"
   echo "    $console/setup#token=$setup_token"
