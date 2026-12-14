@@ -27,7 +27,9 @@ x-node: &node
     OXARIUM_NODE_INSECURE_UPLOAD_HOSTS: s3:8333,${INT_NET_PREFIX:-172.30.158}.11:8333
     # Instances do not use Docker's DNS: give them the S3 store's address (and
     # build instances the address of the token-checking registry).
-    OXARIUM_NODE_INSTANCE_HOSTS: s3=${INT_S3_ADDRESS:-127.0.0.1},registry.localhost=${INT_NET_PREFIX:-172.30.158}.13
+    # With INT_SIGNIN=1, apps reach the workspace's sign-in host (their server-side OIDC calls)
+    # through the edge, as public DNS would send them.
+    OXARIUM_NODE_INSTANCE_HOSTS: s3=${INT_S3_ADDRESS:-127.0.0.1},registry.localhost=${INT_NET_PREFIX:-172.30.158}.13,${INT_SIGNIN_HOST:-signin.invalid}=${INT_NET_PREFIX:-172.30.158}.26
 
 # One subnet with fixed addresses for what must be named by address: build
 # instances and the host have no Docker DNS (backend .10: registry token realm;

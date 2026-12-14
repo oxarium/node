@@ -340,6 +340,8 @@ signin_prepare() {
   [ -n "$digest" ] || fail "node:22-alpine has no repository digest"
   env_set INT_NODE_IMAGE_DIGEST "$digest"
   env_set INT_AUTH_DOMAIN "$AUTH_DOMAIN"
+  # The setup's workspace "Integration": its sign-in host, for the apps' /etc/hosts.
+  env_set INT_SIGNIN_HOST "integration.$AUTH_DOMAIN"
   env_set INT_AUTH_TLS_CERT_FILE /tls/auth-cert.pem
   env_set INT_AUTH_TLS_KEY_FILE /tls/auth-key.pem
   env_set INT_MAIL_DIR /mail
