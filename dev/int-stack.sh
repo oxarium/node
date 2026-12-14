@@ -21,7 +21,7 @@
 #   SKIP_BUILD=1             reuse the images of the last run
 #   INT_APPS=1               compute: the edge's HTTP router, builds, apps
 #   INT_SIGNIN=1             end-user sign-in on <workspace>.auth.int.test
-#                            (needs INT_APPS=1), mail caught on 127.0.0.1:5592
+#                            (needs INT_APPS=1); mail in files: dev/int-mail.sh
 #   INT_BILLING=1            checkout: Xendit test connections go to a stand-in
 #                            (dev/int-xendit.mjs) on 127.0.0.1:5593
 #   INT_S3=external          no SeaweedFS: R2 (or any S3) from BACKUP_S3_* in the
@@ -60,7 +60,7 @@ operator:     $CREDS (email, password, totp_secret)
 edge node:    $(cname edge) ($(node_ip edge)); DB router pg listener on its overlay address :5432
 $(if [ -n "$(env_value INT_AUTH_DOMAIN)" ]; then
     echo "sign-in:      https://<workspace slug>.$(env_value INT_AUTH_DOMAIN) on the edge ($(node_ip edge):443), certificate from $STATE/tls/ca.pem"
-    echo "mail:         http://127.0.0.1:$(env_value INT_MAIL_PORT)/mail (what the backend sent)"
+    echo "mail:         dev/int-mail.sh [ADDRESS] (newest message the backend wrote, to ADDRESS)"
   fi)
 remove:       dev/int-stack.sh down
 TXT

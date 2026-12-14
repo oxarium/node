@@ -57,6 +57,8 @@ services:
         ipv4_address: ${INT_NET_PREFIX:-172.30.158}.10
     volumes:
       - apps-tls:/tls:ro
+      # MAIL_DIR (INT_SIGNIN=1): one .eml file per message, read with dev/int-mail.sh.
+      - mail:/mail
     ports: !override
       - "127.0.0.1:${INT_API_PORT:-8580}:8080"
       - "127.0.0.1:${INT_AGENT_PORT:-8590}:8443"
@@ -102,14 +104,14 @@ services:
       BUILD_TIMEOUT_S: ${INT_BUILD_TIMEOUT_S:-900}
       BUILD_RATE_PER_HOUR: ${INT_BUILD_RATE_PER_HOUR:-100}
       # End-user sign-in (INT_SIGNIN=1, dev/int-lib.sh `signin_prepare`):
-      # <workspace>.<INT_AUTH_DOMAIN> through the edge's HTTP router, mail to
-      # `mailcatch`. All empty, and sign-in off, otherwise.
+      # <workspace>.<INT_AUTH_DOMAIN> through the edge's HTTP router, mail written to
+      # files in /mail (no SMTP anywhere). All empty, and sign-in off, otherwise.
       AUTH_DOMAIN: ${INT_AUTH_DOMAIN:-}
       AUTH_BIND_ADDR: 0.0.0.0:8081
       AUTH_UPSTREAMS: ${INT_NET_PREFIX:-172.30.158}.10:8081
       AUTH_TLS_CERT_FILE: ${INT_AUTH_TLS_CERT_FILE:-}
       AUTH_TLS_KEY_FILE: ${INT_AUTH_TLS_KEY_FILE:-}
-      MAIL_SMTP_URL: ${INT_MAIL_SMTP_URL:-}
+      MAIL_DIR: ${INT_MAIL_DIR:-}
       MAIL_FROM: ${INT_MAIL_FROM:-}
       # Checkout (INT_BILLING=1, dev/int-lib.sh `billing_prepare`): Xendit test connections go
       # to the stand-in `xendit` (dev/int-xendit.mjs). Empty, and the real Xendit, otherwise.
@@ -179,19 +181,6 @@ services:
     volumes:
       - ${INT_DEV_DIR:-../node/dev}/int-xendit.mjs:/xendit.mjs:ro
 
-  # End-user sign-in (INT_SIGNIN=1): the instance's mail sender
-  # (dev/int-mail.js). GET http://127.0.0.1:5592/mail lists what it caught.
-  mailcatch:
-    image: node:22-alpine@${INT_NODE_IMAGE_DIGEST:-sha256:0000000000000000000000000000000000000000000000000000000000000000}
-    profiles: [signin]
-    user: "1000:1000"
-    read_only: true
-    cap_drop: [ALL]
-    command: ["node", "/mail.js"]
-    ports:
-      - "127.0.0.1:${INT_MAIL_PORT:-5592}:8025"
-    volumes:
-      - ${INT_DEV_DIR:-../node/dev}/int-mail.js:/mail.js:ro
 
   s3:
     networks:
@@ -250,6 +239,7 @@ services:
 
 volumes:
   apps-tls:
+  mail:
   registry-data:
   s3-data:
   node1-containerd:

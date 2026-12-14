@@ -21,7 +21,6 @@ NET_PREFIX="${INT_NET_PREFIX:-172.30.158}"
 APPS_DOMAIN="${INT_APPS_DOMAIN:-apps.oxarium.test}"
 # End-user sign-in (INT_SIGNIN=1): see signin_prepare.
 AUTH_DOMAIN="${INT_AUTH_DOMAIN:-auth.int.test}"
-MAIL_PORT="${INT_MAIL_PORT:-5592}"
 # Checkout (INT_BILLING=1): see billing_prepare.
 XENDIT_PORT="${INT_XENDIT_PORT:-5593}"
 API="http://127.0.0.1:$API_PORT"
@@ -321,7 +320,8 @@ apps_prepare() {
 # signin_prepare (INT_SIGNIN=1, inside stack_up after apps_prepare): end-user
 # sign-in on <workspace>.$AUTH_DOMAIN, served by the edge's HTTP router with a
 # certificate from the stack's CA (beside the apps certificate, in the same
-# volume), and `mailcatch` (dev/int-mail.js) as the instance's mail sender.
+# volume). Mail is written to files (MAIL_DIR=/mail, the stack's `mail` volume,
+# owned by the control plane's uid): read it with dev/int-mail.sh. No SMTP.
 signin_prepare() {
   local tls="$STATE/tls" vol="${PROJECT}_apps-tls" digest
   [ "${INT_APPS:-0}" = 1 ] || fail "INT_SIGNIN=1 needs INT_APPS=1: the edge's HTTP router serves the sign-in hosts"
@@ -342,11 +342,12 @@ signin_prepare() {
   env_set INT_AUTH_DOMAIN "$AUTH_DOMAIN"
   env_set INT_AUTH_TLS_CERT_FILE /tls/auth-cert.pem
   env_set INT_AUTH_TLS_KEY_FILE /tls/auth-key.pem
-  env_set INT_MAIL_SMTP_URL "smtp://mailcatch:1025?tls=none"
+  env_set INT_MAIL_DIR /mail
   env_set INT_MAIL_FROM "Oxarium <no-reply@$AUTH_DOMAIN>"
-  env_set INT_MAIL_PORT "$MAIL_PORT"
-  compose --profile signin up -d mailcatch >/dev/null 2>&1 || fail "docker compose up mailcatch"
-  wait_for "the mail catcher" 30 curl -fsS -o /dev/null "http://127.0.0.1:$MAIL_PORT/mail"
+  local mail="${PROJECT}_mail"
+  docker volume create --label "com.docker.compose.project=$PROJECT" --label com.docker.compose.volume=mail "$mail" >/dev/null || fail "volume $mail"
+  docker run --rm --name "$PROJECT-mailinit" --entrypoint sh -v "$mail:/mail" oxarium-nodes/node:dev \
+    -c 'chown 65532:65532 /mail && chmod 0700 /mail' || fail "ownership of $mail"
 }
 
 # billing_prepare (INT_BILLING=1, inside stack_up before the control plane starts): the Xendit
