@@ -153,6 +153,48 @@ fn adopted_hash(label: &str, spec: &PostgresSpec) -> String {
 }
 
 /// Deterministic per-instance jitter in `[0, max)`.
+/// Pressure stall totals ("some", microseconds) for memory and I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stalls {
+    memory_us: u64,
+    io_us: u64,
+}
+
+/// Stall time between two readings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StallDelta {
+    memory_ms: u64,
+    io_ms: u64,
+}
+
+impl Stalls {
+    /// The node's cgroup (`/sys/fs/cgroup/*.pressure`), else the host's
+    /// (`/proc/pressure/*`); `None` without PSI.
+    fn now() -> Option<Self> {
+        let read = |name: &str| {
+            [format!("/sys/fs/cgroup/{name}.pressure"), format!("/proc/pressure/{name}")]
+                .iter()
+                .find_map(|path| std::fs::read_to_string(path).ok().and_then(|text| some_total(&text)))
+        };
+        Some(Self { memory_us: read("memory")?, io_us: read("io")? })
+    }
+}
+
+/// Stall time between two readings.
+fn stalled(before: Option<Stalls>, after: Option<Stalls>) -> Option<StallDelta> {
+    let (before, after) = (before?, after?);
+    Some(StallDelta {
+        memory_ms: after.memory_us.saturating_sub(before.memory_us) / 1000,
+        io_ms: after.io_us.saturating_sub(before.io_us) / 1000,
+    })
+}
+
+/// `total=` of the `some` line of a PSI file.
+fn some_total(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("some "))?;
+    line.split_whitespace().find_map(|f| f.strip_prefix("total="))?.parse().ok()
+}
+
 fn jitter(id: &str, salt: &str, max: Duration) -> Duration {
     let digest = Sha256::digest(format!("{id}\0{salt}").as_bytes());
     let mut bytes = [0u8; 8];
@@ -963,6 +1005,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     async fn start(&mut self, d: &PgDesired) {
         let Some(c) = self.container.clone() else { return };
         let began = Instant::now();
+        let stalls_before = Stalls::now();
         let was_sleeping = self.phase == Phase::Sleeping;
         if was_sleeping {
             // Short of memory: the instance idle longest sleeps first.
@@ -1059,6 +1102,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.publish();
         }
         self.verify_permit = None;
+        // Time tasks waited for memory and I/O meanwhile (the node's cgroup,
+        // else the host): tells a slow start on a starved box from a slow
+        // Postgres.
+        let stalls = stalled(stalls_before, Stalls::now());
         tracing::info!(
             instance = %self.id,
             woke = was_sleeping,
@@ -1067,6 +1114,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             prepare_ms,
             task_ms,
             ready_ms,
+            memory_stall_ms = stalls.map(|s| s.memory_ms),
+            io_stall_ms = stalls.map(|s| s.io_ms),
             "postgres running"
         );
         // A fresh database gets its first base backup right away (also the
@@ -2081,6 +2130,20 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pressure_totals_and_deltas() {
+        let text =
+            "some avg10=0.00 avg60=0.10 avg300=0.05 total=2500000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=900\n";
+        assert_eq!(super::some_total(text), Some(2_500_000));
+        assert_eq!(super::some_total("garbage"), None);
+        let at = |m, i| Some(super::Stalls { memory_us: m, io_us: i });
+        assert_eq!(
+            super::stalled(at(1_000, 5_000), at(2_501_000, 7_005_000)),
+            Some(super::StallDelta { memory_ms: 2500, io_ms: 7000 })
+        );
+        assert_eq!(super::stalled(None, at(1, 1)), None);
+    }
+
     use super::*;
     use crate::postgres::spec::parse_postgres_spec;
     use crate::postgres::spec::tests::sample;
