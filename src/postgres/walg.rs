@@ -75,6 +75,11 @@ pub fn wal_tail_push(mode: BackupMode, at: &WalPosition) -> ExecRequest {
          exit $st\n"
     );
     let mut request = exec(mode, &[], Duration::from_secs(60));
+    // The archive refuses to overwrite WAL (walg.json); the partial copy is
+    // meant to be replaced by its longer self. One file: no parallel scan of
+    // an `archive_status` directory it does not have.
+    request.env.push("WALG_PREVENT_WAL_OVERWRITE=false".to_owned());
+    request.env.push("WALG_UPLOAD_CONCURRENCY=1".to_owned());
     request.args = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
@@ -213,6 +218,8 @@ mod tests {
         assert!(script.contains("d=/var/lib/postgresql/state/wal-tail"), "on the volume, outside PGDATA");
         assert!(!script.contains("00000001000000000000002A"), "values only as arguments");
         assert_eq!((r.uid, r.gid), (PG_UID, PG_GID));
+        assert!(r.env.contains(&"WALG_PREVENT_WAL_OVERWRITE=false".to_owned()), "replaces its own last copy");
+        assert!(r.env.contains(&"WALG_UPLOAD_CONCURRENCY=1".to_owned()));
     }
 
     #[test]
