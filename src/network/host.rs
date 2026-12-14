@@ -102,6 +102,23 @@ fn enable_forwarding() -> Result<(), NetError> {
     std::fs::write(path, b"1").map_err(|e| NetError(format!("cannot enable IPv4 forwarding: {e}")))
 }
 
+/// `net.ipv4.tcp_migrate_req=1` (Linux >= 5.14): connections queued on a closing `SO_REUSEPORT`
+/// listener move to another listener of its group instead of being reset, so an in-place swap of
+/// a host-network workload (the edge's http-router) refuses nothing (fleet-protocol.md, host
+/// network). Best effort: without it a swap still works, a few queued connections may be reset.
+fn enable_request_migration() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let path = Path::new("/proc/sys/net/ipv4/tcp_migrate_req");
+    if std::fs::read_to_string(path).map(|v| v.trim() == "1").unwrap_or(false) {
+        return;
+    }
+    if let Err(e) = std::fs::write(path, b"1") {
+        WARNED.call_once(|| {
+            tracing::warn!(error = %e, "cannot set net.ipv4.tcp_migrate_req=1; swapping a host-network router may reset a few queued connections");
+        });
+    }
+}
+
 impl NetworkDriver for HostNetwork {
     async fn apply(&self, config: &NetworkConfig) -> Result<(), NetError> {
         // Firewall first: no instance is attached before the default-deny
@@ -116,6 +133,7 @@ impl NetworkDriver for HostNetwork {
             }
         }
         enable_forwarding()?;
+        enable_request_migration();
         let index = self.netlink.ensure_wireguard_link(WIREGUARD_INTERFACE).await?;
         let changed = self
             .netlink
