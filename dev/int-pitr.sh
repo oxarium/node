@@ -57,7 +57,9 @@ trace_start() {
     while :; do
       printf '== %s\n' "$(date -u +%H:%M:%S.%N | cut -c1-12)"
       nx "$1" sh -c "ps -eo etimes,pcpu,rss,args | grep -E 'wal-g|startup|oxarium-pg-entry|postgres -D' | grep -v grep | cut -c1-160; \
-        for f in \$(find /sys/fs/cgroup -name cpu.max -path '*i-*' 2>/dev/null); do echo \"cpu.max \$(cat \$f) \$f\" | cut -c1-120; done" 2>/dev/null
+        for f in \$(find /sys/fs/cgroup -name cpu.max -path '*i-*' 2>/dev/null); do echo \"cpu.max \$(cat \$f) \$f\" | cut -c1-120; done; \
+        for p in \$(ps -eo pid,args | awk '/wal-g .*(backup-fetch|wal-fetch)/ && !/awk/ { print \$1 }'); do \
+          echo \"io \$p \$(tr '\\n' ' ' </proc/\$p/io 2>/dev/null) state=\$(cut -d' ' -f3 /proc/\$p/stat 2>/dev/null) wchan=\$(cat /proc/\$p/wchan 2>/dev/null)\"; done" 2>/dev/null
       sleep 1
     done
   ) >>"$TRACE" 2>&1 &
