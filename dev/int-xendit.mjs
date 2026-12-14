@@ -4,6 +4,7 @@
 // secret key and api-version as Xendit does.
 //
 //   GET  /_int/requests[?reference_id=]  the payment requests (of one checkout)
+//   GET  /v3/payment_requests?reference_id=  as Xendit: { data, has_more } (reconciliation by reference)
 //   POST /_int/pay/{payment_request_id}   the payer pays: the request turns SUCCEEDED and the
 //                                         answer is the notification Xendit would send
 //                                         ({ headers, body }), for the caller to post to the
@@ -91,6 +92,11 @@ const server = createServer(async (req, res) => {
 		const r = { id: `pr-${randomUUID()}`, ...body, paid: false };
 		requests.set(r.id, r);
 		return reply(res, 201, view(r));
+	}
+	if (req.method === 'GET' && pathname === '/v3/payment_requests') {
+		// ?reference_id=: how the backend finds a request whose id it did not store.
+		const ref = searchParams.get('reference_id');
+		return reply(res, 200, { data: [...requests.values()].filter((r) => r.reference_id === ref).map(view), has_more: false });
 	}
 	const get = pathname.match(/^\/v3\/payment_requests\/([A-Za-z0-9_-]+)$/);
 	if (req.method === 'GET' && get) {
