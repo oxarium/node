@@ -404,11 +404,19 @@ fn pg_time(t: OffsetDateTime) -> String {
 /// `.partial` copy the agent shipped while it was written (RPO of paid
 /// databases, [`super::walg::wal_tail_push`]); its zero padding ends the
 /// replay there.
+///
+/// `hot_standby = off`: with it on, Postgres aborts the recovery when this
+/// server's `max_connections` (or worker or lock limits) are lower than the
+/// source's, recorded in the WAL. They are whenever the copy has a smaller
+/// tier than the source: a paid database restored into a new free one (the
+/// default) or moved to the free tier. Nothing reads the copy before it is
+/// promoted (the agent waits through 57P03), and after promotion the setting
+/// has no effect.
 pub fn restore_conf(target: &RestoreTarget) -> String {
     let mut out = String::from("# Managed by oxarium-node: archive recovery of a restore.\n");
     let fetch = format!("{WALG} --config {WALG_RESTORE_CONFIG} wal-fetch");
     let _ = writeln!(out, "restore_command = '{fetch} %f %p || {fetch} %f.partial %p'");
-    out.push_str("recovery_target_timeline = 'latest'\nrecovery_target_action = 'promote'\n");
+    out.push_str("recovery_target_timeline = 'latest'\nrecovery_target_action = 'promote'\nhot_standby = off\n");
     match target {
         RestoreTarget::Latest => {}
         RestoreTarget::Time(t) => {
@@ -548,6 +556,8 @@ mod tests {
             restore_conf(&RestoreTarget::Time(t)).contains("recovery_target_time = '2025-12-06 05:46:40.000000+00'")
         );
         assert!(restore_conf(&RestoreTarget::Backup("base_x".into())).contains("recovery_target = 'immediate'"));
+        // A smaller tier than the source's must not abort the replay.
+        assert!(restore_conf(&RestoreTarget::Latest).contains("hot_standby = off\n"));
         assert!(
             restore_conf(&RestoreTarget::Latest).contains(
                 "restore_command = '/usr/local/bin/wal-g --config /var/lib/postgresql/secrets/walg-restore.json \
