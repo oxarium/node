@@ -513,6 +513,16 @@ a13_nextjs() {
 # dashboard makes; the end user is Chromium (dev/int-template-browser.mjs, Playwright from
 # ../dashboard). Needs INT_SIGNIN=1 and INT_BILLING=1 on the stack. T1_TEMPLATE=vite-hono for
 # the other template.
+# t1_wsdb: one line on the Workspace DBs (status, instance state, system migrations), from the
+# control plane's own Postgres: why a sign-in page answers 503 shows here.
+t1_wsdb() {
+  docker exec "$(cname postgres)" psql -U oxarium -d oxarium -XAtq -c "SELECT string_agg(d.ref || ' ' || d.status || '/' || coalesce(i.state, '-') \
+      || ' migrations ' || (SELECT count(*) FROM database_system_migrations m WHERE m.database_id = d.id) \
+      || ' auth_on ' || EXISTS (SELECT 1 FROM workspace_auth a WHERE a.workspace_id = d.workspace_id AND a.enabled) \
+      || ' age ' || extract(epoch FROM now() - d.created_at)::int || 's', '; ') \
+    FROM databases d LEFT JOIN instances i ON i.id = d.instance_id WHERE d.kind = 'workspace'" 2>&1 | head -3
+}
+
 t1_template_checkout() {
   local tpl="${T1_TEMPLATE:-nextjs}" dir="$APPS/work/t1" p pid ref env slug t t0 code out d conn host url email browser
   local -a times=()
@@ -555,12 +565,17 @@ t1_template_checkout() {
   host=$(host_of web "$ref")
   until [ "$(hcode "$host" /)" = 200 ]; do [ "$(since "$t" | cut -d. -f1)" -lt 120 ] || fail "https://$host/ answers $(hcode "$host" /) after the release"; sleep 1; done
   step release
+  echo "  workspace db: $(t1_wsdb)"
   email="t1.$(rand_hex 3)@example.com"
   browser=$(APP_URL="https://$host/" EDGE_IP="$(edge_ip)" CA="$CA" EMAIL="$email" PASSWORD="Kopi-Tubruk-Pagi-77" CONNECTION_ID="$conn" \
     XENDIT_URL="127.0.0.1:$XENDIT_PORT" MAIL_CMD="${T1_MAIL_CMD:-\"$here/int-mail.sh\" \"\$EMAIL\"}" \
     PLAYWRIGHT="${PLAYWRIGHT:-$root/../dashboard/node_modules/playwright}" SHOT="$APPS/t1-failure.png" \
     node "$here/int-template-browser.mjs" 2>&1 | tail -1) || true
   echo "  browser: $browser"
+  jq -e .ok <<<"$browser" >/dev/null 2>&1 || {
+    echo "  workspace db now: $(t1_wsdb)"
+    cp "$APPS/t1-failure.png" "${T1_KEEP_DIR:-/tmp}/t1-failure.png" 2>/dev/null || true
+  }
   jq -e .ok <<<"$browser" >/dev/null 2>&1 || fail "T1 ($tpl): the end user's part failed: $(jq -r '.failed // .' <<<"$browser" 2>/dev/null || echo "$browser") (screenshot $APPS/t1-failure.png)"
   times+=("end_user=$(jq -c .steps <<<"$browser")")
   local total; total=$(since "$t0")
