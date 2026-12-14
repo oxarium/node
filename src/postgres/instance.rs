@@ -209,6 +209,29 @@ const BACKUP_MEMORY: u64 = 96 * 1024 * 1024;
 /// When a deferred scheduled backup is tried again.
 const BACKUP_DEFER_RETRY: time::Duration = time::Duration::minutes(10);
 const BACKUP_DEFERRED: &str = "deferred: the node is busy";
+/// Up to this much is added to a sleeping database's deferred retry.
+const BACKUP_DEFER_SPREAD: Duration = Duration::from_secs(5 * 60);
+
+/// What a sleeping database whose scheduled base backup is due does.
+#[derive(Debug, PartialEq, Eq)]
+enum AsleepBackup {
+    /// Wake it: the node has the background turn for it.
+    Wake,
+    /// No new WAL since the last backup: nothing to back up.
+    Skip,
+    /// The node would defer the backup: stay asleep, try later.
+    Defer(crate::budget::Defer),
+}
+
+/// `needed`: new WAL since the last backup; `turn`: whether the node's
+/// background turn is free under a scheduled job's rules.
+fn asleep_backup(needed: bool, turn: Result<(), crate::budget::Defer>) -> AsleepBackup {
+    match (needed, turn) {
+        (false, _) => AsleepBackup::Skip,
+        (true, Ok(())) => AsleepBackup::Wake,
+        (true, Err(why)) => AsleepBackup::Defer(why),
+    }
+}
 
 /// Whether the node is too short of memory (`MemAvailable`) to start a
 /// scheduled base backup. Unknown counts as enough.
@@ -797,15 +820,29 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 Phase::Sleeping => {
                     let due = self.backup_due_at().is_some_and(|at| at <= Instant::now());
-                    if self.wake_requested || (due && self.backup_needed_while_sleeping()) {
-                        if due && !self.wake_requested {
-                            tracing::info!(instance = %self.id, "waking postgres for a scheduled base backup");
-                            self.sleep_soon = true;
-                        }
+                    if self.wake_requested {
                         self.wake_requested = false;
                         self.start(&d).await;
                     } else if due {
-                        self.skip_backup().await;
+                        // The turn is asked before waking: a backup the node
+                        // would defer must not cost a start and a sleep (WAL,
+                        // checkpoints, fsyncs) every retry.
+                        let needed = self.backup_needed_while_sleeping();
+                        let turn = if needed {
+                            let short = backup_memory_short(crate::metrics::mem_available());
+                            self.ctx.budget.try_background(short).map(drop)
+                        } else {
+                            Ok(())
+                        };
+                        match asleep_backup(needed, turn) {
+                            AsleepBackup::Wake => {
+                                tracing::info!(instance = %self.id, "waking postgres for a scheduled base backup");
+                                self.sleep_soon = true;
+                                self.start(&d).await;
+                            }
+                            AsleepBackup::Skip => self.skip_backup().await,
+                            AsleepBackup::Defer(why) => self.defer_asleep_backup(why).await,
+                        }
                     }
                 }
                 _ => {
@@ -1530,6 +1567,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             (Some(sleep), Some(backup)) => sleep != backup,
             _ => true,
         }
+    }
+
+    /// A scheduled backup of a sleeping database the node cannot take now:
+    /// tried again later without waking it, spread so the databases of a
+    /// busy node do not all come back at once.
+    async fn defer_asleep_backup(&mut self, why: crate::budget::Defer) {
+        let spread = jitter(&self.id, "deferred", BACKUP_DEFER_SPREAD);
+        let retry = OffsetDateTime::now_utc()
+            + BACKUP_DEFER_RETRY
+            + time::Duration::try_from(spread).unwrap_or(time::Duration::ZERO);
+        tracing::info!(instance = %self.id, reason = why.as_str(), retry_at = %retry, "base backup deferred; the database stays asleep");
+        self.persisted.next_backup_at = Some(retry);
+        self.save().await;
     }
 
     async fn skip_backup(&mut self) {
@@ -2262,6 +2312,22 @@ mod tests {
         v["image"] = serde_json::json!("oxarium-registry:5000/oxarium-postgres:18.6-1");
         let old = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(adopted_hash(&restart_hash_v1(&old), &spec), restart_hash(&spec));
+    }
+
+    #[test]
+    fn a_sleeping_database_wakes_for_a_backup_only_when_the_node_takes_it() {
+        use crate::budget::{Budget, Defer};
+        assert_eq!(asleep_backup(true, Ok(())), AsleepBackup::Wake);
+        assert_eq!(asleep_backup(false, Ok(())), AsleepBackup::Skip);
+        assert_eq!(asleep_backup(false, Err(Defer::Io)), AsleepBackup::Skip);
+        assert_eq!(asleep_backup(true, Err(Defer::Cpu)), AsleepBackup::Defer(Defer::Cpu));
+        // Another backup holds the turn: the next sleeper stays asleep.
+        let budget = Budget::new(None);
+        let held = budget.try_background(false);
+        assert!(held.is_ok());
+        assert_eq!(asleep_backup(true, budget.try_background(false).map(drop)), AsleepBackup::Defer(Defer::Turn));
+        drop(held);
+        assert_eq!(asleep_backup(true, budget.try_background(false).map(drop)), AsleepBackup::Wake);
     }
 
     #[test]
