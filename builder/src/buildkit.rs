@@ -113,8 +113,35 @@ pub struct BuildRun<'a> {
     pub metadata_file: &'a Path,
 }
 
-/// `buildctl` arguments for one service.
+/// `buildctl` arguments for one service: build and push the image, with the
+/// layer cache imported when `cache` is set. The cache is exported by a
+/// second pass, [`cache_export_arguments`], once the build is reported done.
 pub fn build_arguments(plan: &ServicePlan, run: &BuildRun) -> Vec<OsString> {
+    let mut args = solve_arguments(plan, run);
+    args.extend(["--output".into(), format!("type=image,name={}:{},push=true", plan.repository, run.tag).into()]);
+    if run.cache {
+        args.extend(["--import-cache".into(), format!("type=registry,ref={}", cache_reference(plan)).into()]);
+    }
+    args.extend(["--metadata-file".into(), run.metadata_file.into()]);
+    args
+}
+
+/// `buildctl` arguments that export the layer cache of a service built just
+/// before with [`build_arguments`]: the same solve, answered from BuildKit's
+/// local state, with no image output (fleet-protocol.md: "`done` comes before
+/// the cache export").
+pub fn cache_export_arguments(plan: &ServicePlan, run: &BuildRun) -> Vec<OsString> {
+    let mut args = solve_arguments(plan, run);
+    args.extend(["--export-cache".into(), format!("type=registry,ref={},mode=max", cache_reference(plan)).into()]);
+    args
+}
+
+fn cache_reference(plan: &ServicePlan) -> String {
+    format!("{}:buildcache", plan.repository)
+}
+
+/// What both passes solve: the same inputs give the same cache keys.
+fn solve_arguments(plan: &ServicePlan, run: &BuildRun) -> Vec<OsString> {
     let pair = |key: &str, value: &Path| {
         let mut text = OsString::from(key);
         text.push(value);
@@ -140,13 +167,6 @@ pub fn build_arguments(plan: &ServicePlan, run: &BuildRun) -> Vec<OsString> {
     if let Some(file) = run.secret_file {
         args.extend(["--secret".into(), pair(&format!("id={BUILD_ENV_SECRET},src="), file)]);
     }
-    args.extend(["--output".into(), format!("type=image,name={}:{},push=true", plan.repository, run.tag).into()]);
-    if run.cache {
-        let reference = format!("{}:buildcache", plan.repository);
-        args.extend(["--import-cache".into(), format!("type=registry,ref={reference}").into()]);
-        args.extend(["--export-cache".into(), format!("type=registry,ref={reference},mode=max").into()]);
-    }
-    args.extend(["--metadata-file".into(), run.metadata_file.into()]);
     args
 }
 
@@ -389,11 +409,17 @@ mod tests {
                 "type=image,name=registry.example.com/p4k9x2m7qa/web:d-0193,push=true",
                 "--import-cache",
                 "type=registry,ref=registry.example.com/p4k9x2m7qa/web:buildcache",
-                "--export-cache",
-                "type=registry,ref=registry.example.com/p4k9x2m7qa/web:buildcache,mode=max",
                 "--metadata-file",
                 "/workspace/.oxarium/metadata.json",
             ]
+        );
+        // The export pass solves the same inputs, without an image output.
+        let export: Vec<String> =
+            cache_export_arguments(&plan(), &run).into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert_eq!(export[..18], args[..18]);
+        assert_eq!(
+            export[18..],
+            ["--export-cache", "type=registry,ref=registry.example.com/p4k9x2m7qa/web:buildcache,mode=max"]
         );
         let bare = BuildRun { cache: false, secret_file: None, ..run };
         let args = build_arguments(&plan(), &bare);

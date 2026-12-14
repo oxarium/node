@@ -284,7 +284,53 @@ impl Build<'_> {
         done.current_service = None;
         self.upload(&done).map_err(|e| Fail::new(Failure::BuildFailed, format!("the artefact archive: {e}")))?;
         self.reporter.update(|s| *s = done);
+        // The control plane takes the images now; the cache follows.
+        if spec.cache {
+            for plan in &plans {
+                self.export_cache(plan, &dirs);
+            }
+        }
         Ok(())
+    }
+
+    /// Exports the layer cache of a service after the build is reported done
+    /// (fleet-protocol.md "`done` comes before the cache export"). A failure is
+    /// only logged: the image is pushed and taken already.
+    fn export_cache(&self, plan: &plan::ServicePlan, dirs: &buildkit::Dirs) {
+        let name = &plan.name;
+        let started = Instant::now();
+        self.reporter.log(&format!("service {name}: exporting the layer cache"));
+        match self.cache_pass(plan, dirs) {
+            Ok(()) => self
+                .reporter
+                .log(&format!("service {name}: layer cache exported in {:.1} s", started.elapsed().as_secs_f64())),
+            Err(e) => self.reporter.log(&format!("service {name}: the layer cache was not exported: {e}")),
+        }
+    }
+
+    fn cache_pass(&self, plan: &plan::ServicePlan, dirs: &buildkit::Dirs) -> Result<(), String> {
+        let spec = self.spec;
+        // The same inputs as the build, the secret included, so that every step is answered from the local state.
+        let env = buildkit::build_env_file(&spec.build_env, plan.build_env.as_deref());
+        let secret_file = dirs.secrets.join("build.env");
+        if !env.is_empty() {
+            buildkit::write_private(&secret_file, env.as_bytes()).map_err(|e| format!("the build variables: {e}"))?;
+        }
+        let address = dirs.socket();
+        let tag = format!("d-{}", spec.deployment_id);
+        let metadata_file = dirs.state.join("metadata.json");
+        let run = buildkit::BuildRun {
+            address: &address,
+            tag: &tag,
+            cache: true,
+            secret_file: (!env.is_empty()).then_some(secret_file.as_path()),
+            metadata_file: &metadata_file,
+        };
+        let waited = buildkit::buildctl(dirs, &buildkit::cache_export_arguments(plan, &run), &self.reporter.redactor)
+            .and_then(|process| process.wait(|_| {}));
+        let _ = std::fs::remove_file(&secret_file);
+        let (status, output) = waited.map_err(|e| format!("buildctl: {e}"))?;
+        if status.success() { Ok(()) } else { Err(buildkit::failure_line(&output.tail())) }
     }
 
     fn fetch(&self, state: &Path, source: &Path, secrets: &Path) -> Result<(), Fail> {
