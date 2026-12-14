@@ -393,6 +393,16 @@ cmd_install() {
       echo "MAIL_SMTP_URL=$(tr -d '\n' < "$smtp_url_file")"
       echo "MAIL_FROM=$mail_from"
     fi
+    echo
+    echo "# Optional (self-host.md \"Optional settings\"): uncomment, fill in, then"
+    echo "# systemctl restart oxarium-backend."
+    [ -n "$smtp_url_file" ] || { echo "# MAIL_SMTP_URL=smtps://user:pass@smtp.example.com:465"; echo "# MAIL_FROM=Oxarium <login@$domain>"; }
+    echo "# LEDGER=on"
+    echo "# TELEGRAM_BOT_TOKEN="
+    echo "# TELEGRAM_BOT_USERNAME="
+    echo "# TELEGRAM_WEBHOOK_SECRET="
+    echo "# STATUS_S3_BUCKET="
+    echo "# STATUS_S3_PREFIX="
   } > "$ETC/backend.env"
   chmod 0600 "$ETC/backend.env"
   write_release_env "$v"
