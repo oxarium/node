@@ -529,6 +529,11 @@ t1_template_checkout() {
   [ "${TEMPLATE_TIME:-0}" = 1 ] || { notrun "T1: template to production with sign-in and checkout: not asked for (TEMPLATE_TIME=1)"; return 0; }
   [ -n "$(env_value INT_AUTH_DOMAIN)" ] && [ -n "$(env_value INT_BILLING_XENDIT_URL)" ] || { notrun "T1: the stack has no sign-in or no Xendit stand-in (INT_SIGNIN=1 INT_BILLING=1)"; return 0; }
   step() { times+=("$1=$(since "$t")"); echo "  $1: $(since "$t") s"; t=$(now); }
+  # The fleet, not the person's work: a free-tier node for the workspace's database (A0 joins
+  # edge, compute and builder nodes only). Before the clock starts.
+  NODE_ID[db]=$(node_id_of db)
+  [ -n "${NODE_ID[db]}" ] || join_node db db-free
+  wait_for "the db node ready and healthy" 120 nodes_healthy db
   t0=$(now); t=$t0
   rm -rf "$dir" && mkdir -p "$dir"
   oxa init --template "$tpl" "$dir" >/dev/null || fail "oxa init --template $tpl"
