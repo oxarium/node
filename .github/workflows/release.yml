@@ -1,0 +1,137 @@
+# Release builds (owner decision 2026-12-14: release binaries and images come from GitHub
+# Actions only). The node repo ships the agent (oxarium-node, a static host binary and
+# release asset) and three images: oxarium-postgres, oxarium-builder and oxarium-static.
+#
+# - workflow_dispatch (any ref): builds everything; uploads the agent as an artifact. Publishes nothing.
+# - tag v*: also pushes the images to GHCR and makes a release (pre-release while 0.x).
+# Actions are pinned by commit SHA; only GITHUB_TOKEN is used.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.100.1"            # the Dockerfiles' rust:1.100.1-alpine
+  TARGET: x86_64-unknown-linux-musl
+  PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  agent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Toolchain (pinned) and musl
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ env.TARGET }}
+      - id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0-edge.${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      # [profile.release]: opt-level "s", fat LTO, codegen-units 1, strip, panic abort.
+      - name: Build the agent
+        run: cargo build --release --locked --target "$TARGET" --bin oxarium-node
+      - name: Check and package
+        run: |
+          set -euo pipefail
+          f="target/$TARGET/release/oxarium-node"
+          file "$f" | grep -q 'statically linked'
+          if readelf -S "$f" | grep -q '\.debug_info'; then echo "not stripped" >&2; exit 1; fi
+          "$f" version
+          mkdir -p dist && cp "$f" "dist/oxarium-node-${{ steps.v.outputs.version }}-linux-amd64"
+          (cd dist && sha256sum * > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: oxarium-node-linux-amd64, path: dist/, retention-days: 14 }
+
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: agent
+    permissions:
+      contents: read
+      packages: write   # GHCR on a tag
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [postgres, builder, static]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Toolchain for build.sh (builder, static compile their binary first)
+        if: matrix.image != 'postgres'
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: matrix.image != 'postgres'
+        with: { key: "${{ env.TARGET }}-${{ matrix.image }}" }
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: env.PUBLISH == 'true'
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: Build (and push) ${{ matrix.image }}
+        id: build
+        run: |
+          set -euo pipefail
+          v="${{ needs.agent.outputs.version }}"
+          ref="ghcr.io/oxarium/${{ matrix.image }}"
+          case "${{ matrix.image }}" in
+            postgres)
+              # images/postgres pins its base by digest and its packages by version; the
+              # tag carries Postgres's own version (18.7-N, SECURITY.md), the release adds v.
+              # Attestations only with --push (the docker exporter behind --load refuses them).
+              out=--load; [ "$PUBLISH" = true ] && out="--push"
+              docker buildx build --platform linux/amd64 $out \
+                --cache-from type=gha,scope=postgres --cache-to type=gha,scope=postgres,mode=max \
+                -t "$ref:$v" images/postgres ;;
+            builder | static)
+              # build.sh compiles its binary with --release for musl (the target is installed
+              # above), then builds the image locally: with no registry argument it pushes
+              # nothing. Its own push uses a fixed tag "1" and paths that don't fit GHCR
+              # (<registry>/oxarium-builder), so the workflow tags and pushes instead.
+              images/${{ matrix.image }}/build.sh
+              built="oxarium-${{ matrix.image }}:1"
+              docker tag "$built" "$ref:$v"
+              if [ "$PUBLISH" = true ]; then docker push -q "$ref:$v"; fi ;;
+          esac
+          if [ "$PUBLISH" = true ]; then
+            digest=$(docker buildx imagetools inspect "$ref:$v" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            echo "$ref@$digest" | tee -a "$GITHUB_STEP_SUMMARY" > "image-${{ matrix.image }}.txt"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: env.PUBLISH == 'true'
+        with: { name: "image-${{ matrix.image }}", path: "image-${{ matrix.image }}.txt" }
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [agent, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # the release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { path: in, merge-multiple: true }
+      - env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          set -euo pipefail
+          cat in/image-*.txt > in/IMAGES
+          (cd in && sha256sum oxarium-node-* IMAGES > SHA256SUMS)   # covers IMAGES too
+          pre=""; [[ "$GITHUB_REF_NAME" == v0.* ]] && pre=--prerelease
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $pre \
+            --title "$GITHUB_REF_NAME" --notes-file in/IMAGES in/oxarium-node-* in/SHA256SUMS in/IMAGES
