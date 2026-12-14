@@ -228,6 +228,12 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
     let _ = writeln!(out, "hba_file = '{MOUNT}/conf/pg_hba.conf'");
     let _ = writeln!(out, "ident_file = '{MOUNT}/conf/pg_ident.conf'");
     let _ = writeln!(out, "archive_mode = on\narchive_timeout = {}", archive_timeout_s(spec));
+    // Pitr: the agent reports the newest stored commit with the WAL tail
+    // (`pg_last_committed_xact()`, fleet-protocol). Restart-only: it arrives
+    // at the database's next start.
+    if spec.backup.as_ref().is_some_and(|b| b.mode == BackupMode::Pitr) {
+        out.push_str("track_commit_timestamp = on\n");
+    }
     if let Some(b) = spec.archives() {
         let env: String = walg_env(b.mode).iter().map(|v| format!("{v} ")).collect();
         let prefix = if env.is_empty() { String::new() } else { format!("/usr/bin/env {env}") };
@@ -481,12 +487,14 @@ mod tests {
         assert!(!postgresql_conf(&tiny, Ipv4Addr::new(10, 96, 7, 12)).contains("reserved_connections"));
         assert!(conf.contains("wal-push %p"));
         assert!(conf.contains("archive_timeout = 60\n"), "pitr keeps a one-minute RPO");
+        assert!(conf.contains("track_commit_timestamp = on\n"));
         let mut daily = spec.clone();
         if let Some(b) = daily.backup.as_mut() {
             b.mode = BackupMode::Daily;
         }
         let daily_conf = postgresql_conf(&daily, Ipv4Addr::new(10, 96, 7, 12));
         assert!(daily_conf.contains("archive_timeout = 300\n"));
+        assert!(!daily_conf.contains("track_commit_timestamp"));
         assert!(
             daily_conf.contains(
                 "archive_command = '/usr/bin/env GOMEMLIMIT=48MiB GOMAXPROCS=1 /usr/local/bin/wal-g --config"

@@ -437,8 +437,36 @@ struct Actor<R, N> {
     wal_tail_job: Option<JoinHandle<Result<String, String>>>,
     /// What the last push started with (not shipped again).
     wal_tail_sent: Option<walg::WalPosition>,
+    /// The flushed WAL position the running push copies up to, and the
+    /// furthest position a push has stored.
+    wal_tail_inflight: Option<u64>,
+    wal_tail_stored: Option<u64>,
+    /// The newest clock / commit / insert-position reading not yet covered
+    /// by stored WAL ([`sql::WAL_TAIL_MARK`]).
+    wal_tail_mark: Option<TailMark>,
     /// The last push failed (logged once until one succeeds).
     wal_tail_failing: bool,
+}
+
+/// One [`sql::WAL_TAIL_MARK`] reading: the server clock, the newest commit
+/// then, and the WAL insert position after both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TailMark {
+    at: OffsetDateTime,
+    commit_at: OffsetDateTime,
+    need: u64,
+}
+
+impl TailMark {
+    /// `None` without a commit since the server started (or a malformed row).
+    fn parse(row: &[Option<String>]) -> Option<Self> {
+        let micros = |i: usize| -> Option<OffsetDateTime> {
+            let v: i128 = row.get(i)?.as_deref()?.parse().ok()?;
+            OffsetDateTime::from_unix_timestamp_nanos(v.checked_mul(1000)?).ok()
+        };
+        let need = walg::parse_lsn(row.get(2)?.as_deref()?)?;
+        Some(Self { at: micros(0)?, commit_at: micros(1)?, need })
+    }
 }
 
 /// Starts the task of one instance. `desired: None` retires whatever
@@ -509,6 +537,9 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         wal_tail_at: Instant::now(),
         wal_tail_job: None,
         wal_tail_sent: None,
+        wal_tail_inflight: None,
+        wal_tail_stored: None,
+        wal_tail_mark: None,
         wal_tail_failing: false,
     };
     let task = tokio::spawn(actor.run(observed));
@@ -1968,13 +1999,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.wal_tail_job.as_ref().is_some_and(|j| !j.is_finished()) {
             return;
         }
+        let inflight = self.wal_tail_inflight.take();
         if let Some(job) = self.wal_tail_job.take() {
             match job.await.unwrap_or_else(|e| Err(format!("wal tail task ended: {e}"))) {
-                Ok(_) if self.wal_tail_failing => {
-                    self.wal_tail_failing = false;
-                    tracing::info!(instance = %self.id, "shipping the WAL being written again");
+                Ok(_) => {
+                    if self.wal_tail_failing {
+                        self.wal_tail_failing = false;
+                        tracing::info!(instance = %self.id, "shipping the WAL being written again");
+                    }
+                    self.wal_tail_stored = self.wal_tail_stored.max(inflight);
                 }
-                Ok(_) => {}
                 Err(e) => {
                     self.wal_tail_sent = None;
                     if !self.wal_tail_failing {
@@ -1985,10 +2019,24 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         }
         let Ok(mut c) = self.connect(sql::ADMIN_DB).await else { return };
+        // The mark first: the push below starts from a later flush position.
+        let mark = c.query(sql::WAL_TAIL_MARK, SQL_TIMEOUT).await;
         let rows = c.query(sql::WAL_POSITION, SQL_TIMEOUT).await;
         c.close().await;
         let Some(row) = rows.ok().and_then(|r| r.into_iter().next()) else { return };
         let col = |i: usize| row.get(i).cloned().flatten();
+        if let Some(m) = mark.ok().and_then(|r| r.into_iter().next()).and_then(|r| TailMark::parse(&r)) {
+            self.wal_tail_mark = Some(m);
+        }
+        // The archive stores whole segments: an idle database just after a
+        // segment switch has nothing left to push.
+        if let (Some(file), Some(size)) = (col(0), col(2).and_then(|v| v.parse::<u64>().ok())) {
+            let archived = self.persisted.report.last_archived_wal.as_deref();
+            let end = archived.and_then(|name| walg::archived_end(name, file.get(..8).unwrap_or_default(), size));
+            self.wal_tail_stored = self.wal_tail_stored.max(end);
+        }
+        self.report_wal_tail();
+        let flushed = col(3).as_deref().and_then(walg::parse_lsn);
         let Some(at) = walg::wal_position(col(0).as_deref(), col(1).as_deref(), col(2).as_deref()) else { return };
         if self.wal_tail_sent.as_ref() == Some(&at) {
             return;
@@ -1999,8 +2047,25 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let container_id = c.id.clone();
         let secrets = owned_secrets(&d.spec);
         self.wal_tail_sent = Some(at);
+        self.wal_tail_inflight = flushed;
         self.wal_tail_job =
             Some(tokio::spawn(async move { exec_walg(&*runtime, &container_id, request, &secrets).await }));
+    }
+
+    /// Reports the pending mark once stored WAL covers it: every commit
+    /// acknowledged before its clock reading is then in storage (the end of
+    /// the restore window, database.md "WAL tail time").
+    fn report_wal_tail(&mut self) {
+        let (Some(m), Some(stored)) = (&self.wal_tail_mark, self.wal_tail_stored) else { return };
+        if !walg::wal_covers(stored, m.need) {
+            return;
+        }
+        let r = &mut self.persisted.report;
+        if r.wal_tail_at.is_none_or(|at| at < m.at) {
+            r.wal_tail_at = Some(m.at);
+            r.wal_tail_commit_at = Some(m.commit_at);
+        }
+        self.wal_tail_mark = None;
     }
 
     /// Starts a base backup unless one is running; `waiter` gets its result.

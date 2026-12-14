@@ -362,8 +362,21 @@ END $do$;",
 /// The segment and offset the server has flushed WAL to, and the segment
 /// size in bytes (fails during recovery: nothing to ship then).
 pub const WAL_POSITION: &str = "SELECT w.file_name, w.file_offset::text, \
-    (SELECT setting FROM pg_settings WHERE name = 'wal_segment_size') \
+    (SELECT setting FROM pg_settings WHERE name = 'wal_segment_size'), \
+    pg_current_wal_flush_lsn()::text \
     FROM pg_walfile_name_offset(pg_current_wal_flush_lsn()) w";
+
+/// The server clock, then the newest commit's timestamp, then the WAL insert
+/// position, in that order (a target list is evaluated left to right): a
+/// commit's record is inserted before its timestamp is published, so once
+/// the WAL up to that position is stored, so is every commit acknowledged
+/// before the clock reading, the newest of them included. Microseconds since
+/// the epoch. Fails without `track_commit_timestamp`; the commit is null
+/// until the server's first commit since it started.
+pub const WAL_TAIL_MARK: &str = "SELECT \
+    floor(extract(epoch FROM clock_timestamp()) * 1000000)::bigint::text, \
+    floor(extract(epoch FROM (pg_last_committed_xact()).timestamp) * 1000000)::bigint::text, \
+    pg_current_wal_insert_lsn()::text";
 
 pub const STATS: &str = "SELECT \
     (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND usename IS DISTINCT FROM 'postgres' AND pid <> pg_backend_pid())::text, \

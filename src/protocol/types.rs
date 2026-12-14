@@ -293,6 +293,15 @@ pub struct PostgresReport {
     /// while it runs.
     #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
     pub restart_at: Option<OffsetDateTime>,
+    /// Every commit acknowledged before this moment (server clock) is in
+    /// storage, through the WAL tail push or the archive; with the newest of
+    /// those commits (fleet-protocol "Report additions", iteration 9). Pitr
+    /// databases that ship the WAL being written; unset until the server has
+    /// committed once since it started.
+    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    pub wal_tail_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    pub wal_tail_commit_at: Option<OffsetDateTime>,
     /// A restore verification copy's result (iteration 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationReport>,
