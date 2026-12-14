@@ -574,6 +574,8 @@ t1_template_checkout() {
   d=$(latest_dep "$env")
   [ "$code" = 10 ] || { echo "$out" | tail -6; fail "T1: 'oxa deploy' ended with exit $code: $(deployment "$d" | jq -c '{status, status_message, status_detail: (.status_detail // "" | .[0:300])}')"; }
   step build
+  # Where the build's minutes go: its output with timestamps, kept for the report.
+  call GET "/v1/deployments/$d/logs?limit=1000" && echo "$BODY" >"${T1_KEEP_DIR:-$APPS}/t1-build-log.json"
   approve_dep "$d"
   wait_dep "$d" ready 600
   host=$(host_of web "$ref")
