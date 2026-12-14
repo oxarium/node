@@ -226,6 +226,39 @@ setup_postgres() { # owner_pw app_pw
     -f - < "$RELEASE_DIR/db-roles.sql" >/dev/null
 }
 
+# The release's control-Postgres settings (self-host.md "upgrade"): the
+# installer owns conf.d/oxarium.conf; an operator's settings go in a later
+# file (e.g. zz-local.conf) and win. Reload; a setting that needs a restart
+# gets one under a backend hold, so no request fails.
+apply_postgres_conf() {
+  local conf="/etc/postgresql/$PG_MAJOR/main/conf.d" unit="postgresql@$PG_MAJOR-main"
+  local new="$RELEASE_DIR/selfhost/postgresql.conf" cur="$conf/oxarium.conf"
+  if cmp -s "$new" "$cur"; then return 0; fi
+  log "control-plane Postgres: new settings"
+  install -d -m 0755 "$conf"
+  local old=""
+  if [ -e "$cur" ]; then old=$(mktemp); cp -p "$cur" "$old"; fi
+  install -m 0644 "$new" "$cur"
+  systemctl reload "$unit"
+  local pending
+  pending=$(runuser -u postgres -- psql -qAt -c "SELECT count(*) FROM pg_settings WHERE pending_restart" 2>/dev/null || echo 0)
+  if [ "${pending:-0}" -gt 0 ]; then
+    log "control-plane Postgres: restart for $pending setting(s), API held"
+    local marker=/run/oxarium-backend/db-hold-ready i
+    rm -f "$marker"
+    systemctl kill -s USR1 oxarium-backend.service
+    for i in $(seq 1 50); do [ -e "$marker" ] && break; sleep 0.2; done
+    if ! systemctl restart "$unit"; then
+      log "control-plane Postgres did not start with the new settings: previous ones back"
+      if [ -n "$old" ]; then install -m 0644 "$old" "$cur"; else rm -f "$cur"; fi
+      systemctl restart "$unit" || true
+    fi
+    for i in $(seq 1 60); do runuser -u postgres -- pg_isready -q && break; sleep 0.25; done
+    systemctl kill -s USR2 oxarium-backend.service
+  fi
+  if [ -n "$old" ]; then rm -f "$old"; fi
+}
+
 make_self_signed() { # domain
   log "self-signed certificate for console.$1, *.apps.$1, *.auth.$1"
   local d="$ETC/tls"
@@ -493,6 +526,7 @@ cmd_upgrade() {
     die "upgrade to $new failed; $old runs again"
   fi
   point previous "$old"
+  apply_postgres_conf
   install -m 0755 "$RELEASE_DIR/selfhost/oxarium-install" /usr/local/sbin/oxarium-install
   # Keep the running release and the one before it.
   local r
