@@ -13,6 +13,8 @@
 #   INT_S3=external INT_S3_PREFIX=dev/<session>/int/ dev/int-pitr.sh
 #   INT_S3=external INT_S3_PREFIX=dev/<session>/int/ dev/int-stack.sh down   # deletes the prefix
 # MAX_LOAD (default 8): waits until the 1-minute load average is below it first.
+# TRACE=FILE: while a restore into a new database runs, sample the db node's
+# WAL-G / Postgres startup processes and the instances' cpu.max every second.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=dev/int-lib.sh
@@ -47,6 +49,22 @@ rpsql() { # USER PASSWORD SQL: through the DB router, from the client node
 iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.%3NZ; }
 secs() { date -u -d "$1" +%s.%N; }
 low_load() { awk -v m="$MAX_LOAD" '{ exit !($1 < m) }' /proc/loadavg; }
+# trace_start NODE: samples into $TRACE (sets TRACE_PID); trace_stop.
+trace_start() {
+  TRACE_PID=""
+  [ -n "${TRACE:-}" ] || return 0
+  (
+    while :; do
+      printf '== %s\n' "$(date -u +%H:%M:%S.%N | cut -c1-12)"
+      nx "$1" sh -c "ps -eo etimes,pcpu,rss,args | grep -E 'wal-g|startup|oxarium-pg-entry|postgres -D' | grep -v grep | cut -c1-160; \
+        for f in \$(find /sys/fs/cgroup -name cpu.max -path '*i-*' 2>/dev/null); do echo \"cpu.max \$(cat \$f) \$f\" | cut -c1-120; done" 2>/dev/null
+      sleep 1
+    done
+  ) >>"$TRACE" 2>&1 &
+  TRACE_PID=$!
+}
+trace_stop() { [ -n "${TRACE_PID:-}" ] && kill "$TRACE_PID" 2>/dev/null; TRACE_PID=""; }
+trap trace_stop EXIT
 
 say "P0. stack, operator session, load below $MAX_LOAD"
 stack_running || fail "no running integration stack ($PROJECT); bring it up first (see the header)"
@@ -109,8 +127,10 @@ drill() {
   wait_for "$label: latest_restore_at past T" 300 covers
   t=$(now)
   if [ "$mode" = new ]; then
+    trace_start db
     target=$(ok POST "/v1/databases/$id/restore" "$(jq -cn --arg t "$T" '{target: {time: $t}, environment_name: "pitr-drill"}')" | jq -r .id)
     wait_db "$target" ready 1800
+    trace_stop
   else
     ok POST "/v1/databases/$id/restore/in-place" "$(jq -cn --arg t "$T" --arg r "$ref" '{target: {time: $t}, confirm_name: $r}')" \
       | jq -e '.status == "restoring"' >/dev/null || fail "$label: in-place restore not accepted"
