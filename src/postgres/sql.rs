@@ -118,8 +118,29 @@ pub fn roles(spec: &PostgresSpec) -> String {
     out
 }
 
+/// The database the agent and WAL-G connect to: `template1` is in every
+/// cluster from initdb on (`main` is not, before the first setup, and a new
+/// cluster has no `postgres`: it becomes `main`). Tenants never reach it:
+/// the router only opens `main`, and `pg_hba.conf` admits tenant roles only
+/// there.
+pub const ADMIN_DB: &str = "template1";
+
 pub const MAIN_EXISTS: &str = "SELECT count(*) FROM pg_database WHERE datname = 'main'";
-pub const CREATE_MAIN: &str = "CREATE DATABASE main OWNER oxarium_admin";
+pub const POSTGRES_EXISTS: &str = "SELECT count(*) FROM pg_database WHERE datname = 'postgres'";
+
+/// SQL that makes `main` on a cluster without one. initdb's empty `postgres`
+/// database is renamed: `CREATE DATABASE` would copy template1 (7.5 MB),
+/// writing it twice (WAL, then the next checkpoint), ≈15-20 MiB per new
+/// database. Without `postgres`, a copy of template0 (template1 has the
+/// agent's own session).
+pub fn make_main(postgres_exists: bool) -> &'static str {
+    if postgres_exists {
+        "ALTER DATABASE postgres RENAME TO main; ALTER DATABASE main OWNER TO oxarium_admin; \
+         COMMENT ON DATABASE main IS NULL"
+    } else {
+        "CREATE DATABASE main OWNER oxarium_admin TEMPLATE template0"
+    }
+}
 
 /// Run on database `main`: privileges, schemas, the event trigger, the
 /// platform schema, extensions, workspace schemas and project roles.
@@ -424,6 +445,17 @@ mod tests {
 
     fn spec(v: serde_json::Value) -> PostgresSpec {
         parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn main_is_initdbs_postgres_renamed_not_a_copy() {
+        let rename = make_main(true);
+        assert!(rename.starts_with("ALTER DATABASE postgres RENAME TO main;"), "{rename}");
+        assert!(rename.contains("ALTER DATABASE main OWNER TO oxarium_admin"));
+        assert!(!rename.contains("CREATE DATABASE"), "no copy of template1");
+        // The agent's own session is on template1: a copy can only come from template0.
+        assert_eq!(make_main(false), "CREATE DATABASE main OWNER oxarium_admin TEMPLATE template0");
+        assert_eq!(ADMIN_DB, "template1");
     }
 
     #[test]

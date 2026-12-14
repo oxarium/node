@@ -1240,7 +1240,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
             let starting = status == Some(files::PostmasterStatus::Starting);
             if !starting {
-                match self.connect("postgres").await {
+                match self.connect(sql::ADMIN_DB).await {
                     Ok(conn) => {
                         conn.close().await;
                         return Ok(());
@@ -1276,7 +1276,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// archives into its own prefix.
     async fn finish_recovery(&mut self, container_id: &str, d: &PgDesired) -> Result<(), String> {
         loop {
-            let recovering = match self.connect("postgres").await {
+            let recovering = match self.connect(sql::ADMIN_DB).await {
                 Ok(mut c) => {
                     let r = c.query_one(sql::IN_RECOVERY, SQL_TIMEOUT).await;
                     c.close().await;
@@ -1360,12 +1360,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.persisted.sql_hash.as_deref() == Some(hash.as_str()) {
             return Ok(());
         }
-        let mut c = self.connect("postgres").await.map_err(|e| format!("database setup: {e}"))?;
+        let mut c = self.connect(sql::ADMIN_DB).await.map_err(|e| format!("database setup: {e}"))?;
         // Carries verifiers: the server's message is never passed on.
         c.query(&roles, SQL_TIMEOUT).await.map_err(|e| format!("role setup failed: {}", e.redacted()))?;
         let exists = c.query_one(sql::MAIN_EXISTS, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
         if exists.as_deref() == Some("0") {
-            c.query(sql::CREATE_MAIN, SQL_TIMEOUT).await.map_err(|e| format!("create database: {e}"))?;
+            let postgres = c.query_one(sql::POSTGRES_EXISTS, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+            c.query(sql::make_main(postgres.as_deref() == Some("1")), SQL_TIMEOUT)
+                .await
+                .map_err(|e| format!("create database: {e}"))?;
         }
         c.close().await;
         let mut m = self.connect("main").await.map_err(|e| format!("database setup: {e}"))?;
@@ -1382,7 +1385,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             match self.write_files(d, false) {
                 Ok(changed) => {
                     self.files_dirty = false;
-                    if changed && let Ok(mut c) = self.connect("postgres").await {
+                    if changed && let Ok(mut c) = self.connect(sql::ADMIN_DB).await {
                         let _ = c.query(sql::RELOAD, SQL_TIMEOUT).await;
                         // The reload is signalled; give the postmaster a moment
                         // to read the files before asking what is pending.
@@ -1469,7 +1472,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     async fn tick(&mut self, d: &PgDesired) {
         self.next_tick = Instant::now() + TICK;
-        let (row, activity) = match self.connect("postgres").await {
+        let (row, activity) = match self.connect(sql::ADMIN_DB).await {
             Ok(mut c) => {
                 let r = c.query(sql::STATS, SQL_TIMEOUT).await;
                 let a = c.query(sql::ACTIVITY, SQL_TIMEOUT).await;
@@ -1615,7 +1618,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// WAL switch, archive flush; `false` if the archive did not catch up
     /// within `wait`.
     async fn flush_archive(&mut self, d: &PgDesired, wait: Duration) -> Result<bool, String> {
-        let mut c = self.connect("postgres").await.map_err(|e| e.to_string())?;
+        let mut c = self.connect(sql::ADMIN_DB).await.map_err(|e| e.to_string())?;
         let segment = c.query_one(sql::SWITCH_WAL, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
         tracing::debug!(instance = %self.id, segment = ?segment, "WAL switched");
         let began = Instant::now();
@@ -1710,7 +1713,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     async fn checkpoint(&self) -> Result<(), String> {
-        let mut c = self.connect("postgres").await.map_err(|e| e.to_string())?;
+        let mut c = self.connect(sql::ADMIN_DB).await.map_err(|e| e.to_string())?;
         let r = c.query(sql::CHECKPOINT, SQL_TIMEOUT).await.map(|_| ()).map_err(|e| e.to_string());
         c.close().await;
         r
@@ -1823,7 +1826,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 return;
             }
             self.files_dirty = true;
-            if let Ok(mut conn) = self.connect("postgres").await {
+            if let Ok(mut conn) = self.connect(sql::ADMIN_DB).await {
                 let _ = conn.query(sql::RELOAD, SQL_TIMEOUT).await;
                 let _ = conn.query(sql::TERMINATE_TENANTS, SQL_TIMEOUT).await;
                 conn.close().await;
@@ -1939,7 +1942,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
             }
         }
-        let Ok(mut c) = self.connect("postgres").await else { return };
+        let Ok(mut c) = self.connect(sql::ADMIN_DB).await else { return };
         let rows = c.query(sql::WAL_POSITION, SQL_TIMEOUT).await;
         c.close().await;
         let Some(row) = rows.ok().and_then(|r| r.into_iter().next()) else { return };
@@ -2046,7 +2049,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         match &outcome {
             Ok(name) => {
-                if let Ok(mut c) = self.connect("postgres").await {
+                if let Ok(mut c) = self.connect(sql::ADMIN_DB).await {
                     if let Ok(rows) = c.query(sql::STATS, SQL_TIMEOUT).await {
                         self.persisted.xid_at_backup =
                             rows.into_iter().next().and_then(|r| r.get(5).cloned().flatten());
@@ -2089,7 +2092,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if over == self.persisted.report.over_quota {
             return;
         }
-        let Ok(mut c) = self.connect("postgres").await else { return };
+        let Ok(mut c) = self.connect(sql::ADMIN_DB).await else { return };
         let result = if over {
             match c.query(sql::QUOTA_ON, SQL_TIMEOUT).await {
                 Ok(_) => c.query(sql::TERMINATE_TENANTS, SQL_TIMEOUT).await.map(drop),

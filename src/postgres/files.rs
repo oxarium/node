@@ -326,7 +326,7 @@ pub fn walg_config(backup: &BackupSpec, prefix: &str) -> String {
         "PGHOST": SOCKET_DIR,
         "PGPORT": "5432",
         "PGUSER": "postgres",
-        "PGDATABASE": "postgres",
+        "PGDATABASE": super::sql::ADMIN_DB,
     });
     config.to_string()
 }
@@ -537,6 +537,7 @@ mod tests {
         assert_eq!(json["AWS_SECRET_ACCESS_KEY"], S3_SECRET);
         assert_eq!(json["WALG_LIBSODIUM_KEY"], ENC_KEY);
         assert_eq!(json["WALG_UPLOAD_CONCURRENCY"], "4");
+        assert_eq!(json["PGDATABASE"], "template1", "new clusters have no `postgres` database");
         let mut daily = backup.clone();
         daily.mode = BackupMode::Daily;
         let json: serde_json::Value =
