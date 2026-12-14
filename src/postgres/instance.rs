@@ -451,6 +451,9 @@ struct Actor<R, N> {
 struct TailMark {
     at: OffsetDateTime,
     commit_at: OffsetDateTime,
+    /// The newest commit's transaction id: a restore to it stops right
+    /// after that commit (`recovery_target_xid`).
+    commit_xid: Option<u32>,
     need: u64,
 }
 
@@ -462,7 +465,8 @@ impl TailMark {
             OffsetDateTime::from_unix_timestamp_nanos(v.checked_mul(1000)?).ok()
         };
         let need = walg::parse_lsn(row.get(2)?.as_deref()?)?;
-        Some(Self { at: micros(0)?, commit_at: micros(1)?, need })
+        let commit_xid = row.get(3).and_then(|v| v.as_deref()).and_then(|v| v.parse().ok());
+        Some(Self { at: micros(0)?, commit_at: micros(1)?, commit_xid, need })
     }
 }
 
@@ -2097,6 +2101,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if r.wal_tail_at.is_none_or(|at| at < m.at) {
             r.wal_tail_at = Some(m.at);
             r.wal_tail_commit_at = Some(m.commit_at);
+            r.wal_tail_commit_xid = m.commit_xid.map(|x| x.to_string());
         }
     }
 
@@ -2512,7 +2517,18 @@ mod tests {
     #[test]
     fn a_wal_tail_mark_waits_for_the_push_that_covers_it() {
         let at = |s: i64| OffsetDateTime::from_unix_timestamp(s).unwrap_or_else(|e| panic!("{e}"));
-        let mark = |s: i64, need: u64| TailMark { at: at(s), commit_at: at(s - 1), need };
+        let mark = |s: i64, need: u64| TailMark { at: at(s), commit_at: at(s - 1), commit_xid: Some(760), need };
+        // One reading: clock, commit time, insert position, the commit's xid.
+        let row = |xid: Option<&str>| {
+            vec![
+                Some("1765000000000000".to_owned()),
+                Some("1764999999500000".to_owned()),
+                Some("0/3000060".to_owned()),
+                xid.map(str::to_owned),
+            ]
+        };
+        assert_eq!(TailMark::parse(&row(Some("760"))).and_then(|m| m.commit_xid), Some(760));
+        assert_eq!(TailMark::parse(&row(None)).map(|m| (m.need, m.commit_xid)), Some((0x300_0060, None)));
         let mut tail = WalTail::default();
         // Steady writes: each look marks past what the running push copies.
         assert!(tail.wants_mark());

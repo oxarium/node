@@ -302,6 +302,9 @@ pub struct PostgresReport {
     pub wal_tail_at: Option<OffsetDateTime>,
     #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
     pub wal_tail_commit_at: Option<OffsetDateTime>,
+    /// The transaction id of that commit (decimal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_tail_commit_xid: Option<String>,
     /// A restore verification copy's result (iteration 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationReport>,

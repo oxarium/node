@@ -371,12 +371,18 @@ pub const WAL_POSITION: &str = "SELECT w.file_name, w.file_offset::text, \
 /// commit's record is inserted before its timestamp is published, so once
 /// the WAL up to that position is stored, so is every commit acknowledged
 /// before the clock reading, the newest of them included. Microseconds since
-/// the epoch. Fails without `track_commit_timestamp`; the commit is null
-/// until the server's first commit since it started.
+/// the epoch, then the commit's transaction id (one call of
+/// `pg_last_committed_xact()`, so time and xid are of the same commit; the
+/// lateral reference keeps the clock reading first). Fails without
+/// `track_commit_timestamp`; the commit is null until the server's first
+/// commit since it started.
 pub const WAL_TAIL_MARK: &str = "SELECT \
-    floor(extract(epoch FROM clock_timestamp()) * 1000000)::bigint::text, \
-    floor(extract(epoch FROM (pg_last_committed_xact()).timestamp) * 1000000)::bigint::text, \
-    pg_current_wal_insert_lsn()::text";
+    floor(extract(epoch FROM c.now) * 1000000)::bigint::text, \
+    floor(extract(epoch FROM c.timestamp) * 1000000)::bigint::text, \
+    pg_current_wal_insert_lsn()::text, \
+    c.xid::text \
+    FROM (SELECT clock_timestamp() AS now) n, \
+    LATERAL (SELECT n.now, x.xid, x.timestamp FROM pg_last_committed_xact() x) c";
 
 pub const STATS: &str = "SELECT \
     (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND usename IS DISTINCT FROM 'postgres' AND pid <> pg_backend_pid())::text, \
