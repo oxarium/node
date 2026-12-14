@@ -22,6 +22,8 @@ APPS_DOMAIN="${INT_APPS_DOMAIN:-apps.oxarium.test}"
 # End-user sign-in (INT_SIGNIN=1): see signin_prepare.
 AUTH_DOMAIN="${INT_AUTH_DOMAIN:-auth.int.test}"
 MAIL_PORT="${INT_MAIL_PORT:-5592}"
+# Checkout (INT_BILLING=1): see billing_prepare.
+XENDIT_PORT="${INT_XENDIT_PORT:-5593}"
 API="http://127.0.0.1:$API_PORT"
 ORIGIN="http://127.0.0.1:$API_PORT"
 SERVER="https://backend:8443"
@@ -33,8 +35,9 @@ BUCKET="${INT_BUCKET:-oxarium-int}"
 # INT_S3=external: no SeaweedFS; the stack keeps its files in the caller's bucket under
 # INT_S3_PREFIX (e.g. dev/<session>/int/), from BACKUP_S3_ENDPOINT, BACKUP_S3_REGION,
 # BACKUP_S3_BUCKET, BACKUP_S3_ACCESS_KEY_ID and BACKUP_S3_SECRET_ACCESS_KEY in the environment
-# (`set -a; . ../backend/.env; set +a`). Pass them to every `up`: the keys reach compose
-# through the environment only, never the env file. `down` deletes what is under the prefix.
+# (only those: `set -a; . <(grep '^BACKUP_S3_' ../backend/.env); set +a`, since any other
+# variable in the environment overrides the stack's env file). Pass them to every `up`: the keys
+# reach compose through the environment only, never the env file. `down` deletes the prefix.
 s3_external() { [ "${INT_S3:-}" = external ]; }
 if s3_external; then
   for v in BACKUP_S3_ENDPOINT BACKUP_S3_BUCKET BACKUP_S3_ACCESS_KEY_ID BACKUP_S3_SECRET_ACCESS_KEY INT_S3_PREFIX; do
@@ -235,6 +238,7 @@ stack_up() {
   s3_external || env_set INT_S3_ADDRESS "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname s3)")"
   if [ "${INT_APPS:-0}" = 1 ]; then apps_prepare; fi
   if [ "${INT_SIGNIN:-0}" = 1 ]; then signin_prepare; fi
+  if [ "${INT_BILLING:-0}" = 1 ]; then billing_prepare; fi
   compose up -d --wait postgres backend >/dev/null 2>&1 || { docker logs --tail 20 "$(cname backend)" >&2; fail "control plane did not start"; }
   compose up -d node1 node2 node3 db dbp edge >/dev/null 2>&1 || fail "docker compose up (nodes)"
   local n
@@ -244,7 +248,7 @@ stack_up() {
 
 stack_down() {
   [ -f "$ENVFILE" ] || { mkdir -p "$STATE"; : >"$ENVFILE"; }
-  compose --profile apps --profile signin down -v --remove-orphans >/dev/null 2>&1 || true
+  compose --profile apps --profile signin --profile billing down -v --remove-orphans >/dev/null 2>&1 || true
   # Whatever compose could not remove (e.g. without the env file): by label.
   docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker rm -fv >/dev/null 2>&1 || true
   docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker volume rm >/dev/null 2>&1 || true
@@ -343,6 +347,22 @@ signin_prepare() {
   env_set INT_MAIL_PORT "$MAIL_PORT"
   compose --profile signin up -d mailcatch >/dev/null 2>&1 || fail "docker compose up mailcatch"
   wait_for "the mail catcher" 30 curl -fsS -o /dev/null "http://127.0.0.1:$MAIL_PORT/mail"
+}
+
+# billing_prepare (INT_BILLING=1, inside stack_up before the control plane starts): the Xendit
+# stand-in (dev/int-xendit.mjs), and the backend sends Xendit test connections to it. Connect
+# with secret_key xnd_development_int0001 and callback_token xendit-callback-token-int.
+billing_prepare() {
+  local digest
+  docker image inspect node:22-alpine >/dev/null 2>&1 || docker pull -q node:22-alpine >/dev/null || fail "docker pull node:22-alpine"
+  digest=$(docker image inspect node:22-alpine --format '{{range .RepoDigests}}{{println .}}{{end}}' | sed -n 's/^node@//p' | head -1)
+  [ -n "$digest" ] || fail "node:22-alpine has no repository digest"
+  env_set INT_NODE_IMAGE_DIGEST "$digest"
+  env_set INT_BILLING_XENDIT_URL "http://xendit:9101"
+  env_set INT_OUTBOUND_ALLOW_HOSTS "xendit:9101"
+  env_set INT_XENDIT_PORT "$XENDIT_PORT"
+  compose --profile billing up -d xendit >/dev/null 2>&1 || fail "docker compose up xendit"
+  wait_for "the Xendit stand-in" 30 curl -fsS -o /dev/null -w '' "http://127.0.0.1:$XENDIT_PORT/_int/requests"
 }
 
 # apps_registry_auth API_TOKEN: start `regauth`, the registry front that

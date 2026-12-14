@@ -22,6 +22,8 @@
 #   INT_APPS=1               compute: the edge's HTTP router, builds, apps
 #   INT_SIGNIN=1             end-user sign-in on <workspace>.auth.int.test
 #                            (needs INT_APPS=1), mail caught on 127.0.0.1:5592
+#   INT_BILLING=1            checkout: Xendit test connections go to a stand-in
+#                            (dev/int-xendit.mjs) on 127.0.0.1:5593
 #   INT_S3=external          no SeaweedFS: R2 (or any S3) from BACKUP_S3_* in the
 #                            environment, under INT_S3_PREFIX; see dev/int-lib.sh
 #

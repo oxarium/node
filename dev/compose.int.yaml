@@ -111,6 +111,10 @@ services:
       AUTH_TLS_KEY_FILE: ${INT_AUTH_TLS_KEY_FILE:-}
       MAIL_SMTP_URL: ${INT_MAIL_SMTP_URL:-}
       MAIL_FROM: ${INT_MAIL_FROM:-}
+      # Checkout (INT_BILLING=1, dev/int-lib.sh `billing_prepare`): Xendit test connections go
+      # to the stand-in `xendit` (dev/int-xendit.mjs). Empty, and the real Xendit, otherwise.
+      BILLING_XENDIT_URL: ${INT_BILLING_XENDIT_URL:-}
+      OUTBOUND_ALLOW_HOSTS: ${INT_OUTBOUND_ALLOW_HOSTS:-}
 
   registry:
     image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
@@ -160,6 +164,20 @@ services:
         ipv4_address: ${INT_NET_PREFIX:-172.30.158}.14
     volumes:
       - ${INT_DEV_DIR:-../node/dev}/int-token-shim.js:/shim.js:ro
+
+  # Checkout (INT_BILLING=1): a Xendit stand-in (dev/int-xendit.mjs). POST
+  # http://127.0.0.1:5593/_int/pay/<payment_request_id> pays and answers the notification.
+  xendit:
+    image: node:22-alpine@${INT_NODE_IMAGE_DIGEST:-sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    profiles: [billing]
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    command: ["node", "/xendit.mjs"]
+    ports:
+      - "127.0.0.1:${INT_XENDIT_PORT:-5593}:9101"
+    volumes:
+      - ${INT_DEV_DIR:-../node/dev}/int-xendit.mjs:/xendit.mjs:ro
 
   # End-user sign-in (INT_SIGNIN=1): the instance's mail sender
   # (dev/int-mail.js). GET http://127.0.0.1:5592/mail lists what it caught.
