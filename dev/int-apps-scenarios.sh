@@ -537,9 +537,16 @@ t1_template_checkout() {
   t0=$(now); t=$t0
   rm -rf "$dir" && mkdir -p "$dir"
   oxa init --template "$tpl" "$dir" >/dev/null || fail "oxa init --template $tpl"
+  # The int stack's stand-in for a public CA: the app's server must trust the sign-in host's
+  # certificate (the stack's own CA). Copied into the image; NODE_EXTRA_CA_CERTS set below.
+  case "$tpl" in
+    nextjs) cp "$STATE/tls/ca.pem" "$dir/public/int-ca.pem" ;;
+    *) fail "T1: no CA placement for template $tpl yet" ;;
+  esac
   step init
   p=$(new_project "t1-$tpl"); pid=$(jq -r .id <<<"$p"); ref=$(jq -r .ref <<<"$p"); env=$(env_id "$pid" production)
   oxa_in "$dir" link "t1-$tpl" --env production >/dev/null || fail "oxa link t1-$tpl"
+  ok PUT "/v1/environments/$env/variables/NODE_EXTRA_CA_CERTS" '{"value":"/app/public/int-ca.pem"}' >/dev/null
   step project_link
   # Dashboard: Auth -> turn sign-in on (password and email code, open sign-up).
   ok PUT "/v1/workspaces/$WS/auth" '{"enabled":true,"signup":"open","methods":{"password":true,"email_code":true}}' >/dev/null
