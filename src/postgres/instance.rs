@@ -437,13 +437,10 @@ struct Actor<R, N> {
     wal_tail_job: Option<JoinHandle<Result<String, String>>>,
     /// What the last push started with (not shipped again).
     wal_tail_sent: Option<walg::WalPosition>,
-    /// The flushed WAL position the running push copies up to, and the
-    /// furthest position a push has stored.
+    /// The flushed WAL position the running push copies up to.
     wal_tail_inflight: Option<u64>,
-    wal_tail_stored: Option<u64>,
-    /// The newest clock / commit / insert-position reading not yet covered
-    /// by stored WAL ([`sql::WAL_TAIL_MARK`]).
-    wal_tail_mark: Option<TailMark>,
+    /// Stored WAL and the mark waiting for it (the restore window's end).
+    wal_tail: WalTail,
     /// The last push failed (logged once until one succeeds).
     wal_tail_failing: bool,
 }
@@ -466,6 +463,38 @@ impl TailMark {
         };
         let need = walg::parse_lsn(row.get(2)?.as_deref()?)?;
         Some(Self { at: micros(0)?, commit_at: micros(1)?, need })
+    }
+}
+
+/// The WAL known to be in storage and the one mark waiting for it. A mark
+/// stays until stored WAL covers it: under steady writes the newest mark is
+/// never covered by the push already done, so a mark replaced at every look
+/// would never be reported.
+#[derive(Debug, Default)]
+struct WalTail {
+    stored: Option<u64>,
+    mark: Option<TailMark>,
+}
+
+impl WalTail {
+    fn stored_up_to(&mut self, position: Option<u64>) {
+        self.stored = self.stored.max(position);
+    }
+
+    fn wants_mark(&self) -> bool {
+        self.mark.is_none()
+    }
+
+    fn offer(&mut self, mark: TailMark) {
+        if self.mark.is_none() {
+            self.mark = Some(mark);
+        }
+    }
+
+    /// The pending mark once stored WAL covers it.
+    fn take_covered(&mut self) -> Option<TailMark> {
+        let need = self.mark.as_ref()?.need;
+        walg::wal_covers(self.stored?, need).then(|| self.mark.take()).flatten()
     }
 }
 
@@ -538,8 +567,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         wal_tail_job: None,
         wal_tail_sent: None,
         wal_tail_inflight: None,
-        wal_tail_stored: None,
-        wal_tail_mark: None,
+        wal_tail: WalTail::default(),
         wal_tail_failing: false,
     };
     let task = tokio::spawn(actor.run(observed));
@@ -2007,7 +2035,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                         self.wal_tail_failing = false;
                         tracing::info!(instance = %self.id, "shipping the WAL being written again");
                     }
-                    self.wal_tail_stored = self.wal_tail_stored.max(inflight);
+                    self.wal_tail.stored_up_to(inflight);
                 }
                 Err(e) => {
                     self.wal_tail_sent = None;
@@ -2018,22 +2046,30 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
             }
         }
+        // A finished push may cover the pending mark.
+        self.report_wal_tail();
         let Ok(mut c) = self.connect(sql::ADMIN_DB).await else { return };
-        // The mark first: the push below starts from a later flush position.
-        let mark = c.query(sql::WAL_TAIL_MARK, SQL_TIMEOUT).await;
+        // A new mark only once the last one is reported: under steady writes
+        // the newest mark is never covered by the push already done, so
+        // replacing it each look would never report (PITR drill, order 26).
+        // Read before the flush position the push below starts from.
+        let mark = match self.wal_tail.wants_mark() {
+            true => c.query(sql::WAL_TAIL_MARK, SQL_TIMEOUT).await.ok(),
+            false => None,
+        };
         let rows = c.query(sql::WAL_POSITION, SQL_TIMEOUT).await;
         c.close().await;
         let Some(row) = rows.ok().and_then(|r| r.into_iter().next()) else { return };
         let col = |i: usize| row.get(i).cloned().flatten();
-        if let Some(m) = mark.ok().and_then(|r| r.into_iter().next()).and_then(|r| TailMark::parse(&r)) {
-            self.wal_tail_mark = Some(m);
+        if let Some(m) = mark.and_then(|r| r.into_iter().next()).and_then(|r| TailMark::parse(&r)) {
+            self.wal_tail.offer(m);
         }
         // The archive stores whole segments: an idle database just after a
         // segment switch has nothing left to push.
         if let (Some(file), Some(size)) = (col(0), col(2).and_then(|v| v.parse::<u64>().ok())) {
             let archived = self.persisted.report.last_archived_wal.as_deref();
             let end = archived.and_then(|name| walg::archived_end(name, file.get(..8).unwrap_or_default(), size));
-            self.wal_tail_stored = self.wal_tail_stored.max(end);
+            self.wal_tail.stored_up_to(end);
         }
         self.report_wal_tail();
         let flushed = col(3).as_deref().and_then(walg::parse_lsn);
@@ -2056,16 +2092,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// acknowledged before its clock reading is then in storage (the end of
     /// the restore window, database.md "WAL tail time").
     fn report_wal_tail(&mut self) {
-        let (Some(m), Some(stored)) = (&self.wal_tail_mark, self.wal_tail_stored) else { return };
-        if !walg::wal_covers(stored, m.need) {
-            return;
-        }
+        let Some(m) = self.wal_tail.take_covered() else { return };
         let r = &mut self.persisted.report;
         if r.wal_tail_at.is_none_or(|at| at < m.at) {
             r.wal_tail_at = Some(m.at);
             r.wal_tail_commit_at = Some(m.commit_at);
         }
-        self.wal_tail_mark = None;
     }
 
     /// Starts a base backup unless one is running; `waiter` gets its result.
@@ -2476,5 +2508,33 @@ mod tests {
         assert!(backup_memory_short(Some(100 << 20)));
         assert!(!backup_memory_short(Some(1 << 30)));
         assert!(!backup_memory_short(None), "unknown memory never blocks backups");
+    }
+    #[test]
+    fn a_wal_tail_mark_waits_for_the_push_that_covers_it() {
+        let at = |s: i64| OffsetDateTime::from_unix_timestamp(s).unwrap_or_else(|e| panic!("{e}"));
+        let mark = |s: i64, need: u64| TailMark { at: at(s), commit_at: at(s - 1), need };
+        let mut tail = WalTail::default();
+        // Steady writes: each look marks past what the running push copies.
+        assert!(tail.wants_mark());
+        tail.offer(mark(10, 1_000));
+        tail.stored_up_to(Some(900));
+        assert_eq!(tail.take_covered(), None);
+        // A newer mark does not replace the waiting one...
+        assert!(!tail.wants_mark());
+        tail.offer(mark(13, 2_000));
+        // ...which the next push covers.
+        tail.stored_up_to(Some(1_500));
+        assert_eq!(tail.take_covered(), Some(mark(10, 1_000)));
+        assert!(tail.wants_mark());
+        // Idle: the stored position already covers a new mark (a page header
+        // apart), and an older stored position never lowers it.
+        tail.stored_up_to(Some(8192));
+        tail.stored_up_to(Some(100));
+        tail.offer(mark(20, 8192 + 24));
+        assert_eq!(tail.take_covered().map(|m| m.at), Some(at(20)));
+        // Nothing stored yet: nothing reported.
+        let mut fresh = WalTail::default();
+        fresh.offer(mark(5, 1));
+        assert_eq!(fresh.take_covered(), None);
     }
 }
