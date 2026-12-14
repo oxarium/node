@@ -3,6 +3,7 @@
 // shapes of backend/tests/common/providers.rs (create, status, refunds, balance) and checks the
 // secret key and api-version as Xendit does.
 //
+//   GET  /_int/requests[?reference_id=]  the payment requests (of one checkout)
 //   POST /_int/pay/{payment_request_id}   the payer pays: the request turns SUCCEEDED and the
 //                                         answer is the notification Xendit would send
 //                                         ({ headers, body }), for the caller to post to the
@@ -50,7 +51,7 @@ const server = createServer(async (req, res) => {
 	const chunks = [];
 	for await (const chunk of req) chunks.push(chunk);
 	const raw = Buffer.concat(chunks).toString();
-	const { pathname } = new URL(req.url, 'http://x');
+	const { pathname, searchParams } = new URL(req.url, 'http://x');
 	console.log(`${req.method} ${pathname}`);
 
 	const pay = pathname.match(/^\/_int\/pay\/([A-Za-z0-9_-]+)$/);
@@ -66,7 +67,11 @@ const server = createServer(async (req, res) => {
 		};
 		return reply(res, 200, { headers: { 'content-type': 'application/json', 'x-callback-token': TOKEN }, body: JSON.stringify(body) });
 	}
-	if (req.method === 'GET' && pathname === '/_int/requests') return reply(res, 200, [...requests.values()].map(view));
+	if (req.method === 'GET' && pathname === '/_int/requests') {
+		// ?reference_id=: only that checkout's requests (load tests with many payments).
+		const ref = searchParams.get('reference_id');
+		return reply(res, 200, [...requests.values()].filter((r) => !ref || r.reference_id === ref).map(view));
+	}
 
 	if (!authorized(req)) return reply(res, 401, { error_code: 'INVALID_API_KEY', message: 'API key is not valid.' });
 	if (req.method === 'GET' && pathname === '/balance') return reply(res, 200, { balance: 0 });
