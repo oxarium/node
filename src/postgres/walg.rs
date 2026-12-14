@@ -117,6 +117,36 @@ pub fn wal_position(file: Option<&str>, offset: Option<&str>, size: Option<&str>
     })
 }
 
+/// A WAL position (`pg_lsn` text, `X/Y` in hex) as a byte offset.
+pub fn parse_lsn(text: &str) -> Option<u64> {
+    let (hi, lo) = text.trim().split_once('/')?;
+    let (hi, lo) = (u64::from_str_radix(hi, 16).ok()?, u64::from_str_radix(lo, 16).ok()?);
+    (hi <= u64::from(u32::MAX) && lo <= u64::from(u32::MAX)).then_some((hi << 32) | lo)
+}
+
+/// The WAL position at the end of an archived segment (`pg_stat_archiver`'s
+/// `last_archived_wal`), when it is a segment of timeline `timeline` (the
+/// archiver also reports history, backup-label and `.partial` files).
+pub fn archived_end(name: &str, timeline: &str, segment_bytes: u64) -> Option<u64> {
+    let hex = name.len() == 24 && name.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+    if !hex || &name[..8] != timeline || !segment_bytes.is_power_of_two() || segment_bytes == 0 {
+        return None;
+    }
+    let log = u64::from_str_radix(&name[8..16], 16).ok()?;
+    let seg = u64::from_str_radix(&name[16..24], 16).ok()?;
+    let per_log = (1u64 << 32) / segment_bytes;
+    (seg < per_log).then(|| log.checked_mul(per_log)?.checked_add(seg + 1)?.checked_mul(segment_bytes)).flatten()
+}
+
+/// Whether WAL stored up to `stored` holds everything before `need` (an
+/// insert position): equal or past it, or short of it by only the header of
+/// a new page (the insert position skips it; no record lives there).
+pub fn wal_covers(stored: u64, need: u64) -> bool {
+    const PAGE: u64 = 8192;
+    const LONG_PAGE_HEADER: u64 = 40;
+    need <= stored || (stored.is_multiple_of(PAGE) && need - stored <= LONG_PAGE_HEADER)
+}
+
 pub fn backup_list(mode: BackupMode) -> ExecRequest {
     exec(mode, &["backup-list", "--json", "--detail"], Duration::from_secs(120))
 }
@@ -276,5 +306,25 @@ mod tests {
         assert!(limited.env.contains(&"WALG_DISK_RATE_LIMIT=67108864".to_owned()));
         assert!(limited.env.contains(&"WALG_NETWORK_RATE_LIMIT=33554432".to_owned()));
         assert!(!delete_retain(BackupMode::Pitr, 7).env.iter().any(|v| v.contains("RATE_LIMIT")));
+    }
+    #[test]
+    fn lsn_and_archived_segment_positions() {
+        assert_eq!(parse_lsn("0/3001EF0"), Some(0x3001EF0));
+        assert_eq!(parse_lsn("1/0"), Some(1 << 32));
+        assert_eq!(parse_lsn("x/0"), None);
+        assert_eq!(parse_lsn("16"), None);
+        // 16 MiB segments: segment 3 of log 0 ends at 0/4000000.
+        assert_eq!(archived_end("000000010000000000000003", "00000001", 16 << 20), Some(0x400_0000));
+        // 1 MiB segments: 4096 per log; log 1, segment 0 ends at 1/100000.
+        assert_eq!(archived_end("000000020000000100000000", "00000002", 1 << 20), Some((1 << 32) + (1 << 20)));
+        assert_eq!(archived_end("000000010000000000000003", "00000002", 16 << 20), None, "another timeline");
+        assert_eq!(archived_end("00000002.history", "00000002", 16 << 20), None);
+        assert_eq!(archived_end("000000010000000000000003.partial", "00000001", 16 << 20), None);
+        assert_eq!(archived_end("000000010000000000000100", "00000001", 16 << 20), None, "past the log's segments");
+        assert!(wal_covers(100, 100) && wal_covers(200, 100));
+        assert!(!wal_covers(100, 101));
+        // The insert position skips a new page's header.
+        assert!(wal_covers(8192, 8192 + 24) && wal_covers(8192 * 3, 8192 * 3 + 40));
+        assert!(!wal_covers(8192, 8192 + 41) && !wal_covers(8000, 8024));
     }
 }
