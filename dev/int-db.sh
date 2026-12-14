@@ -187,7 +187,10 @@ PY
 )
 echo "open TCP ports from outside the overlay (65535 probed per node):"
 sed 's/^/  /' <<<"$scan"
-[ "$(awk -v h="$EDGE_IP" '$1 == h { print $2 }' <<<"$scan")" = 7432 ] || fail "edge: expected only the control listener (7432) to be open"
+# With INT_APPS=1 the edge also serves apps (the HTTP router on 80 and 443); no database port either way.
+edge_expected=7432
+[ "${INT_APPS:-0}" = 1 ] && edge_expected=80,443,7432
+[ "$(awk -v h="$EDGE_IP" '$1 == h { print $2 }' <<<"$scan")" = "$edge_expected" ] || fail "edge: expected only $edge_expected (control listener; HTTP router with INT_APPS=1) to be open"
 [ "$(awk -v h="$DB_IP" '$1 == h { print $2 }' <<<"$scan")" = "-" ] || fail "db has open ports outside the overlay"
 [ "$(awk -v h="$DBP_IP" '$1 == h { print $2 }' <<<"$scan")" = "-" ] || fail "dbp has open ports outside the overlay"
 # Addresses that only exist inside the fleet do not answer from outside.
