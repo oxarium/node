@@ -61,6 +61,14 @@ const READY_TIMEOUT: Duration = Duration::from_secs(600);
 const START_BOOST: Duration = Duration::from_secs(15);
 /// How long the limit stays lifted once the instance accepts connections.
 const START_SETTLE: Duration = Duration::from_secs(2);
+/// CPU of a restore's WAL replay (a restore into a new database, in place,
+/// or a move; not a verification, which is background work): its limit is
+/// lifted to this until recovery has finished. Replay starts WAL-G once per
+/// segment (Go start, TLS, decryption); at the free tier's 250 millicores a
+/// restore into a new free database took 7x as long as the same WAL in place
+/// on a paid one (PITR drill, order 25). Capped, not unlimited: a replay can
+/// take minutes on a node shared with other databases.
+const RESTORE_BOOST_MILLIS: u64 = 2000;
 /// How long a start trusts `postmaster.pid` before it polls the socket.
 const PID_FILE_GRACE: Duration = Duration::from_secs(10);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
@@ -1105,7 +1113,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // A new task has a new cgroup: its kills count from here.
         self.oom_seen = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
         self.activity.clear();
-        self.boost = Some(StartBoost::begin(cgroup, START_BOOST));
+        let replaying = restoring && !d.spec.verifying();
+        self.boost = Some(if replaying {
+            StartBoost::begin_up_to(cgroup, RESTORE_TIMEOUT, RESTORE_BOOST_MILLIS)
+        } else {
+            StartBoost::begin(cgroup, START_BOOST)
+        });
         // Waking from a clean sleep: the status line is enough, the first
         // connection is the client's.
         let trust_status = was_sleeping && !restoring;
@@ -1114,15 +1127,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.fail(e);
             return;
         }
-        if let Some(boost) = &mut self.boost {
+        if !replaying && let Some(boost) = &mut self.boost {
             boost.settle(START_SETTLE);
         }
         let ready_ms = began.elapsed().as_millis() as u64;
         // A database that went to sleep was stopped cleanly while it served:
         // there is no archive recovery to wait for.
         if !trust_status && let Err(e) = self.finish_recovery(&c.id, d).await {
+            self.boost = None;
             self.fail(e);
             return;
+        }
+        if replaying && let Some(boost) = &mut self.boost {
+            boost.settle(START_SETTLE);
         }
         if let Err(e) = self.converge_sql(d).await {
             if self.persisted.sql_hash.is_none() {

@@ -1,5 +1,6 @@
 //! Small cgroup v2 helpers shared by the instance supervisors: the start
-//! boost of a starting task and the OOM-kill counter.
+//! boost of a starting task (and of a restore's replay) and the OOM-kill
+//! counter.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,13 +22,39 @@ pub struct StartBoost {
 
 impl StartBoost {
     pub fn begin(cgroup_dir: Option<PathBuf>, max: Duration) -> Self {
+        Self::lift(cgroup_dir, max, None)
+    }
+
+    /// As [`StartBoost::begin`], but up to `ceiling_millis` of CPU instead of
+    /// no limit: for long foreground work (a restore's WAL replay) on a node
+    /// shared with other workloads. Nothing changes when the limit is already
+    /// at or above the ceiling.
+    pub fn begin_up_to(cgroup_dir: Option<PathBuf>, max: Duration, ceiling_millis: u64) -> Self {
+        Self::lift(cgroup_dir, max, Some(ceiling_millis))
+    }
+
+    fn lift(cgroup_dir: Option<PathBuf>, max: Duration, ceiling_millis: Option<u64>) -> Self {
         let none = Self { restore: None, timer: None };
         let Some(file) = cgroup_dir.map(|d| d.join("cpu.max")) else { return none };
         let Ok(limit) = std::fs::read_to_string(&file) else { return none };
         let limit = limit.trim().to_owned();
         // "<quota> <period>": nothing to lift when the quota is already "max".
         let Some((quota, period)) = limit.split_once(' ') else { return none };
-        if quota == "max" || std::fs::write(&file, format!("max {period}")).is_err() {
+        if quota == "max" {
+            return none;
+        }
+        let lifted = match ceiling_millis {
+            None => format!("max {period}"),
+            Some(millis) => {
+                let (Ok(quota), Ok(period_us)) = (quota.parse::<u64>(), period.parse::<u64>()) else { return none };
+                let ceiling = millis.saturating_mul(period_us) / 1000;
+                if ceiling <= quota {
+                    return none;
+                }
+                format!("{ceiling} {period}")
+            }
+        };
+        if std::fs::write(&file, lifted).is_err() {
             return none;
         }
         let mut boost = Self { restore: Some((file, limit)), timer: None };
@@ -113,6 +140,32 @@ mod tests {
             assert_eq!(read(), "max 100000\n");
             drop(StartBoost::begin(Some(dir.path().join("missing")), max));
             drop(StartBoost::begin(None, max));
+        });
+    }
+
+    #[test]
+    fn a_capped_boost_lifts_to_its_ceiling_only() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap_or_else(|e| panic!("{e}"));
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+            let file = dir.path().join("cpu.max");
+            let read = || std::fs::read_to_string(&file).unwrap_or_default();
+            let max = Duration::from_secs(15);
+            // 250 millicores, lifted to 2 cores and back.
+            std::fs::write(&file, "25000 100000\n").unwrap_or_else(|e| panic!("{e}"));
+            let mut boost = StartBoost::begin_up_to(Some(dir.path().to_path_buf()), max, 2000);
+            assert_eq!(read(), "200000 100000");
+            boost.settle(Duration::from_millis(20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(read(), "25000 100000");
+            drop(boost);
+            // Already above the ceiling, or unlimited: left alone.
+            std::fs::write(&file, "300000 100000\n").unwrap_or_else(|e| panic!("{e}"));
+            drop(StartBoost::begin_up_to(Some(dir.path().to_path_buf()), max, 2000));
+            assert_eq!(read(), "300000 100000\n");
+            std::fs::write(&file, "max 100000\n").unwrap_or_else(|e| panic!("{e}"));
+            drop(StartBoost::begin_up_to(Some(dir.path().to_path_buf()), max, 2000));
+            assert_eq!(read(), "max 100000\n");
         });
     }
 
