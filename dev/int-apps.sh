@@ -11,6 +11,7 @@
 #
 #   ONLY="A3 A5" REUSE=1 KEEP=1 SCENARIOS=apps dev/integration.sh   rerun some scenarios
 #   WAKES=20                 timed wakes in A3 (rounds of one wake per sleeping service)
+#   WAKE_GATE=CMD            run once in A3 before the timed wakes (e.g. wait for a quiet host)
 #   OXA=/path/to/oxa         the CLI (default: built into $OXA_TARGET_DIR from ../cli)
 
 WAKES="${WAKES:-20}"

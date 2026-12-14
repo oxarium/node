@@ -236,6 +236,8 @@ a3_wake() {
       sleep 2
     done
     [ "$round" = 1 ] && echo "  all ${#targets[@]} services asleep $(since "$t") s after their last request"
+    # WAKE_GATE: a command run once before the timed wakes (e.g. one that waits for a quiet host).
+    if [ "$round" = 1 ] && [ -n "${WAKE_GATE:-}" ]; then $WAKE_GATE; fi
     for tg in "${targets[@]}"; do
       h=${tg% *}; p=${tg#* }
       out=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' -m 30 --cacert "$CA" --resolve "$h:443:$(edge_ip)" "https://$h$p" || true)
