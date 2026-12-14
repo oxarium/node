@@ -175,6 +175,7 @@ autovacuum_vacuum_scale_factor = 0.05
 autovacuum_analyze_scale_factor = 0.025
 autovacuum_vacuum_insert_scale_factor = 0.05
 log_lock_waits = on
+wal_init_zero = off
 log_autovacuum_min_duration = '10s'
 log_temp_files = '4MB'
 tcp_keepalives_idle = 60
@@ -330,11 +331,43 @@ pub fn walg_config(backup: &BackupSpec, prefix: &str) -> String {
     config.to_string()
 }
 
+/// WAL segment size, in MiB, of a new cluster: 1 for the free tier, the
+/// default 16 otherwise. Every WAL switch (each sleep, the five-minute
+/// `archive_timeout`, a base backup's start and stop) writes out the rest of
+/// the segment: with 16 MiB segments a small database writes 16-48 MiB per
+/// sleep or backup, nearly all of its disk writes (claude4-07 #14: 50 sleeping
+/// databases on one node wrote ~350 MB each). A cluster keeps its size for
+/// life, through restores, moves and tier changes ([`WAL_SEGMENT_STATE`]).
+pub fn new_wal_segment_mib(spec: &PostgresSpec) -> Option<u32> {
+    match spec.backup.as_ref().map(|b| b.mode) {
+        Some(BackupMode::Pitr) => None,
+        Some(BackupMode::Daily) | None => Some(1),
+    }
+}
+
+/// The entry script writes the cluster's WAL segment size (MiB, from
+/// `pg_controldata`) to this `state/` file on every start, and exports it as
+/// `WALG_PG_WAL_SIZE` for `archive_command`.
+pub const WAL_SEGMENT_STATE: &str = "wal-segment-mib";
+
+/// `WALG_PG_WAL_SIZE` for the WAL-G commands the agent runs itself, from the
+/// [`WAL_SEGMENT_STATE`] file's contents; none (WAL-G's 16) when unreadable.
+pub fn walg_segment_env(state: &str) -> Option<String> {
+    let mib = state.trim().parse::<u32>().ok().filter(|m| m.is_power_of_two() && *m <= 1024)?;
+    Some(format!("WALG_PG_WAL_SIZE={mib}"))
+}
+
 /// `bootstrap.env`, read by the entry script before the first start.
 /// Values are validated (mode, backup name grammar, digits).
-pub fn bootstrap_env(init: &InitSpec) -> String {
+pub fn bootstrap_env(init: &InitSpec, wal_segment_mib: Option<u32>) -> String {
     match init {
-        InitSpec::New => "OXARIUM_INIT_MODE='new'\n".to_owned(),
+        InitSpec::New => {
+            let mut out = String::from("OXARIUM_INIT_MODE='new'\n");
+            if let Some(mib) = wal_segment_mib {
+                let _ = writeln!(out, "OXARIUM_WAL_SEGSIZE_MIB='{mib}'");
+            }
+            out
+        }
         InitSpec::Restore { target, .. } => {
             let mut out = String::from("OXARIUM_INIT_MODE='restore'\n");
             match target {
@@ -522,11 +555,22 @@ mod tests {
             ),
             "a segment never archived in full comes from the shipped partial"
         );
-        let env = bootstrap_env(&InitSpec::Restore {
-            from_prefix: "databases/x/".into(),
-            target: RestoreTarget::Time(t),
-            verify: false,
-        });
+        let env = bootstrap_env(
+            &InitSpec::Restore { from_prefix: "databases/x/".into(), target: RestoreTarget::Time(t), verify: false },
+            Some(1),
+        );
         assert!(env.contains("OXARIUM_RESTORE_BEFORE='1765000000'"));
+        assert!(!env.contains("SEGSIZE"), "a restore keeps its source's segment size");
+        assert_eq!(bootstrap_env(&InitSpec::New, Some(1)), "OXARIUM_INIT_MODE='new'\nOXARIUM_WAL_SEGSIZE_MIB='1'\n");
+        assert_eq!(bootstrap_env(&InitSpec::New, None), "OXARIUM_INIT_MODE='new'\n");
+    }
+
+    #[test]
+    fn walg_follows_the_clusters_segment_size() {
+        assert_eq!(walg_segment_env("1\n").as_deref(), Some("WALG_PG_WAL_SIZE=1"));
+        assert_eq!(walg_segment_env("16").as_deref(), Some("WALG_PG_WAL_SIZE=16"));
+        for bad in ["", "0", "3", "x", "2048"] {
+            assert_eq!(walg_segment_env(bad), None, "{bad:?}");
+        }
     }
 }

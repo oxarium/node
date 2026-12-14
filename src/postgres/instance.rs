@@ -935,7 +935,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             .write(&layout.conf("pg_hba.conf"), &files::pg_hba(&allow, &allow, locked), 0o644, None)
             .map_err(io)?;
         changed |= layout.write(&layout.conf("pg_ident.conf"), files::PG_IDENT, 0o644, None).map_err(io)?;
-        layout.write(&layout.conf("bootstrap.env"), &files::bootstrap_env(&d.spec.init), 0o644, None).map_err(io)?;
+        layout
+            .write(
+                &layout.conf("bootstrap.env"),
+                &files::bootstrap_env(&d.spec.init, files::new_wal_segment_mib(&d.spec)),
+                0o644,
+                None,
+            )
+            .map_err(io)?;
         match d.spec.archives() {
             Some(b) => {
                 changed |= layout
@@ -1971,6 +1978,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let secrets = owned_secrets(&d.spec);
         let (retain, mode) = (b.retain_full, b.mode);
         let id = self.id.clone();
+        let segment =
+            self.layout.as_ref().and_then(|l| std::fs::read_to_string(l.state(files::WAL_SEGMENT_STATE)).ok());
+        let segment = segment.as_deref().and_then(files::walg_segment_env);
+        let walg = move |mut r: crate::runtime::ExecRequest| {
+            r.env.extend(segment.clone());
+            r
+        };
         let task = tokio::spawn(async move {
             // One background job per node; a scheduled one yields (#38).
             let short = backup_memory_short(crate::metrics::mem_available());
@@ -1982,9 +1996,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
             };
             tracing::info!(instance = %id, "base backup started");
-            let out = exec_walg(&*runtime, &container_id, walg::backup_push(mode, limits), &secrets).await?;
-            let retention =
-                exec_walg(&*runtime, &container_id, walg::delete_retain(mode, retain), &secrets).await.map(|_| ());
+            let out = exec_walg(&*runtime, &container_id, walg(walg::backup_push(mode, limits)), &secrets).await?;
+            let retention = exec_walg(&*runtime, &container_id, walg(walg::delete_retain(mode, retain)), &secrets)
+                .await
+                .map(|_| ());
             if let Err(e) = &retention {
                 tracing::warn!(instance = %id, error = %e, "backup retention failed");
             }

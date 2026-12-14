@@ -31,7 +31,17 @@ die() {
   echo "$*" >"$STATE/init-failed" 2>/dev/null || true
   exit 1
 }
-start() { exec postgres -D "$PGDATA" -c "config_file=$CONF/postgresql.conf"; }
+# WAL-G's segment size follows the cluster's (1 MiB for free databases, kept
+# through restores and moves): archive_command inherits it, and the agent
+# reads the state file for the WAL-G commands it runs itself.
+start() {
+  seg=$(pg_controldata "$PGDATA" 2>/dev/null | sed -n 's/^Bytes per WAL segment: *//p')
+  if [ -n "$seg" ]; then
+    export WALG_PG_WAL_SIZE=$((seg / 1048576))
+    echo "$WALG_PG_WAL_SIZE" >"$STATE/wal-segment-mib"
+  fi
+  exec postgres -D "$PGDATA" -c "config_file=$CONF/postgresql.conf"
+}
 
 [ -f "$CONF/postgresql.conf" ] || die "$CONF/postgresql.conf is missing"
 [ -f "$STATE/initialized" ] && start
@@ -59,10 +69,14 @@ case "$OXARIUM_INIT_MODE" in
     log "initialising a new cluster"
     # builtin C.UTF-8: collation does not depend on the node's glibc, so a
     # restore or move to another node never invalidates text indexes.
+    # OXARIUM_WAL_SEGSIZE_MIB (free tier: 1): a WAL switch writes out the
+    # rest of the segment, so small segments keep a sleep or a backup of a
+    # small database from writing tens of MB.
     # syncfs: one flush of the volume's filesystem instead of an fsync per
     # file (~1000 files), which dominates initdb on a busy disk.
     initdb --pgdata="$PGDATA" --username=postgres --auth-local=peer --auth-host=reject \
-      --encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8 --sync-method=syncfs >/dev/null \
+      --encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8 --sync-method=syncfs \
+      ${OXARIUM_WAL_SEGSIZE_MIB:+--wal-segsize="$OXARIUM_WAL_SEGSIZE_MIB"} >/dev/null \
       || die "initdb_failed: initdb did not complete"
     ;;
   restore)
