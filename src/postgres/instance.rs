@@ -212,6 +212,14 @@ const BACKUP_DEFERRED: &str = "deferred: the node is busy";
 /// Up to this much is added to a sleeping database's deferred retry.
 const BACKUP_DEFER_SPREAD: Duration = Duration::from_secs(5 * 60);
 
+/// A stop is followed by a restore somewhere else (move, tier change, drain).
+/// A sleeping database that archives but never had a base backup (its first
+/// one deferred, then it slept) has nothing to restore from: it is woken
+/// once so the running path takes one.
+fn wake_before_stop(archives: bool, has_backup: bool, tried: bool) -> bool {
+    archives && !has_backup && !tried
+}
+
 /// What a sleeping database whose scheduled base backup is due does.
 #[derive(Debug, PartialEq, Eq)]
 enum AsleepBackup {
@@ -1779,6 +1787,23 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     async fn converge_stopped(&mut self, d: &PgDesired) {
         match self.phase {
             Phase::Stopped => return,
+            Phase::Sleeping
+                if wake_before_stop(
+                    d.spec.archives().is_some(),
+                    self.persisted.last_backup_at.is_some(),
+                    self.stop_backup_tried,
+                ) =>
+            {
+                // A restore somewhere else follows and needs a base backup:
+                // the running path below takes the first one.
+                tracing::info!(instance = %self.id, "no base backup yet: waking the database to take one before stopping");
+                self.start(d).await;
+                if self.phase != Phase::Running {
+                    // Tried once: a failure does not block the stop.
+                    self.stop_backup_tried = true;
+                }
+                return;
+            }
             Phase::Sleeping => {
                 // Archived completely before it went to sleep.
                 self.persisted.stopped = true;
@@ -2330,6 +2355,14 @@ mod tests {
         v["image"] = serde_json::json!("oxarium-registry:5000/oxarium-postgres:18.6-1");
         let old = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(adopted_hash(&restart_hash_v1(&old), &spec), restart_hash(&spec));
+    }
+
+    #[test]
+    fn a_sleeping_database_without_any_backup_wakes_once_before_a_stop() {
+        assert!(wake_before_stop(true, false, false), "a move would have nothing to restore");
+        assert!(!wake_before_stop(true, true, false), "archived completely before it slept");
+        assert!(!wake_before_stop(true, false, true), "tried once: the stop goes on");
+        assert!(!wake_before_stop(false, false, false), "no backups configured");
     }
 
     #[test]
