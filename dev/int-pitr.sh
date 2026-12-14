@@ -150,6 +150,30 @@ wait_db "$DW" "ready|sleeping" 600
 
 drill "$DP" "Project DB" new
 pass "P2 $RESULT"
+
+say "P2b. a target in the last minute, after the last commit (window end = WAL tail time)"
+read -r u pw < <(login "$DP" migration)
+rpsql "$u" "$pw" "INSERT INTO public.pitr (note) VALUES ('last')"
+want=$(scalar "$DP" "SELECT count(*) FROM public.pitr")
+sleep 8
+T=$(date -u -d "@$(( $(date +%s) - 2 ))" +%Y-%m-%dT%H:%M:%S.000Z)
+t=$(now)
+covers_t() {
+  local l
+  l=$(db "$DP" | jq -r '.backup.latest_restore_at // ""')
+  [ -n "$l" ] && awk -v l="$(secs "$l")" -v t="$(secs "$T")" 'BEGIN { exit !(l > t) }'
+}
+wait_for "Project DB: latest_restore_at past T (seconds, not the 60 s archive_timeout)" 120 covers_t
+t_window=$(since "$t")
+t=$(now)
+NEW=$(ok POST "/v1/databases/$DP/restore" "$(jq -cn --arg t "$T" '{target: {time: $t}, environment_name: "pitr-late"}')")
+effective=$(jq -r '.restored_from.effective_time // ""' <<<"$NEW")
+[ -n "$effective" ] || fail "a target after the last commit has no effective_time: $(jq -c .restored_from <<<"$NEW")"
+wait_db "$(jq -r .id <<<"$NEW")" ready 1800
+rto_late=$(since "$t")
+got=$(scalar "$(jq -r .id <<<"$NEW")" "SELECT count(*) FROM public.pitr")
+[ "$got" = "$want" ] || fail "restore to $T (effective $effective): $got rows, expected $want"
+pass "P2b target $T, 10 s after the last commit: window covered it after ${t_window} s; replayed to the last commit $effective; RTO ${rto_late} s; $got/$want rows"
 ws_schemas() { scalar "$DW" "SELECT string_agg(nspname, ',' ORDER BY nspname) FROM pg_namespace WHERE nspname IN ('auth', 'billing', 'ledger')"; }
 before=$(ws_schemas)
 drill "$DW" "Workspace DB" in-place
