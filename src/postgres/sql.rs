@@ -55,7 +55,7 @@ fn tenant_transaction_timeouts(out: &mut String, role: &str, statement_timeout_m
 
 const TENANT_ATTRIBUTES: &str = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT";
 
-/// Cluster-wide part, run on database `postgres`: platform and tenant roles
+/// Cluster-wide part, run on [`ADMIN_DB`]: platform and tenant roles
 /// with their verifiers and settings. Secret.
 pub fn roles(spec: &PostgresSpec) -> String {
     let mut out = String::with_capacity(2048);
@@ -109,8 +109,12 @@ pub fn roles(spec: &PostgresSpec) -> String {
         let _ = writeln!(out, "ALTER ROLE {} SET statement_timeout = {};", ident(&p.role), spec.statement_timeout_ms);
         tenant_transaction_timeouts(&mut out, &ident(&p.role), spec.statement_timeout_ms);
     }
+    // A cluster made since `main` is initdb's `postgres` renamed has no
+    // `postgres`; this runs again after every restore, move and spec change.
     out.push_str(
-        "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;\nREVOKE CONNECT ON DATABASE template1 FROM PUBLIC;\n",
+        "DO $do$ BEGIN IF EXISTS (SELECT 1 FROM pg_database WHERE datname = 'postgres') THEN \
+         REVOKE CONNECT ON DATABASE postgres FROM PUBLIC; END IF; END $do$;\n\
+         REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;\n",
     );
     // The platform role's grant of `pg_use_reserved_connections` belongs to the
     // control plane's system migration that creates it: convergence never
@@ -481,6 +485,9 @@ mod tests {
         assert!(sql.contains("GRANT pg_read_all_data TO readonly;"));
         assert!(!sql.contains("oxarium_system"), "project databases have no system role");
         assert!(!sql.to_ascii_uppercase().contains(" SUPERUSER "), "{sql}");
+        // A cluster whose postgres database became main must converge again.
+        assert!(sql.contains("IF EXISTS (SELECT 1 FROM pg_database WHERE datname = 'postgres') THEN REVOKE CONNECT ON DATABASE postgres FROM PUBLIC; END IF;"));
+        assert!(!sql.contains("\nREVOKE CONNECT ON DATABASE postgres"), "{sql}");
     }
 
     #[test]
