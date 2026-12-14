@@ -567,6 +567,7 @@ t1_template_checkout() {
   step billing_setup
   # oxa deploy: source upload, build on the builder node; the token's production deploy is held
   # for the human's approval (exit 10), as in A13.
+  local tb; tb=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   set +e
   out=$(cd "$dir" && oxa deploy --wait 2>&1)
   code=$?
@@ -574,13 +575,19 @@ t1_template_checkout() {
   d=$(latest_dep "$env")
   [ "$code" = 10 ] || { echo "$out" | tail -6; fail "T1: 'oxa deploy' ended with exit $code: $(deployment "$d" | jq -c '{status, status_message, status_detail: (.status_detail // "" | .[0:300])}')"; }
   step build
-  # Where the build's minutes go: its output with timestamps, kept for the report.
-  call GET "/v1/deployments/$d/logs?limit=1000" && echo "$BODY" >"${T1_KEEP_DIR:-$APPS}/t1-build-log.json"
   approve_dep "$d"
   wait_dep "$d" ready 600
   host=$(host_of web "$ref")
   until [ "$(hcode "$host" /)" = 200 ]; do [ "$(since "$t" | cut -d. -f1)" -lt 120 ] || fail "https://$host/ answers $(hcode "$host" /) after the release"; sleep 1; done
   step release
+  # Where the build's minutes go, kept for the report: the build output (fetched now: its last
+  # chunks reach the control plane after the build's state does), the builds' durations, and
+  # what the builder node's agent and the control plane logged meanwhile.
+  local keep=${T1_KEEP_DIR:-$APPS}
+  call GET "/v1/deployments/$d/logs?limit=1000" && echo "$BODY" >"$keep/t1-build-log.json"
+  deployment "$d" >"$keep/t1-deployment.json" || true
+  docker logs --since "$tb" "$(cname node3)" >"$keep/t1-builder-node.log" 2>&1 || true
+  docker logs --since "$tb" "$(cname backend)" 2>&1 | grep -F -e "$d" -e build >"$keep/t1-backend-build.log" || true
   echo "  workspace db: $(t1_wsdb)"
   # Dashboard: Auth shows sign-in's state (auth.md "Readiness"); the person waits for "ready",
   # as the API reports it, before sending users to the app.
