@@ -245,7 +245,7 @@ drill() {
   query "$id" "CREATE TABLE public.drill (id int PRIMARY KEY, phase text NOT NULL, at timestamptz NOT NULL DEFAULT clock_timestamp())" write >/dev/null
   query "$id" "INSERT INTO public.drill (id, phase) SELECT g, 'free' FROM generate_series(1, 100) g" write >/dev/null
   # A daily (free) database has no point-in-time restore.
-  expect 422 restore_target_out_of_range POST "/v1/databases/$id/restore" \
+  expect 422 restore_target_out_of_range POST "/v1/databases/$id/restore/in-place" \
     "$(jq -cn --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg r "$ref" '{target: {time: $t}, confirm_name: $r}')"
   t=$(now)
   ok PATCH "/v1/admin/databases/$id" '{"tier":"paid"}' | jq -e '.tier == "paid"' >/dev/null || fail "$label: tier change"
@@ -278,13 +278,13 @@ drill() {
   covers() { local l; l=$(db "$id" | jq -r '.backup.latest_restore_at // ""'); [[ "${l:0:19}" > "${T:0:19}" ]]; }
   wait_for "$label: latest_restore_at past T" 240 covers
   t_window=$(since "$t")
-  expect 422 confirmation_mismatch POST "/v1/databases/$id/restore" "$(jq -cn --arg t "$T" '{target: {time: $t}, confirm_name: "not-the-ref"}')"
-  expect 422 restore_target_out_of_range POST "/v1/databases/$id/restore" \
+  expect 422 confirmation_mismatch POST "/v1/databases/$id/restore/in-place" "$(jq -cn --arg t "$T" '{target: {time: $t}, confirm_name: "not-the-ref"}')"
+  expect 422 restore_target_out_of_range POST "/v1/databases/$id/restore/in-place" \
     "$(jq -cn --arg t "$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)" --arg r "$ref" '{target: {time: $t}, confirm_name: $r}')"
   t=$(now)
-  ok POST "/v1/databases/$id/restore" "$(jq -cn --arg t "$T" --arg r "$ref" '{target: {time: $t}, confirm_name: $r}')" \
+  ok POST "/v1/databases/$id/restore/in-place" "$(jq -cn --arg t "$T" --arg r "$ref" '{target: {time: $t}, confirm_name: $r}')" \
     | jq -e '.status == "restoring"' >/dev/null || fail "$label: restore not accepted"
-  expect 409 database_busy POST "/v1/databases/$id/restore" "$(jq -cn --arg t "$T" --arg r "$ref" '{target: {time: $t}, confirm_name: $r}')"
+  expect 409 database_busy POST "/v1/databases/$id/restore/in-place" "$(jq -cn --arg t "$T" --arg r "$ref" '{target: {time: $t}, confirm_name: $r}')"
   wait_db "$id" ready 900
   t_restore=$(since "$t")
   [ "$(adb "$id" | jq -r .instance_id)" != "$inst0" ] || fail "$label: the restore did not create a new instance"
