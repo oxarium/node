@@ -10,6 +10,13 @@ ARG PGVECTOR_VERSION=1.0.0-1.pgdg13+1
 ARG JQ_VERSION=1.7.1-6+deb13u4
 # WAL-G verifies HTTPS storage (Cloudflare R2) against the system roots.
 ARG CA_CERTIFICATES_VERSION=20250419+deb13u1
+# Debian security updates the base digest predates (DSA-6693-1 glibc,
+# DSA-6682-1 openssl, DSA-6657-1 libzstd, DSA-6661-1 shadow): upgraded in
+# place until upstream rebuilds postgres:18-trixie (SECURITY.md).
+ARG GLIBC_VERSION=2.41-12+deb13u6
+ARG OPENSSL_VERSION=3.5.10-1~deb13u1
+ARG ZSTD_VERSION=1.5.7+dfsg-1+deb13u1
+ARG SHADOW_VERSION=1:4.17.4-2+deb13u1
 ARG WALG_VERSION=v3.0.10
 ARG WALG_SHA256=481204eec9ca4418be345eea39da8dc6ff9cbcb16c7c259294b50477dc62f377
 
@@ -18,7 +25,11 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends \
         "postgresql-18-pgvector=${PGVECTOR_VERSION}" \
         "jq=${JQ_VERSION}" \
-        "ca-certificates=${CA_CERTIFICATES_VERSION}"; \
+        "ca-certificates=${CA_CERTIFICATES_VERSION}" \
+        "libc6=${GLIBC_VERSION}" "libc-bin=${GLIBC_VERSION}" "libc-l10n=${GLIBC_VERSION}" "locales=${GLIBC_VERSION}" \
+        "libssl3t64=${OPENSSL_VERSION}" "openssl=${OPENSSL_VERSION}" "openssl-provider-legacy=${OPENSSL_VERSION}" \
+        "libzstd1=${ZSTD_VERSION}" "zstd=${ZSTD_VERSION}" \
+        "login.defs=${SHADOW_VERSION}" "passwd=${SHADOW_VERSION}"; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*; \
     # Root-to-postgres switching is not needed (the container starts as
