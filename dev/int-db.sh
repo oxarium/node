@@ -317,10 +317,11 @@ fi # D5
 # ---------------------------------------------------------------------------
 if ! skip D6; then
 say "D6. $SLEEPERS sleeping databases on one node: wake through the router, one by one"
-PS=$(new_project "int-sleepers-$(rand_hex 3)")
 declare -a SID=()
 t=$(now)
+# A project has at most 10 preview environments (PREVIEW_LIMIT): one project per ten sleepers.
 for i in $(seq 1 "$SLEEPERS"); do
+  [ $(((i - 1) % 10)) = 0 ] && PS=$(new_project "int-sleepers-$(rand_hex 3)")
   SID[$i]=$(new_db "$(new_env "$PS" "$(printf 's%03d' "$i")")")
 done
 t_posted=$(since "$t")
@@ -390,12 +391,17 @@ nx "$CLIENT" rm -f /tmp/wake.creds /tmp/wake.err
 WAKE_P50=$(pctl 50 "${wake_ms[@]}"); WAKE_P95=$(pctl 95 "${wake_ms[@]}"); WAKE_MAX=$(pctl 100 "${wake_ms[@]}")
 AWAKE_P50=$(pctl 50 "${awake_ms[@]}"); AWAKE_P95=$(pctl 95 "${awake_ms[@]}")
 # The agent's own measure of each start, from its log.
-mapfile -t agent_ms < <(docker logs --since "$wake_t0" "$(cname db)" 2>&1 | grep '"woke postgres"' | grep -oE '"duration_ms":[0-9]+' | cut -d: -f2)
+# "postgres running" with woke=true: ready_ms (task started to accepting connections, cumulative)
+# and the memory/IO stalls the node saw meanwhile.
+agent_log=$(docker logs --since "$wake_t0" "$(cname db)" 2>&1 | grep '"postgres running"' | grep '"woke":true' || true)
+mapfile -t agent_ms < <(jq -r '.ready_ms' <<<"$agent_log" 2>/dev/null)
+mapfile -t agent_io < <(jq -r '.io_stall_ms // empty' <<<"$agent_log" 2>/dev/null)
 rss_agent_awake=$(rss_kb db "$apid")
 rss_router1=$(rss_kb edge "$(nx edge pgrep -x oxarium-router)")
 echo "wake through the router (client: connect + SCRAM + SELECT 1, ms): p50 $WAKE_P50 p95 $WAKE_P95 max $WAKE_MAX; the same when awake: p50 $AWAKE_P50 p95 $AWAKE_P95"
 AGENT_WAKE="n/a"
-[ "${#agent_ms[@]}" -gt 0 ] && AGENT_WAKE="p50 $(pctl 50 "${agent_ms[@]}") ms, p95 $(pctl 95 "${agent_ms[@]}") ms (n=${#agent_ms[@]})"
+[ "${#agent_ms[@]}" -gt 0 ] && AGENT_WAKE="ready p50 $(pctl 50 "${agent_ms[@]}") ms, p95 $(pctl 95 "${agent_ms[@]}") ms (n=${#agent_ms[@]})"
+[ "${#agent_io[@]}" -gt 0 ] && AGENT_WAKE="$AGENT_WAKE, node IO stall during a start p95 $(pctl 95 "${agent_io[@]}") ms"
 echo "agent wake duration from its log: $AGENT_WAKE"
 echo "agent RSS on db: $rss_agent_sleep kB with $on_db databases asleep, $rss_agent_awake kB after waking $SLEEPERS; router RSS $rss_router0 -> $rss_router1 kB"
 PSI_AFTER="$(psi cpu), $(psi io)"
