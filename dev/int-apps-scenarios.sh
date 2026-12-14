@@ -80,7 +80,7 @@ build_push() {
   DOCKER_CONFIG="$cfg" docker logout "127.0.0.1:$REGAUTH_PORT" >/dev/null 2>&1 || true
 }
 # set_version DIR TEXT: what GET /hello of the API answers
-set_version() { sed -i -E "s/message: '[^']*'/message: '$2'/" "$1/api/src/index.js"; grep -q "message: '$2'" "$1/api/src/index.js" || fail "template changed: no message line in api/src/index.js"; }
+set_version() { sed -i -E "s/message: '[^']*'/message: '$2'/" "$1/api/src/app.js"; grep -q "message: '$2'" "$1/api/src/app.js" || fail "template changed: no message line in api/src/app.js"; }
 hello() { hget "$(api_host "$1")" "$API_PATH/hello" | jq -r .message; }
 # held_deploy DIR ENV ARGS...: `oxa deploy ARGS` by the token on production must
 # be held (exit 10); sets DEP (id) and DEP_N (number), prints the CLI's output tail.
