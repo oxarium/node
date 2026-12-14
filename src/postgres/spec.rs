@@ -168,7 +168,9 @@ pub struct BackupSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoreTarget {
     Latest,
-    Time(OffsetDateTime),
+    /// A time; with a transaction id, recovery stops right after that
+    /// transaction's commit and the time only chooses the base backup.
+    Time(OffsetDateTime, Option<u32>),
     Backup(String),
 }
 
@@ -568,11 +570,26 @@ fn parse_target(value: Option<serde_json::Value>) -> Result<RestoreTarget, Valid
     match value {
         None => Err(invalid("init.target is required for a restore")),
         Some(serde_json::Value::String(s)) if s == "latest" => Ok(RestoreTarget::Latest),
+        Some(serde_json::Value::Object(map))
+            if map.len() == 2 && map.contains_key("time") && map.contains_key("xid") =>
+        {
+            let time =
+                map.get("time").and_then(|v| v.as_str()).ok_or_else(|| invalid("init.target.time must be a string"))?;
+            let time = OffsetDateTime::parse(time, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| invalid("init.target.time must be an RFC 3339 time"))?;
+            let xid = map
+                .get("xid")
+                .and_then(|v| v.as_str())
+                .and_then(|x| x.parse::<u32>().ok())
+                .filter(|x| *x >= 3)
+                .ok_or_else(|| invalid("init.target.xid must be a transaction id (decimal)"))?;
+            Ok(RestoreTarget::Time(time, Some(xid)))
+        }
         Some(serde_json::Value::Object(map)) if map.len() == 1 => {
             if let Some(t) = map.get("time").and_then(|v| v.as_str()) {
                 let time = OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
                     .map_err(|_| invalid("init.target.time must be an RFC 3339 time"))?;
-                return Ok(RestoreTarget::Time(time));
+                return Ok(RestoreTarget::Time(time, None));
             }
             if let Some(b) = map.get("backup").and_then(|v| v.as_str()) {
                 if !valid_backup_name(b) {
@@ -951,6 +968,15 @@ pub mod tests {
             ("/init", json!({ "mode": "restore", "from_prefix": "databases/x/" })),
             ("/init", json!({ "mode": "restore", "from_prefix": "databases/x/", "target": { "backup": "x" } })),
             ("/init", json!({ "mode": "restore", "from_prefix": "databases/x/", "target": { "time": "yesterday" } })),
+            (
+                "/init",
+                json!({ "mode": "restore", "from_prefix": "databases/x/",
+                        "target": { "time": "2026-12-14T14:34:32Z", "xid": "x; drop" } }),
+            ),
+            (
+                "/init",
+                json!({ "mode": "restore", "from_prefix": "databases/x/", "target": { "time": "2026-12-14T14:34:32Z", "xid": 760 } }),
+            ),
         ];
         for (pointer, value) in cases {
             let doc = with(sample(), pointer, value.clone());
@@ -985,6 +1011,17 @@ pub mod tests {
         for (target, expected) in [
             (json!("latest"), RestoreTarget::Latest),
             (
+                json!({ "time": "2026-12-14T14:34:32.490771Z", "xid": "760" }),
+                RestoreTarget::Time(
+                    OffsetDateTime::parse(
+                        "2026-12-14T14:34:32.490771Z",
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .unwrap_or_else(|e| panic!("{e}")),
+                    Some(760),
+                ),
+            ),
+            (
                 json!({ "backup": "base_000000010000000000000002" }),
                 RestoreTarget::Backup("base_000000010000000000000002".into()),
             ),
@@ -1007,7 +1044,7 @@ pub mod tests {
         );
         assert!(matches!(
             parse_postgres_spec(&doc).map(|s| s.init),
-            Ok(InitSpec::Restore { target: RestoreTarget::Time(_), .. })
+            Ok(InitSpec::Restore { target: RestoreTarget::Time(_, None), .. })
         ));
 
         let ws = with(sample(), "/kind", json!("workspace"));

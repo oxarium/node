@@ -378,7 +378,7 @@ pub fn bootstrap_env(init: &InitSpec, wal_segment_mib: Option<u32>) -> String {
             let mut out = String::from("OXARIUM_INIT_MODE='restore'\n");
             match target {
                 RestoreTarget::Latest => out.push_str("OXARIUM_RESTORE_TARGET='latest'\n"),
-                RestoreTarget::Time(t) => {
+                RestoreTarget::Time(t, _) => {
                     let _ =
                         write!(out, "OXARIUM_RESTORE_TARGET='time'\nOXARIUM_RESTORE_BEFORE='{}'\n", t.unix_timestamp());
                 }
@@ -425,8 +425,13 @@ pub fn restore_conf(target: &RestoreTarget) -> String {
     out.push_str("recovery_target_timeline = 'latest'\nrecovery_target_action = 'promote'\nhot_standby = off\n");
     match target {
         RestoreTarget::Latest => {}
-        RestoreTarget::Time(t) => {
+        RestoreTarget::Time(t, None) => {
             let _ = writeln!(out, "recovery_target_time = '{}'", pg_time(*t));
+        }
+        // Inclusive (the default): stops right after that commit, which is in
+        // the WAL; a time target would need a later commit to be reached.
+        RestoreTarget::Time(_, Some(xid)) => {
+            let _ = writeln!(out, "recovery_target_xid = '{xid}'");
         }
         RestoreTarget::Backup(_) => out.push_str("recovery_target = 'immediate'\n"),
     }
@@ -561,9 +566,13 @@ mod tests {
         assert_eq!(json["WALG_UPLOAD_CONCURRENCY"], "1");
         let t = OffsetDateTime::from_unix_timestamp(1_765_000_000).unwrap_or_else(|e| panic!("{e}"));
         assert!(
-            restore_conf(&RestoreTarget::Time(t)).contains("recovery_target_time = '2025-12-06 05:46:40.000000+00'")
+            restore_conf(&RestoreTarget::Time(t, None))
+                .contains("recovery_target_time = '2025-12-06 05:46:40.000000+00'")
         );
         assert!(restore_conf(&RestoreTarget::Backup("base_x".into())).contains("recovery_target = 'immediate'"));
+        // The last commit by its xid: no later commit is needed to reach it.
+        let late = restore_conf(&RestoreTarget::Time(t, Some(760)));
+        assert!(late.contains("recovery_target_xid = '760'\n") && !late.contains("recovery_target_time ="), "{late}");
         // A smaller tier than the source's must not abort the replay.
         assert!(restore_conf(&RestoreTarget::Latest).contains("hot_standby = off\n"));
         assert!(
@@ -575,10 +584,23 @@ mod tests {
             "a segment never archived in full comes from the shipped partial"
         );
         let env = bootstrap_env(
-            &InitSpec::Restore { from_prefix: "databases/x/".into(), target: RestoreTarget::Time(t), verify: false },
+            &InitSpec::Restore {
+                from_prefix: "databases/x/".into(),
+                target: RestoreTarget::Time(t, None),
+                verify: false,
+            },
             Some(1),
         );
         assert!(env.contains("OXARIUM_RESTORE_BEFORE='1765000000'"));
+        let by_xid = bootstrap_env(
+            &InitSpec::Restore {
+                from_prefix: "databases/x/".into(),
+                target: RestoreTarget::Time(t, Some(760)),
+                verify: false,
+            },
+            Some(1),
+        );
+        assert_eq!(by_xid, env, "the time still chooses the base backup");
         assert!(!env.contains("SEGSIZE"), "a restore keeps its source's segment size");
         assert_eq!(bootstrap_env(&InitSpec::New, Some(1)), "OXARIUM_INIT_MODE='new'\nOXARIUM_WAL_SEGSIZE_MIB='1'\n");
         assert_eq!(bootstrap_env(&InitSpec::New, None), "OXARIUM_INIT_MODE='new'\n");
