@@ -7,8 +7,8 @@
 #       [--smtp-url-file /root/smtp-url --mail-from "Oxarium <no-reply@example.com>"] \
 #       [--tls-cert fullchain.pem --tls-key key.pem | --tls self-signed] \
 #       [--version <v> [--base-url <url>] | --from <release dir>] [--sandbox gvisor|runc] \
-#       [--public-port <port>]   (443 is forwarded from another port: the console URL carries it;
-#                                 sign-in and app URLs stay port-less)
+#       [--public-port <port>]   (443 is forwarded from another port: the console, sign-in and
+#                                 app URLs carry it; PUBLIC_EDGE_PORT)
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>)
 #   oxarium-install rollback
 #   oxarium-install status
@@ -356,6 +356,8 @@ cmd_install() {
     echo "BIND_ADDR=127.0.0.1:8080"
     echo "PUBLIC_DASHBOARD_URL=$console"
     echo "ALLOWED_ORIGINS=$console"
+    # Behind a port forward every edge URL handed out (issuers, app URLs, callbacks) carries it.
+    [ "$public_port" = 443 ] || echo "PUBLIC_EDGE_PORT=$public_port"
     echo "CONSOLE_UPSTREAMS=127.0.0.1:8080"
     echo "TRUSTED_PROXIES=127.0.0.1/32,$address/32"
     echo "AGENT_BIND_ADDR=0.0.0.0:8443"
