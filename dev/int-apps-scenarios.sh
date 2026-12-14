@@ -566,6 +566,19 @@ t1_template_checkout() {
   until [ "$(hcode "$host" /)" = 200 ]; do [ "$(since "$t" | cut -d. -f1)" -lt 120 ] || fail "https://$host/ answers $(hcode "$host" /) after the release"; sleep 1; done
   step release
   echo "  workspace db: $(t1_wsdb)"
+  # Dashboard: Auth shows sign-in's state (auth.md "Readiness"); the person waits for "ready",
+  # as the API reports it, before sending users to the app.
+  local st until=$((SECONDS + 300))
+  while :; do
+    st=$(ok GET "/v1/workspaces/$WS/auth" | jq -r '"\(.state) \(.state_reason)"')
+    case "$st" in
+      "ready "*) break ;;
+      "failed "*) fail "T1: sign-in state is $st" ;;
+    esac
+    [ "$SECONDS" -lt "$until" ] || fail "T1: sign-in still '$st' 300 s after the release"
+    sleep 2
+  done
+  step sign_in_ready
   email="t1.$(rand_hex 3)@example.com"
   browser=$(APP_URL="https://$host/" EDGE_IP="$(edge_ip)" CA="$CA" EMAIL="$email" PASSWORD="Kopi-Tubruk-Pagi-77" CONNECTION_ID="$conn" \
     XENDIT_URL="127.0.0.1:$XENDIT_PORT" MAIL_CMD="${T1_MAIL_CMD:-\"$here/int-mail.sh\" \"\$EMAIL\"}" \
