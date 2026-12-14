@@ -508,6 +508,71 @@ a13_nextjs() {
 }
 
 # -----------------------------------------------------------------------------
+# T1: from `oxa init` to a deployed app whose users sign up and pay, timed per step (order 18
+# #18: target 15 min). What a person does in the dashboard is done here with the API calls the
+# dashboard makes; the end user is Chromium (dev/int-template-browser.mjs, Playwright from
+# ../dashboard). Needs INT_SIGNIN=1 and INT_BILLING=1 on the stack. T1_TEMPLATE=vite-hono for
+# the other template.
+t1_template_checkout() {
+  local tpl="${T1_TEMPLATE:-nextjs}" dir="$APPS/work/t1" p pid ref env slug t t0 code out d conn host url email browser
+  local -a times=()
+  [ "${TEMPLATE_TIME:-0}" = 1 ] || { notrun "T1: template to production with sign-in and checkout: not asked for (TEMPLATE_TIME=1)"; return 0; }
+  [ -n "$(env_value INT_AUTH_DOMAIN)" ] && [ -n "$(env_value INT_BILLING_XENDIT_URL)" ] || { notrun "T1: the stack has no sign-in or no Xendit stand-in (INT_SIGNIN=1 INT_BILLING=1)"; return 0; }
+  step() { times+=("$1=$(since "$t")"); echo "  $1: $(since "$t") s"; t=$(now); }
+  t0=$(now); t=$t0
+  rm -rf "$dir" && mkdir -p "$dir"
+  oxa init --template "$tpl" "$dir" >/dev/null || fail "oxa init --template $tpl"
+  step init
+  p=$(new_project "t1-$tpl"); pid=$(jq -r .id <<<"$p"); ref=$(jq -r .ref <<<"$p"); env=$(env_id "$pid" production)
+  oxa_in "$dir" link "t1-$tpl" --env production >/dev/null || fail "oxa link t1-$tpl"
+  step project_link
+  # Dashboard: Auth -> turn sign-in on (password and email code, open sign-up).
+  ok PUT "/v1/workspaces/$WS/auth" '{"enabled":true,"signup":"open","methods":{"password":true,"email_code":true}}' >/dev/null
+  slug=$(ok GET "/v1/workspaces/$WS" | jq -r .slug)
+  step sign_in_on
+  # Dashboard: Billing -> test payments in production, a Xendit test connection, the product the
+  # template sells. Billing answers 409 until the workspace's database is ready.
+  local until=$((SECONDS + 300))
+  until call PATCH "/v1/projects/$pid/billing/settings" '{"allow_test_in_production":true}' && [[ $STATUS == 2* ]]; do
+    [ "$STATUS" = 409 ] && [ "$SECONDS" -lt "$until" ] || fail "billing settings: HTTP $STATUS $(jq -c '{code, detail}' <<<"$BODY" 2>/dev/null)"
+    sleep 2
+  done
+  step billing_ready
+  conn=$(ok PUT "/v1/projects/$pid/billing/connections/xendit/test" '{"methods":["qris","virtual_account"],"credentials":{"secret_key":"xnd_development_int0001","callback_token":"xendit-callback-token-int"}}' | jq -r .id)
+  ok POST "/v1/projects/$pid/products" '{"key":"pro_monthly","name":"Pro","kind":"subscription","amount":49000,"interval":"month","entitlement":"pro"}' >/dev/null
+  step billing_setup
+  # oxa deploy: source upload, build on the builder node; the token's production deploy is held
+  # for the human's approval (exit 10), as in A13.
+  set +e
+  out=$(cd "$dir" && oxa deploy --wait 2>&1)
+  code=$?
+  set -e
+  d=$(latest_dep "$env")
+  [ "$code" = 10 ] || { echo "$out" | tail -6; fail "T1: 'oxa deploy' ended with exit $code: $(deployment "$d" | jq -c '{status, status_message, status_detail: (.status_detail // "" | .[0:300])}')"; }
+  step build
+  approve_dep "$d"
+  wait_dep "$d" ready 600
+  host=$(host_of web "$ref")
+  until [ "$(hcode "$host" /)" = 200 ]; do [ "$(since "$t" | cut -d. -f1)" -lt 120 ] || fail "https://$host/ answers $(hcode "$host" /) after the release"; sleep 1; done
+  step release
+  email="t1.$(rand_hex 3)@example.com"
+  browser=$(APP_URL="https://$host/" EDGE_IP="$(edge_ip)" CA="$CA" EMAIL="$email" PASSWORD="Kopi-Tubruk-Pagi-77" CONNECTION_ID="$conn" \
+    XENDIT_URL="127.0.0.1:$XENDIT_PORT" MAIL_CMD="${T1_MAIL_CMD:-\"$here/int-mail.sh\" \"\$EMAIL\"}" \
+    PLAYWRIGHT="${PLAYWRIGHT:-$root/../dashboard/node_modules/playwright}" SHOT="$APPS/t1-failure.png" \
+    node "$here/int-template-browser.mjs" 2>&1 | tail -1) || true
+  echo "  browser: $browser"
+  jq -e .ok <<<"$browser" >/dev/null 2>&1 || fail "T1 ($tpl): the end user's part failed: $(jq -r '.failed // .' <<<"$browser" 2>/dev/null || echo "$browser") (screenshot $APPS/t1-failure.png)"
+  times+=("end_user=$(jq -c .steps <<<"$browser")")
+  local total; total=$(since "$t0")
+  keep T1_TIMES "${times[*]}"
+  if [ "${total%.*}" -lt 900 ]; then
+    pass "T1 ($tpl): oxa init to a deployed app where a new user signed up, paid by checkout and used the paid feature in $total s (target 900 s; the dashboard steps as API calls): ${times[*]}"
+  else
+    echo "FAIL  T1 ($tpl): template to sign-up and paid feature took $total s (target 900 s): ${times[*]}" >>"$ARESULTS"
+  fi
+}
+
+# -----------------------------------------------------------------------------
 a12_idle_rss() {
   local r a c
   r=$(nx edge sh -c 'grep VmRSS /proc/$(pgrep -f "^/oxarium-http-router" | head -1)/status' | awk '{print $2}')
@@ -538,6 +603,7 @@ else
   scenario A7 "logs: query, live tail, build output" a7_logs
   scenario A11 "a build over its memory limit cannot take down its node" a11_build_oom
   scenario A13 "nextjs template through the build path (optional)" a13_nextjs
+  scenario T1 "template to production with sign-in and checkout, timed (optional)" t1_template_checkout
   scenario A3 "wake through the HTTP router: $WAKES timed wakes" a3_wake
   scenario A12 "memory at rest" a12_idle_rss
 fi
