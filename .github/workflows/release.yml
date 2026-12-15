@@ -55,10 +55,10 @@ jobs:
           [[ "$kind" == *"static-pie linked"* || "$kind" == *"statically linked"* ]]
           if readelf -S "$f" | grep -q '\.debug_info'; then echo "not stripped" >&2; exit 1; fi
           "$f" version
-          mkdir -p dist && cp "$f" "dist/oxarium-node-${{ steps.v.outputs.version }}-linux-amd64"
-          (cd dist && sha256sum * > SHA256SUMS)
+          mkdir -p release-out && cp "$f" "release-out/oxarium-node-${{ steps.v.outputs.version }}-linux-amd64"
+          (cd release-out && sha256sum oxarium-node-* > SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: oxarium-node-linux-amd64, path: dist/, retention-days: 14 }
+        with: { name: oxarium-node-linux-amd64, path: release-out/, retention-days: 14 }
 
   images:
     runs-on: ubuntu-24.04
