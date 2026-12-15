@@ -31,7 +31,7 @@ Open it and create the owner account. That's it.
 - `--email` turns on Let's Encrypt for the console, app and sign-in hosts and for your apps'
   custom domains. Without it, setup makes a self-signed certificate in `./tls`. You can also put
   your own `cert.pem` and `key.pem` in `./tls` before setup.
-- `--public-ip` binds ports 80, 443 and 5432 to one address only.
+- `--public-ip` binds ports 80 and 443 to one address only.
 
 ## Mail and backups
 
@@ -42,6 +42,11 @@ Both come from providers, set in `.env`, then `docker compose up -d`:
 
 Until they are set, mail is not sent and databases have no backups. Oxarium never runs its own
 mail or S3 server.
+
+## Databases from your laptop
+
+Databases are never open to the internet. Reach one through the console with the CLI:
+`oxa db tunnel` listens on `127.0.0.1:54329` and prints a connection string.
 
 ## Upgrade
 
