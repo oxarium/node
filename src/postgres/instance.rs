@@ -41,7 +41,7 @@ use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
 use crate::protocol::types::{
-    BackupReport, CRASH_LOOP_EXITS, ExitRecord, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport,
+    BackupReport, CRASH_LOOP_EXITS, DumpReport, ExitRecord, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport,
     RETENTION_ERROR_MAX, TableRows, VERIFY_ERROR_MAX, VERIFY_TABLE_NAME_MAX, VERIFY_TABLES_MAX, VerificationReport,
 };
 use crate::reconciler::support;
@@ -107,6 +107,8 @@ pub struct PgContext<R, N> {
     /// How often a paid (PITR) database ships the WAL it is writing
     /// ([`walg::wal_tail_push`]); `None` turns it off.
     pub wal_tail: Option<Duration>,
+    /// Puts a backup download's dump to its presigned URL.
+    pub uploader: Arc<crate::logs::upload::Uploader>,
     /// New clusters initialising at once on this node (`initdb` and the
     /// first bootstrap are I/O heavy; wakes and restarts are not limited).
     pub init_slots: Arc<Semaphore>,
@@ -1225,7 +1227,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.idle_since = Some(Instant::now());
         self.next_tick = Instant::now() + if self.sleep_soon { Duration::from_secs(1) } else { TICK };
-        if d.spec.verifying() && self.persisted.report.verification.is_none() {
+        if let Some(dump) = d.spec.dumping() {
+            if self.persisted.report.dump.is_none() {
+                let restore_ms = began.elapsed().as_millis() as u64;
+                let report = self.dump(dump, restore_ms).await;
+                tracing::info!(instance = %self.id, result = %report.result, error = ?report.error, size = ?report.size_bytes, "backup dump done");
+                self.persisted.report.dump = Some(report);
+                self.save().await;
+                self.publish();
+            }
+        } else if d.spec.verifying() && self.persisted.report.verification.is_none() {
             let restore_ms = began.elapsed().as_millis() as u64;
             let report = self.verify(restore_ms).await;
             tracing::info!(instance = %self.id, result = %report.result, error = ?report.error, "restore verification done");
@@ -1394,6 +1405,84 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             let _ = self.write_files(d, false);
         }
         Ok(())
+    }
+
+    /// A backup download copy (fleet-protocol "Backup download"): `pg_dump
+    /// -Fc` of `main` into the volume, then a `PUT` to the presigned URL. The
+    /// URL is never logged or reported.
+    async fn dump(&self, dump: &super::spec::DumpSpec, restore_ms: u64) -> DumpReport {
+        let began = Instant::now();
+        let mut report = DumpReport {
+            result: "failed".into(),
+            at: OffsetDateTime::now_utc(),
+            restore_ms,
+            dump_ms: 0,
+            size_bytes: None,
+            error: None,
+        };
+        let outcome = self.dump_and_put(dump, &mut report).await;
+        match outcome {
+            Ok(()) => report.result = "passed".into(),
+            Err(mut e) => {
+                truncate(&mut e, VERIFY_ERROR_MAX);
+                report.error = Some(e);
+            }
+        }
+        report.dump_ms = began.elapsed().as_millis() as u64;
+        report
+    }
+
+    async fn dump_and_put(&self, dump: &super::spec::DumpSpec, report: &mut DumpReport) -> Result<(), String> {
+        const FILE: &str = "backup.dump";
+        let Some(layout) = &self.layout else { return Err("no volume".into()) };
+        let Some(c) = &self.container else { return Err("no container".into()) };
+        let host = layout.state(FILE);
+        let request = crate::runtime::ExecRequest {
+            args: [
+                "pg_dump",
+                "-h",
+                files::SOCKET_DIR,
+                "-U",
+                "postgres",
+                "-Fc",
+                "--no-owner",
+                "--no-privileges",
+                "-d",
+                "main",
+                "-f",
+                &format!("{}/state/{FILE}", files::MOUNT),
+            ]
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect(),
+            env: Vec::new(),
+            uid: files::PG_UID,
+            gid: files::PG_GID,
+            cwd: "/tmp".into(),
+            timeout: Duration::from_secs(6 * 3600),
+            max_output: 4096,
+        };
+        let out = self.ctx.runtime.exec(&c.id, request).await.map_err(|e| format!("pg_dump: {e}"))?;
+        let result = async {
+            if out.exit_code != 0 {
+                let mut tail = format!("{}\n{}", out.stdout, out.stderr).trim().to_owned();
+                truncate(&mut tail, 400);
+                return Err(format!("pg_dump exited with {}: {tail}", out.exit_code));
+            }
+            let size = tokio::fs::metadata(&host).await.map_err(|e| format!("dump file: {e}"))?.len();
+            report.size_bytes = Some(size);
+            if size > dump.max_bytes {
+                return Err(format!("the dump is {size} bytes, more than {}", dump.max_bytes));
+            }
+            self.ctx
+                .uploader
+                .put(&dump.upload_url, &std::collections::BTreeMap::new(), &host, size)
+                .await
+                .map_err(|e| format!("upload: {e}"))
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&host).await;
+        result
     }
 
     /// The checks of a restore verification copy (fleet-protocol "Restore

@@ -191,6 +191,7 @@ fn reconciler_settings(config: &Config, node: &NodeRecord) -> Settings {
             network: config.backup_network_rate_limit,
         },
         wal_tail: (config.wal_tail_seconds > 0).then(|| std::time::Duration::from_secs(config.wal_tail_seconds)),
+        insecure_upload_hosts: config.insecure_upload_hosts.clone(),
     }
 }
 

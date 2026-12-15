@@ -308,6 +308,9 @@ pub struct PostgresReport {
     /// A restore verification copy's result (iteration 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationReport>,
+    /// A backup download copy's result (fleet-protocol "Backup download").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump: Option<DumpReport>,
     /// CPU used since the previous sample (millicores) and memory in use, of
     /// the instance's cgroup (insights.md "Metrics", OB-01). Not a reason
     /// for a report of their own: they travel with the periodic one.
@@ -323,6 +326,21 @@ impl PostgresReport {
         let strip = |r: &Self| Self { cpu_millis: None, memory_bytes: None, ..r.clone() };
         strip(self) != strip(new)
     }
+}
+
+/// A backup download copy's `pg_dump` and upload (fleet-protocol "Backup
+/// download").
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DumpReport {
+    /// `passed` or `failed`.
+    pub result: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub restore_ms: u64,
+    pub dump_ms: u64,
+    pub size_bytes: Option<u64>,
+    /// At most [`VERIFY_ERROR_MAX`] bytes; never the upload URL.
+    pub error: Option<String>,
 }
 
 /// The checks of a restore verification copy (fleet-protocol "Restore

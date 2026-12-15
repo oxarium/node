@@ -588,6 +588,7 @@ mod tests {
                 from_prefix: "databases/x/".into(),
                 target: RestoreTarget::Time(t, None),
                 verify: false,
+                dump: None,
             },
             Some(1),
         );
@@ -597,6 +598,7 @@ mod tests {
                 from_prefix: "databases/x/".into(),
                 target: RestoreTarget::Time(t, Some(760)),
                 verify: false,
+                dump: None,
             },
             Some(1),
         );

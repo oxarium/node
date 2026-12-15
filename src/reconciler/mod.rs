@@ -112,6 +112,8 @@ pub struct Settings {
     pub prefetch_disk_max: f64,
     /// `build` instances that run at the same time.
     pub max_builds: usize,
+    /// Plain-HTTP hosts presigned uploads may go to (dev only).
+    pub insecure_upload_hosts: Vec<String>,
 }
 
 /// Collaborators of the reconciler beyond the runtime and the network.
@@ -431,6 +433,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             budget,
             backup_limits: settings.backup_limits,
             wal_tail: settings.wal_tail,
+            uploader: Arc::new(crate::logs::upload::Uploader::new(settings.insecure_upload_hosts.clone())),
             init_slots: Arc::new(Semaphore::new(4)),
             pressure,
         });

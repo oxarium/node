@@ -178,12 +178,30 @@ pub enum RestoreTarget {
 pub enum InitSpec {
     New,
     /// `verify`: a throwaway copy that checks a backup restores
-    /// (fleet-protocol "Restore verification"); it never archives.
+    /// (fleet-protocol "Restore verification"); it never archives. `dump`
+    /// (also a throwaway copy, `verify` true) uploads a `pg_dump` of it
+    /// instead of checking it (fleet-protocol "Backup download").
     Restore {
         from_prefix: String,
         target: RestoreTarget,
         verify: bool,
+        dump: Option<DumpSpec>,
     },
+}
+
+/// Where a backup download's dump goes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DumpSpec {
+    /// A presigned `PUT`: a credential, never logged.
+    pub upload_url: String,
+    /// The most the dump may be (the volume's quota).
+    pub max_bytes: u64,
+}
+
+impl std::fmt::Debug for DumpSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DumpSpec").field("upload_url", &"<redacted>").field("max_bytes", &self.max_bytes).finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,6 +236,14 @@ impl PostgresSpec {
     /// A restore verification copy (iteration 8).
     pub fn verifying(&self) -> bool {
         matches!(self.init, InitSpec::Restore { verify: true, .. })
+    }
+
+    /// A backup download's copy: its dump, if it is one.
+    pub fn dumping(&self) -> Option<&DumpSpec> {
+        match &self.init {
+            InitSpec::Restore { dump: Some(dump), .. } => Some(dump),
+            _ => None,
+        }
     }
 
     /// The backup settings to archive and back up with: none for a
@@ -351,6 +377,15 @@ struct RawInit {
     from_prefix: Option<String>,
     #[serde(default)]
     target: Option<serde_json::Value>,
+    #[serde(default)]
+    dump: Option<RawDump>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDump {
+    upload_url: String,
+    max_bytes: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -819,7 +854,7 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
     let init = match raw.init.mode.as_str() {
         "new" if raw.init.from_prefix.is_none() && raw.init.target.is_none() => InitSpec::New,
         "new" => return Err(invalid("init: from_prefix and target are only for mode restore")),
-        mode @ ("restore" | "verify") => {
+        mode @ ("restore" | "verify" | "dump") => {
             let from_prefix = raw.init.from_prefix.ok_or_else(|| invalid("init.from_prefix is required"))?;
             if !valid_prefix(&from_prefix) {
                 return Err(invalid("init.from_prefix must be path segments ending with '/'"));
@@ -827,9 +862,28 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
             if backup.is_none() {
                 return Err(invalid(format!("init.mode {mode} needs the backup storage settings")));
             }
-            InitSpec::Restore { from_prefix, target: parse_target(raw.init.target)?, verify: mode == "verify" }
+            let dump = match (mode, raw.init.dump) {
+                ("dump", Some(d)) => {
+                    let url = d.upload_url.trim();
+                    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 4096 {
+                        return Err(invalid("init.dump.upload_url must be an http(s) URL"));
+                    }
+                    if d.max_bytes == 0 {
+                        return Err(invalid("init.dump.max_bytes must be positive"));
+                    }
+                    Some(DumpSpec { upload_url: url.to_owned(), max_bytes: d.max_bytes })
+                }
+                ("dump", None) => return Err(invalid("init.mode dump needs init.dump")),
+                (_, Some(_)) => return Err(invalid("init.dump is only for mode dump")),
+                (_, None) => None,
+            };
+            let target = parse_target(raw.init.target)?;
+            if dump.is_some() && !matches!(target, RestoreTarget::Backup(_) | RestoreTarget::Latest) {
+                return Err(invalid("init.mode dump restores a backup, not a point in time"));
+            }
+            InitSpec::Restore { from_prefix, target, verify: mode != "restore", dump }
         }
-        _ => return Err(invalid("init.mode must be new, restore or verify")),
+        _ => return Err(invalid("init.mode must be new, restore, verify or dump")),
     };
 
     Ok(PostgresSpec {
@@ -1007,6 +1061,51 @@ pub mod tests {
     }
 
     #[test]
+    fn a_download_copy_dumps_a_backup_and_never_archives() {
+        let url = "https://bucket.example/dumps/x.dump?X-Amz-Signature=secret";
+        let dump = |target: serde_json::Value, dump: serde_json::Value| {
+            with(
+                sample(),
+                "/init",
+                json!({ "mode": "dump", "from_prefix": "databases/x/", "target": target, "dump": dump }),
+            )
+        };
+        let spec = parse_postgres_spec(&dump(
+            json!({ "backup": "base_000000010000000000000002" }),
+            json!({ "upload_url": url, "max_bytes": 1024 }),
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(spec.verifying(), "a throwaway copy");
+        assert!(spec.archives().is_none());
+        assert_eq!(spec.dumping(), Some(&DumpSpec { upload_url: url.into(), max_bytes: 1024 }));
+        assert!(!format!("{:?}", spec.init).contains("secret"), "the URL is a credential");
+
+        for (bad, why) in [
+            (
+                dump(json!({ "time": "2026-12-14T14:34:32Z" }), json!({ "upload_url": url, "max_bytes": 1 })),
+                "a point in time",
+            ),
+            (dump(json!("latest"), json!({ "upload_url": "ftp://x", "max_bytes": 1 })), "not http"),
+            (dump(json!("latest"), json!({ "upload_url": url, "max_bytes": 0 })), "no room"),
+            (
+                with(sample(), "/init", json!({ "mode": "dump", "from_prefix": "databases/x/", "target": "latest" })),
+                "no dump",
+            ),
+            (
+                with(
+                    sample(),
+                    "/init",
+                    json!({ "mode": "verify", "from_prefix": "databases/x/", "target": "latest",
+                            "dump": { "upload_url": url, "max_bytes": 1 } }),
+                ),
+                "dump on verify",
+            ),
+        ] {
+            assert!(parse_postgres_spec(&bad).is_err(), "{why}");
+        }
+    }
+
+    #[test]
     fn restore_targets_and_workspace() {
         for (target, expected) in [
             (json!("latest"), RestoreTarget::Latest),
@@ -1034,7 +1133,12 @@ pub mod tests {
             let spec = parse_postgres_spec(&doc).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(
                 spec.init,
-                InitSpec::Restore { from_prefix: "databases/other/".into(), target: expected, verify: false }
+                InitSpec::Restore {
+                    from_prefix: "databases/other/".into(),
+                    target: expected,
+                    verify: false,
+                    dump: None
+                }
             );
         }
         let doc = with(
