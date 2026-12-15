@@ -456,8 +456,9 @@ pass "D7: temporary login passwords appear in no container log and no list answe
 fi # D7
 
 # ---------------------------------------------------------------------------
-# Opt-in (INT_D8=1) until it has passed on oxarium-int (claude4 order 16, 2026-12-15).
-if [ "${INT_D8:-0}" = 1 ] && ! skip D8; then
+# Passed on oxarium-int with router 690df97 (2026-12-15: 0 of 583 new connections failed, 139
+# during the rollout). Leave it out with SKIP="D8".
+if ! skip D8; then
 say "D8. db-router rollout under psql load: new generation beside the old one, no connection lost"
 # The outage of 2026-12-14 (demo.10): without SO_REUSEPORT the new router could not bind while the
 # old one drained, and database routing was down ~50 s on every rollout (fleet-protocol.md,
