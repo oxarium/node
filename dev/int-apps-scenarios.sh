@@ -632,6 +632,54 @@ a12_idle_rss() {
   note "A12: memory at rest: http-router RSS ${r:-?} kB; agents ${a%, }; control plane container $c"
 }
 
+# -----------------------------------------------------------------------------
+# A cold request while the control plane and the agents restart (demo.11: an app
+# scaled to zero answered 503 after 10 s). The router holds it (30 s) and asks the
+# agent again until it is back.
+a14_wake_restart() {
+  [ -n "${shop_REF:-}" ] || { notrun "A14: wake during a restart: A1 did not deploy the shop app"; return 0; }
+  local h p out code ms deadline n pids=()
+  h=$(api_host "$shop_REF"); p="$API_PATH/hello"
+  asleep() { runtimes "$shop_ENV" | jq -e '[.data[].instances[].state] | length > 0 and all(. == "sleeping")' >/dev/null; }
+  cold() { curl -s -o /dev/null -w '%{http_code} %{time_total}' -m 60 --cacert "$CA" --resolve "$h:443:$(edge_ip)" "https://$h$p" >"$APPS/a14-$1.out" || true; }
+  result() { out=$(cat "$APPS/a14-$1.out"); code=${out%% *}; ms=$(awk -v s="${out##* }" 'BEGIN { printf "%d", s * 1000 }'); }
+  wait_asleep() {
+    deadline=$((SECONDS + 240))
+    until asleep; do
+      [ "$SECONDS" -lt "$deadline" ] || fail "the shop app did not sleep within 240 s: $(inst_states "$shop_ENV")"
+      sleep 2
+    done
+  }
+
+  # (a) As on demo.11: the request arrives with the control plane stopped and
+  # the agents restarting (wake API down); the control plane is back after 15 s.
+  wait_asleep
+  compose stop -t 10 backend >/dev/null 2>&1 || fail "docker compose stop backend"
+  for n in node1 node2; do nx "$n" kill -TERM "$(agent_pid "$n")"; done
+  cold a & pids+=($!)
+  sleep 15
+  compose start backend >/dev/null 2>&1 || fail "docker compose start backend"
+  wait "${pids[@]}"; pids=()
+  result a
+  [ "$code" = 200 ] || fail "A14a: the cold request during a control-plane stop and agent restart answered HTTP $code after $ms ms"
+  local a_ms=$ms
+  wait_for "the control plane" 120 curl -fsS -m 5 -o /dev/null "$API/v1/meta"
+
+  # (b) The agents unreachable for 15 s (frozen: the wake call hangs), longer
+  # than the old 10 s hold.
+  wait_asleep
+  local frozen=()
+  for n in node1 node2; do frozen+=("$n:$(agent_pid "$n")"); done
+  for f in "${frozen[@]}"; do nx "${f%%:*}" kill -STOP "${f#*:}"; done
+  cold b & pids+=($!)
+  sleep 15
+  for f in "${frozen[@]}"; do nx "${f%%:*}" kill -CONT "${f#*:}"; done
+  wait "${pids[@]}"
+  result b
+  [ "$code" = 200 ] || fail "A14b: the cold request while the agents were unreachable for 15 s answered HTTP $code after $ms ms"
+  pass "A14: a cold request is held through restarts, not answered 503: (a) sent with the control plane stopped (back after 15 s) and the agents of node1/node2 restarting: 200 after $a_ms ms; (b) the agents unreachable (frozen) for 15 s: 200 after $ms ms"
+}
+
 if wanted A0 || [ ! -s "$APPS/token" ]; then
   say "A0. compute stack: nodes, http-router, token registry, CLI"
   set +e
@@ -656,5 +704,6 @@ else
   scenario A13 "nextjs template through the build path (optional)" a13_nextjs
   scenario T1 "template to production with sign-in and checkout, timed (optional)" t1_template_checkout
   scenario A3 "wake through the HTTP router: $WAKES timed wakes" a3_wake
+  scenario A14 "a cold request during a control-plane and agent restart" a14_wake_restart
   scenario A12 "memory at rest" a12_idle_rss
 fi
