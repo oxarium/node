@@ -454,3 +454,77 @@ node_json "${NODE_ID[db]}" | grep -qiE 'SCRAM-SHA-256\$|secret_access_key|"passw
 [ -z "$leaks" ] || fail "secret material found in:$leaks"
 pass "D7: temporary login passwords appear in no container log and no list answer; instance listings carry no verifiers or S3 secrets"
 fi # D7
+
+# ---------------------------------------------------------------------------
+# Opt-in (INT_D8=1) until it has passed on oxarium-int (claude4 order 16, 2026-12-15).
+if [ "${INT_D8:-0}" = 1 ] && ! skip D8; then
+say "D8. db-router rollout under psql load: new generation beside the old one, no connection lost"
+# The outage of 2026-12-14 (demo.10): without SO_REUSEPORT the new router could not bind while the
+# old one drained, and database routing was down ~50 s on every rollout (fleet-protocol.md,
+# "Replacing a host-network instance on the same node").
+D8_LOAD_S=${D8_LOAD_S:-60}      # length of the load; the rollout starts 10 s in
+# A free database's pool is 5 and session clients may hold 3 of them (router session_cap):
+# one held session leaves the load room on the old router while it drains.
+D8_HELD=${D8_HELD:-1}           # sessions held open across the rollout
+D8_GRACE_S=6                    # OXARIUM_ROUTER_SHUTDOWN_GRACE_MS default (inside the agent's 10 s stop timeout)
+cl=$(cname "$CLIENT")
+docker exec "$cl" sh -c 'rm -f /tmp/d8-new.log /tmp/d8-new.err /tmp/d8-held.*' 
+# New connections every 100 ms, each one login + SELECT 1; one line per attempt: epoch_ms rc.
+docker exec -d -e PGPASSWORD="$APP_PW" "$cl" bash -c "
+  end=\$((SECONDS + $D8_LOAD_S))
+  while [ \$SECONDS -lt \$end ]; do
+    ( psql 'host=$ROUTER port=5432 dbname=main user=$APP_U sslmode=disable connect_timeout=10' -XAtq -c 'SELECT 1' >/dev/null 2>>/tmp/d8-new.err
+      rc=\$?; echo \"\$(date +%s%3N) \$rc\" >> /tmp/d8-new.log ) &
+    sleep 0.1
+  done; wait"
+# Held sessions: one connection each, a query every second for the whole load.
+for i in $(seq "$D8_HELD"); do
+  docker exec -d -e PGPASSWORD="$APP_PW" "$cl" bash -c "
+    { echo 'SELECT pg_backend_pid();'; for s in \$(seq $D8_LOAD_S); do echo \"SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint;\"; echo '\\! sleep 1'; done; } |
+      psql 'host=$ROUTER port=5432 dbname=main user=$APP_U sslmode=disable connect_timeout=10' -XAtq -v ON_ERROR_STOP=1 >/tmp/d8-held.$i.out 2>/tmp/d8-held.$i.err
+    rc=\$?; echo \"\$(date +%s%3N) \$rc\" > /tmp/d8-held.$i.log"
+done
+sleep 10
+gen_before=$(ok GET "/v1/admin/workloads/$RWID" | jq -r '.generation // .spec_generation // empty')
+old_pid=$(nx edge pgrep -x oxarium-router) || fail "no oxarium-router on edge before the rollout"
+t_roll=$(date +%s%3N)
+spec=$(ok GET "/v1/admin/workloads/$RWID" | jq -c --arg m "$t_roll" '{spec: (.spec | .env = ((.env // {}) + {OXARIUM_ROLLOUT_MARK: $m}))}')
+ok PATCH "/v1/admin/workloads/$RWID" "$spec" >/dev/null
+two_routers() { [ "$(nx edge pgrep -x oxarium-router | wc -l)" -ge 2 ]; }
+old_gone() { ! nx edge kill -0 "$old_pid" 2>/dev/null; }
+wait_for "a second router beside the old one" 60 two_routers
+t_two=$(( $(date +%s%3N) - t_roll ))
+wait_for "the old router retired" 120 old_gone
+t_gone=$(( $(date +%s%3N) - t_roll ))
+new_pid=$(nx edge pgrep -x oxarium-router) || fail "no oxarium-router on edge after the rollout"
+wait_for "the new router answers health" 60 routes_loaded
+sleep $(( D8_LOAD_S - 10 > t_gone / 1000 ? D8_LOAD_S - 10 - t_gone / 1000 + 3 : 3 ))
+wait_held() { [ "$(docker exec "$cl" sh -c 'ls /tmp/d8-held.*.log 2>/dev/null | wc -l')" -ge "$D8_HELD" ]; }
+wait_for "the held sessions to end" 120 wait_held
+attempts=$(docker exec "$cl" sh -c 'wc -l < /tmp/d8-new.log')
+lost=$(docker exec "$cl" sh -c "awk '\$2 != 0' /tmp/d8-new.log | wc -l")
+lost_before=$(docker exec "$cl" sh -c "awk -v a=$t_roll '\$2 != 0 && \$1 < a' /tmp/d8-new.log | wc -l")
+echo "  new-connection errors by kind: $(docker exec "$cl" sh -c "grep -oE '(FATAL|error):.*' /tmp/d8-new.err | cut -c1-90 | sort | uniq -c | sort -rn | head -4" | tr '\n' ';')"
+during=$(docker exec "$cl" sh -c "awk -v a=$t_roll -v b=$((t_roll + t_gone + 5000)) '\$1 >= a && \$1 <= b' /tmp/d8-new.log | wc -l")
+held_bad=""
+for i in $(seq "$D8_HELD"); do
+  read -r at rc < <(docker exec "$cl" cat "/tmp/d8-held.$i.log")
+  if [ "$rc" != 0 ]; then
+    # A held session may end with an error only once the old router's drain ran out.
+    [ $((at - t_roll)) -ge $((D8_GRACE_S * 1000)) ] || held_bad="$held_bad #$i(rc $rc at +$((at - t_roll)) ms: $(docker exec "$cl" head -c 160 "/tmp/d8-held.$i.err"))"
+  fi
+done
+held_ok=$(for i in $(seq "$D8_HELD"); do docker exec "$cl" cat "/tmp/d8-held.$i.log"; done | awk '$2 == 0' | wc -l)
+for i in $(seq "$D8_HELD"); do
+  # rc, queries answered, last answer relative to the rollout, first error line.
+  read -r at rc < <(docker exec "$cl" cat "/tmp/d8-held.$i.log")
+  echo "  held #$i: rc $rc, $(docker exec "$cl" sh -c "tail -n +2 /tmp/d8-held.$i.out | wc -l") answers, backend pid $(docker exec "$cl" head -1 "/tmp/d8-held.$i.out"), last answer at +$(( $(docker exec "$cl" tail -1 "/tmp/d8-held.$i.out") - t_roll )) ms, ended at +$((at - t_roll)) ms; $(docker exec "$cl" head -c 200 "/tmp/d8-held.$i.err" | tr '\n' ' ')"
+done
+line="rollout (pid $old_pid -> $new_pid${gen_before:+, generation $gen_before}): second router after ${t_two} ms, old retired after ${t_gone} ms; new connections every 100 ms: $attempts attempts ($during during the rollout), $lost failed ($lost_before before the rollout); held sessions: $held_ok of $D8_HELD finished cleanly"
+if [ "$lost" != 0 ]; then
+  docker exec "$cl" sh -c 'sort /tmp/d8-new.err | uniq -c | sort -rn | head -5'
+  fail "D8: $line"
+fi
+[ -z "$held_bad" ] || fail "D8: a held session failed before the drain timeout:$held_bad; $line"
+pass "D8: $line"
+fi # D8

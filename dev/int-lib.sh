@@ -10,6 +10,8 @@ here="${here:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 root="$(cd "$here/.." && pwd)"
 BACKEND_DIR="${OXARIUM_BACKEND_DIR:-$root/../backend}"
 ROUTER_DIR="${OXARIUM_ROUTER_DIR:-$root/../router}"
+# A router image built elsewhere (CI's release artifact) instead of ../router; with SKIP_BUILD=1.
+ROUTER_IMAGE="${INT_ROUTER_IMAGE_LOCAL:-oxarium-router:int}"
 PROJECT="${OXARIUM_INT_PROJECT:-oxarium-int}"
 API_PORT="${INT_API_PORT:-8580}"
 REGISTRY_PORT="${INT_REGISTRY_PORT:-5590}"
@@ -213,7 +215,7 @@ stack_up() {
     compose build -q backend >/dev/null 2>&1 || fail "build of ../backend"
     echo "images built in $(since "$t") s"
   fi
-  for image in oxarium-nodes/node:dev oxarium-postgres:int oxarium-router:int oxarium-backend:int; do
+  for image in oxarium-nodes/node:dev oxarium-postgres:int "$ROUTER_IMAGE" oxarium-backend:int; do
     docker image inspect "$image" >/dev/null 2>&1 || fail "image $image is missing (run without SKIP_BUILD=1)"
   done
   if s3_external; then
@@ -232,7 +234,7 @@ stack_up() {
   fi
   ref=$(push_image oxarium-postgres:int oxarium/postgres:18.7-1) || fail "push of the Postgres image"
   env_set INT_POSTGRES_IMAGE "registry:5000/$ref"
-  ref=$(push_image oxarium-router:int oxarium/router:int) || fail "push of the router image"
+  ref=$(push_image "$ROUTER_IMAGE" oxarium/router:int) || fail "push of the router image"
   env_set INT_ROUTER_IMAGE "registry:5000/$ref"
   s3_external || env_set INT_S3_ADDRESS "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname s3)")"
   if [ "${INT_APPS:-0}" = 1 ]; then apps_prepare; fi
