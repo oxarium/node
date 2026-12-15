@@ -1,0 +1,154 @@
+# Oxarium self-host: every service on one server (README.md, "Self-host in 5 minutes").
+#   First run:  ./oxarium setup --domain example.com   (.env with generated secrets, the owner's link)
+#   Upgrade:    take the release's compose.yaml, then  docker compose pull && docker compose up -d
+# Settings and secrets live in .env (0600, never committed); this file holds no secret.
+name: oxarium
+
+# The release: every image pinned by digest. make-bundle.sh writes these lines for a release (the
+# tags here are what it resolves); an upgrade changes them and nothing else.
+x-images:
+  console: &console-image ghcr.io/oxarium/console:edge
+  node: &node-image ghcr.io/oxarium/node:edge
+  agent: &agent-image ghcr.io/oxarium/agent:edge
+  router: &router-image ghcr.io/oxarium/router:edge
+  http-router: &http-router-image ghcr.io/oxarium/http-router:edge
+  postgres: &postgres-image ghcr.io/oxarium/postgres:edge
+  analytics: &analytics-image ghcr.io/oxarium/oxa-analytics:edge
+  control-postgres: &control-postgres-image postgres:18-alpine
+
+services:
+  postgres:
+    image: *control-postgres-image
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: oxarium
+      POSTGRES_PASSWORD: ${OXARIUM_POSTGRES_PASSWORD:?run ./oxarium setup first}
+      OXARIUM_OWNER_PASSWORD: ${OXARIUM_OWNER_PASSWORD}
+      OXARIUM_APP_PASSWORD: ${OXARIUM_APP_PASSWORD}
+    # Control-plane settings for a small server (node/dist/selfhost/postgresql.conf).
+    command: >-
+      postgres -c max_connections=20 -c shared_buffers=32MB -c huge_pages=off -c work_mem=2MB
+      -c maintenance_work_mem=16MB -c effective_cache_size=256MB -c wal_buffers=1536kB
+      -c max_wal_size=256MB -c min_wal_size=64MB -c max_worker_processes=4 -c max_parallel_workers=0
+      -c max_parallel_workers_per_gather=0 -c autovacuum_max_workers=2 -c io_method=sync
+      -c max_logical_replication_workers=0
+    configs:
+      - { source: postgres-roles, target: /docker-entrypoint-initdb.d/10-oxarium-roles.sh }
+      - { source: db-roles, target: /etc/postgresql/db-roles.sql }
+    volumes: [postgres:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-U", "postgres", "-d", "oxarium"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: { oxarium: { ipv4_address: 172.29.0.2 } }
+
+  # The API, the agents' control plane and the dashboard files it serves.
+  backend:
+    image: *console-image
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://oxarium_app:${OXARIUM_APP_PASSWORD}@postgres:5432/oxarium
+      MIGRATION_DATABASE_URL: postgres://oxarium_owner:${OXARIUM_OWNER_PASSWORD}@postgres:5432/oxarium
+      DB_MAX_CONNECTIONS: "5"
+      BIND_ADDR: 0.0.0.0:8080
+      AUTH_BIND_ADDR: 0.0.0.0:8081
+      AGENT_BIND_ADDR: 0.0.0.0:8443
+      PUBLIC_DASHBOARD_URL: https://console.${OXARIUM_DOMAIN}
+      ALLOWED_ORIGINS: https://console.${OXARIUM_DOMAIN}
+      APPS_DOMAIN: apps.${OXARIUM_DOMAIN}
+      AUTH_DOMAIN: auth.${OXARIUM_DOMAIN}
+      # The edge (the HTTP router, a workload of the node) reaches the backend by address.
+      CONSOLE_UPSTREAMS: 172.29.0.10:8080
+      AUTH_UPSTREAMS: 172.29.0.10:8081
+      TRUSTED_PROXIES: 172.29.0.0/24
+      AGENT_PUBLIC_URL: https://172.29.0.10:8443
+      AGENT_PUBLIC_HOSTS: 172.29.0.10,backend,localhost
+      APPS_TLS_CERT_FILE: /tls/cert.pem
+      APPS_TLS_KEY_FILE: /tls/key.pem
+      AUTH_TLS_CERT_FILE: /tls/cert.pem
+      AUTH_TLS_KEY_FILE: /tls/key.pem
+      ROUTER_IMAGE: *router-image
+      HTTP_ROUTER_IMAGE: *http-router-image
+      POSTGRES_IMAGE: *postgres-image
+      # Used only with ANALYTICS_V2=on in .env and the analytics profile.
+      ANALYTICS_V2_SHARD: unix:/run/oxarium/analytics.sock
+    volumes: [./tls:/tls:ro, analytics-run:/run/oxarium]
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: { oxarium: { ipv4_address: 172.29.0.10 } }
+
+  # The node: its own containerd (runc + gVisor), privileged with its own cgroup namespace (as kind
+  # and dind), running the HTTP router, the DB router and every app and database. It runs the agent
+  # from the `agent` volume and restarts only the agent when that binary changes, so an Oxarium
+  # upgrade leaves the workloads running. This image changes only with containerd/gVisor/CNI.
+  node:
+    image: *node-image
+    restart: unless-stopped
+    privileged: true
+    cgroup: private
+    init: true
+    stop_grace_period: 30s
+    environment:
+      OXARIUM_NODE_SERVER: https://172.29.0.10:8443
+      OXARIUM_NODE_ADVERTISE_ADDRESS: 172.29.0.20
+      OXARIUM_NODE_LOG_FORMAT: json
+      OXARIUM_NODE_INSECURE_REGISTRIES: ${OXARIUM_INSECURE_REGISTRIES:-}
+    volumes:
+      - node:/var/lib/oxarium-node
+      - agent:/opt/oxarium-agent:ro
+      - containerd:/var/lib/containerd
+      - /lib/modules:/lib/modules:ro
+    tmpfs: [/run, /tmp]
+    ports:
+      - "${OXARIUM_PUBLIC_IP:-0.0.0.0}:80:80"
+      - "${OXARIUM_PUBLIC_IP:-0.0.0.0}:443:443"
+      - "${OXARIUM_PUBLIC_IP:-0.0.0.0}:5432:5432"
+    depends_on:
+      backend: { condition: service_healthy }
+    networks: { oxarium: { ipv4_address: 172.29.0.20 } }
+
+  # The node agent: puts its binary into the `agent` volume, then idles (busybox sleep).
+  agent:
+    image: *agent-image
+    restart: unless-stopped
+    network_mode: none
+    volumes: [agent:/opt/oxarium-agent]
+
+  # Web analytics v2 (optional): COMPOSE_PROFILES=analytics and ANALYTICS_V2=on in .env.
+  analytics:
+    profiles: [analytics]
+    image: *analytics-image
+    restart: unless-stopped
+    user: "65532:65532"
+    network_mode: none
+    environment:
+      OXA_ANALYTICS_LISTEN: unix:/run/oxarium/analytics.sock
+      OXA_ANALYTICS_DATA_DIR: /var/lib/oxa-analytics
+    volumes: [analytics-run:/run/oxarium, analytics:/var/lib/oxa-analytics]
+
+networks:
+  oxarium:
+    ipam: { config: [{ subnet: 172.29.0.0/24 }] }
+
+volumes:
+  postgres: {}
+  node: {}
+  containerd: {}
+  agent: {}
+  analytics: {}
+  analytics-run: {}
+
+configs:
+  postgres-roles:
+    content: |
+      #!/bin/sh
+      # First start only: the owner and app roles (the backend applies grants itself on start).
+      set -e
+      psql -q -v ON_ERROR_STOP=1 -U postgres -d oxarium -v owner_password="$$OXARIUM_OWNER_PASSWORD" \
+        -v app_password="$$OXARIUM_APP_PASSWORD" -f /etc/postgresql/db-roles.sql
+      # The superuser logs in only over the container's local socket: its init password is dropped.
+      psql -q -v ON_ERROR_STOP=1 -U postgres -c "ALTER ROLE postgres PASSWORD NULL"
+  db-roles:
+    file: ./db-roles.sql

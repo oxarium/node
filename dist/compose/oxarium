@@ -1,0 +1,122 @@
+#!/bin/sh
+# Oxarium self-host, first run:   ./oxarium setup --domain example.com [--email you@example.com]
+#   writes .env (0600; every secret generated here, never committed), a self-signed certificate
+#   in ./tls unless ./tls/cert.pem and ./tls/key.pem are already there, starts everything, joins
+#   the node and prints the owner's sign-in link. Then: `docker compose up -d` / `pull` as usual.
+# Only Docker (with compose) is needed on the server: openssl runs inside the node image.
+set -eu
+cd "$(dirname "$0")"
+die() { echo "oxarium: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+[ "${1:-}" = setup ] || die "usage: ./oxarium setup --domain <domain> [--email <acme contact>] [--public-ip <ip>]"
+shift
+domain="" email="" public_ip=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --domain) domain="$2" ;;
+    --email) email="$2" ;;
+    --public-ip) public_ip="$2" ;;
+    *) die "unknown argument: $1" ;;
+  esac
+  shift 2
+done
+echo "$domain" | grep -Eq '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$' || die "--domain must be a lowercase DNS name"
+docker compose version >/dev/null 2>&1 || die "docker compose is required"
+[ -f .env.example ] || die ".env.example is missing next to compose.yaml"
+
+# The node image carries openssl: secrets and the certificate are made there.
+image() { sed -n "s/^  $1: &$1-image //p" compose.yaml; }
+node_image=$(image node)
+docker pull -q "$node_image" >/dev/null
+ossl() { docker run --rm -i -v "$PWD/tls:/tls" -w /tls --entrypoint openssl "$node_image" "$@"; }
+
+if [ ! -f .env ]; then
+  say "secrets into .env (0600)"
+  umask 077
+  {
+    cat .env.example
+    echo
+    echo "# Written by ./oxarium setup on $(date -u +%FT%TZ). Secrets: keep this file 0600, never commit it."
+    echo "OXARIUM_DOMAIN=$domain"
+    [ -z "$public_ip" ] || echo "OXARIUM_PUBLIC_IP=$public_ip"
+    echo "OXARIUM_POSTGRES_PASSWORD=$(ossl rand -hex 24)"
+    echo "OXARIUM_OWNER_PASSWORD=$(ossl rand -hex 24)"
+    echo "OXARIUM_APP_PASSWORD=$(ossl rand -hex 24)"
+    echo "ENCRYPTION_KEY=$(ossl rand -base64 32)"
+    echo "ENCRYPTION_KEY_ID=k1"
+    echo "SETUP_TOKEN=$(ossl rand -hex 24)"
+    mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+    # Inside a memory-limited container or VM slice, the limit counts.
+    limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+    [ "$limit" = max ] || [ $((limit / 1048576)) -ge "$mem_mb" ] || mem_mb=$((limit / 1048576))
+    if [ "$mem_mb" -lt 2048 ]; then
+      echo "# A small server (${mem_mb} MiB): tiers that let a database, the Workspace DB and an app share it."
+      echo "DB_FREE_MEMORY_MB=128"
+      echo "DB_PAID_MEMORY_MB=256"
+      echo "APP_FREE_MEMORY_MB=128"
+      echo "APP_PAID_MEMORY_MB=256"
+    fi
+    if [ -n "$email" ]; then
+      # Certificates for custom domains (HTTP-01: port 80 reachable) and, without a certificate of
+      # your own in ./tls, for the console, app and sign-in hosts too.
+      echo "ACME_DIRECTORY_URL=https://acme-v02.api.letsencrypt.org/directory"
+      echo "ACME_CONTACT_EMAIL=$email"
+      [ -f tls/cert.pem ] || echo "ACME_HOSTS=true"
+    fi
+  } > .env.new
+  mv .env.new .env
+  umask 022
+fi
+chmod 0600 .env
+grep -q "^OXARIUM_DOMAIN=$domain\$" .env || die ".env is for another domain; remove it to start over"
+say "pulling the images"
+docker compose pull --quiet
+
+if [ ! -f tls/cert.pem ] || [ ! -f tls/key.pem ]; then
+  say "self-signed certificate for console.$domain, *.apps.$domain, *.auth.$domain (replace with your own in ./tls)"
+  mkdir -p tls
+  ossl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+    -subj "/CN=Oxarium local CA ($domain)" -keyout ca-key.pem -out ca.pem 2>/dev/null
+  ossl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=console.$domain" \
+    -keyout key.pem -out req.pem 2>/dev/null
+  printf 'subjectAltName=DNS:%s,DNS:console.%s,DNS:*.apps.%s,DNS:*.auth.%s\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
+    "$domain" "$domain" "$domain" "$domain" > tls/ext.cnf
+  ossl x509 -req -in req.pem -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 825 -extfile ext.cnf -out cert.pem 2>/dev/null
+  rm -f tls/req.pem tls/ext.cnf tls/ca.srl
+  # The backend runs as 65532 and reads the key.
+  chmod 0644 tls/cert.pem tls/ca.pem && chmod 0640 tls/key.pem tls/ca-key.pem
+  docker run --rm -v "$PWD/tls:/tls" --entrypoint chown "$node_image" 0:65532 /tls/key.pem
+  self_signed=1
+fi
+
+say "control plane"
+docker compose up -d --wait postgres backend
+
+# Containers and volumes made by compose (not started yet), so the one-shot join below uses them.
+docker compose create --no-recreate --quiet-pull >/dev/null 2>&1 || die "docker compose create failed (run it by hand to see why)"
+agent_image=$(image agent)
+if ! docker run --rm -v oxarium_node:/var/lib/oxarium-node --entrypoint test "$node_image" -f /var/lib/oxarium-node/node.json; then
+  say "joining the node (pool system)"
+  join=$(docker compose exec -T backend /oxarium-backend join-token --pool system --minutes 15)
+  val() { echo "$join" | sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p"; }
+  docker run --rm --network oxarium_oxarium -v oxarium_node:/var/lib/oxarium-node \
+    -e OXARIUM_NODE_JOIN_TOKEN="$(val token)" "$agent_image" \
+    /oxarium-node join --server "$(val server)" --ca-pin "$(val ca_pin)" --advertise-address 172.29.0.20 >/dev/null
+fi
+docker compose up -d
+
+say "waiting for the edge (the node pulls and starts the HTTP router)"
+i=0
+until docker compose exec -T node curl -ksf -m 5 --resolve "console.$domain:443:172.29.0.20" -o /dev/null "https://console.$domain/healthz"; do
+  i=$((i + 1)); [ $i -lt 150 ] || die "the console is not reachable through the edge after 5 minutes (docker compose logs node)"
+  sleep 2
+done
+
+token=$(sed -n 's/^SETUP_TOKEN=//p' .env)
+echo
+echo "Oxarium is running. Point console.$domain, *.apps.$domain and *.auth.$domain at this server."
+[ -z "${self_signed:-}" ] || echo "  Self-signed: browsers warn until they trust ./tls/ca.pem."
+grep -q '^BACKUP_S3_BUCKET=.' .env || echo "  Object storage is not set: databases have no backups. Fill BACKUP_S3_* in .env, then docker compose up -d."
+grep -q '^MAIL_SMTP_URL=.' .env || echo "  Mail is not set: sign-in codes and invitations are not sent. Fill MAIL_* in .env, then docker compose up -d."
+echo "  Create the owner account (the link works once):"
+echo "    https://console.$domain/setup#token=$token"
