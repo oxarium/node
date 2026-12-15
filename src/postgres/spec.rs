@@ -208,6 +208,17 @@ impl std::fmt::Debug for DumpSpec {
 pub struct VolumeSpec {
     pub id: String,
     pub quota_bytes: u64,
+    /// Plan limits (database.md "Plan limits"): below the quota, the use at
+    /// which the database turns read-only, as at its quota. A workspace that
+    /// moved to a plan with a smaller disk keeps its volume and its data.
+    pub write_limit_bytes: Option<u64>,
+}
+
+impl VolumeSpec {
+    /// The use from which the database is read-only.
+    pub fn write_limit(&self) -> u64 {
+        self.write_limit_bytes.map_or(self.quota_bytes, |l| l.min(self.quota_bytes))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,6 +325,8 @@ struct RawResources {
 struct RawVolume {
     id: String,
     quota_bytes: u64,
+    #[serde(default)]
+    write_limit_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -778,6 +791,9 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
     if !(MIN_QUOTA_BYTES..=MAX_QUOTA_BYTES).contains(&raw.volume.quota_bytes) {
         return Err(invalid("volume.quota_bytes must be between 64 MiB and 64 TiB"));
     }
+    if raw.volume.write_limit_bytes.is_some_and(|l| !(MIN_QUOTA_BYTES..=raw.volume.quota_bytes).contains(&l)) {
+        return Err(invalid("volume.write_limit_bytes must be between 64 MiB and volume.quota_bytes"));
+    }
     let sleep_after_s = match raw.sleep_after_s {
         None => None,
         Some(s) => Some(
@@ -892,7 +908,11 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         kind,
         image,
         resources: Resources { cpu_millis, memory_bytes: raw.resources.memory_bytes },
-        volume: VolumeSpec { id: volume_id, quota_bytes: raw.volume.quota_bytes },
+        volume: VolumeSpec {
+            id: volume_id,
+            quota_bytes: raw.volume.quota_bytes,
+            write_limit_bytes: raw.volume.write_limit_bytes,
+        },
         sleep_after_s,
         settings,
         statement_timeout_ms,
@@ -922,7 +942,8 @@ pub mod tests {
             "kind": "project",
             "image": "oxarium-registry:5000/oxarium-postgres:18.7-1",
             "resources": { "cpu_millis": 500, "memory_bytes": 268435456 },
-            "volume": { "id": "0193aaaa-bbbb-7ccc-8ddd-0000000000f1", "quota_bytes": 1073741824 },
+            "volume": { "id": "0193aaaa-bbbb-7ccc-8ddd-0000000000f1", "quota_bytes": 1073741824,
+                        "write_limit_bytes": null },
             "sleep_after_s": 600,
             "settings": { "shared_buffers": "32MB", "max_connections": 20, "work_mem": "2MB" },
             "statement_timeout_ms": 30000,
@@ -1017,6 +1038,8 @@ pub mod tests {
             ("/backup/storage/prefix", json!("databases/x")),
             ("/backup/encryption_key", json!("c2hvcnQ=")),
             ("/volume/quota_bytes", json!(1)),
+            ("/volume/write_limit_bytes", json!(1)),
+            ("/volume/write_limit_bytes", json!(2_147_483_648u64)),
             ("/sleep_after_s", json!(1)),
             ("/workspace", json!({ "projects": [] })),
             ("/init", json!({ "mode": "restore", "from_prefix": "databases/x/" })),
@@ -1058,6 +1081,20 @@ pub mod tests {
         assert_eq!(normal.archives().is_some(), normal.backup.is_some());
         let unknown = with(sample(), "/init", json!({ "mode": "verify" }));
         assert!(parse_postgres_spec(&unknown).is_err(), "from_prefix is required");
+    }
+
+    #[test]
+    fn a_write_limit_under_the_quota_makes_the_database_read_only_earlier() {
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((spec.volume.write_limit_bytes, spec.volume.write_limit()), (None, 1_073_741_824));
+        let limited = with(sample(), "/volume/write_limit_bytes", json!(536_870_912));
+        let spec = parse_postgres_spec(&limited).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.volume.write_limit(), 536_870_912);
+        // Not a reason to restart Postgres.
+        assert_eq!(
+            crate::postgres::instance::restart_hash(&spec),
+            crate::postgres::instance::restart_hash(&parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}")))
+        );
     }
 
     #[test]

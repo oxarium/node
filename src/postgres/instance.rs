@@ -2308,20 +2308,22 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.next_tick = self.next_tick.min(Instant::now() + Duration::from_secs(1));
     }
 
-    /// `dir` quota: read-only database and closed sessions while over.
+    /// Quota and plan write limit: read-only database and closed sessions
+    /// while over (database.md "Tiers" and "Plan limits").
     async fn check_quota(&mut self) {
         let Some(spec) = self.spec() else { return };
         let used = match self.usage.borrow().volumes.get(&spec.volume.id) {
             Some(v) => v.used_bytes,
             None => return,
         };
-        let high = disk_high(used, spec.volume.quota_bytes, self.persisted.report.disk_high);
+        let limit = spec.volume.write_limit();
+        let high = disk_high(used, limit, self.persisted.report.disk_high);
         if high != self.persisted.report.disk_high {
-            tracing::info!(instance = %self.id, used, quota = spec.volume.quota_bytes, high, "volume use crossed the warning level");
+            tracing::info!(instance = %self.id, used, limit, high, "volume use crossed the warning level");
             self.persisted.report.disk_high = high;
             self.save().await;
         }
-        let over = used >= spec.volume.quota_bytes;
+        let over = used >= limit;
         if over == self.persisted.report.over_quota {
             return;
         }
@@ -2338,9 +2340,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         match result {
             Ok(()) => {
                 if over {
-                    tracing::warn!(instance = %self.id, used, quota = spec.volume.quota_bytes, "volume over quota: database is read-only");
+                    tracing::warn!(instance = %self.id, used, limit, "volume over its write limit: database is read-only");
                 } else {
-                    tracing::info!(instance = %self.id, used, quota = spec.volume.quota_bytes, "volume back under quota: database is writable");
+                    tracing::info!(instance = %self.id, used, limit, "volume back under its write limit: database is writable");
                 }
                 self.persisted.report.over_quota = over;
                 self.save().await;
