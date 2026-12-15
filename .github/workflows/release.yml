@@ -51,7 +51,8 @@ jobs:
         run: |
           set -euo pipefail
           f="target/$TARGET/release/oxarium-node"
-          file "$f" | grep -q 'statically linked'
+          kind=$(file "$f"); echo "$kind"
+          [[ "$kind" == *"static-pie linked"* || "$kind" == *"statically linked"* ]]
           if readelf -S "$f" | grep -q '\.debug_info'; then echo "not stripped" >&2; exit 1; fi
           "$f" version
           mkdir -p dist && cp "$f" "dist/oxarium-node-${{ steps.v.outputs.version }}-linux-amd64"
