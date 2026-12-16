@@ -27,11 +27,12 @@ services:
       OXARIUM_APP_PASSWORD: ${OXARIUM_APP_PASSWORD}
     # Control-plane settings for a small server (node/dist/selfhost/postgresql.conf).
     command: >-
-      postgres -c max_connections=20 -c shared_buffers=32MB -c huge_pages=off -c work_mem=2MB
-      -c maintenance_work_mem=16MB -c effective_cache_size=256MB -c wal_buffers=1536kB
-      -c max_wal_size=256MB -c min_wal_size=64MB -c max_worker_processes=4 -c max_parallel_workers=0
-      -c max_parallel_workers_per_gather=0 -c autovacuum_max_workers=2 -c io_method=sync
-      -c max_logical_replication_workers=0
+      postgres -c max_connections=10 -c shared_buffers=8MB -c huge_pages=off -c work_mem=2MB
+      -c maintenance_work_mem=16MB -c effective_cache_size=256MB -c wal_buffers=256kB
+      -c max_wal_size=256MB -c min_wal_size=64MB -c max_worker_processes=2 -c max_parallel_workers=0
+      -c max_parallel_workers_per_gather=0 -c max_parallel_maintenance_workers=0
+      -c autovacuum_max_workers=1 -c autovacuum_worker_slots=1 -c jit=off -c io_method=sync
+      -c max_logical_replication_workers=0 -c max_wal_senders=0 -c max_replication_slots=0
     configs:
       - { source: postgres-roles, target: /docker-entrypoint-initdb.d/10-oxarium-roles.sh }
       - { source: db-roles, target: /etc/postgresql/db-roles.sql }
@@ -51,7 +52,8 @@ services:
     environment:
       DATABASE_URL: postgres://oxarium_app:${OXARIUM_APP_PASSWORD}@postgres:5432/oxarium
       MIGRATION_DATABASE_URL: postgres://oxarium_owner:${OXARIUM_OWNER_PASSWORD}@postgres:5432/oxarium
-      DB_MAX_CONNECTIONS: "5"
+      DB_MAX_CONNECTIONS: "2"
+      DB_CONNECTION_LIFETIME_SECS: "300"
       BIND_ADDR: 0.0.0.0:8080
       AUTH_BIND_ADDR: 0.0.0.0:8081
       AGENT_BIND_ADDR: 0.0.0.0:8443
