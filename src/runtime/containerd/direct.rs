@@ -1,0 +1,520 @@
+//! Containers run by runc directly, without a containerd shim.
+//!
+//! Each task of the runc shim is a resident Go process: about 10 MiB, 3.5 of
+//! them its own. Host-network system workloads (the routers: one per node,
+//! no exec, no stdin, logs to files) need nothing the shim adds, so for them
+//! the agent runs `runc run --detach` itself with the same OCI spec and the
+//! same root filesystem (containerd's snapshot): the same namespaces,
+//! seccomp filter, capabilities and cgroup as under the shim, and no
+//! process left behind but the workload.
+//!
+//! * Bundles live in `<run_dir>/direct/<id>`; runc's state in
+//!   `<run_dir>/runc` (both on tmpfs, like containerd's own state).
+//! * The root filesystem is the container's snapshot, mounted on the
+//!   bundle's `rootfs` by the agent and unmounted when the task is deleted.
+//! * stdout and stderr go to the log collector's files, as under the shim.
+//! * Exits: the task is no child of the agent (runc detaches it), so its
+//!   exit status is not known; a watcher checks the pids of the running
+//!   tasks every [`WATCH_EVERY`] and wakes the reconciler when one is gone.
+//!   An exit is reported with code [`UNKNOWN_EXIT`].
+//! * An agent restart adopts running tasks from runc's state.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nix::mount::{MntFlags, MsFlags};
+use serde::Deserialize;
+use tokio::sync::mpsc;
+
+use super::api::containerd::types::Mount;
+use crate::runtime::{RuntimeError, TaskState, TaskStatus};
+
+/// How often the watcher looks at the pids of running tasks.
+pub const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// The exit code reported for a task that ended (runc does not keep it).
+pub const UNKNOWN_EXIT: u32 = 255;
+/// A runc command that takes longer is killed.
+const RUNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bytes of runc's error output kept in an error.
+const MAX_ERROR: usize = 2000;
+
+/// A running task: its pid and the start time the kernel recorded for it
+/// (so a reused pid is not mistaken for it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Watched {
+    pid: u32,
+    start: u64,
+}
+
+/// Where the runc commands that change a task run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Launcher {
+    /// As children of the agent (an agent that is not confined, as in a
+    /// container of its own).
+    Agent,
+    /// In transient services of systemd (`systemd-run` at this path). The
+    /// agent's own unit is sandboxed (syscall filter, no namespaces but
+    /// network, few capabilities), and runc and the workload would inherit
+    /// that. This lends the agent no power it lacks: it drives containerd,
+    /// which runs anything as root.
+    Systemd(PathBuf),
+}
+
+pub struct Direct {
+    runc: PathBuf,
+    launcher: Launcher,
+    /// runc's `--root`.
+    root: PathBuf,
+    bundles: PathBuf,
+    watched: Arc<Mutex<HashMap<String, Watched>>>,
+}
+
+/// `runc state` and `runc list --format json`.
+#[derive(Deserialize)]
+struct RuncState {
+    id: String,
+    pid: u32,
+    status: String,
+}
+
+fn other(context: &str, e: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::Other(format!("{context}: {e}"))
+}
+
+/// The start time (field 22 of `/proc/<pid>/stat`) of a live process;
+/// `None` once it is gone or a zombie (its parent, the init of the
+/// server, may reap it late).
+fn start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name is in parentheses and may contain spaces.
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    if matches!(fields.next(), Some("Z" | "X" | "x")) {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+
+fn task_state(state: &RuncState) -> TaskState {
+    let status = match state.status.as_str() {
+        "created" => TaskStatus::Created,
+        "running" => TaskStatus::Running,
+        "paused" | "pausing" => TaskStatus::Paused,
+        "stopped" => TaskStatus::Stopped { exit_code: UNKNOWN_EXIT },
+        _ => TaskStatus::Unknown,
+    };
+    let pid = if matches!(status, TaskStatus::Stopped { .. }) { 0 } else { state.pid };
+    TaskState { pid, status, exited_at: None }
+}
+
+/// Mounts the container's snapshot (one overlay or bind mount, as the
+/// snapshotter gives it) writable on `target`; runc makes it read-only when
+/// the spec says so.
+fn mount_rootfs(mounts: &[Mount], target: &Path) -> io::Result<()> {
+    let [m] = mounts else {
+        return Err(io::Error::other(format!("expected one root filesystem mount, got {}", mounts.len())));
+    };
+    let mut data: Vec<&str> = Vec::new();
+    let mut bind = false;
+    let mut flags = MsFlags::empty();
+    for opt in &m.options {
+        match opt.as_str() {
+            "rw" => {}
+            "ro" => flags |= MsFlags::MS_RDONLY,
+            "nosuid" => flags |= MsFlags::MS_NOSUID,
+            "nodev" => flags |= MsFlags::MS_NODEV,
+            "noexec" => flags |= MsFlags::MS_NOEXEC,
+            "bind" | "rbind" => bind = true,
+            other => data.push(other),
+        }
+    }
+    match m.r#type.as_str() {
+        "bind" => {
+            nix::mount::mount(
+                Some(Path::new(&m.source)),
+                target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            )
+            .map_err(io::Error::from)?;
+            if flags.is_empty() {
+                return Ok(());
+            }
+            nix::mount::mount(None::<&str>, target, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags, None::<&str>)
+                .map_err(|e| {
+                    let _ = nix::mount::umount2(target, MntFlags::MNT_DETACH);
+                    io::Error::from(e)
+                })
+        }
+        "overlay" if !bind => {
+            let options = data.join(",");
+            nix::mount::mount(Some("overlay"), target, Some("overlay"), flags, Some(options.as_str()))
+                .map_err(io::Error::from)
+        }
+        other => Err(io::Error::other(format!("unsupported root filesystem mount type {other:?}"))),
+    }
+}
+
+/// Whether something is mounted exactly on `path` (`/proc/self/mountinfo`).
+fn is_mount_point(path: &Path) -> bool {
+    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return false };
+    let wanted = path.to_string_lossy();
+    // Field 5 is the mount point (octal escapes for spaces; our paths have none).
+    info.lines().any(|line| line.split(' ').nth(4) == Some(wanted.as_ref()))
+}
+
+fn tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    let start = text.len().saturating_sub(MAX_ERROR);
+    let start = (start..=text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
+    text[start..].to_owned()
+}
+
+impl Direct {
+    pub fn new(runc: PathBuf, launcher: Launcher, run_dir: &Path) -> Self {
+        Self {
+            runc,
+            launcher,
+            root: run_dir.join("runc"),
+            bundles: run_dir.join("direct"),
+            watched: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// A runc command. One that changes a task (`changes`) runs through the
+    /// launcher; `logs`: the files its stdout and stderr append to, else
+    /// they are piped to the agent.
+    fn command(&self, changes: bool, logs: Option<[&Path; 2]>) -> Result<tokio::process::Command, RuntimeError> {
+        let mut command = match (&self.launcher, changes) {
+            (Launcher::Systemd(systemd_run), true) => {
+                let mut command = tokio::process::Command::new(systemd_run);
+                command.args(["--quiet", "--wait", "--collect", "--description=oxarium runc"]);
+                match logs {
+                    Some([out, err]) => {
+                        command.arg(format!("--property=StandardOutput=append:{}", out.display()));
+                        command.arg(format!("--property=StandardError=append:{}", err.display()));
+                    }
+                    None => {
+                        command.arg("--pipe");
+                    }
+                }
+                command.arg("--").arg(&self.runc);
+                command
+            }
+            _ => tokio::process::Command::new(&self.runc),
+        };
+        command.arg("--root").arg(&self.root).stdin(Stdio::null()).kill_on_drop(true);
+        let direct_logs = match (&self.launcher, changes) {
+            (Launcher::Systemd(_), true) => None,
+            _ => logs,
+        };
+        match direct_logs {
+            Some([out, err]) => {
+                let append = |path: &Path| {
+                    fs::OpenOptions::new().append(true).open(path).map_err(|e| other("log file", e))
+                };
+                command.stdout(append(out)?).stderr(append(err)?);
+            }
+            None if logs.is_some() => {
+                command.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            None => {
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            }
+        }
+        Ok(command)
+    }
+
+    /// The first runc found in `search` (the shims' search path).
+    pub fn find_runc(search: &[PathBuf]) -> Option<PathBuf> {
+        search.iter().map(|dir| dir.join("runc")).find(|p| p.is_file())
+    }
+
+    /// Whether this runner has started the task of `id` (its bundle is
+    /// there until the task is deleted).
+    pub fn owns(&self, id: &str) -> bool {
+        self.bundle(id).is_dir()
+    }
+
+    fn bundle(&self, id: &str) -> PathBuf {
+        self.bundles.join(id)
+    }
+
+    async fn runc(&self, changes: bool, args: &[&str]) -> Result<std::process::Output, RuntimeError> {
+        let mut command = self.command(changes, None)?;
+        command.args(args);
+        let child = command.spawn().map_err(|e| other("cannot run runc", e))?;
+        match tokio::time::timeout(RUNC_TIMEOUT, child.wait_with_output()).await {
+            Ok(output) => output.map_err(|e| other("runc", e)),
+            Err(_) => Err(RuntimeError::Unavailable(format!("runc {} timed out", args.first().unwrap_or(&"")))),
+        }
+    }
+
+    fn missing(output: &std::process::Output) -> bool {
+        let err = String::from_utf8_lossy(&output.stderr);
+        err.contains("does not exist") || err.contains("not exist")
+    }
+
+    /// The task of `id`, `None` if runc has none.
+    pub async fn state(&self, id: &str) -> Result<Option<TaskState>, RuntimeError> {
+        let output = self.runc(false, &["state", id]).await?;
+        if !output.status.success() {
+            if Self::missing(&output) {
+                self.forget(id);
+                return Ok(None);
+            }
+            return Err(RuntimeError::Other(format!("runc state {id}: {}", tail(&output.stderr))));
+        }
+        let state: RuncState = serde_json::from_slice(&output.stdout).map_err(|e| other("runc state", e))?;
+        let task = task_state(&state);
+        self.track(id, &task);
+        Ok(Some(task))
+    }
+
+    /// Every task runc knows, by container id; running ones are watched
+    /// (adoption after an agent restart).
+    pub async fn list(&self) -> Result<HashMap<String, TaskState>, RuntimeError> {
+        if !self.root.exists() {
+            return Ok(HashMap::new());
+        }
+        let output = self.runc(false, &["list", "--format", "json"]).await?;
+        if !output.status.success() {
+            return Err(RuntimeError::Other(format!("runc list: {}", tail(&output.stderr))));
+        }
+        // An empty list is `null`.
+        let states: Option<Vec<RuncState>> = serde_json::from_slice(&output.stdout).map_err(|e| other("runc list", e))?;
+        let mut tasks = HashMap::new();
+        for state in states.unwrap_or_default() {
+            let task = task_state(&state);
+            self.track(&state.id, &task);
+            tasks.insert(state.id, task);
+        }
+        Ok(tasks)
+    }
+
+    fn track(&self, id: &str, task: &TaskState) {
+        let mut watched = self.watched.lock().unwrap_or_else(|p| p.into_inner());
+        match (task.status, start_time(task.pid)) {
+            (TaskStatus::Running | TaskStatus::Paused | TaskStatus::Created, Some(start)) if task.pid > 0 => {
+                watched.insert(id.to_owned(), Watched { pid: task.pid, start });
+            }
+            _ => {
+                watched.remove(id);
+            }
+        }
+    }
+
+    fn forget(&self, id: &str) {
+        self.watched.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+    }
+
+    /// Starts the task: mounts the root filesystem, writes the spec, runs
+    /// `runc run --detach` with the log files as stdout and stderr.
+    pub async fn start(
+        &self,
+        id: &str,
+        spec: &[u8],
+        mounts: &[Mount],
+        stdout: &Path,
+        stderr: &Path,
+    ) -> Result<u32, RuntimeError> {
+        if let Some(task) = self.state(id).await? {
+            if matches!(task.status, TaskStatus::Running | TaskStatus::Paused) {
+                return Ok(task.pid);
+            }
+            self.delete(id).await?;
+        }
+        fn io(what: &'static str) -> impl Fn(io::Error) -> RuntimeError {
+            move |e| other(what, e)
+        }
+        for dir in [&self.root, &self.bundles] {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::create_dir_all(dir).map_err(io("direct runtime directory"))?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io("direct runtime directory"))?;
+        }
+        let bundle = self.bundle(id);
+        let rootfs = bundle.join("rootfs");
+        fs::create_dir_all(&rootfs).map_err(io("bundle"))?;
+        if is_mount_point(&rootfs) {
+            let _ = nix::mount::umount2(&rootfs, MntFlags::MNT_DETACH);
+        }
+        mount_rootfs(mounts, &rootfs).map_err(io("root filesystem"))?;
+        let started = async {
+            fs::write(bundle.join("config.json"), spec).map_err(io("bundle spec"))?;
+            let pid_file = bundle.join("pid");
+            let log = bundle.join("runc.log");
+            let _ = fs::remove_file(&pid_file);
+            let mut command = self.command(true, Some([stdout, stderr]))?;
+            command
+                .arg("--log")
+                .arg(&log)
+                .args(["run", "--detach", "--bundle"])
+                .arg(&bundle)
+                .arg("--pid-file")
+                .arg(&pid_file)
+                .arg(id);
+            let mut child = command.spawn().map_err(|e| other("cannot run runc", e))?;
+            let status = match tokio::time::timeout(RUNC_TIMEOUT, child.wait()).await {
+                Ok(status) => status.map_err(|e| other("runc run", e))?,
+                Err(_) => return Err(RuntimeError::Unavailable(format!("runc run {id} timed out"))),
+            };
+            if !status.success() {
+                let detail = fs::read(&log).map(|b| tail(&b)).unwrap_or_default();
+                return Err(RuntimeError::Other(format!("runc run {id}: {status}: {detail}")));
+            }
+            let pid: u32 = fs::read_to_string(&pid_file)
+                .map_err(io("pid file"))?
+                .trim()
+                .parse()
+                .map_err(|e| other("pid file", e))?;
+            self.track(id, &TaskState { pid, status: TaskStatus::Running, exited_at: None });
+            Ok(pid)
+        }
+        .await;
+        if started.is_err() {
+            let _ = self.delete(id).await;
+        }
+        started
+    }
+
+    /// Sends `signal` to the task's init (`all`: to every process of it).
+    pub async fn kill(&self, id: &str, signal: u32, all: bool) -> Result<(), RuntimeError> {
+        let signal = signal.to_string();
+        let mut args = vec!["kill"];
+        if all {
+            args.push("--all");
+        }
+        args.extend([id, signal.as_str()]);
+        let output = self.runc(true, &args).await?;
+        let err = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() || Self::missing(&output) || err.contains("not running") {
+            return Ok(());
+        }
+        Err(RuntimeError::Other(format!("runc kill {id}: {}", tail(&output.stderr))))
+    }
+
+    /// Waits up to `timeout` for the task to stop; `true` if it did (or has
+    /// no task).
+    pub async fn wait_exit(&self, id: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let pid = match self.state(id).await {
+            Ok(None | Some(TaskState { status: TaskStatus::Stopped { .. }, .. })) => return true,
+            Ok(Some(task)) => task.pid,
+            Err(_) => return false,
+        };
+        let Some(start) = start_time(pid) else { return true };
+        while start_time(pid) == Some(start) {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        true
+    }
+
+    /// Deletes the task (killing what is left), unmounts its root
+    /// filesystem and removes its bundle. Idempotent.
+    pub async fn delete(&self, id: &str) -> Result<(), RuntimeError> {
+        let output = self.runc(true, &["delete", "--force", id]).await?;
+        if !output.status.success() && !Self::missing(&output) {
+            return Err(RuntimeError::Other(format!("runc delete {id}: {}", tail(&output.stderr))));
+        }
+        self.forget(id);
+        let bundle = self.bundle(id);
+        let rootfs = bundle.join("rootfs");
+        if is_mount_point(&rootfs) {
+            nix::mount::umount2(&rootfs, MntFlags::MNT_DETACH).map_err(|e| other("unmount root filesystem", e))?;
+        }
+        match fs::remove_dir_all(&bundle) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(other("remove bundle", e)),
+        }
+    }
+
+    /// Wakes `tx` whenever a watched task is gone. Runs until `tx` closes.
+    pub fn watch(&self, tx: mpsc::Sender<()>) {
+        let watched = self.watched.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(WATCH_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if tx.is_closed() {
+                    return;
+                }
+                let gone: Vec<String> = {
+                    let mut map = watched.lock().unwrap_or_else(|p| p.into_inner());
+                    let gone: Vec<String> =
+                        map.iter().filter(|(_, w)| start_time(w.pid) != Some(w.start)).map(|(id, _)| id.clone()).collect();
+                    for id in &gone {
+                        map.remove(id);
+                    }
+                    gone
+                };
+                if !gone.is_empty() {
+                    tracing::debug!(tasks = ?gone, "direct tasks exited");
+                    let _ = tx.try_send(());
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runc_states_map_to_task_states() {
+        let state = |status: &str| RuncState { id: "i".into(), pid: 42, status: status.into() };
+        assert_eq!(task_state(&state("running")).status, TaskStatus::Running);
+        assert_eq!(task_state(&state("running")).pid, 42);
+        assert_eq!(task_state(&state("created")).status, TaskStatus::Created);
+        assert_eq!(task_state(&state("paused")).status, TaskStatus::Paused);
+        let stopped = task_state(&state("stopped"));
+        assert_eq!((stopped.status, stopped.pid), (TaskStatus::Stopped { exit_code: UNKNOWN_EXIT }, 0));
+        assert_eq!(task_state(&state("weird")).status, TaskStatus::Unknown);
+    }
+
+    #[test]
+    fn the_start_time_of_this_process_is_read_and_stable() {
+        let me = std::process::id();
+        let first = start_time(me);
+        assert!(first.is_some());
+        assert_eq!(start_time(me), first);
+        assert_eq!(start_time(u32::MAX), None);
+    }
+
+    #[test]
+    fn runc_lists_parse_including_the_empty_one() {
+        let none: Option<Vec<RuncState>> = serde_json::from_str("null").unwrap_or(Some(vec![]));
+        assert!(none.is_none());
+        let some: Option<Vec<RuncState>> = serde_json::from_str(
+            r#"[{"ociVersion":"1.2.0","id":"i-x-g1","pid":7,"status":"running","bundle":"/b","rootfs":"/b/rootfs","created":"2026-12-16T00:00:00Z","owner":"root"}]"#,
+        )
+        .unwrap_or_default();
+        assert_eq!(some.map(|v| (v[0].id.clone(), v[0].pid)), Some(("i-x-g1".to_owned(), 7)));
+    }
+
+    #[test]
+    fn error_tails_are_cut_on_a_character_boundary() {
+        let long = "é".repeat(MAX_ERROR);
+        let t = tail(long.as_bytes());
+        assert!(t.len() <= MAX_ERROR && t.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn only_one_root_filesystem_mount_is_accepted() {
+        let dir = std::env::temp_dir();
+        assert!(mount_rootfs(&[], &dir).is_err());
+        let m = Mount { r#type: "tmpfs".into(), source: "x".into(), target: String::new(), options: vec![] };
+        assert!(mount_rootfs(&[m], &dir).is_err());
+    }
+}

@@ -29,6 +29,11 @@ pub struct Config {
     pub nft_binary: PathBuf,
     /// Directories searched for `containerd-shim-runsc-v1` (gVisor).
     pub shim_search_path: Vec<PathBuf>,
+    /// `direct_runc`: the agent runs the tasks of the routers with runc
+    /// itself, without a containerd shim each (`agent`: as its children;
+    /// `systemd`: in transient systemd services, for an agent in a
+    /// sandboxed unit). `off` (the default): every task has a shim.
+    pub direct_runc: Option<crate::runtime::containerd::Launcher>,
     /// `storage.driver`.
     pub storage_driver: StorageKind,
     /// `storage.zfs_parent` (driver `zfs`), e.g. `tank/oxarium`.
@@ -96,6 +101,7 @@ impl Default for Config {
                 .iter()
                 .map(PathBuf::from)
                 .collect(),
+            direct_runc: None,
             storage_driver: StorageKind::Dir,
             zfs_parent: None,
             storage_dir: PathBuf::from("/var/lib/oxarium-node/volumes"),
@@ -174,6 +180,7 @@ struct FileConfig {
     cni_bin_dir: Option<PathBuf>,
     nft_binary: Option<PathBuf>,
     shim_search_path: Option<Vec<PathBuf>>,
+    direct_runc: Option<String>,
     storage_dir: Option<PathBuf>,
     disk_path: Option<PathBuf>,
     instance_dns: Option<Vec<String>>,
@@ -283,6 +290,14 @@ impl Config {
                 Some(_) => errors.push("storage.zfs_parent must be a dataset name such as tank/oxarium".to_owned()),
                 None => errors.push("storage.driver zfs needs storage.zfs_parent".to_owned()),
             }
+        }
+        match env("OXARIUM_NODE_DIRECT_RUNC").or(file.direct_runc).as_deref() {
+            None | Some("off") => c.direct_runc = None,
+            Some("agent") => c.direct_runc = Some(crate::runtime::containerd::Launcher::Agent),
+            Some("systemd") => {
+                c.direct_runc = Some(crate::runtime::containerd::Launcher::Systemd(PathBuf::from("systemd-run")));
+            }
+            Some(other) => errors.push(format!("direct_runc {other:?} must be off, agent or systemd")),
         }
         let list = |v: String| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
         if let Some(registries) = env("OXARIUM_NODE_INSECURE_REGISTRIES").map(list).or(file.insecure_registries) {

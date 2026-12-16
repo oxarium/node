@@ -15,6 +15,7 @@
 
 mod api;
 mod channel;
+mod direct;
 pub mod image;
 mod rootfs;
 pub mod spec;
@@ -52,9 +53,15 @@ use super::{
 };
 use crate::validate::{ImageRef, Sandbox};
 
+pub use self::direct::Launcher;
+use self::direct::Direct;
+
 const SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const PROCESS_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
 const RUNC_SHIM: &str = "io.containerd.runc.v2";
+/// On a container whose task the agent runs with runc itself
+/// ([`direct`]), value `runc`.
+const LABEL_RUNNER: &str = "oxarium.runner";
 const RUNSC_SHIM: &str = "io.containerd.runsc.v1";
 const RUNSC_SHIM_BINARY: &str = "containerd-shim-runsc-v1";
 const MAX_BLOB: usize = 4 * 1024 * 1024;
@@ -77,11 +84,16 @@ pub struct ContainerdConfig {
     pub cgroup_root: PathBuf,
     /// Registries (`host[:port]`) pulled from over plain HTTP. Dev only.
     pub insecure_registries: Vec<String>,
+    /// Run the tasks of host-network system containers (the routers) with
+    /// runc directly, without a shim ([`direct`]); `None`: every task has
+    /// a shim.
+    pub direct_runc: Option<Launcher>,
 }
 
 pub struct Containerd {
     channel: UdsChannel,
     config: ContainerdConfig,
+    direct: Option<Direct>,
 }
 
 fn status(e: tonic::Status) -> RuntimeError {
@@ -128,7 +140,17 @@ impl Containerd {
     pub fn new(config: ContainerdConfig) -> Result<Self, RuntimeError> {
         let channel = UdsChannel::new(config.socket.clone(), &config.namespace)
             .map_err(|e| RuntimeError::Other(format!("containerd channel: {e}")))?;
-        Ok(Self { channel, config })
+        let direct = match &config.direct_runc {
+            None => None,
+            Some(launcher) => match Direct::find_runc(&config.shim_search_path) {
+                Some(runc) => Some(Direct::new(runc, launcher.clone(), &config.run_dir)),
+                None => {
+                    tracing::warn!("runc not found in the shim search path; every task gets a shim");
+                    None
+                }
+            },
+        };
+        Ok(Self { channel, config, direct })
     }
 
     fn containers(&self) -> containers::containers_client::ContainersClient<UdsChannel> {
@@ -331,8 +353,12 @@ impl Containerd {
             .map(|suffix| self.config.log_dir.join(format!("{container_id}{suffix}")))
     }
 
-    /// The runtime (shim) name and the kind of a container.
-    async fn runtime_and_kind(&self, container_id: &str) -> Result<(Option<String>, WorkloadKind), RuntimeError> {
+    /// The runtime (shim) name and the kind of a container, and its OCI
+    /// spec if the agent runs its task itself ([`direct`]).
+    async fn runtime_and_kind(
+        &self,
+        container_id: &str,
+    ) -> Result<(Option<String>, WorkloadKind, Option<Vec<u8>>), RuntimeError> {
         let container = with_timeout(
             CALL_TIMEOUT,
             self.containers().get(containers::GetContainerRequest { id: container_id.to_owned() }),
@@ -342,7 +368,27 @@ impl Containerd {
         .container;
         let kind =
             WorkloadKind::from_label(container.as_ref().and_then(|c| c.labels.get(LABEL_KIND)).map(String::as_str));
-        Ok((container.and_then(|c| c.runtime).map(|r| r.name), kind))
+        let direct_spec = container
+            .as_ref()
+            .filter(|c| self.direct.is_some() && c.labels.get(LABEL_RUNNER).map(String::as_str) == Some("runc"))
+            .and_then(|c| c.spec.as_ref())
+            .map(|spec| spec.value.clone());
+        Ok((container.and_then(|c| c.runtime).map(|r| r.name), kind, direct_spec))
+    }
+
+    /// The direct runner, if it runs the task of this container.
+    fn direct_task(&self, container_id: &str) -> Option<&Direct> {
+        self.direct.as_ref().filter(|d| d.owns(container_id))
+    }
+
+    /// Whether the agent runs the task of a container it is creating itself:
+    /// host-network system containers on plain runc (no exec, no stdin).
+    fn runs_direct(&self, req: &CreateRequest) -> bool {
+        self.direct.is_some()
+            && req.kind == WorkloadKind::Container
+            && req.spec.sandbox == Sandbox::Runc
+            && req.builder.is_none()
+            && matches!(req.network, super::WorkloadNetwork::Host)
     }
 
     async fn rootfs_mounts(&self, container_id: &str) -> Result<Vec<api::containerd::types::Mount>, RuntimeError> {
@@ -409,6 +455,9 @@ impl Containerd {
     }
 
     async fn task(&self, container_id: &str) -> Result<Option<TaskState>, RuntimeError> {
+        if let Some(direct) = self.direct_task(container_id) {
+            return direct.state(container_id).await;
+        }
         match with_timeout(
             CALL_TIMEOUT,
             self.tasks().get(tasks::GetRequest { container_id: container_id.to_owned(), exec_id: String::new() }),
@@ -432,6 +481,11 @@ impl Containerd {
         signal: u32,
         all: bool,
     ) -> Result<(), RuntimeError> {
+        if exec_id.is_empty()
+            && let Some(direct) = self.direct_task(container_id)
+        {
+            return direct.kill(container_id, signal, all).await;
+        }
         match with_timeout(
             CALL_TIMEOUT,
             self.tasks().kill(tasks::KillRequest {
@@ -449,12 +503,18 @@ impl Containerd {
     }
 
     async fn wait_exit(&self, container_id: &str, timeout: Duration) -> bool {
+        if let Some(direct) = self.direct_task(container_id) {
+            return direct.wait_exit(container_id, timeout).await;
+        }
         let mut client = self.tasks();
         let wait = client.wait(tasks::WaitRequest { container_id: container_id.to_owned(), exec_id: String::new() });
         tokio::time::timeout(timeout, wait).await.is_ok()
     }
 
     async fn remove_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+        if let Some(direct) = self.direct_task(container_id) {
+            return direct.delete(container_id).await;
+        }
         match with_timeout(
             DELETE_TIMEOUT,
             self.tasks().delete(tasks::DeleteTaskRequest { container_id: container_id.to_owned() }),
@@ -609,13 +669,15 @@ impl RuntimeDriver for Containerd {
                 .await?
                 .into_inner()
                 .tasks;
-        let by_id: HashMap<&str, &self::api::containerd::v1::types::Process> =
-            processes.iter().map(|p| (p.id.as_str(), p)).collect();
+        let mut by_id: HashMap<String, TaskState> = processes.iter().map(|p| (p.id.clone(), task_state(p))).collect();
+        if let Some(direct) = &self.direct {
+            by_id.extend(direct.list().await?);
+        }
         Ok(listed
             .iter()
             .filter_map(|c| {
                 let mut w = observed(c)?;
-                w.task = by_id.get(c.id.as_str()).map(|p| task_state(p));
+                w.task = by_id.get(c.id.as_str()).cloned();
                 Some(w)
             })
             .collect())
@@ -712,6 +774,9 @@ impl RuntimeDriver for Containerd {
             if let Some(volume) = &req.volume {
                 labels.insert(LABEL_VOLUME.to_owned(), volume.clone());
             }
+            if self.runs_direct(req) {
+                labels.insert(LABEL_RUNNER.to_owned(), "runc".to_owned());
+            }
             let runtime_name = match req.spec.sandbox {
                 Sandbox::Runc => RUNC_SHIM,
                 Sandbox::Gvisor => RUNSC_SHIM,
@@ -752,7 +817,13 @@ impl RuntimeDriver for Containerd {
             self.remove_task(container_id).await?;
         }
         let mut mounts = self.rootfs_mounts(container_id).await?;
-        let (runtime, kind) = self.runtime_and_kind(container_id).await?;
+        let (runtime, kind, direct_spec) = self.runtime_and_kind(container_id).await?;
+        if let (Some(spec), Some(direct)) = (direct_spec, &self.direct) {
+            let [stdout, stderr] = self.log_paths(container_id);
+            create_log(&stdout)?;
+            create_log(&stderr)?;
+            return direct.start(container_id, &spec, &mounts, &stdout, &stderr).await;
+        }
         let gvisor = runtime.as_deref() == Some(RUNSC_SHIM);
         // The writable layer of an app is not durable (see `make_volatile`).
         if kind == WorkloadKind::App && volatile_supported() {
@@ -863,6 +934,9 @@ impl RuntimeDriver for Containerd {
     }
 
     async fn exec(&self, container_id: &str, req: ExecRequest) -> Result<ExecOutput, RuntimeError> {
+        if self.direct_task(container_id).is_some() {
+            return Err(RuntimeError::Other(format!("{container_id} runs without a shim: no exec")));
+        }
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let exec_id = format!("oxarium-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -1050,6 +1124,9 @@ impl RuntimeDriver for Containerd {
 
     fn watch_exits(&self) -> Option<mpsc::Receiver<()>> {
         let (tx, rx) = mpsc::channel(1);
+        if let Some(direct) = &self.direct {
+            direct.watch(tx.clone());
+        }
         let channel = self.channel.clone();
         let namespace = self.config.namespace.clone();
         tokio::spawn(async move {
