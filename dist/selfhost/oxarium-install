@@ -11,7 +11,9 @@
 #                                 --tls self-signed the platform's own hosts get them too) \
 #       [--version <v> [--base-url <url>] | --from <release dir>] [--sandbox gvisor|runc] \
 #       [--public-port <port>]   (443 is forwarded from another port: the console, sign-in and
-#                                 app URLs carry it; PUBLIC_EDGE_PORT)
+#                                 app URLs carry it; PUBLIC_EDGE_PORT) \
+#       [--direct-runc systemd]  (the agent runs the routers on runc without a containerd shim
+#                                 each, ~10 MiB less per router; OXARIUM_NODE_DIRECT_RUNC)
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>)
 #   oxarium-install rollback
 #   oxarium-install status
@@ -300,6 +302,7 @@ default_address() {
 cmd_install() {
   local domain="" s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
   local tls="" tls_cert="" tls_key="" from="" version="" base="$BASE_URL_DEFAULT" address="" sandbox=gvisor
+  local direct_runc=off
   local smtp_url_file="" mail_from="" insecure_registries="" insecure_uploads="" instance_hosts="" public_port=443
   local acme_email="" acme_directory=https://acme-v02.api.letsencrypt.org/directory
   while [ $# -gt 0 ]; do
@@ -320,6 +323,7 @@ cmd_install() {
       --base-url) base="$2" ;;
       --advertise-address) address="$2" ;;
       --sandbox) sandbox="$2" ;;
+      --direct-runc) direct_runc="$2" ;;
       --smtp-url-file) smtp_url_file="$2" ;;
       --mail-from) mail_from="$2" ;;
       --insecure-registry) insecure_registries="${insecure_registries:+$insecure_registries,}$2" ;;
@@ -348,6 +352,7 @@ cmd_install() {
     *) die "--tls takes only self-signed" ;;
   esac
   case "$sandbox" in gvisor | runc) ;; *) die "--sandbox is gvisor or runc" ;; esac
+  case "$direct_runc" in off | systemd) ;; *) die "--direct-runc is off or systemd" ;; esac
   [ -z "$acme_email" ] || [[ "$acme_email" =~ ^[^@[:space:],]+@[^@[:space:],]+\.[^@[:space:],]+$ ]] ||
     die "--acme-email must be an email address"
   [[ "$acme_directory" =~ ^https?://[^[:space:]]+$ ]] || die "--acme-directory must be an http(s) URL"
@@ -481,6 +486,7 @@ cmd_install() {
     [ -z "$insecure_registries" ] || echo "OXARIUM_NODE_INSECURE_REGISTRIES=$insecure_registries"
     [ -z "$insecure_uploads" ] || echo "OXARIUM_NODE_INSECURE_UPLOAD_HOSTS=$insecure_uploads"
     [ -z "$instance_hosts" ] || echo "OXARIUM_NODE_INSTANCE_HOSTS=$instance_hosts"
+    [ "$direct_runc" = off ] || echo "OXARIUM_NODE_DIRECT_RUNC=$direct_runc"
   } > "$ETC/node.env"
   printf '[Service]\nEnvironmentFile=%s/node.env\n' "$ETC" > "$UNITS/oxarium-node.service.d/oxarium.conf"
   if [ ! -f /var/lib/oxarium-node/node.json ]; then
