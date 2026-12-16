@@ -9,6 +9,7 @@
 # Build with images/static/build.sh (it compiles the binary first).
 FROM scratch
 COPY oxarium-static /oxarium-static
+COPY LICENSE THIRD-PARTY-NOTICES.md /
 # The directory exists (and holds a placeholder page) also in the base.
 COPY srv/ /srv/
 USER 65532:65532

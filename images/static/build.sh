@@ -26,6 +26,7 @@ else
     sh -c "cp /target/release/oxarium-static /out/ && chown $(id -u):$(id -g) /out/oxarium-static"
 fi
 cp -r "$here/srv" "$here/Dockerfile" "$context/"
+cp "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$context/"
 docker build -q --pull=false -t "$LOCAL" "$context" >/dev/null
 
 if [ -z "$REGISTRY" ]; then

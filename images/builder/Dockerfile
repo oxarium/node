@@ -14,6 +14,7 @@ ARG BUILDKIT_IMAGE=moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3
 FROM ${BUILDKIT_IMAGE}
 COPY oxarium-build /usr/local/bin/oxarium-build
 COPY templates/ /usr/share/oxarium-builder/templates/
+COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/oxarium-build/
 # Registries spoken to over plain HTTP (comma separated `host[:port]`).
 # Empty in a release image; a development stack names its local registry.
 ARG HTTP_REGISTRIES=""

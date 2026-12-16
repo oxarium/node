@@ -34,6 +34,7 @@ else
     sh -c "cp /target/release/oxarium-build /out/ && chown $(id -u):$(id -g) /out/oxarium-build"
 fi
 cp -r "$here/templates" "$here/Dockerfile" "$context/"
+cp "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$context/"
 docker build -q --pull=false --build-arg HTTP_REGISTRIES="${HTTP_REGISTRIES:-}" -t "$LOCAL" "$context" >/dev/null
 
 if [ -z "$REGISTRY" ]; then

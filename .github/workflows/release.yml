@@ -44,6 +44,13 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0-edge.${GITHUB_SHA::7}"; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
+      # Licence notices of what the binaries (agent, builder, static) link, from Cargo.lock.
+      - name: Third-party notices
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --filter-platform "$TARGET" \
+            | python3 scripts/third_party.py --package oxarium-node --package oxarium-build \
+                --package oxarium-static > THIRD-PARTY-NOTICES.md
       # [profile.release]: opt-level "s", fat LTO, codegen-units 1, strip, panic abort.
       - name: Build the agent
         run: cargo build --release --locked --target "$TARGET" --bin oxarium-node
@@ -56,6 +63,7 @@ jobs:
           if readelf -S "$f" | grep -q '\.debug_info'; then echo "not stripped" >&2; exit 1; fi
           "$f" version
           mkdir -p release-out && cp "$f" "release-out/oxarium-node-${{ steps.v.outputs.version }}-linux-amd64"
+          cp LICENSE THIRD-PARTY-NOTICES.md release-out/
           (cd release-out && sha256sum oxarium-node-* > SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: oxarium-node-linux-amd64, path: release-out/, retention-days: 14 }
@@ -83,6 +91,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: matrix.image != 'postgres'
         with: { key: "${{ env.TARGET }}-${{ matrix.image }}" }
+      # build.sh copies the notices into the image (builder, static).
+      - name: Third-party notices
+        if: matrix.image != 'postgres'
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --filter-platform "$TARGET" \
+            | python3 scripts/third_party.py --package oxarium-node --package oxarium-build \
+                --package oxarium-static > THIRD-PARTY-NOTICES.md
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         if: env.PUBLISH == 'true'
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
@@ -132,7 +148,8 @@ jobs:
         run: |
           set -euo pipefail
           cat in/image-*.txt > in/IMAGES
-          (cd in && sha256sum oxarium-node-* IMAGES > SHA256SUMS)   # covers IMAGES too
+          (cd in && sha256sum oxarium-node-* IMAGES LICENSE THIRD-PARTY-NOTICES.md > SHA256SUMS)   # covers IMAGES too
           pre=""; [[ "$GITHUB_REF_NAME" == v0.* ]] && pre=--prerelease
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $pre \
-            --title "$GITHUB_REF_NAME" --notes-file in/IMAGES in/oxarium-node-* in/SHA256SUMS in/IMAGES
+            --title "$GITHUB_REF_NAME" --notes-file in/IMAGES in/oxarium-node-* in/SHA256SUMS in/IMAGES \
+            in/LICENSE in/THIRD-PARTY-NOTICES.md
