@@ -212,7 +212,7 @@ fi # D3
 if ! skip D4; then
 say "D4. sleep after idle; the first connection through the router wakes it; console wakes it too"
 # A database goes to sleep only once its first base backup is stored, and that
-# backup took 330 s on a loaded host (claude2-17 B3): wait for the backup (it is
+# backup took 330 s on a loaded host: wait for the backup (it is
 # listed once finished), then time the sleep from there.
 t=$(now)
 first_backup() { [ "$(ok GET "/v1/databases/$D1/backups" | jq '.data | length')" -ge 1 ]; }

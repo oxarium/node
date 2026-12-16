@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control-plane API latency under load (claude4 order 07 #19, order 11) against a running
+# Control-plane API latency under load against a running
 # integration stack (dev/int-stack.sh up). oha goes straight to the backend container (no
 # proxy) with the operator's session cookie, so this measures the API and its control
 # Postgres only.
@@ -18,7 +18,7 @@
 # keeps oha's JSON per run.
 #
 # Timed passes wait for a quiet host first: 1-minute load < MAX_LOAD (8), cpu PSI avg10 < 15 %,
-# io < 10 %, and, when CHANNEL_LOG names the shared Rust channel's log, no job running there
+# io < 10 %, and, when CHANNEL_LOG names a build queue's log, no job running there
 # and none finished in the last 60 s. QUIET_WAIT_S (900) bounds the wait; the run goes on
 # after it with a note, so read the printed PSI before trusting absolute numbers.
 set -euo pipefail
@@ -31,7 +31,7 @@ OUT="${OUT:-${TMPDIR:-/tmp}/int-api-load}"
 mkdir -p "$OUT"
 CC="${CC:-10}"
 MIX="${MIX:-me projects project environments services alerts status}"
-CHANNEL_LOG="${CHANNEL_LOG:-$root/../briefs/rust-channel.log}"
+CHANNEL_LOG="${CHANNEL_LOG:-}"
 command -v oha >/dev/null || fail "oha is not installed"
 
 psi() { awk -v k="$1" '$1 == "some" { split($2, a, "="); print k " " a[2] "%" }' "/proc/pressure/$1"; }

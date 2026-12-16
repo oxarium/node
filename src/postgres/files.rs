@@ -341,8 +341,8 @@ pub fn walg_config(backup: &BackupSpec, prefix: &str) -> String {
 /// default 16 otherwise. Every WAL switch (each sleep, the five-minute
 /// `archive_timeout`, a base backup's start and stop) writes out the rest of
 /// the segment: with 16 MiB segments a small database writes 16-48 MiB per
-/// sleep or backup, nearly all of its disk writes (claude4-07 #14: 50 sleeping
-/// databases on one node wrote ~350 MB each). A cluster keeps its size for
+/// sleep or backup, nearly all of its disk writes (50 sleeping databases on one
+/// node wrote ~350 MB each). A cluster keeps its size for
 /// life, through restores, moves and tier changes ([`WAL_SEGMENT_STATE`]).
 pub fn new_wal_segment_mib(spec: &PostgresSpec) -> Option<u32> {
     match spec.backup.as_ref().map(|b| b.mode) {
