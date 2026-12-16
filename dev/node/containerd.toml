@@ -3,7 +3,23 @@
 version = 3
 root = "/var/lib/containerd"
 state = "/run/containerd"
-disabled_plugins = ["io.containerd.grpc.v1.cri"]
+# Plugins the agent never uses (it talks to containers, content, events,
+# images, leases, snapshots, tasks, transfer and version): CRI and its pod
+# sandboxes, NRI, tracing, metrics, pprof, the restart monitor and the erofs
+# mount handler: about 1.5-2 MiB less resident.
+disabled_plugins = [
+  "io.containerd.grpc.v1.cri",
+  "io.containerd.cri.v1.images",
+  "io.containerd.cri.v1.runtime",
+  "io.containerd.podsandbox.controller.v1.podsandbox",
+  "io.containerd.nri.v1.nri",
+  "io.containerd.ttrpc.v1.otelttrpc",
+  "io.containerd.metrics.v1.grpc-prometheus",
+  "io.containerd.metrics.v1.grpc-otel",
+  "io.containerd.http.v1.pprof",
+  "io.containerd.monitor.container.v1.restart",
+  "io.containerd.mount-handler.v1.erofs",
+]
 
 [grpc]
   address = "/run/containerd/containerd.sock"
