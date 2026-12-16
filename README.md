@@ -26,4 +26,6 @@ Release builds are a single static musl binary (`x86_64-unknown-linux-musl`).
 
 ## Licence
 
-Not chosen yet. Until a `LICENSE` file is added, no licence is granted.
+[GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). If you run a modified
+version as a network service, its users must be able to get its source. Contributions: see
+[CONTRIBUTING.md](CONTRIBUTING.md).
