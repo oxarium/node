@@ -97,6 +97,8 @@ services:
       OXARIUM_NODE_ADVERTISE_ADDRESS: 172.29.0.20
       OXARIUM_NODE_LOG_FORMAT: json
       OXARIUM_NODE_INSECURE_REGISTRIES: ${OXARIUM_INSECURE_REGISTRIES:-}
+      # The routers run on runc without a containerd shim each (~10 MiB less per router).
+      OXARIUM_NODE_DIRECT_RUNC: ${OXARIUM_NODE_DIRECT_RUNC:-agent}
     volumes:
       - node:/var/lib/oxarium-node
       - agent:/opt/oxarium-agent:ro
