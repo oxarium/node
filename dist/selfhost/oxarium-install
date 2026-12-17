@@ -118,7 +118,7 @@ stage_release() { # from version base_url
     fetch "$base/v$version/SHA256SUMS" "$TMP/SHA256SUMS"
     fetch "$base/v$version/$name" "$TMP/$name"
     (cd "$TMP" && grep " $name\$" SHA256SUMS | sha256sum -c --quiet -) || die "checksum mismatch for $name"
-    mkdir -p "$TMP/release" && tar -C "$TMP/release" -xzf "$TMP/$name" --strip-components=1
+    mkdir -p "$TMP/release" && tar -C "$TMP/release" --no-same-owner -xzf "$TMP/$name" --strip-components=1
     src="$TMP/release"
   fi
   for f in oxarium-backend oxarium-node manifest.json db-roles.sql dashboard/index.html selfhost/oxarium-install; do
@@ -133,6 +133,9 @@ stage_release() { # from version base_url
   if [ ! -d "$dest" ]; then
     install -d -m 0755 "$PREFIX/releases"
     cp -a "$src" "$dest.partial"
+    # Root-owned whatever the source was (a release unpacked by a user, an archive with owners):
+    # these binaries and scripts run as root.
+    chown -R root:root "$dest.partial"
     chmod -R go-w "$dest.partial" && chmod 0755 "$dest.partial" "$dest.partial/oxarium-backend" "$dest.partial/oxarium-node"
     find "$dest.partial/dashboard" -type d -exec chmod 0755 {} + && find "$dest.partial/dashboard" -type f -exec chmod 0644 {} +
     mv -T "$dest.partial" "$dest"
