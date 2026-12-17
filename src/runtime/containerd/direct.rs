@@ -42,6 +42,8 @@ pub const UNKNOWN_EXIT: u32 = 255;
 const RUNC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes of runc's error output kept in an error.
 const MAX_ERROR: usize = 2000;
+/// `PATH` of the runc commands (runc looks up nothing else).
+const RUNC_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// A running task: its pid and the start time the kernel recorded for it
 /// (so a reused pid is not mistaken for it).
@@ -209,6 +211,9 @@ impl Direct {
             }
             _ => tokio::process::Command::new(&self.runc),
         };
+        // runc (and systemd-run) get no environment of the agent's: the workload's comes from
+        // its spec only, as under the shim.
+        command.env_clear().env("PATH", RUNC_PATH);
         command.arg("--root").arg(&self.root).stdin(Stdio::null()).kill_on_drop(true);
         let direct_logs = match (&self.launcher, changes) {
             (Launcher::Systemd(_), true) => None,
