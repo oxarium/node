@@ -2,6 +2,11 @@
 # WireGuard tools + nftables (+ gVisor), running oxarium-node. Every download
 # is pinned to a version with all known CVEs fixed and verified by checksum
 # (see SECURITY.md for the CVE table).
+# containerd daemon without the plugins the agent never uses (dist/containerd/build.sh).
+FROM golang:1.26.11-trixie@sha256:9d04cecbc3a5e9781700b86e19d52cb120f13a4bd201f5efb35de29e4c25ba1d AS containerd
+COPY dist/containerd/build.sh /build.sh
+RUN /build.sh /out
+
 FROM debian:trixie-slim
 
 ARG NFTABLES_VERSION=1.1.3-1
@@ -24,6 +29,10 @@ RUN curl -fsSL -o /tmp/containerd.tgz \
  && echo "${CONTAINERD_SHA256}  /tmp/containerd.tgz" | sha256sum -c - \
  && tar -C /usr/local -xzf /tmp/containerd.tgz \
  && rm /tmp/containerd.tgz
+
+# The daemon built above replaces upstream's (ctr and the runc shim stay upstream's).
+COPY --from=containerd /out/containerd /usr/local/bin/containerd
+COPY --from=containerd /out/containerd.LICENSE /out/containerd.NOTICE /usr/local/share/doc/containerd/
 
 ARG RUNC_VERSION=1.6.0
 ARG RUNC_SHA256=84da88622bbfa6dcccf52262ef52e81847ff5831190be71fdc7db1358bd199a4
