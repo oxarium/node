@@ -12,8 +12,9 @@
 #       [--version <v> [--base-url <url>] | --from <release dir>] [--sandbox gvisor|runc] \
 #       [--public-port <port>]   (443 is forwarded from another port: the console, sign-in and
 #                                 app URLs carry it; PUBLIC_EDGE_PORT) \
-#       [--direct-runc systemd]  (the agent runs the routers on runc without a containerd shim
-#                                 each, ~10 MiB less per router; OXARIUM_NODE_DIRECT_RUNC)
+#       [--direct-runc systemd|off]  (default systemd: the agent runs the routers on runc
+#                                 without a containerd shim each, ~10 MiB less per router;
+#                                 OXARIUM_NODE_DIRECT_RUNC)
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>)
 #   oxarium-install rollback
 #   oxarium-install status
@@ -21,7 +22,8 @@
 #
 # A release is a directory (or oxarium-<v>-linux-amd64.tar.gz) holding oxarium-backend,
 # oxarium-node, dashboard/, db-roles.sql, selfhost/ (units, configs, this script) and
-# manifest.json ({"version", "images": {"router", "http_router", "postgres"}}).
+# manifest.json ({"version", "images": {"router", "http_router", "postgres"}}); and, from the
+# release workflow, containerd (node dist/containerd/build.sh), put over the upstream daemon.
 #
 # Development and tests only: --insecure-registry <host:port>, --insecure-upload-host <host:port>
 # and --instance-hosts <name=ip,...> are passed to the agent.
@@ -194,6 +196,12 @@ install_runtime() { # sandbox
   fetch "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-amd64.tar.gz" "$TMP/containerd.tgz"
   check_sum sha256 "$CONTAINERD_SHA256" "$TMP/containerd.tgz"
   tar -C /usr/local -xzf "$TMP/containerd.tgz"
+  # The release's daemon: the same version without the plugins the agent never uses
+  # (node dist/containerd/build.sh), ~6 MiB less resident. ctr and the shim stay upstream's.
+  if [ -f "$RELEASE_DIR/containerd" ]; then
+    install -m 0755 "$RELEASE_DIR/containerd" /usr/local/bin/containerd
+    log "containerd daemon from the release ($(/usr/local/bin/containerd --version | awk '{print $3}'))"
+  fi
   fetch "https://github.com/opencontainers/runc/releases/download/v$RUNC_VERSION/runc.amd64" "$TMP/runc"
   check_sum sha256 "$RUNC_SHA256" "$TMP/runc"
   install -m 0755 "$TMP/runc" /usr/local/sbin/runc
@@ -235,6 +243,30 @@ setup_postgres() { # owner_pw app_pw
 # installer owns conf.d/oxarium.conf; an operator's settings go in a later
 # file (e.g. zz-local.conf) and win. Reload; a setting that needs a restart
 # gets one under a backend hold, so no request fails.
+# On upgrade: the release's containerd daemon and settings, when they changed. Restarting
+# containerd leaves every workload running (shims and directly run tasks do not need it).
+apply_containerd() {
+  [ -f "$ETC/.installed-containerd" ] || return 0
+  local changed=false
+  if [ -f "$RELEASE_DIR/containerd" ] && ! cmp -s "$RELEASE_DIR/containerd" /usr/local/bin/containerd; then
+    install -m 0755 "$RELEASE_DIR/containerd" /usr/local/bin/containerd.new
+    mv -f /usr/local/bin/containerd.new /usr/local/bin/containerd
+    changed=true
+  fi
+  if ! cmp -s "$RELEASE_DIR/selfhost/containerd.toml" /etc/containerd/config.toml; then
+    install -m 0644 "$RELEASE_DIR/selfhost/containerd.toml" /etc/containerd/config.toml
+    changed=true
+  fi
+  if $changed; then
+    log "containerd: new daemon or settings"
+    systemctl restart containerd
+  fi
+  # Servers installed before --direct-runc get its default once; a setting written stays.
+  if [ -f "$ETC/node.env" ] && ! grep -q '^OXARIUM_NODE_DIRECT_RUNC=' "$ETC/node.env"; then
+    echo "OXARIUM_NODE_DIRECT_RUNC=systemd" >> "$ETC/node.env"
+  fi
+}
+
 apply_postgres_conf() {
   local conf="/etc/postgresql/$PG_MAJOR/main/conf.d" unit="postgresql@$PG_MAJOR-main"
   local new="$RELEASE_DIR/selfhost/postgresql.conf" cur="$conf/oxarium.conf"
@@ -302,7 +334,7 @@ default_address() {
 cmd_install() {
   local domain="" s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
   local tls="" tls_cert="" tls_key="" from="" version="" base="$BASE_URL_DEFAULT" address="" sandbox=gvisor
-  local direct_runc=off
+  local direct_runc=systemd
   local smtp_url_file="" mail_from="" insecure_registries="" insecure_uploads="" instance_hosts="" public_port=443
   local acme_email="" acme_directory=https://acme-v02.api.letsencrypt.org/directory
   while [ $# -gt 0 ]; do
@@ -486,7 +518,7 @@ cmd_install() {
     [ -z "$insecure_registries" ] || echo "OXARIUM_NODE_INSECURE_REGISTRIES=$insecure_registries"
     [ -z "$insecure_uploads" ] || echo "OXARIUM_NODE_INSECURE_UPLOAD_HOSTS=$insecure_uploads"
     [ -z "$instance_hosts" ] || echo "OXARIUM_NODE_INSTANCE_HOSTS=$instance_hosts"
-    [ "$direct_runc" = off ] || echo "OXARIUM_NODE_DIRECT_RUNC=$direct_runc"
+    echo "OXARIUM_NODE_DIRECT_RUNC=$direct_runc"
   } > "$ETC/node.env"
   printf '[Service]\nEnvironmentFile=%s/node.env\n' "$ETC" > "$UNITS/oxarium-node.service.d/oxarium.conf"
   if [ ! -f /var/lib/oxarium-node/node.json ]; then
@@ -544,6 +576,7 @@ cmd_upgrade() {
     install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"
   done
   systemctl daemon-reload
+  apply_containerd
   if ! switch_to "$new"; then
     log "release $new is not healthy: back to $old"
     switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"

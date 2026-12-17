@@ -4,11 +4,15 @@
 # locally it takes debug binaries for tests.
 #
 #   make-release.sh --version 0.1.0 --out DIR --backend BIN --node BIN --dashboard DIR \
-#       --router-image REF@sha256:… --http-router-image REF@sha256:… --postgres-image REF@sha256:… [--tar]
+#       --router-image REF@sha256:… --http-router-image REF@sha256:… --postgres-image REF@sha256:… \
+#       [--containerd BIN] [--tar]
+#   --containerd: the daemon from dist/containerd/build.sh (the release workflow's containerd
+#   artifact; containerd.LICENSE and containerd.NOTICE next to it). oxarium-install puts it over
+#   the upstream one.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" tar=false
+version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" containerd="" tar=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="$2" ;;
@@ -19,6 +23,7 @@ while [ $# -gt 0 ]; do
     --router-image) router="$2" ;;
     --http-router-image) http_router="$2" ;;
     --postgres-image) postgres="$2" ;;
+    --containerd) containerd="$2" ;;
     --tar) tar=true; shift; continue ;;
     *) echo "make-release.sh: unknown argument $1" >&2; exit 2 ;;
   esac
@@ -35,6 +40,10 @@ done
 rm -rf "$out" && mkdir -p "$out/selfhost"
 install -m 0755 "$backend" "$out/oxarium-backend"
 install -m 0755 "$node" "$out/oxarium-node"
+if [ -n "$containerd" ]; then
+  install -m 0755 "$containerd" "$out/containerd"
+  for f in LICENSE NOTICE; do install -m 0644 "$(dirname "$containerd")/containerd.$f" "$out/containerd.$f"; done
+fi
 cp -a "$dashboard" "$out/dashboard"
 install -m 0644 "$root/backend/scripts/db-roles.sql" "$out/db-roles.sql"
 install -m 0755 "$here/oxarium-install" "$out/selfhost/oxarium-install"
