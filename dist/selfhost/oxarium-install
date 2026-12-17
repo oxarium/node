@@ -23,9 +23,9 @@
 #       [--telegram-bot-token-file <f> --telegram-bot-username <name>] \
 #       [--analytics embedded|full|off]  (default embedded: inside the backend; full runs
 #                                 oxa-analytics as oxarium-analytics.service, ~50 MiB more) \
-#       [--local-s3]              (instead of --s3-*: Garage on this server as the backup storage;
-#                                 backups then stay on this server)
-#   oxarium-install garage-dry-run --address <ip> --dir <dir>
+#       [--local-s3]              (instead of --s3-*: Garage on this server as the backup storage,
+#                                 on the instance bridge only; backups then stay on this server)
+#   oxarium-install garage-dry-run --address <bridge gateway ip> --dir <dir>
 #                                 (downloads and checks Garage, writes its configuration and unit
 #                                 into <dir> and prints the setup steps; starts nothing)
 #   Secrets are only read from files (never from arguments), written 0600 and never printed.
@@ -449,8 +449,10 @@ garage_fetch() { # dest
   check_sum sha256 "$GARAGE_SHA256" "$1"
 }
 
-# Garage's configuration: one node, S3 API on the server's address (path-style), RPC and admin
-# API on loopback only, secrets in files of their own (Garage refuses world-readable ones).
+# Garage's configuration: one node, S3 API on the instance bridge's gateway (path-style; the
+# backend reaches it locally, the node agent lets only database instances in, and it never
+# listens on the public address), RPC and admin API on loopback only, secrets in files of their
+# own (Garage refuses world-readable ones).
 garage_config() { # address etc_dir
   cat <<EOF
 # Written by oxarium-install (--local-s3). One node; backups stay on this server.
@@ -680,12 +682,6 @@ cmd_install() {
   RELEASE_DIR="$PREFIX/releases/$v"
   log "release $v"
   install_runtime "$sandbox"
-  if $local_s3; then
-    install_garage "$address"
-    storage=true s3_endpoint="http://$address:$GARAGE_S3_PORT" s3_region=garage s3_bucket=$GARAGE_BUCKET
-    s3_key_id=$GARAGE_KEY_ID s3_secret=$GARAGE_SECRET s3_path_style=true
-    GARAGE_SECRET=""
-  fi
 
   if [ "$tls" = self-signed ]; then
     make_self_signed "$domain"
@@ -824,6 +820,32 @@ cmd_install() {
   fi
   systemctl daemon-reload
   systemctl enable -q --now oxarium-node
+
+  if $local_s3; then
+    # Garage listens on the instance bridge's gateway only (the agent brings the bridge up when
+    # OXARIUM_NODE_LOCAL_STORAGE_PORT is set): never on the public address.
+    local gateway="" i
+    for i in $(seq 1 60); do
+      gateway=$(ip -4 -o addr show dev oxarium-br0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+      [ -z "$gateway" ] || break
+      sleep 2
+    done
+    [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the node agent did not bring up oxarium-br0 (journalctl -u oxarium-node)"
+    install_garage "$gateway"
+    {
+      echo "BACKUP_S3_ENDPOINT=http://$gateway:$GARAGE_S3_PORT"
+      echo "BACKUP_S3_REGION=garage"
+      echo "BACKUP_S3_BUCKET=$GARAGE_BUCKET"
+      echo "BACKUP_S3_ACCESS_KEY_ID=$GARAGE_KEY_ID"
+      echo "BACKUP_S3_SECRET_ACCESS_KEY=$GARAGE_SECRET"
+      echo "BACKUP_S3_FORCE_PATH_STYLE=true"
+    } >> "$ETC/backend.env"
+    GARAGE_SECRET=""
+    storage=true
+    # The sockets stay open: requests wait for the restart instead of failing.
+    systemctl restart oxarium-backend
+    healthy "$v" 180 || die "the backend did not become healthy with the local storage (journalctl -u oxarium-backend)"
+  fi
 
   log "waiting for the edge (the agent pulls and starts the HTTP router)"
   local deadline=$((SECONDS + 300))

@@ -1,11 +1,14 @@
 [Unit]
 Description=Oxarium local object storage (Garage: backups, WAL archive, logs)
 Documentation=https://garagehq.deuxfleurs.fr/documentation/
-# Installed only with oxarium-install --local-s3. S3 API on the server's address, port 3900
-# (keys required; the node agent lets only database instances reach it); RPC and admin API on
-# loopback. Its configuration and secrets live in /etc/oxarium-garage, apart from the platform's.
-After=network-online.target
+# Installed only with oxarium-install --local-s3. S3 API on the instance bridge's gateway, port
+# 3900 (keys required; the node agent brings the bridge up and lets only database instances
+# reach it; never the public address); RPC and admin API on loopback. Its configuration and
+# secrets live in /etc/oxarium-garage, apart from the platform's.
+After=network-online.target oxarium-node.service
 Wants=network-online.target
+# At boot the bridge's address appears once the agent has its network: retry until then.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -15,7 +18,7 @@ ExecStart=/usr/local/bin/oxarium-garage -c /etc/oxarium-garage/garage.toml serve
 StateDirectory=oxarium/garage/meta oxarium/garage/data
 StateDirectoryMode=0700
 Restart=always
-RestartSec=2
+RestartSec=5
 TimeoutStopSec=30
 MemoryMax=256M
 TasksMax=256
