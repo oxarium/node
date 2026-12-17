@@ -487,7 +487,7 @@ api_bind_addr = "$1:$GARAGE_S3_PORT"
 [admin]
 api_bind_addr = "127.0.0.1:3903"
 admin_token_file = "$2/admin_token"
-# /metrics answers only with a token (the admin token); nothing reads it.
+# /metrics needs a token and none is set, so it stays closed (403); nothing reads it.
 metrics_require_token = true
 EOF
 }
