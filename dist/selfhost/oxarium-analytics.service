@@ -1,0 +1,50 @@
+[Unit]
+Description=Oxarium analytics (full mode: raw events, explorer, funnels)
+Documentation=https://github.com/oxarium/contract/blob/main/insights.md
+# Installed only with oxarium-install --analytics full. The backend reaches it over
+# /run/oxarium/analytics.sock (0660, group oxarium-analytics, which only the backend joins).
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=oxarium-analytics
+Group=oxarium-analytics
+EnvironmentFile=/etc/oxarium/analytics.env
+ExecStart=/opt/oxarium/current/oxa-analytics
+RuntimeDirectory=oxarium
+RuntimeDirectoryMode=0750
+StateDirectory=oxarium/analytics
+StateDirectoryMode=0700
+Restart=always
+RestartSec=2
+TimeoutStopSec=30
+MemoryMax=256M
+TasksMax=128
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Unix for the backend; IP only for the copy to backup storage.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

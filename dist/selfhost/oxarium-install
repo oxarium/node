@@ -14,7 +14,16 @@
 #                                 app URLs carry it; PUBLIC_EDGE_PORT) \
 #       [--direct-runc systemd|off]  (default systemd: the agent runs the routers on runc
 #                                 without a containerd shim each, ~10 MiB less per router;
-#                                 OXARIUM_NODE_DIRECT_RUNC)
+#                                 OXARIUM_NODE_DIRECT_RUNC) \
+#       [--admin-email <a> --admin-name <n> --admin-password-file <f> [--workspace-name <w>]]
+#                                 (the first account, made through the setup API; without it the
+#                                 one-time setup link is printed) \
+#       [--github-oauth-client-id <id> --github-oauth-client-secret-file <f>] \
+#       [--google-oauth-client-id <id> --google-oauth-client-secret-file <f>] \
+#       [--telegram-bot-token-file <f> --telegram-bot-username <name>] \
+#       [--analytics embedded|full|off]  (default embedded: inside the backend; full runs
+#                                 oxa-analytics as oxarium-analytics.service, ~50 MiB more)
+#   Secrets are only read from files (never from arguments), written 0600 and never printed.
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>)
 #   oxarium-install rollback
 #   oxarium-install status
@@ -62,6 +71,22 @@ fetch() { # url dest
 }
 check_sum() { # algo expected file
   echo "$2  $3" | "${1}sum" -c --quiet - >/dev/null 2>&1 || die "checksum mismatch for $(basename "$3") (not installed)"
+}
+
+# A value for a KEY=value line of an environment file: one line, no control characters
+# (a newline would add a setting of its own).
+one_line() { # what value
+  case "$2" in *[[:cntrl:]]*) die "$1 must be one line without control characters" ;; esac
+  printf '%s' "$2"
+}
+# A secret from a file: its first line, without the line ending. Never printed.
+secret_from() { # what file
+  [ -r "$2" ] || die "$1: cannot read $2"
+  local v
+  IFS= read -r v < "$2" || [ -n "$v" ] || die "$1: $2 is empty"
+  v=${v%$'\r'}
+  [ -n "$v" ] || die "$1: $2 is empty"
+  one_line "$1" "$v"
 }
 
 # --- release handling ---------------------------------------------------------
@@ -138,6 +163,11 @@ healthy() { # version timeout_s
 switch_to() { # version
   write_release_env "$1"
   point current "$1"
+  # Full analytics runs from the release too (its socket is back before the backend asks).
+  if [ -f "$UNITS/oxarium-analytics.service" ]; then
+    [ -x "$PREFIX/releases/$1/oxa-analytics" ] || return 1
+    systemctl restart oxarium-analytics
+  fi
   systemctl restart oxarium-backend
   healthy "$1" 120 || return 1
   systemctl restart oxarium-node
@@ -156,7 +186,8 @@ preflight() {
   [ "$limit" != max ] && [ $((limit / 1024)) -lt "$mem_kb" ] && mem_kb=$((limit / 1024))
   [ "$mem_kb" -ge $((900 * 1024)) ] || die "at least 900 MiB of memory is required ($((mem_kb / 1024)) MiB here)"
   MEM_MB=$((mem_kb / 1024))
-  if command -v ss >/dev/null && ss -Htln | awk '{print $4}' | grep -Eq '(^|:)(80|443|8080|8081|8443)$'; then
+  # grep reads all of its input (no -q in a pipe: pipefail would turn an early exit into "free").
+  if command -v ss >/dev/null && [ -n "$(ss -Htln | awk '{print $4}' | grep -E '(^|:)(80|443|8080|8081|8443)$')" ]; then
     die "one of the ports 80, 443, 8080, 8081, 8443 is in use"
   fi
   [ -e "$PREFIX/current" ] && die "already installed (use: oxarium-install upgrade)"
@@ -231,9 +262,8 @@ setup_postgres() { # owner_pw app_pw
   install -d -m 0755 "$conf"
   install -m 0644 "$RELEASE_DIR/selfhost/postgresql.conf" "$conf/oxarium.conf"
   systemctl restart "postgresql@$PG_MAJOR-main"
-  local i
-  for i in $(seq 1 30); do runuser -u postgres -- pg_isready -q && break; sleep 1; done
-  runuser -u postgres -- psql -qAt -c "SELECT 1 FROM pg_database WHERE datname = 'oxarium'" | grep -q 1 ||
+  for _ in $(seq 1 30); do runuser -u postgres -- pg_isready -q && break; sleep 1; done
+  [ "$(runuser -u postgres -- psql -qAt -c "SELECT 1 FROM pg_database WHERE datname = 'oxarium'")" = 1 ] ||
     runuser -u postgres -- createdb oxarium
   runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 -d oxarium -v owner_password="$1" -v app_password="$2" \
     -f - < "$RELEASE_DIR/db-roles.sql" >/dev/null
@@ -281,16 +311,16 @@ apply_postgres_conf() {
   pending=$(runuser -u postgres -- psql -qAt -c "SELECT count(*) FROM pg_settings WHERE pending_restart" 2>/dev/null || echo 0)
   if [ "${pending:-0}" -gt 0 ]; then
     log "control-plane Postgres: restart for $pending setting(s), API held"
-    local marker=/run/oxarium-backend/db-hold-ready i
+    local marker=/run/oxarium-backend/db-hold-ready
     rm -f "$marker"
     systemctl kill -s USR1 oxarium-backend.service
-    for i in $(seq 1 50); do [ -e "$marker" ] && break; sleep 0.2; done
+    for _ in $(seq 1 50); do [ -e "$marker" ] && break; sleep 0.2; done
     if ! systemctl restart "$unit"; then
       log "control-plane Postgres did not start with the new settings: previous ones back"
       if [ -n "$old" ]; then install -m 0644 "$old" "$cur"; else rm -f "$cur"; fi
       systemctl restart "$unit" || true
     fi
-    for i in $(seq 1 60); do runuser -u postgres -- pg_isready -q && break; sleep 0.25; done
+    for _ in $(seq 1 60); do runuser -u postgres -- pg_isready -q && break; sleep 0.25; done
     systemctl kill -s USR2 oxarium-backend.service
   fi
   if [ -n "$old" ]; then rm -f "$old"; fi
@@ -327,6 +357,57 @@ with_backend_env() {
   )
 }
 
+# The first account (owner of the first workspace and the instance's operator), through the
+# same setup API the setup link opens. The token and the password go through the environment
+# and stdin, never the command line. The session the API returns is signed out again.
+create_admin() { # email name password_file workspace setup_token console
+  local out code jar
+  tmpdir
+  jar="$TMP/admin.jar"
+  out=$(SETUP_TOKEN_VALUE="$5" ADMIN_EMAIL="$1" ADMIN_NAME="$2" WORKSPACE_NAME="$4" \
+    jq -n --rawfile p "$3" '{setup_token: env.SETUP_TOKEN_VALUE, email: env.ADMIN_EMAIL, name: env.ADMIN_NAME,
+      password: ($p | split("\n")[0] | rtrimstr("\r")), workspace_name: env.WORKSPACE_NAME}' |
+    curl -sS -m 30 -o "$TMP/admin.out" -w '%{http_code}' -c "$jar" -H 'Content-Type: application/json' \
+      -H "Origin: $6" --data-binary @- http://127.0.0.1:8080/v1/auth/setup) || out=000
+  code=$out
+  if [ "$code" != 201 ]; then
+    echo "oxarium-install: the admin account was not created (HTTP $code: $(jq -r '.error.message // empty' "$TMP/admin.out" 2>/dev/null))" >&2
+    rm -f "$jar" "$TMP/admin.out"
+    return 1
+  fi
+  curl -sS -m 10 -o /dev/null -b "$jar" -H "Origin: $6" -X POST http://127.0.0.1:8080/v1/auth/logout || true
+  rm -f "$jar" "$TMP/admin.out"
+}
+
+# Full analytics (insights.md "Self-host modes"): oxa-analytics on a Unix socket only the
+# backend can open (group oxarium-analytics), data in /var/lib/oxarium/analytics.
+install_analytics() { # storage s3_prefix
+  [ -x "$RELEASE_DIR/oxa-analytics" ] && [ -f "$RELEASE_DIR/selfhost/oxarium-analytics.service" ] ||
+    die "this release has no oxa-analytics: use --analytics embedded"
+  getent group oxarium-analytics >/dev/null || groupadd --system oxarium-analytics
+  getent passwd oxarium-analytics >/dev/null ||
+    useradd --system --gid oxarium-analytics --home-dir /nonexistent --shell /usr/sbin/nologin oxarium-analytics
+  {
+    echo "# Written by oxarium-install. Secrets: keep this file 0600."
+    echo "OXA_ANALYTICS_LISTEN=unix:/run/oxarium/analytics.sock"
+    echo "OXA_ANALYTICS_DATA_DIR=/var/lib/oxarium/analytics"
+    if [ "$1" = true ]; then
+      # The durable copy goes to the backup storage, under <prefix>analytics/.
+      grep -E '^BACKUP_S3_(ENDPOINT|REGION|BUCKET|ACCESS_KEY_ID|SECRET_ACCESS_KEY)=' "$ETC/backend.env" | sed 's/^BACKUP_S3_/OXA_ANALYTICS_S3_/'
+      grep -E '^BACKUP_S3_FORCE_PATH_STYLE=' "$ETC/backend.env" | sed 's/^BACKUP_S3_FORCE_PATH_STYLE=/OXA_ANALYTICS_S3_PATH_STYLE=/'
+      echo "OXA_ANALYTICS_S3_PREFIX=${2}analytics/"
+    fi
+  } > "$ETC/analytics.env"
+  chmod 0600 "$ETC/analytics.env"
+  install -m 0644 "$RELEASE_DIR/selfhost/oxarium-analytics.service" "$UNITS/oxarium-analytics.service"
+  # Only the backend joins the socket's group.
+  install -d -m 0755 "$UNITS/oxarium-backend.service.d"
+  printf '[Unit]\nWants=oxarium-analytics.service\nAfter=oxarium-analytics.service\n\n[Service]\nSupplementaryGroups=oxarium-analytics\n' \
+    > "$UNITS/oxarium-backend.service.d/analytics.conf"
+  systemctl daemon-reload
+  systemctl enable -q --now oxarium-analytics
+}
+
 default_address() {
   ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'
 }
@@ -337,6 +418,8 @@ cmd_install() {
   local direct_runc=systemd
   local smtp_url_file="" mail_from="" insecure_registries="" insecure_uploads="" instance_hosts="" public_port=443
   local acme_email="" acme_directory=https://acme-v02.api.letsencrypt.org/directory
+  local admin_email="" admin_name="" admin_pw_file="" workspace_name=""
+  local gh_id="" gh_secret_file="" google_id="" google_secret_file="" tg_token_file="" tg_username="" analytics=embedded
   while [ $# -gt 0 ]; do
     case "$1" in
       --domain) domain="$2" ;;
@@ -364,6 +447,17 @@ cmd_install() {
       --public-port) public_port="$2" ;;
       --acme-email) acme_email="$2" ;;
       --acme-directory) acme_directory="$2" ;;
+      --admin-email) admin_email="$2" ;;
+      --admin-name) admin_name="$2" ;;
+      --admin-password-file) admin_pw_file="$2" ;;
+      --workspace-name) workspace_name="$2" ;;
+      --github-oauth-client-id) gh_id="$2" ;;
+      --github-oauth-client-secret-file) gh_secret_file="$2" ;;
+      --google-oauth-client-id) google_id="$2" ;;
+      --google-oauth-client-secret-file) google_secret_file="$2" ;;
+      --telegram-bot-token-file) tg_token_file="$2" ;;
+      --telegram-bot-username) tg_username="$2" ;;
+      --analytics) analytics="$2" ;;
       *) die "unknown argument: $1" ;;
     esac
     [ $# -ge 2 ] || die "$1 needs a value"
@@ -394,6 +488,37 @@ cmd_install() {
   [ "$public_port" = 443 ] || console="$console:$public_port"
   [ -z "$smtp_url_file" ] || { [ -r "$smtp_url_file" ] && [ -n "$mail_from" ]; } ||
     die "--smtp-url-file needs a readable file and --mail-from"
+  local smtp_url="" s3_secret=""
+  [ -z "$smtp_url_file" ] || { smtp_url=$(secret_from --smtp-url-file "$smtp_url_file"); mail_from=$(one_line --mail-from "$mail_from"); }
+  [[ -z "$smtp_url" || "$smtp_url" =~ ^smtps?:// ]] || die "--smtp-url-file must hold an smtp:// or smtps:// URL"
+  ! $storage || s3_secret=$(secret_from --s3-secret-access-key-file "$s3_secret_file")
+  for v in s3_endpoint s3_region s3_bucket s3_key_id s3_prefix; do one_line "--${v//_/-}" "${!v}" >/dev/null; done
+  # The first account: all three, or none (then the one-time setup link is printed).
+  local admin=false
+  if [ -n "$admin_email$admin_name$admin_pw_file" ]; then
+    [ -n "$admin_email" ] && [ -n "$admin_name" ] && [ -r "$admin_pw_file" ] ||
+      die "the admin account needs --admin-email, --admin-name and a readable --admin-password-file"
+    [[ "$admin_email" =~ ^[^@[:space:],]+@[^@[:space:],]+\.[^@[:space:],]+$ ]] || die "--admin-email must be an email address"
+    one_line --admin-name "$admin_name" >/dev/null
+    [ "$(secret_from --admin-password-file "$admin_pw_file" | wc -m)" -ge 10 ] || die "the admin password needs at least 10 characters"
+    [ -n "$workspace_name" ] || workspace_name="$admin_name's workspace"
+    one_line --workspace-name "$workspace_name" >/dev/null
+    admin=true
+  fi
+  # Console sign-in with GitHub or Google: id and secret together.
+  local gh_secret="" google_secret="" tg_token=""
+  [ -z "$gh_id$gh_secret_file" ] || { [ -n "$gh_id" ] && [ -n "$gh_secret_file" ]; } || die "GitHub sign-in needs the client id and the secret file"
+  [ -z "$google_id$google_secret_file" ] || { [ -n "$google_id" ] && [ -n "$google_secret_file" ]; } || die "Google sign-in needs the client id and the secret file"
+  [ -z "$gh_id" ] || { gh_id=$(one_line --github-oauth-client-id "$gh_id"); gh_secret=$(secret_from --github-oauth-client-secret-file "$gh_secret_file"); }
+  [ -z "$google_id" ] || { google_id=$(one_line --google-oauth-client-id "$google_id"); google_secret=$(secret_from --google-oauth-client-secret-file "$google_secret_file"); }
+  [ -z "$tg_token_file$tg_username" ] || { [ -n "$tg_token_file" ] && [ -n "$tg_username" ]; } || die "Telegram needs the bot token file and the bot's username"
+  if [ -n "$tg_token_file" ]; then
+    tg_token=$(secret_from --telegram-bot-token-file "$tg_token_file")
+    [[ "$tg_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || die "the Telegram bot token looks wrong (digits:letters)"
+    tg_username=${tg_username#@}
+    [[ "$tg_username" =~ ^[A-Za-z0-9_]{5,32}$ ]] || die "--telegram-bot-username is the bot's @name"
+  fi
+  case "$analytics" in embedded | full | off) ;; *) die "--analytics is embedded, full or off" ;; esac
 
   preflight
   install_packages
@@ -457,7 +582,7 @@ cmd_install() {
       echo "BACKUP_S3_REGION=$s3_region"
       echo "BACKUP_S3_BUCKET=$s3_bucket"
       echo "BACKUP_S3_ACCESS_KEY_ID=$s3_key_id"
-      echo "BACKUP_S3_SECRET_ACCESS_KEY=$(tr -d '\n' < "$s3_secret_file")"
+      echo "BACKUP_S3_SECRET_ACCESS_KEY=$s3_secret"
       echo "BACKUP_S3_FORCE_PATH_STYLE=$s3_path_style"
       # Several installations (or a demo next to development) can share one bucket.
       [ -z "$s3_prefix" ] || echo "BACKUP_S3_PREFIX=$s3_prefix"
@@ -477,17 +602,22 @@ cmd_install() {
       [ "$tls" != self-signed ] || echo "ACME_HOSTS=true"
     fi
     if [ -n "$smtp_url_file" ]; then
-      echo "MAIL_SMTP_URL=$(tr -d '\n' < "$smtp_url_file")"
+      echo "MAIL_SMTP_URL=$smtp_url"
       echo "MAIL_FROM=$mail_from"
     fi
+    if [ -n "$gh_id" ]; then echo "GITHUB_OAUTH_CLIENT_ID=$gh_id"; echo "GITHUB_OAUTH_CLIENT_SECRET=$gh_secret"; fi
+    if [ -n "$google_id" ]; then echo "GOOGLE_OAUTH_CLIENT_ID=$google_id"; echo "GOOGLE_OAUTH_CLIENT_SECRET=$google_secret"; fi
+    if [ -n "$tg_token" ]; then echo "TELEGRAM_BOT_TOKEN=$tg_token"; echo "TELEGRAM_BOT_USERNAME=$tg_username"; fi
+    case "$analytics" in full) echo "ANALYTICS_V2=on" ;; off) echo "ANALYTICS_V2=off" ;; esac
     echo
     echo "# Optional (self-host.md \"Optional settings\"): uncomment, fill in, then"
     echo "# systemctl restart oxarium-backend."
     [ -n "$smtp_url_file" ] || { echo "# MAIL_SMTP_URL=smtps://user:pass@smtp.example.com:465"; echo "# MAIL_FROM=Oxarium <login@$domain>"; }
     echo "# LEDGER=on"
-    echo "# TELEGRAM_BOT_TOKEN="
-    echo "# TELEGRAM_BOT_USERNAME="
+    [ -n "$tg_token" ] || { echo "# TELEGRAM_BOT_TOKEN="; echo "# TELEGRAM_BOT_USERNAME="; }
     echo "# TELEGRAM_WEBHOOK_SECRET="
+    [ -n "$gh_id" ] || { echo "# GITHUB_OAUTH_CLIENT_ID="; echo "# GITHUB_OAUTH_CLIENT_SECRET="; }
+    [ -n "$google_id" ] || { echo "# GOOGLE_OAUTH_CLIENT_ID="; echo "# GOOGLE_OAUTH_CLIENT_SECRET="; }
     echo "# STATUS_S3_BUCKET="
     echo "# STATUS_S3_PREFIX="
   } > "$ETC/backend.env"
@@ -502,9 +632,19 @@ cmd_install() {
   done
   install -m 0755 "$RELEASE_DIR/selfhost/oxarium-install" /usr/local/sbin/oxarium-install
   systemctl daemon-reload
+  [ "$analytics" != full ] || install_analytics "$storage" "$s3_prefix"
   systemctl enable -q --now containerd oxarium-api.socket oxarium-agent.socket oxarium-auth.socket
   systemctl enable -q --now oxarium-backend
   healthy "$v" 180 || die "the backend did not become healthy (journalctl -u oxarium-backend)"
+  if $admin; then
+    log "admin account $admin_email"
+    if create_admin "$admin_email" "$admin_name" "$admin_pw_file" "$workspace_name" "$setup_token" "$console"; then
+      # Setup is refused from now on; the token has no use left.
+      sed -i '/^SETUP_TOKEN=/d' "$ETC/backend.env"
+    else
+      admin=false
+    fi
+  fi
 
   log "node agent (pool system)"
   # Workloads ask for huge pages only where they madvise it.
@@ -546,8 +686,12 @@ cmd_install() {
   $storage || echo "  Object storage is not configured: databases have no backups, WAL archive or restore. Add R2 keys with --s3-* (reinstall) or BACKUP_S3_* in $ETC/backend.env."
   [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
   [ -n "$smtp_url_file" ] || echo "  Mail is not configured: sign-in codes and invitations are not sent; owner sign-in is by password."
-  echo "  Create the owner account (the link works once):"
-  echo "    $console/setup#token=$setup_token"
+  if $admin; then
+    echo "  Sign in at $console as $admin_email (you'll set up a second factor)."
+  else
+    echo "  Create the owner account (the link works once):"
+    echo "    $console/setup#token=$setup_token"
+  fi
 }
 
 # --- upgrade, rollback --------------------------------------------------------
@@ -575,6 +719,11 @@ cmd_upgrade() {
   for u in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket; do
     install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"
   done
+  if [ -f "$UNITS/oxarium-analytics.service" ]; then
+    [ -f "$RELEASE_DIR/selfhost/oxarium-analytics.service" ] && [ -x "$RELEASE_DIR/oxa-analytics" ] ||
+      die "release $new has no oxa-analytics, which this server runs (--analytics full)"
+    install -m 0644 "$RELEASE_DIR/selfhost/oxarium-analytics.service" "$UNITS/oxarium-analytics.service"
+  fi
   systemctl daemon-reload
   apply_containerd
   if ! switch_to "$new"; then
@@ -610,7 +759,7 @@ cmd_status() {
   local cur prev u
   cur=$(version_of current || echo "-") prev=$(version_of previous || echo "-")
   echo "release: $cur (previous: $prev)"
-  for u in postgresql@$PG_MAJOR-main containerd oxarium-backend oxarium-node; do
+  for u in postgresql@$PG_MAJOR-main containerd oxarium-backend oxarium-node $([ -f "$UNITS/oxarium-analytics.service" ] && echo oxarium-analytics); do
     printf '  %-24s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
   done
   printf '  %-24s %s\n' health "$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null || echo unreachable)"
@@ -643,6 +792,7 @@ cmd_uninstall() {
   systemctl disable -q --now oxarium-node 2>/dev/null || true
   # Sockets first: a connection to a socket would start the backend again.
   systemctl disable -q --now oxarium-api.socket oxarium-agent.socket oxarium-auth.socket oxarium-backend 2>/dev/null || true
+  systemctl disable -q --now oxarium-analytics 2>/dev/null || true
   if [ -S /run/containerd/containerd.sock ] && command -v ctr >/dev/null; then
     local ns c
     for ns in $(ctr namespaces ls -q 2>/dev/null); do
@@ -663,7 +813,8 @@ cmd_uninstall() {
       /usr/local/sbin/runc /opt/cni/bin/bridge /opt/cni/bin/static /opt/cni/bin/loopback
     rm -rf /usr/local/bin/gvisor-bin
   fi
-  rm -rf "$UNITS/oxarium-node.service.d"
+  rm -rf "$UNITS/oxarium-node.service.d" "$UNITS/oxarium-backend.service.d"
+  rm -f "$UNITS/oxarium-analytics.service"
   rm -f "$UNITS"/oxarium-backend.service "$UNITS"/oxarium-{api,agent,auth}.socket "$UNITS/oxarium-node.service"
   rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install
   systemctl daemon-reload
@@ -687,12 +838,16 @@ cmd_uninstall() {
       rm -rf /etc/containerd
     fi
     remove_dir /var/lib/oxarium-node
+    remove_dir /var/lib/oxarium
     rm -rf "$ETC" /var/log/oxarium-node /etc/oxarium-node
-    userdel oxarium 2>/dev/null || true
-    groupdel oxarium 2>/dev/null || true
+    local u
+    for u in oxarium oxarium-analytics; do
+      userdel "$u" 2>/dev/null || true
+      groupdel "$u" 2>/dev/null || true
+    done
     echo "Removed. Packages (Postgres, nftables, wireguard-tools) stay installed$pg_note; object storage was not touched."
   else
-    echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC and /var/lib/oxarium-node (uninstall --purge removes them)."
+    echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC, /var/lib/oxarium-node and /var/lib/oxarium (uninstall --purge removes them)."
   fi
 }
 

@@ -5,14 +5,16 @@
 #
 #   make-release.sh --version 0.1.0 --out DIR --backend BIN --node BIN --dashboard DIR \
 #       --router-image REF@sha256:… --http-router-image REF@sha256:… --postgres-image REF@sha256:… \
-#       [--containerd BIN] [--tar]
+#       [--containerd BIN] [--analytics BIN] [--tar]
 #   --containerd: the daemon from dist/containerd/build.sh (the release workflow's containerd
 #   artifact; containerd.LICENSE and containerd.NOTICE next to it). oxarium-install puts it over
 #   the upstream one.
+#   --analytics: oxa-analytics (backend release workflow, job analytics; its
+#   THIRD-PARTY-NOTICES-oxa-analytics.md next to it), for oxarium-install --analytics full.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" containerd="" tar=false
+version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" containerd="" analytics="" tar=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="$2" ;;
@@ -24,6 +26,7 @@ while [ $# -gt 0 ]; do
     --http-router-image) http_router="$2" ;;
     --postgres-image) postgres="$2" ;;
     --containerd) containerd="$2" ;;
+    --analytics) analytics="$2" ;;
     --tar) tar=true; shift; continue ;;
     *) echo "make-release.sh: unknown argument $1" >&2; exit 2 ;;
   esac
@@ -44,11 +47,17 @@ if [ -n "$containerd" ]; then
   install -m 0755 "$containerd" "$out/containerd"
   for f in LICENSE NOTICE; do install -m 0644 "$(dirname "$containerd")/containerd.$f" "$out/containerd.$f"; done
 fi
+if [ -n "$analytics" ]; then
+  install -m 0755 "$analytics" "$out/oxa-analytics"
+  notices="$(dirname "$analytics")/THIRD-PARTY-NOTICES-oxa-analytics.md"
+  [ -f "$notices" ] || { echo "make-release.sh: $notices is missing (it ships with the binary)" >&2; exit 2; }
+  install -m 0644 "$notices" "$out/THIRD-PARTY-NOTICES-oxa-analytics.md"
+fi
 cp -a "$dashboard" "$out/dashboard"
 install -m 0644 "$root/backend/scripts/db-roles.sql" "$out/db-roles.sql"
 install -m 0755 "$here/oxarium-install" "$out/selfhost/oxarium-install"
 for f in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket \
-  containerd.service containerd.toml postgresql.conf; do
+  containerd.service containerd.toml postgresql.conf oxarium-analytics.service; do
   install -m 0644 "$here/$f" "$out/selfhost/$f"
 done
 install -m 0644 "$here/../oxarium-node.service" "$out/selfhost/oxarium-node.service"
