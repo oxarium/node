@@ -475,6 +475,8 @@ api_bind_addr = "$1:$GARAGE_S3_PORT"
 [admin]
 api_bind_addr = "127.0.0.1:3903"
 admin_token_file = "$2/admin_token"
+# /metrics answers only with a token (the admin token); nothing reads it.
+metrics_require_token = true
 EOF
 }
 
@@ -488,7 +490,7 @@ $GARAGE_CLI layout assign -z local -c <80% of the free space>G <node id>
 $GARAGE_CLI layout apply --version 1
 $GARAGE_CLI bucket create $GARAGE_BUCKET
 $GARAGE_CLI key create oxarium-backend
-$GARAGE_CLI bucket allow --read --write --owner $GARAGE_BUCKET --key oxarium-backend
+$GARAGE_CLI bucket allow --read --write $GARAGE_BUCKET --key oxarium-backend
 EOF
 }
 
@@ -526,7 +528,7 @@ install_garage() { # address
   GARAGE_SECRET=$(awk '/^Secret key:/ {print $3}' <<<"$out")
   out=""
   [[ "$GARAGE_KEY_ID" =~ ^GK[0-9a-f]+$ ]] && [[ "$GARAGE_SECRET" =~ ^[0-9a-f]{32,}$ ]] || die "cannot read the key Garage made"
-  $GARAGE_CLI bucket allow --read --write --owner "$GARAGE_BUCKET" --key oxarium-backend >/dev/null
+  $GARAGE_CLI bucket allow --read --write "$GARAGE_BUCKET" --key oxarium-backend >/dev/null
 }
 
 cmd_garage_dry_run() {

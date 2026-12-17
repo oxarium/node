@@ -36,6 +36,8 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+# Other users' processes are not visible in /proc.
+ProtectProc=invisible
 # Unix for the backend; IP only for the copy to backup storage.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
