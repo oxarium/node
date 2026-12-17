@@ -23,6 +23,8 @@ pub struct HostNetwork {
     firewall: Firewall,
     netns_dir: PathBuf,
     key: WireguardKey,
+    /// Port of the node's local object storage on the bridge gateway (self-host `--local-s3`).
+    local_storage_port: Option<u16>,
     applied: Mutex<Applied>,
     /// The last connection count (shared by every instance's idle check).
     connections: Mutex<Option<(tokio::time::Instant, Arc<Connections>)>>,
@@ -37,7 +39,11 @@ struct Applied {
 
 impl Applied {
     /// Applies the firewall if the policy changed.
-    async fn converge_firewall(&mut self, firewall: &Firewall) -> Result<(), NetError> {
+    async fn converge_firewall(
+        &mut self,
+        firewall: &Firewall,
+        local_storage_port: Option<u16>,
+    ) -> Result<(), NetError> {
         let Some(config) = self.config.as_ref() else { return Ok(()) };
         let policy = Policy {
             overlay_cidr: config.overlay_cidr,
@@ -45,6 +51,7 @@ impl Applied {
             instance_subnet: config.instance_subnet,
             overlay_address: config.overlay_address,
             rules: self.rules.clone(),
+            local_storage_port,
         };
         if self.policy.as_ref() != Some(&policy) {
             firewall.apply(&policy).await?;
@@ -62,7 +69,13 @@ impl Applied {
 }
 
 impl HostNetwork {
-    pub fn new(run_dir: &Path, cni_bin_dir: &Path, nft: &Path, key: WireguardKey) -> Result<Self, NetError> {
+    pub fn new(
+        run_dir: &Path,
+        cni_bin_dir: &Path,
+        nft: &Path,
+        key: WireguardKey,
+        local_storage_port: Option<u16>,
+    ) -> Result<Self, NetError> {
         let cni = Cni::new(cni_bin_dir);
         for plugin in ["bridge", "static", "loopback"] {
             if !cni.plugin_available(plugin) {
@@ -75,6 +88,7 @@ impl HostNetwork {
             firewall: Firewall::new(nft),
             netns_dir: run_dir.join("netns"),
             key,
+            local_storage_port,
             applied: Mutex::new(Applied::default()),
             connections: Mutex::new(None),
         })
@@ -127,13 +141,21 @@ impl NetworkDriver for HostNetwork {
         {
             let mut applied = self.applied.lock().await;
             let previous = applied.config.replace(config.clone());
-            if let Err(e) = applied.converge_firewall(&self.firewall).await {
+            if let Err(e) = applied.converge_firewall(&self.firewall, self.local_storage_port).await {
                 applied.config = previous;
                 return Err(e);
             }
         }
         enable_forwarding()?;
         enable_request_migration();
+        if self.local_storage_port.is_some() {
+            // The local object storage binds the bridge gateway, so the bridge exists from the
+            // start instead of from the first instance (the CNI plugin then uses it as it is).
+            let gateway =
+                config.bridge_gateway().ok_or_else(|| NetError("instance subnet has no gateway address".into()))?;
+            let bridge = self.netlink.ensure_bridge_link(BRIDGE_INTERFACE).await?;
+            self.netlink.ensure_address(bridge, gateway, config.instance_subnet.prefix()).await?;
+        }
         let index = self.netlink.ensure_wireguard_link(WIREGUARD_INTERFACE).await?;
         let changed = self
             .netlink
@@ -213,7 +235,7 @@ impl NetworkDriver for HostNetwork {
         if applied.config.is_none() {
             return Err(NetError("the node network is not configured yet".into()));
         }
-        if let Err(e) = applied.converge_firewall(&self.firewall).await {
+        if let Err(e) = applied.converge_firewall(&self.firewall, self.local_storage_port).await {
             applied.rules = previous;
             return Err(e);
         }

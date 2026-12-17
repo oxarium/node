@@ -47,6 +47,10 @@ pub struct Config {
     pub instance_hosts: Vec<(String, Ipv4Addr)>,
     /// Port of the wake API on the overlay address (0 disables it).
     pub wake_port: u16,
+    /// `local_storage_port`: a local object storage (self-host `--local-s3`) listens on the
+    /// bridge gateway on this port; the agent keeps the bridge up from the start and lets only
+    /// postgres instances reach it. Unset: no such port is opened.
+    pub local_storage_port: Option<u16>,
     /// Filesystem whose usage is reported (containerd's root).
     pub disk_path: PathBuf,
     pub instance_dns: Vec<Ipv4Addr>,
@@ -108,6 +112,7 @@ impl Default for Config {
             insecure_registries: Vec::new(),
             instance_hosts: Vec::new(),
             wake_port: 8491,
+            local_storage_port: None,
             disk_path: PathBuf::from("/var/lib/containerd"),
             instance_dns: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)],
             log_format: LogFormat::Json,
@@ -181,6 +186,7 @@ struct FileConfig {
     nft_binary: Option<PathBuf>,
     shim_search_path: Option<Vec<PathBuf>>,
     direct_runc: Option<String>,
+    local_storage_port: Option<u16>,
     storage_dir: Option<PathBuf>,
     disk_path: Option<PathBuf>,
     instance_dns: Option<Vec<String>>,
@@ -298,6 +304,20 @@ impl Config {
                 c.direct_runc = Some(crate::runtime::containerd::Launcher::Systemd(PathBuf::from("systemd-run")));
             }
             Some(other) => errors.push(format!("direct_runc {other:?} must be off, agent or systemd")),
+        }
+        let storage_port = match env("OXARIUM_NODE_LOCAL_STORAGE_PORT") {
+            Some(v) => Some(v.parse::<u16>().ok()),
+            None => file.local_storage_port.map(Some),
+        };
+        match storage_port {
+            None => c.local_storage_port = None,
+            Some(Some(port))
+                if port >= 1024 && port != c.wake_port && port != crate::network::firewall::POSTGRES_PORT =>
+            {
+                c.local_storage_port = Some(port);
+            }
+            Some(_) => errors
+                .push("local_storage_port must be a port from 1024 to 65535, not the wake port or 5432".to_owned()),
         }
         let list = |v: String| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
         if let Some(registries) = env("OXARIUM_NODE_INSECURE_REGISTRIES").map(list).or(file.insecure_registries) {
@@ -547,6 +567,19 @@ mod tests {
                 .unwrap_or_default();
         assert!(err.contains("zfs_parent") && err.contains("instance host"), "{err}");
         assert_eq!(build("", &[], Overrides::default()).map(|c| c.storage_driver), Ok(StorageKind::Dir));
+    }
+
+    #[test]
+    fn local_storage_port() {
+        let port =
+            |file: &str, env: &[(&str, &str)]| build(file, env, Overrides::default()).map(|c| c.local_storage_port);
+        assert_eq!(port("", &[]), Ok(None));
+        assert_eq!(port("local_storage_port = 3900\n", &[]), Ok(Some(3900)));
+        assert_eq!(port("local_storage_port = 3900\n", &[("OXARIUM_NODE_LOCAL_STORAGE_PORT", "3901")]), Ok(Some(3901)));
+        for bad in ["80", "5432", "8491", "x", "70000"] {
+            let err = port("", &[("OXARIUM_NODE_LOCAL_STORAGE_PORT", bad)]).err().unwrap_or_default();
+            assert!(err.contains("local_storage_port"), "{bad}: {err}");
+        }
     }
 
     #[test]

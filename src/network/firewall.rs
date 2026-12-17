@@ -34,6 +34,9 @@
 //!   frame, whatever their `ingress_from` says. IPv6 is not forwarded
 //!   between instances at all (they have no IPv6 addresses beyond
 //!   link-local ones);
+//! * with a local object storage (`local_storage_port`, self-host `--local-s3`), its port on
+//!   the bridge gateway is open to the node's postgres instances only (WAL-G of their backups
+//!   and WAL archive) and closed on every interface but `lo` and the bridge;
 //! * connections opened from sockets carrying the agent's probe mark get
 //!   that mark as their conntrack mark, so the idle rule can tell the
 //!   agent's own health probes from clients ([`super::conntrack`]).
@@ -64,6 +67,29 @@ pub struct Policy {
     pub instance_subnet: Ipv4Net,
     pub overlay_address: Ipv4Addr,
     pub rules: InstanceRules,
+    /// The node's local object storage listens on the bridge gateway on this port.
+    pub local_storage_port: Option<u16>,
+}
+
+/// The local object storage's rules (inet input): the postgres instances of this node reach it
+/// on the bridge gateway, nothing reaches it from another interface. Other instances fall to the
+/// bridge's default drop.
+fn storage_rules(p: &Policy) -> String {
+    let mut input = String::new();
+    let (Some(port), Some(gateway)) = (p.local_storage_port, p.instance_subnet.nth(1)) else { return input };
+    let br = BRIDGE_INTERFACE;
+    if !p.rules.postgres.is_empty() {
+        let databases = addresses(p.rules.postgres.iter().map(|pg| pg.address));
+        let _ = writeln!(
+            input,
+            "\t\tiifname \"{br}\" ip saddr {databases} ip daddr {gateway} tcp dport {port} accept comment \"local storage: database instances\""
+        );
+    }
+    let _ = writeln!(
+        input,
+        "\t\tiifname != {{ \"lo\", \"{br}\" }} tcp dport {port} counter drop comment \"local storage: loopback and bridge only\""
+    );
+    input
 }
 
 fn set(nets: &[Ipv4Net]) -> String {
@@ -207,6 +233,7 @@ pub fn ruleset(p: &Policy) -> String {
     }
 
     let (app_forward, app_input, app_bridge) = app_rules(p);
+    let storage_input = storage_rules(p);
 
     // The node's own ports.
     let mut input = String::new();
@@ -267,7 +294,7 @@ table inet {TABLE} {{
 	chain input {{
 		type filter hook input priority filter; policy accept;
 		ct state established,related accept
-{app_input}		jump host_ports
+{storage_input}{app_input}		jump host_ports
 {wake}		iifname \"{br}\" ip protocol icmp accept
 		iifname \"{br}\" counter drop comment \"instances may not open connections to the node\"
 		iifname \"{wg}\" ip protocol icmp accept
@@ -359,6 +386,7 @@ mod tests {
             instance_subnet: net("10.96.7.0/24"),
             overlay_address: Ipv4Addr::new(10, 90, 0, 7),
             rules,
+            local_storage_port: None,
         }
     }
 
@@ -440,6 +468,34 @@ mod tests {
     /// Position of `needle` in `text` (panics when it is missing).
     fn at(text: &str, needle: &str) -> usize {
         text.find(needle).unwrap_or_else(|| panic!("missing rule: {needle}\n{text}"))
+    }
+
+    #[test]
+    fn local_storage_only_from_postgres_instances_on_the_bridge() {
+        let off = ruleset(&app_policy());
+        assert!(!off.contains("local storage"), "no rule without the setting");
+
+        let mut p = app_policy();
+        p.local_storage_port = Some(3900);
+        let text = ruleset(&p);
+        let accept = "iifname \"oxarium-br0\" ip saddr { 10.96.7.12 } ip daddr 10.96.7.1 tcp dport 3900 accept";
+        let drop = "iifname != { \"lo\", \"oxarium-br0\" } tcp dport 3900 counter drop";
+        // Both before anything else of the input chain may accept or drop (host ports, apps).
+        let input = at(&text, "chain input {");
+        assert!(at(&text, accept) > input && at(&text, accept) < at(&text, "jump host_ports"));
+        assert!(at(&text, drop) < at(&text, "app: only its routers on the node"));
+        // App instances (10.96.7.5, .6, .9) are not let in: they still meet the bridge's drop.
+        assert!(!text.lines().any(|l| l.contains("dport 3900") && l.contains("10.96.7.5")));
+        assert!(text.contains(
+            "iifname \"oxarium-br0\" counter drop comment \"instances may not open connections to the node\""
+        ));
+
+        // No postgres instance: nothing is accepted, the port stays closed elsewhere.
+        let mut none = policy(InstanceRules::default());
+        none.local_storage_port = Some(3900);
+        let text = ruleset(&none);
+        assert!(!text.contains("dport 3900 accept"));
+        assert!(text.contains(drop));
     }
 
     pub fn app_policy() -> Policy {
@@ -545,6 +601,8 @@ mod tests {
     #[test]
     #[ignore = "prints the ruleset for a syntax check"]
     fn print_rulesets() {
-        println!("{}", ruleset(&app_policy()));
+        let mut p = app_policy();
+        p.local_storage_port = Some(3900);
+        println!("{}", ruleset(&p));
     }
 }

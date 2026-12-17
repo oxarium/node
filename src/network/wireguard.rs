@@ -16,7 +16,7 @@ use netlink_packet_wireguard::{
     WireguardAddressFamily, WireguardAllowedIp, WireguardAllowedIpAttr, WireguardAttribute, WireguardCmd,
     WireguardMessage, WireguardPeer, WireguardPeerAttribute, WireguardPeerFlags,
 };
-use rtnetlink::{LinkUnspec, LinkWireguard, RouteMessageBuilder};
+use rtnetlink::{LinkBridge, LinkUnspec, LinkWireguard, RouteMessageBuilder};
 
 use super::NetError;
 use crate::validate::{Ipv4Net, Peer};
@@ -81,6 +81,29 @@ impl Netlink {
                     .execute()
                     .await
                     .map_err(|e| nl("create WireGuard link (is the wireguard module loaded?)", e))?;
+                self.link_index(name).await?.ok_or_else(|| NetError(format!("{name} vanished after creation")))?
+            }
+        };
+        self.route
+            .link()
+            .set(LinkUnspec::new_with_index(index).up().build())
+            .execute()
+            .await
+            .map_err(|e| nl("set link up", e))?;
+        Ok(index)
+    }
+
+    /// Creates the bridge if missing and sets it up (the CNI bridge plugin uses an existing one).
+    pub async fn ensure_bridge_link(&self, name: &str) -> Result<u32, NetError> {
+        let index = match self.link_index(name).await? {
+            Some(i) => i,
+            None => {
+                self.route
+                    .link()
+                    .add(LinkBridge::new(name).build())
+                    .execute()
+                    .await
+                    .map_err(|e| nl("create bridge", e))?;
                 self.link_index(name).await?.ok_or_else(|| NetError(format!("{name} vanished after creation")))?
             }
         };

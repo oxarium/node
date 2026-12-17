@@ -291,8 +291,9 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         }
     }
 
-    let network = HostNetwork::new(&config.run_dir, &config.cni_bin_dir, &config.nft_binary, wg)
-        .map_err(|e| AgentError::Runtime(format!("network driver: {e}")))?;
+    let network =
+        HostNetwork::new(&config.run_dir, &config.cni_bin_dir, &config.nft_binary, wg, config.local_storage_port)
+            .map_err(|e| AgentError::Runtime(format!("network driver: {e}")))?;
     run_with(config, state, Arc::new(runtime), Arc::new(network), wg_public, shutdown).await
 }
 
