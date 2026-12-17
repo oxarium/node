@@ -85,8 +85,9 @@ cleanup() { if [ -n "$TMP" ]; then rm -rf "$TMP"; fi; }
 trap cleanup EXIT
 tmpdir() { [ -n "$TMP" ] || TMP=$(mktemp -d); }
 
-fetch() { # url dest
-  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$2" "$1" || die "download failed: $1"
+fetch() { # url dest; a failed connection is retried too (curl 7.71+), the checksum still decides
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 -o "$2" "$1" ||
+    die "download failed: $1"
 }
 check_sum() { # algo expected file
   echo "$2  $3" | "${1}sum" -c --quiet - >/dev/null 2>&1 || die "checksum mismatch for $(basename "$3") (not installed)"
