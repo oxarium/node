@@ -71,6 +71,9 @@ PG_MAJOR=18
 # The backend reaches the control database over its Unix socket (no TCP listener).
 PG_SOCKET_DIR=/var/run/postgresql
 PG_HBA_LINE="local oxarium oxarium_app,oxarium_owner scram-sha-256   # oxarium-install"
+# Read after conf.d/oxarium.conf (the release's, which an older installer also copies) and
+# before an operator's zz-local.conf.
+PG_SOCKET_CONF=oxarium.socket.conf
 # The backend's pool. 2 starved it on a 1 GiB box (requests waiting up to 15 s for a connection,
 # pool timeouts, 503s) while background sweeps and console use overlapped; 5 had no waits.
 # Postgres: 5 + the LISTEN connection = 6 of the 7 slots max_connections = 10 leaves non-superusers.
@@ -304,11 +307,28 @@ socket_database_urls() {
     "$ETC/backend.env"
 }
 
+# No TCP listener, once the backend's database URLs all use the socket: a fresh install
+# writes them so; an upgrade moves them first (socket_database_urls). Returns whether the
+# file changed. A URL the operator pointed elsewhere keeps TCP on.
+socket_only() {
+  local file="/etc/postgresql/$PG_MAJOR/main/conf.d/$PG_SOCKET_CONF"
+  local want="# oxarium-install: the backend uses the Unix socket only (self-host.md).
+listen_addresses = ''"
+  if [ -f "$ETC/backend.env" ] && awk -v s="host=$PG_SOCKET_DIR" \
+    '/^(MIGRATION_)?DATABASE_URL=/ && !index($0, s) { tcp = 1 } END { exit !tcp }' "$ETC/backend.env"; then
+    return 1
+  fi
+  [ "$(cat "$file" 2>/dev/null)" != "$want" ] || return 1
+  printf '%s\n' "$want" > "$file.new" && chmod 0644 "$file.new" && mv -f "$file.new" "$file"
+}
+
 setup_postgres() { # owner_pw app_pw
   log "control-plane Postgres $PG_MAJOR"
   local conf="/etc/postgresql/$PG_MAJOR/main/conf.d"
   install -d -m 0755 "$conf"
   install -m 0644 "$RELEASE_DIR/selfhost/postgresql.conf" "$conf/oxarium.conf"
+  # A fresh install writes socket URLs (below), so TCP is off from the start.
+  socket_only || true
   systemctl restart "postgresql@$PG_MAJOR-main"
   for _ in $(seq 1 30); do runuser -u postgres -- pg_isready -q && break; sleep 1; done
   [ "$(runuser -u postgres -- psql -qAt -c "SELECT 1 FROM pg_database WHERE datname = 'oxarium'")" = 1 ] ||
@@ -349,12 +369,17 @@ apply_containerd() {
 apply_postgres_conf() {
   local conf="/etc/postgresql/$PG_MAJOR/main/conf.d" unit="postgresql@$PG_MAJOR-main"
   local new="$RELEASE_DIR/selfhost/postgresql.conf" cur="$conf/oxarium.conf"
-  if cmp -s "$new" "$cur"; then return 0; fi
-  log "control-plane Postgres: new settings"
+  local old="" had_socket=false changed=false
+  [ -e "$conf/$PG_SOCKET_CONF" ] && had_socket=true
   install -d -m 0755 "$conf"
-  local old=""
-  if [ -e "$cur" ]; then old=$(mktemp); cp -p "$cur" "$old"; fi
-  install -m 0644 "$new" "$cur"
+  if ! cmp -s "$new" "$cur"; then
+    if [ -e "$cur" ]; then old=$(mktemp); cp -p "$cur" "$old"; fi
+    install -m 0644 "$new" "$cur"
+    changed=true
+  fi
+  socket_only && changed=true
+  $changed || return 0
+  log "control-plane Postgres: new settings"
   systemctl reload "$unit"
   local pending
   pending=$(runuser -u postgres -- psql -qAt -c "SELECT count(*) FROM pg_settings WHERE pending_restart" 2>/dev/null || echo 0)
@@ -366,7 +391,8 @@ apply_postgres_conf() {
     for _ in $(seq 1 50); do [ -e "$marker" ] && break; sleep 0.2; done
     if ! systemctl restart "$unit"; then
       log "control-plane Postgres did not start with the new settings: previous ones back"
-      if [ -n "$old" ]; then install -m 0644 "$old" "$cur"; else rm -f "$cur"; fi
+      if [ -n "$old" ]; then install -m 0644 "$old" "$cur"; fi
+      $had_socket || rm -f "$conf/$PG_SOCKET_CONF"
       systemctl restart "$unit" || true
     fi
     for _ in $(seq 1 60); do runuser -u postgres -- pg_isready -q && break; sleep 0.25; done
@@ -1037,7 +1063,7 @@ cmd_uninstall() {
       runuser -u postgres -- dropdb --if-exists oxarium 2>/dev/null || true
       runuser -u postgres -- psql -q -c "DROP ROLE IF EXISTS oxarium_app" -c "DROP ROLE IF EXISTS oxarium_owner" 2>/dev/null || true
     fi
-    rm -f "/etc/postgresql/$PG_MAJOR/main/conf.d/oxarium.conf"
+    rm -f "/etc/postgresql/$PG_MAJOR/main/conf.d/oxarium.conf" "/etc/postgresql/$PG_MAJOR/main/conf.d/$PG_SOCKET_CONF"
     local hba="/etc/postgresql/$PG_MAJOR/main/pg_hba.conf"
     if [ -f "$hba" ] && grep -qxF "$PG_HBA_LINE" "$hba"; then
       grep -vxF "$PG_HBA_LINE" "$hba" > "$hba.oxarium" || true
