@@ -71,6 +71,10 @@ PG_MAJOR=18
 # The backend reaches the control database over its Unix socket (no TCP listener).
 PG_SOCKET_DIR=/var/run/postgresql
 PG_HBA_LINE="local oxarium oxarium_app,oxarium_owner scram-sha-256   # oxarium-install"
+# The backend's pool. 2 starved it on a 1 GiB box (requests waiting up to 15 s for a connection,
+# pool timeouts, 503s) while background sweeps and console use overlapped; 5 had no waits.
+# Postgres: 5 + the LISTEN connection = 6 of the 7 slots max_connections = 10 leaves non-superusers.
+DB_POOL=5
 
 die() { echo "oxarium-install: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
@@ -283,6 +287,13 @@ ensure_pg_hba() {
   { echo "$PG_HBA_LINE"; cat "$hba"; } > "$hba.oxarium" && chown --reference="$hba" "$hba.oxarium" &&
     chmod --reference="$hba" "$hba.oxarium" && mv -f "$hba.oxarium" "$hba"
   systemctl reload "postgresql@$PG_MAJOR-main"
+}
+
+# Servers installed with the earlier pool of 2: the current default (only that exact line, so a
+# value the operator chose stays).
+pool_default() {
+  [ -f "$ETC/backend.env" ] || return 0
+  sed -i -E "s#^DB_MAX_CONNECTIONS=2\$#DB_MAX_CONNECTIONS=$DB_POOL#" "$ETC/backend.env"
 }
 
 # Servers installed when the backend still used TCP: the socket instead, once (our own URLs only).
@@ -704,7 +715,7 @@ cmd_install() {
     echo "# Written by oxarium-install. Secrets: keep this file 0600."
     echo "DATABASE_URL=postgres://oxarium_app:$app_pw@localhost/oxarium?host=$PG_SOCKET_DIR"
     echo "MIGRATION_DATABASE_URL=postgres://oxarium_owner:$owner_pw@localhost/oxarium?host=$PG_SOCKET_DIR"
-    echo "DB_MAX_CONNECTIONS=2"
+    echo "DB_MAX_CONNECTIONS=$DB_POOL"
     echo "DB_CONNECTION_LIFETIME_SECS=300"
     echo "ENCRYPTION_KEY=$(openssl rand -base64 32)"
     echo "ENCRYPTION_KEY_ID=k1"
@@ -912,6 +923,7 @@ cmd_upgrade() {
   # turn the TCP listener off.
   ensure_pg_hba
   socket_database_urls
+  pool_default
   if ! switch_to "$new"; then
     log "release $new is not healthy: back to $old"
     switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"

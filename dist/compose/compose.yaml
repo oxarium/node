@@ -52,7 +52,8 @@ services:
     environment:
       DATABASE_URL: postgres://oxarium_app:${OXARIUM_APP_PASSWORD}@postgres:5432/oxarium
       MIGRATION_DATABASE_URL: postgres://oxarium_owner:${OXARIUM_OWNER_PASSWORD}@postgres:5432/oxarium
-      DB_MAX_CONNECTIONS: "2"
+      # 2 starved the backend under console use plus background sweeps; 5 had no waits.
+      DB_MAX_CONNECTIONS: "5"
       DB_CONNECTION_LIFETIME_SECS: "300"
       BIND_ADDR: 0.0.0.0:8080
       AUTH_BIND_ADDR: 0.0.0.0:8081
