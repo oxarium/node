@@ -826,7 +826,8 @@ cmd_install() {
     # OXARIUM_NODE_LOCAL_STORAGE_PORT is set): never on the public address.
     local gateway="" i
     for i in $(seq 1 60); do
-      gateway=$(ip -4 -o addr show dev oxarium-br0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+      # Not there yet is not an error (set -e, pipefail).
+      gateway=$(ip -4 -o addr show dev oxarium-br0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1) || gateway=""
       [ -z "$gateway" ] || break
       sleep 2
     done
