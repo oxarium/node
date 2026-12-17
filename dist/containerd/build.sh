@@ -22,6 +22,7 @@ git -c advice.detachedHead=false clone -q --depth 1 -b "v$CONTAINERD_VERSION" ht
 [ "$(git -C "$src" rev-parse HEAD)" = "$CONTAINERD_COMMIT" ] || { echo "build.sh: v$CONTAINERD_VERSION is not $CONTAINERD_COMMIT" >&2; exit 1; }
 pkg=github.com/containerd/containerd/v2
 mkdir -p "$out"
+out=$(cd "$out" && pwd)   # the build runs in the source tree
 (cd "$src" && CGO_ENABLED=0 GOFLAGS=-mod=vendor go build -trimpath -tags "$TAGS" \
   -ldflags "-s -w -X $pkg/version.Version=v$CONTAINERD_VERSION -X $pkg/version.Revision=$CONTAINERD_COMMIT -X $pkg/version.Package=$pkg" \
   -o "$out/containerd" ./cmd/containerd)
