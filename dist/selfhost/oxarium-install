@@ -56,6 +56,9 @@ GVISOR_SHA512=0cc9a088a613570655f801da5c6ca259d3c9581fa58bc2c52d50e058e5f50807e0
 # apt.postgresql.org signing key ("PostgreSQL Debian Repository").
 PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
 PG_MAJOR=18
+# The backend reaches the control database over its Unix socket (no TCP listener).
+PG_SOCKET_DIR=/var/run/postgresql
+PG_HBA_LINE="local oxarium oxarium_app,oxarium_owner scram-sha-256   # oxarium-install"
 
 die() { echo "oxarium-install: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
@@ -256,6 +259,24 @@ install_runtime() { # sandbox
   touch "$ETC/.installed-containerd"
 }
 
+# The backend's roles sign in with their scram passwords over the socket. The line goes first:
+# Debian's own "local all all peer" would otherwise match and refuse them (no such OS users).
+ensure_pg_hba() {
+  local hba="/etc/postgresql/$PG_MAJOR/main/pg_hba.conf"
+  [ -f "$hba" ] || die "no $hba"
+  grep -qxF "$PG_HBA_LINE" "$hba" && return 0
+  { echo "$PG_HBA_LINE"; cat "$hba"; } > "$hba.oxarium" && chown --reference="$hba" "$hba.oxarium" &&
+    chmod --reference="$hba" "$hba.oxarium" && mv -f "$hba.oxarium" "$hba"
+  systemctl reload "postgresql@$PG_MAJOR-main"
+}
+
+# Servers installed when the backend still used TCP: the socket instead, once (our own URLs only).
+socket_database_urls() {
+  [ -f "$ETC/backend.env" ] || return 0
+  sed -i -E "s#^((MIGRATION_)?DATABASE_URL=postgres://oxarium_(app|owner):[^@]+)@127\.0\.0\.1:5432/oxarium\$#\1@localhost/oxarium?host=$PG_SOCKET_DIR#" \
+    "$ETC/backend.env"
+}
+
 setup_postgres() { # owner_pw app_pw
   log "control-plane Postgres $PG_MAJOR"
   local conf="/etc/postgresql/$PG_MAJOR/main/conf.d"
@@ -267,6 +288,7 @@ setup_postgres() { # owner_pw app_pw
     runuser -u postgres -- createdb oxarium
   runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 -d oxarium -v owner_password="$1" -v app_password="$2" \
     -f - < "$RELEASE_DIR/db-roles.sql" >/dev/null
+  ensure_pg_hba
 }
 
 # The release's control-Postgres settings (self-host.md "upgrade"): the
@@ -550,8 +572,8 @@ cmd_install() {
   log "configuration in $ETC"
   {
     echo "# Written by oxarium-install. Secrets: keep this file 0600."
-    echo "DATABASE_URL=postgres://oxarium_app:$app_pw@127.0.0.1:5432/oxarium"
-    echo "MIGRATION_DATABASE_URL=postgres://oxarium_owner:$owner_pw@127.0.0.1:5432/oxarium"
+    echo "DATABASE_URL=postgres://oxarium_app:$app_pw@localhost/oxarium?host=$PG_SOCKET_DIR"
+    echo "MIGRATION_DATABASE_URL=postgres://oxarium_owner:$owner_pw@localhost/oxarium?host=$PG_SOCKET_DIR"
     echo "DB_MAX_CONNECTIONS=2"
     echo "DB_CONNECTION_LIFETIME_SECS=300"
     echo "ENCRYPTION_KEY=$(openssl rand -base64 32)"
@@ -726,6 +748,10 @@ cmd_upgrade() {
   fi
   systemctl daemon-reload
   apply_containerd
+  # Socket first (TCP still on), so the new backend starts on it before the new settings
+  # turn the TCP listener off.
+  ensure_pg_hba
+  socket_database_urls
   if ! switch_to "$new"; then
     log "release $new is not healthy: back to $old"
     switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"
@@ -838,6 +864,11 @@ cmd_uninstall() {
       runuser -u postgres -- psql -q -c "DROP ROLE IF EXISTS oxarium_app" -c "DROP ROLE IF EXISTS oxarium_owner" 2>/dev/null || true
     fi
     rm -f "/etc/postgresql/$PG_MAJOR/main/conf.d/oxarium.conf"
+    local hba="/etc/postgresql/$PG_MAJOR/main/pg_hba.conf"
+    if [ -f "$hba" ] && grep -qxF "$PG_HBA_LINE" "$hba"; then
+      grep -vxF "$PG_HBA_LINE" "$hba" > "$hba.oxarium" || true
+      chown --reference="$hba" "$hba.oxarium" && chmod --reference="$hba" "$hba.oxarium" && mv -f "$hba.oxarium" "$hba"
+    fi
     local pg_note=""
     if [ -f "$ETC/.installed-postgres" ]; then
       systemctl disable -q --now "postgresql@$PG_MAJOR-main" postgresql 2>/dev/null || true
