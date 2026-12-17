@@ -1,0 +1,49 @@
+[Unit]
+Description=Oxarium local object storage (Garage: backups, WAL archive, logs)
+Documentation=https://garagehq.deuxfleurs.fr/documentation/
+# Installed only with oxarium-install --local-s3. S3 API on the server's address, port 3900
+# (keys required; the node agent lets only database instances reach it); RPC and admin API on
+# loopback. Its configuration and secrets live in /etc/oxarium-garage, apart from the platform's.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=oxarium-garage
+Group=oxarium-garage
+ExecStart=/usr/local/bin/oxarium-garage -c /etc/oxarium-garage/garage.toml server
+StateDirectory=oxarium/garage/meta oxarium/garage/data
+StateDirectoryMode=0700
+Restart=always
+RestartSec=2
+TimeoutStopSec=30
+MemoryMax=256M
+TasksMax=256
+LimitNOFILE=65536
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

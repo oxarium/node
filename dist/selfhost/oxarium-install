@@ -22,7 +22,12 @@
 #       [--google-oauth-client-id <id> --google-oauth-client-secret-file <f>] \
 #       [--telegram-bot-token-file <f> --telegram-bot-username <name>] \
 #       [--analytics embedded|full|off]  (default embedded: inside the backend; full runs
-#                                 oxa-analytics as oxarium-analytics.service, ~50 MiB more)
+#                                 oxa-analytics as oxarium-analytics.service, ~50 MiB more) \
+#       [--local-s3]              (instead of --s3-*: Garage on this server as the backup storage;
+#                                 backups then stay on this server)
+#   oxarium-install garage-dry-run --address <ip> --dir <dir>
+#                                 (downloads and checks Garage, writes its configuration and unit
+#                                 into <dir> and prints the setup steps; starts nothing)
 #   Secrets are only read from files (never from arguments), written 0600 and never printed.
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>)
 #   oxarium-install rollback
@@ -53,6 +58,13 @@ CNI_VERSION=1.10.0
 CNI_SHA256=ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
 GVISOR_RELEASE=20261207.3
 GVISOR_SHA512=0cc9a088a613570655f801da5c6ca259d3c9581fa58bc2c52d50e058e5f50807e00a3ba3e5bdd9337e988363e569c8fe042256f220160c3d5a6bb81fd50a6f93
+# Local object storage (--local-s3): Garage, its static build. Upstream publishes no checksums:
+# this one was taken from two separate downloads of the project's release page (same bytes).
+GARAGE_VERSION=2.6.0
+GARAGE_SHA256=c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7
+GARAGE_ETC=/etc/oxarium-garage
+GARAGE_S3_PORT=3900
+GARAGE_BUCKET=oxarium-backups
 # apt.postgresql.org signing key ("PostgreSQL Debian Repository").
 PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
 PG_MAJOR=18
@@ -430,6 +442,112 @@ install_analytics() { # storage s3_prefix
   systemctl enable -q --now oxarium-analytics
 }
 
+# --- local object storage (Garage) ---------------------------------------------
+
+garage_fetch() { # dest
+  fetch "https://garagehq.deuxfleurs.fr/_releases/v$GARAGE_VERSION/x86_64-unknown-linux-musl/garage" "$1"
+  check_sum sha256 "$GARAGE_SHA256" "$1"
+}
+
+# Garage's configuration: one node, S3 API on the server's address (path-style), RPC and admin
+# API on loopback only, secrets in files of their own (Garage refuses world-readable ones).
+garage_config() { # address etc_dir
+  cat <<EOF
+# Written by oxarium-install (--local-s3). One node; backups stay on this server.
+metadata_dir = "/var/lib/oxarium/garage/meta"
+data_dir = "/var/lib/oxarium/garage/data"
+db_engine = "sqlite"
+replication_factor = 1
+metadata_fsync = true
+rpc_bind_addr = "127.0.0.1:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret_file = "$2/rpc_secret"
+
+[s3_api]
+s3_region = "garage"
+api_bind_addr = "$1:$GARAGE_S3_PORT"
+
+[admin]
+api_bind_addr = "127.0.0.1:3903"
+admin_token_file = "$2/admin_token"
+EOF
+}
+
+# The commands that make the bucket and the backend's key, once the daemon runs.
+GARAGE_CLI="/usr/local/bin/oxarium-garage -c $GARAGE_ETC/garage.toml"
+garage_steps() {
+  cat <<EOF
+$GARAGE_CLI status
+$GARAGE_CLI node id -q
+$GARAGE_CLI layout assign -z local -c <80% of the free space>G <node id>
+$GARAGE_CLI layout apply --version 1
+$GARAGE_CLI bucket create $GARAGE_BUCKET
+$GARAGE_CLI key create oxarium-backend
+$GARAGE_CLI bucket allow --read --write --owner $GARAGE_BUCKET --key oxarium-backend
+EOF
+}
+
+# Installs and starts Garage, makes the bucket and the backend's key. Sets GARAGE_KEY_ID and
+# GARAGE_SECRET (never printed).
+install_garage() { # address
+  log "local object storage: Garage $GARAGE_VERSION on $1:$GARAGE_S3_PORT"
+  tmpdir
+  garage_fetch "$TMP/garage"
+  install -m 0755 "$TMP/garage" /usr/local/bin/oxarium-garage
+  getent group oxarium-garage >/dev/null || groupadd --system oxarium-garage
+  getent passwd oxarium-garage >/dev/null ||
+    useradd --system --gid oxarium-garage --home-dir /nonexistent --shell /usr/sbin/nologin oxarium-garage
+  install -d -m 0750 -o root -g oxarium-garage "$GARAGE_ETC"
+  (umask 077; openssl rand -hex 32 > "$GARAGE_ETC/rpc_secret"; openssl rand -base64 32 > "$GARAGE_ETC/admin_token")
+  chown oxarium-garage:oxarium-garage "$GARAGE_ETC/rpc_secret" "$GARAGE_ETC/admin_token"
+  chmod 0600 "$GARAGE_ETC/rpc_secret" "$GARAGE_ETC/admin_token"
+  garage_config "$1" "$GARAGE_ETC" > "$GARAGE_ETC/garage.toml"
+  chown root:oxarium-garage "$GARAGE_ETC/garage.toml" && chmod 0640 "$GARAGE_ETC/garage.toml"
+  install -m 0644 "$RELEASE_DIR/selfhost/oxarium-garage.service" "$UNITS/oxarium-garage.service"
+  systemctl daemon-reload
+  systemctl enable -q --now oxarium-garage
+  local i node free_gb out
+  for i in $(seq 1 30); do $GARAGE_CLI status >/dev/null 2>&1 && break; sleep 1; done
+  [ "$i" -lt 30 ] || die "Garage did not start (journalctl -u oxarium-garage)"
+  node=$($GARAGE_CLI node id -q 2>/dev/null) && node=${node%%@*}
+  [[ "$node" =~ ^[0-9a-f]{16,}$ ]] || die "cannot read Garage's node id"
+  free_gb=$(df -BG --output=avail /var/lib/oxarium/garage | tail -1 | tr -dc 0-9)
+  free_gb=$((free_gb * 8 / 10)); [ "$free_gb" -ge 1 ] || free_gb=1
+  $GARAGE_CLI layout assign -z local -c "${free_gb}G" "$node" >/dev/null
+  $GARAGE_CLI layout apply --version 1 >/dev/null
+  $GARAGE_CLI bucket create "$GARAGE_BUCKET" >/dev/null
+  out=$($GARAGE_CLI key create oxarium-backend)
+  GARAGE_KEY_ID=$(awk '/^Key ID:/ {print $3}' <<<"$out")
+  GARAGE_SECRET=$(awk '/^Secret key:/ {print $3}' <<<"$out")
+  out=""
+  [[ "$GARAGE_KEY_ID" =~ ^GK[0-9a-f]+$ ]] && [[ "$GARAGE_SECRET" =~ ^[0-9a-f]{32,}$ ]] || die "cannot read the key Garage made"
+  $GARAGE_CLI bucket allow --read --write --owner "$GARAGE_BUCKET" --key oxarium-backend >/dev/null
+}
+
+cmd_garage_dry_run() {
+  local address="" dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --address) address="$2" ;;
+      --dir) dir="$2" ;;
+      *) die "unknown argument: $1" ;;
+    esac
+    [ $# -ge 2 ] || die "$1 needs a value"
+    shift 2
+  done
+  [[ "$address" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--address takes an IPv4 address"
+  [ -n "$dir" ] || die "give --dir"
+  mkdir -p "$dir"
+  garage_fetch "$dir/garage"
+  echo "checksum ok: garage $GARAGE_VERSION ($GARAGE_SHA256)"
+  garage_config "$address" "$GARAGE_ETC" > "$dir/garage.toml"
+  install -m 0644 "$(dirname "$0")/oxarium-garage.service" "$dir/oxarium-garage.service"
+  echo "wrote $dir/garage.toml and $dir/oxarium-garage.service"
+  echo "would run, as root, after starting oxarium-garage.service:"
+  garage_steps | sed 's/^/  /'
+  echo "then BACKUP_S3_ENDPOINT=http://$address:$GARAGE_S3_PORT, BACKUP_S3_REGION=garage, BACKUP_S3_BUCKET=$GARAGE_BUCKET, path style"
+}
+
 default_address() {
   ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'
 }
@@ -442,6 +560,7 @@ cmd_install() {
   local acme_email="" acme_directory=https://acme-v02.api.letsencrypt.org/directory
   local admin_email="" admin_name="" admin_pw_file="" workspace_name=""
   local gh_id="" gh_secret_file="" google_id="" google_secret_file="" tg_token_file="" tg_username="" analytics=embedded
+  local local_s3=false
   while [ $# -gt 0 ]; do
     case "$1" in
       --domain) domain="$2" ;;
@@ -480,6 +599,7 @@ cmd_install() {
       --telegram-bot-token-file) tg_token_file="$2" ;;
       --telegram-bot-username) tg_username="$2" ;;
       --analytics) analytics="$2" ;;
+      --local-s3) local_s3=true; shift; continue ;;
       *) die "unknown argument: $1" ;;
     esac
     [ $# -ge 2 ] || die "$1 needs a value"
@@ -489,6 +609,9 @@ cmd_install() {
   # Object storage (Cloudflare R2 or any S3) is optional: without it databases run without
   # backups, WAL archive or point-in-time restore, and the platform says "storage not configured".
   local storage=false
+  if $local_s3 && [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; then
+    die "--local-s3 or --s3-*, not both"
+  fi
   if [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; then
     [ -n "$s3_endpoint" ] && [ -n "$s3_bucket" ] && [ -n "$s3_key_id" ] && [ -r "$s3_secret_file" ] ||
       die "object storage needs all of --s3-endpoint, --s3-bucket, --s3-access-key-id, --s3-secret-access-key-file"
@@ -557,6 +680,12 @@ cmd_install() {
   RELEASE_DIR="$PREFIX/releases/$v"
   log "release $v"
   install_runtime "$sandbox"
+  if $local_s3; then
+    install_garage "$address"
+    storage=true s3_endpoint="http://$address:$GARAGE_S3_PORT" s3_region=garage s3_bucket=$GARAGE_BUCKET
+    s3_key_id=$GARAGE_KEY_ID s3_secret=$GARAGE_SECRET s3_path_style=true
+    GARAGE_SECRET=""
+  fi
 
   if [ "$tls" = self-signed ]; then
     make_self_signed "$domain"
@@ -681,6 +810,8 @@ cmd_install() {
     [ -z "$insecure_uploads" ] || echo "OXARIUM_NODE_INSECURE_UPLOAD_HOSTS=$insecure_uploads"
     [ -z "$instance_hosts" ] || echo "OXARIUM_NODE_INSTANCE_HOSTS=$instance_hosts"
     echo "OXARIUM_NODE_DIRECT_RUNC=$direct_runc"
+    # Database instances may reach the local object storage on this port (and nothing else may).
+    ! $local_s3 || echo "OXARIUM_NODE_LOCAL_STORAGE_PORT=$GARAGE_S3_PORT"
   } > "$ETC/node.env"
   printf '[Service]\nEnvironmentFile=%s/node.env\n' "$ETC" > "$UNITS/oxarium-node.service.d/oxarium.conf"
   if [ ! -f /var/lib/oxarium-node/node.json ]; then
@@ -705,6 +836,7 @@ cmd_install() {
   echo "Oxarium $v is running."
   echo "  Point console.$domain, *.apps.$domain and *.auth.$domain at $address."
   [ "$tls" = self-signed ] && echo "  Self-signed: browsers warn until they trust $ETC/tls/ca.pem (sha256 $(openssl x509 -in "$ETC/tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
+  ! $local_s3 || echo "  Backups go to Garage on this server: they are lost with its disk. Copy them off the server, or move to a bucket elsewhere."
   $storage || echo "  Object storage is not configured: databases have no backups, WAL archive or restore. Add R2 keys with --s3-* (reinstall) or BACKUP_S3_* in $ETC/backend.env."
   [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
   [ -n "$smtp_url_file" ] || echo "  Mail is not configured: sign-in codes and invitations are not sent; owner sign-in is by password."
@@ -819,6 +951,7 @@ cmd_uninstall() {
   # Sockets first: a connection to a socket would start the backend again.
   systemctl disable -q --now oxarium-api.socket oxarium-agent.socket oxarium-auth.socket oxarium-backend 2>/dev/null || true
   systemctl disable -q --now oxarium-analytics 2>/dev/null || true
+  systemctl disable -q --now oxarium-garage 2>/dev/null || true
   if [ -S /run/containerd/containerd.sock ] && command -v ctr >/dev/null; then
     local ns c
     for ns in $(ctr namespaces ls -q 2>/dev/null); do
@@ -852,7 +985,7 @@ cmd_uninstall() {
     rm -rf /usr/local/bin/gvisor-bin
   fi
   rm -rf "$UNITS/oxarium-node.service.d" "$UNITS/oxarium-backend.service.d"
-  rm -f "$UNITS/oxarium-analytics.service"
+  rm -f "$UNITS/oxarium-analytics.service" "$UNITS/oxarium-garage.service" /usr/local/bin/oxarium-garage
   rm -f "$UNITS"/oxarium-backend.service "$UNITS"/oxarium-{api,agent,auth}.socket "$UNITS/oxarium-node.service"
   rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install
   systemctl daemon-reload
@@ -882,15 +1015,15 @@ cmd_uninstall() {
     fi
     remove_dir /var/lib/oxarium-node
     remove_dir /var/lib/oxarium
-    rm -rf "$ETC" /var/log/oxarium-node /etc/oxarium-node
+    rm -rf "$ETC" "$GARAGE_ETC" /var/log/oxarium-node /etc/oxarium-node
     local u
-    for u in oxarium oxarium-analytics; do
+    for u in oxarium oxarium-analytics oxarium-garage; do
       userdel "$u" 2>/dev/null || true
       groupdel "$u" 2>/dev/null || true
     done
     echo "Removed. Packages (Postgres, nftables, wireguard-tools) stay installed$pg_note; object storage was not touched."
   else
-    echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC, /var/lib/oxarium-node and /var/lib/oxarium (uninstall --purge removes them)."
+    echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC, $GARAGE_ETC, /var/lib/oxarium-node and /var/lib/oxarium (backups of --local-s3 included; uninstall --purge removes them)."
   fi
 }
 
@@ -899,6 +1032,7 @@ case "${1:-}" in
   upgrade) shift; cmd_upgrade "$@" ;;
   rollback) shift; cmd_rollback ;;
   status) shift; cmd_status ;;
+  garage-dry-run) shift; cmd_garage_dry_run "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
   -h | --help | "") sed -n '2,18p' "$0" ;;
   *) die "unknown command: $1 (install, upgrade, rollback, status, uninstall)" ;;
