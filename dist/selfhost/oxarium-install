@@ -837,7 +837,7 @@ cmd_install() {
   echo "  Point console.$domain, *.apps.$domain and *.auth.$domain at $address."
   [ "$tls" = self-signed ] && echo "  Self-signed: browsers warn until they trust $ETC/tls/ca.pem (sha256 $(openssl x509 -in "$ETC/tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
   ! $local_s3 || echo "  Backups go to Garage on this server: they are lost with its disk. Copy them off the server, or move to a bucket elsewhere."
-  $storage || echo "  Object storage is not configured: databases have no backups, WAL archive or restore. Add R2 keys with --s3-* (reinstall) or BACKUP_S3_* in $ETC/backend.env."
+  $storage || echo "  Object storage is not configured: databases have no backups, WAL archive or restore. Add a bucket with 'oxa settings storage' or BACKUP_S3_* in $ETC/backend.env."
   [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
   [ -n "$smtp_url_file" ] || echo "  Mail is not configured: sign-in codes and invitations are not sent; owner sign-in is by password."
   if $admin; then
