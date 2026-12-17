@@ -802,6 +802,18 @@ cmd_uninstall() {
       for c in $(ctr -n "$ns" containers ls -q 2>/dev/null); do ctr -n "$ns" containers rm "$c" >/dev/null 2>&1 || true; done
     done
   fi
+  # Containers the agent runs on runc without containerd (the routers, --direct-runc): their
+  # state is runc's, so stop and delete them through runc before its state directory goes.
+  local runc_root=/run/oxarium-node/runc id
+  if [ -d "$runc_root" ] && command -v runc >/dev/null; then
+    for id in $(runc --root "$runc_root" list -q 2>/dev/null); do
+      runc --root "$runc_root" kill --all "$id" KILL 2>/dev/null || true
+    done
+    sleep 1
+    for id in $(runc --root "$runc_root" list -q 2>/dev/null); do
+      runc --root "$runc_root" delete --force "$id" 2>/dev/null || true
+    done
+  fi
   # What the agent set up on the host: network namespace pins, nftables tables, WireGuard link.
   remove_dir /run/oxarium-node
   nft list tables 2>/dev/null | awk '/oxarium/ {print $2, $3}' | while read -r family table; do nft delete table "$family" "$table"; done
