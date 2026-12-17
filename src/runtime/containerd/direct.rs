@@ -76,12 +76,14 @@ pub struct Direct {
     watched: Arc<Mutex<HashMap<String, Watched>>>,
 }
 
-/// `runc state` and `runc list --format json`.
+/// runc's own record of a container, `<root>/<id>/state.json` (root, 0600): the init's pid
+/// and start time. The agent reads it instead of asking `runc state` or `runc list`, which can
+/// tell a running container from a stopped one only with CAP_SYS_PTRACE when the container's
+/// process belongs to another user, and the agent's systemd unit leaves that capability out.
 #[derive(Deserialize)]
-struct RuncState {
-    id: String,
-    pid: u32,
-    status: String,
+struct RuncRecord {
+    init_process_pid: u32,
+    init_process_start: u64,
 }
 
 fn other(context: &str, e: impl std::fmt::Display) -> RuntimeError {
@@ -101,16 +103,24 @@ fn start_time(pid: u32) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
-fn task_state(state: &RuncState) -> TaskState {
-    let status = match state.status.as_str() {
-        "created" => TaskStatus::Created,
-        "running" => TaskStatus::Running,
-        "paused" | "pausing" => TaskStatus::Paused,
-        "stopped" => TaskStatus::Stopped { exit_code: UNKNOWN_EXIT },
-        _ => TaskStatus::Unknown,
-    };
-    let pid = if matches!(status, TaskStatus::Stopped { .. }) { 0 } else { state.pid };
-    TaskState { pid, status, exited_at: None }
+/// Running while its init is the same live process runc started (same pid, same start time);
+/// stopped otherwise. The agent only uses `runc run`, so no task is created-only or paused.
+fn task_state(record: &RuncRecord, start: impl Fn(u32) -> Option<u64>) -> TaskState {
+    let pid = record.init_process_pid;
+    if pid > 0 && start(pid) == Some(record.init_process_start) {
+        TaskState { pid, status: TaskStatus::Running, exited_at: None }
+    } else {
+        TaskState { pid: 0, status: TaskStatus::Stopped { exit_code: UNKNOWN_EXIT }, exited_at: None }
+    }
+}
+
+/// Reads runc's record of one container; `None` when runc has none.
+fn read_record(path: &Path) -> Result<Option<RuncRecord>, RuntimeError> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| other("runc state file", e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(other("runc state file", e)),
+    }
 }
 
 /// Mounts the container's snapshot (one overlay or bind mount, as the
@@ -268,16 +278,11 @@ impl Direct {
 
     /// The task of `id`, `None` if runc has none.
     pub async fn state(&self, id: &str) -> Result<Option<TaskState>, RuntimeError> {
-        let output = self.runc(false, &["state", id]).await?;
-        if !output.status.success() {
-            if Self::missing(&output) {
-                self.forget(id);
-                return Ok(None);
-            }
-            return Err(RuntimeError::Other(format!("runc state {id}: {}", tail(&output.stderr))));
-        }
-        let state: RuncState = serde_json::from_slice(&output.stdout).map_err(|e| other("runc state", e))?;
-        let task = task_state(&state);
+        let Some(record) = read_record(&self.root.join(id).join("state.json"))? else {
+            self.forget(id);
+            return Ok(None);
+        };
+        let task = task_state(&record, start_time);
         self.track(id, &task);
         Ok(Some(task))
     }
@@ -288,17 +293,15 @@ impl Direct {
         if !self.root.exists() {
             return Ok(HashMap::new());
         }
-        let output = self.runc(false, &["list", "--format", "json"]).await?;
-        if !output.status.success() {
-            return Err(RuntimeError::Other(format!("runc list: {}", tail(&output.stderr))));
-        }
-        // An empty list is `null`.
-        let states: Option<Vec<RuncState>> = serde_json::from_slice(&output.stdout).map_err(|e| other("runc list", e))?;
         let mut tasks = HashMap::new();
-        for state in states.unwrap_or_default() {
-            let task = task_state(&state);
-            self.track(&state.id, &task);
-            tasks.insert(state.id, task);
+        for entry in fs::read_dir(&self.root).map_err(|e| other("runc state directory", e))? {
+            let entry = entry.map_err(|e| other("runc state directory", e))?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            // A container being created or deleted right now may have no record.
+            let Some(record) = read_record(&entry.path().join("state.json"))? else { continue };
+            let task = task_state(&record, start_time);
+            self.track(&id, &task);
+            tasks.insert(id, task);
         }
         Ok(tasks)
     }
@@ -477,15 +480,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runc_states_map_to_task_states() {
-        let state = |status: &str| RuncState { id: "i".into(), pid: 42, status: status.into() };
-        assert_eq!(task_state(&state("running")).status, TaskStatus::Running);
-        assert_eq!(task_state(&state("running")).pid, 42);
-        assert_eq!(task_state(&state("created")).status, TaskStatus::Created);
-        assert_eq!(task_state(&state("paused")).status, TaskStatus::Paused);
-        let stopped = task_state(&state("stopped"));
-        assert_eq!((stopped.status, stopped.pid), (TaskStatus::Stopped { exit_code: UNKNOWN_EXIT }, 0));
-        assert_eq!(task_state(&state("weird")).status, TaskStatus::Unknown);
+    fn a_task_runs_while_its_init_is_the_same_live_process() {
+        let record = RuncRecord { init_process_pid: 42, init_process_start: 1000 };
+        let running = task_state(&record, |pid| (pid == 42).then_some(1000));
+        assert_eq!((running.status, running.pid), (TaskStatus::Running, 42));
+        let stopped = (TaskStatus::Stopped { exit_code: UNKNOWN_EXIT }, 0);
+        // Gone or a zombie.
+        let gone = task_state(&record, |_| None);
+        assert_eq!((gone.status, gone.pid), stopped);
+        // The pid was reused by another process.
+        let reused = task_state(&record, |_| Some(2000));
+        assert_eq!((reused.status, reused.pid), stopped);
+        let never = task_state(&RuncRecord { init_process_pid: 0, init_process_start: 0 }, |_| Some(0));
+        assert_eq!((never.status, never.pid), stopped);
+    }
+
+    #[test]
+    fn runc_records_are_read_and_a_missing_one_is_none() {
+        let dir = std::env::temp_dir().join(format!("oxa-direct-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap_or_default();
+        let path = dir.join("state.json");
+        let me = std::process::id();
+        let start = start_time(me).unwrap_or_default();
+        fs::write(
+            &path,
+            format!(r#"{{"id":"i-x-g1","init_process_pid":{me},"init_process_start":{start},"created":"2026-12-17T00:00:00Z","config":{{}}}}"#),
+        )
+        .unwrap_or_default();
+        let record = read_record(&path).ok().flatten();
+        assert_eq!(record.as_ref().map(|r| (r.init_process_pid, r.init_process_start)), Some((me, start)));
+        assert_eq!(record.map(|r| task_state(&r, start_time).status), Some(TaskStatus::Running));
+        assert!(matches!(read_record(&dir.join("missing.json")), Ok(None)));
+        fs::write(&path, "{").unwrap_or_default();
+        assert!(read_record(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -495,17 +523,6 @@ mod tests {
         assert!(first.is_some());
         assert_eq!(start_time(me), first);
         assert_eq!(start_time(u32::MAX), None);
-    }
-
-    #[test]
-    fn runc_lists_parse_including_the_empty_one() {
-        let none: Option<Vec<RuncState>> = serde_json::from_str("null").unwrap_or(Some(vec![]));
-        assert!(none.is_none());
-        let some: Option<Vec<RuncState>> = serde_json::from_str(
-            r#"[{"ociVersion":"1.2.0","id":"i-x-g1","pid":7,"status":"running","bundle":"/b","rootfs":"/b/rootfs","created":"2026-12-16T00:00:00Z","owner":"root"}]"#,
-        )
-        .unwrap_or_default();
-        assert_eq!(some.map(|v| (v[0].id.clone(), v[0].pid)), Some(("i-x-g1".to_owned(), 7)));
     }
 
     #[test]
