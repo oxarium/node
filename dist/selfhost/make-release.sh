@@ -65,7 +65,8 @@ jq -n --arg v "$version" --arg r "$router" --arg h "$http_router" --arg p "$post
   '{version: $v, images: {router: $r, http_router: $h, postgres: $p}}' > "$out/manifest.json"
 if $tar; then
   name="oxarium-$version-linux-amd64"
-  tar -C "$(dirname "$out")" --transform "s,^$(basename "$out"),$name," -czf "$(dirname "$out")/$name.tar.gz" "$(basename "$out")"
+  # Owned by root in the archive: a root that unpacks it keeps no build user as owner.
+  tar -C "$(dirname "$out")" --owner=0 --group=0 --numeric-owner --transform "s,^$(basename "$out"),$name," -czf "$(dirname "$out")/$name.tar.gz" "$(basename "$out")"
   (cd "$(dirname "$out")" && sha256sum "$name.tar.gz" >> SHA256SUMS)
 fi
 echo "release $version in $out"
