@@ -76,7 +76,8 @@ PG_HBA_LINE="local oxarium oxarium_app,oxarium_owner scram-sha-256   # oxarium-i
 PG_SOCKET_CONF=oxarium.socket.conf
 # The backend's pool. 2 starved it on a 1 GiB box (requests waiting up to 15 s for a connection,
 # pool timeouts, 503s) while background sweeps and console use overlapped; 5 had no waits.
-# Postgres: 5 + the LISTEN connection = 6 of the 7 slots max_connections = 10 leaves non-superusers.
+# Postgres: 5 + the LISTEN connection = 6 of the 13 slots max_connections = 16 leaves non-superusers,
+# so a backend command run beside it (join-token, settings) still gets one.
 DB_POOL=5
 
 die() { echo "oxarium-install: $*" >&2; exit 1; }
