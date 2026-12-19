@@ -157,11 +157,17 @@ fn mount_rootfs(mounts: &[Mount], target: &Path) -> io::Result<()> {
             if flags.is_empty() {
                 return Ok(());
             }
-            nix::mount::mount(None::<&str>, target, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags, None::<&str>)
-                .map_err(|e| {
-                    let _ = nix::mount::umount2(target, MntFlags::MNT_DETACH);
-                    io::Error::from(e)
-                })
+            nix::mount::mount(
+                None::<&str>,
+                target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags,
+                None::<&str>,
+            )
+            .map_err(|e| {
+                let _ = nix::mount::umount2(target, MntFlags::MNT_DETACH);
+                io::Error::from(e)
+            })
         }
         "overlay" if !bind => {
             let options = data.join(",");
@@ -231,9 +237,8 @@ impl Direct {
         };
         match direct_logs {
             Some([out, err]) => {
-                let append = |path: &Path| {
-                    fs::OpenOptions::new().append(true).open(path).map_err(|e| other("log file", e))
-                };
+                let append =
+                    |path: &Path| fs::OpenOptions::new().append(true).open(path).map_err(|e| other("log file", e));
                 command.stdout(append(out)?).stderr(append(err)?);
             }
             None if logs.is_some() => {
@@ -459,8 +464,11 @@ impl Direct {
                 }
                 let gone: Vec<String> = {
                     let mut map = watched.lock().unwrap_or_else(|p| p.into_inner());
-                    let gone: Vec<String> =
-                        map.iter().filter(|(_, w)| start_time(w.pid) != Some(w.start)).map(|(id, _)| id.clone()).collect();
+                    let gone: Vec<String> = map
+                        .iter()
+                        .filter(|(_, w)| start_time(w.pid) != Some(w.start))
+                        .map(|(id, _)| id.clone())
+                        .collect();
                     for id in &gone {
                         map.remove(id);
                     }

@@ -53,8 +53,8 @@ use super::{
 };
 use crate::validate::{ImageRef, Sandbox};
 
-pub use self::direct::Launcher;
 use self::direct::Direct;
+pub use self::direct::Launcher;
 
 const SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const PROCESS_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
