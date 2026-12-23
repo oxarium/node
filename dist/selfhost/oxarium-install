@@ -218,6 +218,15 @@ preflight() {
     die "one of the ports 80, 443, 8080, 8081, 8443 is in use"
   fi
   [ -e "$PREFIX/current" ] && die "already installed (use: oxarium-install upgrade)"
+  # The runtime below replaces the machine's containerd (daemon, unit, settings). One that is not
+  # ours (the marker) runs somebody else's containers: Docker's, Kubernetes'.
+  if [ ! -f "$ETC/.installed-containerd" ]; then
+    local u
+    for u in docker containerd k3s kubelet; do
+      ! systemctl cat "$u.service" >/dev/null 2>&1 ||
+        die "this server already runs containers ($u.service). Oxarium brings its own containerd and would break them: use a server of its own"
+    done
+  fi
   return 0
 }
 
@@ -279,8 +288,8 @@ install_runtime() { # sandbox
   fi
   install -d -m 0755 /etc/containerd
   install -m 0644 "$RELEASE_DIR/selfhost/containerd.toml" /etc/containerd/config.toml
+  touch "$ETC/.installed-containerd"   # first: an install cut short here can be run again
   install -m 0644 "$RELEASE_DIR/selfhost/containerd.service" "$UNITS/containerd.service"
-  touch "$ETC/.installed-containerd"
 }
 
 # The backend's roles sign in with their scram passwords over the socket. The line goes first:
@@ -1143,6 +1152,7 @@ cmd_uninstall() {
     done
     echo "Removed. Packages (Postgres, nftables, wireguard-tools) stay installed$pg_note; object storage was not touched."
   else
+    rm -f "$ETC/.installed-containerd"
     echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC, $GARAGE_ETC, /var/lib/oxarium-node and /var/lib/oxarium (backups of --local-s3 included; uninstall --purge removes them)."
   fi
 }
