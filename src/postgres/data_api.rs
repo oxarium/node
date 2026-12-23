@@ -27,15 +27,22 @@
 //! policy, which a `SET` clause would prevent.
 //!
 //! **What is kept.** Closing a relation remembers what the three roles and `PUBLIC` held on it,
-//! column by column, and opening it again gives exactly that back; the defaults are for a
-//! relation that was never open. Outside the exposed schemas the API names nothing: the
-//! project's grants on a table with RLS, an invoker view, a function or a schema stand there,
+//! column by column, and what the project grants while it is closed is added; opening it again
+//! gives exactly that back. The defaults are given once, when the condition first holds, never in
+//! a restore (`pg_restore`, `oxarium.data_api_defaults = off`), and never after a REVOKE that
+//! named the relation while it was closed. A relation is open when its condition held, granted or
+//! not, so a later ALTER TABLE gives nothing. Outside the exposed schemas the API names nothing:
+//! the project's grants on a table with RLS, an invoker view, a function or a schema stand there,
 //! because policies need them. An extension's objects are left alone.
 //!
+//! **Noticing.** Every schema change raises the version, in a row that no other transaction
+//! holds (or a new one), so schema changes never wait for each other; the version is the sum.
+//!
 //! **Failure.** A trigger that fails closes the relations the command touched, records why
-//! (`_platform.data_api.error`, in the agent's report) and lets the DDL go through. What cannot
-//! be closed that way (a grant, a function, a schema) is refused, and so is the command when
-//! even closing fails. Switching the API off removes the triggers, so the project is never locked
+//! (`_platform.data_api.error`, in the agent's report) and lets the DDL go through. A REVOKE goes
+//! through too, and what was kept for closed relations is forgotten. What cannot be closed that
+//! way (a grant, a function, a schema) is refused, and so is the command when even closing or
+//! forgetting fails. Switching the API off removes the triggers, so the project is never locked
 //! out of its own DDL for good.
 
 use std::fmt::Write as _;
@@ -173,7 +180,8 @@ CREATE OR REPLACE FUNCTION auth.jwt() RETURNS pg_catalog.jsonb
     RETURN NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::pg_catalog.jsonb;
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS pg_catalog.uuid
     LANGUAGE sql STABLE PARALLEL SAFE
-    RETURN (auth.jwt() OPERATOR(pg_catalog.->>) 'sub')::pg_catalog.uuid;
+    RETURN COALESCE(NULLIF(pg_catalog.current_setting('request.jwt.claim.sub', true), ''),
+                    auth.jwt() OPERATOR(pg_catalog.->>) 'sub')::pg_catalog.uuid;
 CREATE OR REPLACE FUNCTION auth.role() RETURNS pg_catalog.text
     LANGUAGE sql STABLE PARALLEL SAFE
     RETURN auth.jwt() OPERATOR(pg_catalog.->>) 'role';
@@ -1610,6 +1618,12 @@ mod tests {
             ok(&mut m, &format!(r#"SELECT set_config('request.jwt.claims', '{{"sub": "{ALICE}"}}', false)"#)).await;
             let uid = m.query_one("SELECT auth.uid()::text", T).await.unwrap();
             assert_eq!(uid.as_deref(), Some(ALICE));
+            // The one setting first (cheaper per row); the claims only when it is empty.
+            let other = "22222222-2222-2222-2222-222222222222";
+            ok(&mut m, &format!("SELECT set_config('request.jwt.claim.sub', '{other}', false)")).await;
+            assert_eq!(m.query_one("SELECT auth.uid()::text", T).await.unwrap().as_deref(), Some(other));
+            ok(&mut m, "SELECT set_config('request.jwt.claim.sub', '', false)").await;
+            assert_eq!(m.query_one("SELECT auth.uid()::text", T).await.unwrap().as_deref(), Some(ALICE));
             drop(m);
             let mut m = pg.tenant().await;
             ok(&mut m, "CREATE TABLE after_shadows (x int)").await;
