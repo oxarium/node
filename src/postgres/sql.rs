@@ -23,10 +23,15 @@ pub fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Creates the role unless it exists. Two sessions that do it at once both pass the check; the
+/// later one then gets `duplicate_object`, or `unique_violation` on `pg_authid_rolname_index`
+/// when both reach the catalog together. Either means the role is there.
 fn create_role_if_missing(out: &mut String, role: &str, login: bool) {
     let _ = writeln!(
         out,
-        "DO $do$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {lit}) THEN CREATE ROLE {id} {kind}; END IF; END $do$;",
+        "DO $do$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {lit}) THEN \
+         BEGIN CREATE ROLE {id} {kind}; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END; \
+         END IF; END $do$;",
         lit = literal(role),
         id = ident(role),
         kind = if login { "LOGIN" } else { "NOLOGIN" },
@@ -584,6 +589,11 @@ mod tests {
         let s = spec(v);
         let r = roles(&s);
         assert!(r.contains("CREATE ROLE \"oxarium_system\" NOLOGIN"));
+        // A role created by another session at the same moment is not an error.
+        assert!(
+            r.contains("CREATE ROLE \"oxarium_system\" NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END;"),
+            "{r}"
+        );
         assert!(r.contains("REVOKE pg_read_all_data FROM readonly;"));
         assert!(!r.contains("GRANT pg_read_all_data"), "a Workspace DB's readonly never gets it (back)");
         assert!(r.contains("ALTER ROLE \"project_ab12\" SET statement_timeout = 30000;"));
