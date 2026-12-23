@@ -94,7 +94,7 @@ END $do$;\n"
     INSERT INTO _platform.data_api DEFAULT VALUES ON CONFLICT DO NOTHING;
     SELECT NOT d.enabled OR d.schemas IS DISTINCT FROM ARRAY[{list}]::text[] INTO opening FROM _platform.data_api d;
     UPDATE _platform.data_api SET enabled = true, schemas = ARRAY[{list}]::text[], auto_rls = {auto_rls},
-        error = NULL, error_at = NULL, schema_epoch = pg_catalog.gen_random_uuid(), schema_version = 0;
+        error = NULL, error_at = NULL, schema_epoch = pg_catalog.gen_random_uuid();
     PERFORM pg_catalog.pg_notify('pgrst', 'reload schema');
     PERFORM _platform.data_api_sync(opening);
 END $do$;",
@@ -197,24 +197,31 @@ const PLATFORM: &str = r#"CREATE TABLE IF NOT EXISTS _platform.data_api (
     -- The last failure of an event trigger: one sentence without values.
     error    text,
     error_at timestamptz,
-    -- The schema's version for the Data API's schema cache (`data_api_version()`): the event
-    -- triggers raise it in the DDL's own transaction. The row lock puts concurrent DDL in line,
-    -- so the values commit in order (ids from a sequence would not). A new epoch at every
-    -- convergence: a restore or PITR never brings back a version a cache has seen.
-    schema_epoch   uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
-    schema_version bigint NOT NULL DEFAULT 0
+    -- New at every convergence: a restore or PITR never brings back a version a cache has seen.
+    schema_epoch uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid()
 );
--- Relations the API has seen in an exposed schema. `open`: the platform opened it to the visitors
--- (grants are given only when the condition starts to hold, so a grant the project took away
--- stays away). `remembered`: it was open and closed again; what the roles held then is in
--- data_api_saved and comes back, exactly, when it opens again.
+-- The schema's version for the Data API's schema cache is the sum of `n` (`data_api_version()`).
+-- A DDL raises a row that nobody else holds (SKIP LOCKED) or adds one, so no schema change waits
+-- for another, and every commit makes the sum larger, whatever the order. `writer`: the
+-- transaction that wrote it last (xid8), so a trigger finds its own row (and the command id of
+-- its previous run in the same transaction, `cmin`).
+CREATE TABLE IF NOT EXISTS _platform.data_api_versions (
+    slot   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    n      bigint NOT NULL,
+    writer bigint NOT NULL
+);
+-- Relations the API has seen. `open`: the condition held when it last looked (not: the platform
+-- granted). `remembered`: what the roles held when it closed, and what the project granted while
+-- it was closed, is in data_api_saved and comes back when it opens. `defaults`: it may get the
+-- defaults when its condition starts to hold; a REVOKE while it was closed takes that away.
 CREATE TABLE IF NOT EXISTS _platform.data_api_relations (
     oid        oid PRIMARY KEY,
     open       boolean NOT NULL,
-    remembered boolean NOT NULL DEFAULT false
+    remembered boolean NOT NULL DEFAULT false,
+    defaults   boolean NOT NULL DEFAULT true
 );
--- The privileges of anon, authenticated, service_role and PUBLIC (grantee 0) on a relation when it
--- closed; attnum 0 for the table, otherwise the column.
+-- The privileges of anon, authenticated, service_role and PUBLIC (grantee 0) on a relation, kept
+-- while it is closed; attnum 0 for the table, otherwise the column.
 CREATE TABLE IF NOT EXISTS _platform.data_api_saved (
     oid       oid NOT NULL,
     attnum    int2 NOT NULL,
@@ -230,12 +237,14 @@ CREATE TABLE IF NOT EXISTS _platform.data_api_functions (
     secdef      boolean NOT NULL,
     search_path text
 );
+ALTER TABLE _platform.data_api_relations ADD COLUMN IF NOT EXISTS defaults boolean NOT NULL DEFAULT true;
 ALTER TABLE _platform.data_api OWNER TO postgres;
+ALTER TABLE _platform.data_api_versions OWNER TO postgres;
 ALTER TABLE _platform.data_api_relations OWNER TO postgres;
 ALTER TABLE _platform.data_api_saved OWNER TO postgres;
 ALTER TABLE _platform.data_api_functions OWNER TO postgres;
-REVOKE ALL ON _platform.data_api, _platform.data_api_relations, _platform.data_api_saved,
-    _platform.data_api_functions FROM PUBLIC;
+REVOKE ALL ON _platform.data_api, _platform.data_api_versions, _platform.data_api_relations,
+    _platform.data_api_saved, _platform.data_api_functions FROM PUBLIC;
 
 -- anon, authenticated and service_role.
 CREATE OR REPLACE FUNCTION _platform.data_api_roles() RETURNS oid[]
@@ -265,9 +274,8 @@ $f$;
 -- Whether a column of the relation gives one of `roles` anything.
 CREATE OR REPLACE FUNCTION _platform.data_api_columns_held(c oid, roles oid[]) RETURNS boolean
     LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $f$
-    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
-                   WHERE a.attrelid = c AND a.attnum > 0 AND NOT a.attisdropped
-                     AND _platform.data_api_held(a.attacl, roles))
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute t, aclexplode(t.attacl) a
+                   WHERE t.attrelid = c AND t.attnum > 0 AND NOT t.attisdropped AND a.grantee = ANY (roles))
 $f$;
 
 -- An object of an extension: left alone (`CREATE EXTENSION citext` puts its functions into
@@ -305,19 +313,35 @@ CREATE OR REPLACE FUNCTION _platform.data_api_shape(c oid) RETURNS boolean
                                WHERE o.option_name = 'security_invoker' AND o.option_value::bool))))
 $f$;
 
--- What `grantees` hold on the relation now, kept to come back when it opens again.
-CREATE OR REPLACE FUNCTION _platform.data_api_save(c oid, grantees oid[]) RETURNS void
-    LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
-    DELETE FROM _platform.data_api_saved WHERE oid = c;
+-- Whether this session may get defaults: not in a restore (`pg_restore` sets its
+-- application_name), not after `SET oxarium.data_api_defaults = off` (the importer). Either can
+-- only make less open, so nobody needs to be kept from them.
+CREATE OR REPLACE FUNCTION _platform.data_api_defaults() RETURNS boolean
+    LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $f$
+    SELECT current_setting('application_name') <> 'pg_restore'
+           AND coalesce(current_setting('oxarium.data_api_defaults', true), '') <> 'off'
+$f$;
+
+-- What `grantees` hold on the relation now, kept to come back when it opens. `replace`: it
+-- closes now, and this is the whole of it; otherwise it is added to what is kept (a grant taken
+-- back while the relation is closed).
+CREATE OR REPLACE FUNCTION _platform.data_api_save(c oid, grantees oid[], replace boolean)
+    RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+BEGIN
+    IF replace THEN
+        DELETE FROM _platform.data_api_saved WHERE oid = c;
+    END IF;
     INSERT INTO _platform.data_api_saved (oid, attnum, grantee, privilege)
-    SELECT DISTINCT c, 0::int2, a.grantee, a.privilege_type
+    SELECT c, 0::int2, a.grantee, a.privilege_type
       FROM pg_catalog.pg_class k, aclexplode(k.relacl) a
      WHERE k.oid = c AND a.grantee = ANY (grantees) AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
     UNION
     SELECT c, t.attnum, a.grantee, a.privilege_type
       FROM pg_catalog.pg_attribute t, aclexplode(t.attacl) a
      WHERE t.attrelid = c AND t.attnum > 0 AND NOT t.attisdropped
-       AND a.grantee = ANY (grantees) AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE');
+       AND a.grantee = ANY (grantees) AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE')
+    ON CONFLICT DO NOTHING;
+END
 $f$;
 
 -- Takes everything from `grantees` (table and columns: a table-level REVOKE covers the columns).
@@ -335,59 +359,68 @@ BEGIN
 END
 $f$;
 
--- Opens a relation: what it had when it closed, or, if it was never open, the defaults.
-CREATE OR REPLACE FUNCTION _platform.data_api_open(c oid, remembered boolean) RETURNS void
+-- Gives back what was kept for the relation, and forgets it.
+CREATE OR REPLACE FUNCTION _platform.data_api_restore(c oid) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
 DECLARE
     s record;
 BEGIN
-    IF remembered THEN
-        FOR s IN SELECT v.attnum, v.grantee, v.privilege, t.attname
-                   FROM _platform.data_api_saved v
-                   LEFT JOIN pg_catalog.pg_attribute t ON t.attrelid = c AND t.attnum = v.attnum AND NOT t.attisdropped
-                  WHERE v.oid = c AND (v.grantee = 0 OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE oid = v.grantee))
-        LOOP
-            IF s.attnum = 0 THEN
-                EXECUTE format('GRANT %s ON %s TO %s', s.privilege, c::regclass, _platform.data_api_grantee(s.grantee));
-            ELSIF s.attname IS NOT NULL THEN
-                EXECUTE format('GRANT %s (%I) ON %s TO %s', s.privilege, s.attname, c::regclass,
-                               _platform.data_api_grantee(s.grantee));
-            END IF;
-        END LOOP;
-        DELETE FROM _platform.data_api_saved WHERE oid = c;
-    ELSIF NOT _platform.data_api_columns_held(c, _platform.data_api_visitors()) THEN
-        -- A table whose columns the project granted one by one keeps that: a table-level grant
-        -- would override every column-level revoke.
-        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %s TO anon, authenticated', c::regclass);
-    END IF;
+    FOR s IN SELECT v.attnum, v.grantee, v.privilege, t.attname
+               FROM _platform.data_api_saved v
+               LEFT JOIN pg_catalog.pg_attribute t ON t.attrelid = c AND t.attnum = v.attnum AND NOT t.attisdropped
+              WHERE v.oid = c AND (v.grantee = 0 OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE oid = v.grantee))
+              ORDER BY v.attnum, v.grantee, v.privilege
+    LOOP
+        IF s.attnum = 0 THEN
+            EXECUTE format('GRANT %s ON %s TO %s', s.privilege, c::regclass, _platform.data_api_grantee(s.grantee));
+        ELSIF s.attname IS NOT NULL THEN
+            EXECUTE format('GRANT %s (%I) ON %s TO %s', s.privilege, s.attname, c::regclass,
+                           _platform.data_api_grantee(s.grantee));
+        END IF;
+    END LOOP;
+    DELETE FROM _platform.data_api_saved WHERE oid = c;
 END
 $f$;
 
--- Narrower wins: a column privilege next to a table-wide one of the same kind and grantee means
--- somebody wanted less. The table-wide one goes (that takes the columns' too), the columns get
--- theirs back.
+-- Narrower wins: a column privilege next to a table-wide one of the same kind means somebody
+-- wanted less. The table-wide one goes from that role, from PUBLIC (everybody is part of it) and
+-- from anon when authenticated has columns: a visitor never holds more than a signed-in user. A
+-- table-level REVOKE also takes the columns' privileges, so those are given back.
 CREATE OR REPLACE FUNCTION _platform.data_api_narrower(c oid, warn boolean) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
 DECLARE
     r record;
     g text;
+    anon oid := (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'anon');
+    signed_in oid := (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'authenticated');
+    everyone oid[] := _platform.data_api_roles() || 0::oid;
 BEGIN
-    FOR r IN SELECT a.grantee, a.privilege_type AS priv,
-                    string_agg(DISTINCT quote_ident(t.attname), ', ') AS cols
-               FROM pg_catalog.pg_class k
-               CROSS JOIN LATERAL aclexplode(k.relacl) a
-               JOIN pg_catalog.pg_attribute t ON t.attrelid = k.oid AND t.attnum > 0 AND NOT t.attisdropped
-               CROSS JOIN LATERAL aclexplode(t.attacl) ca
-              WHERE k.oid = c AND ca.grantee = a.grantee AND ca.privilege_type = a.privilege_type
-                AND a.grantee = ANY (_platform.data_api_roles() || 0::oid)
-                AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE')
-              GROUP BY a.grantee, a.privilege_type
+    FOR r IN
+        WITH cols AS (
+            SELECT DISTINCT a.grantee, a.privilege_type AS priv
+              FROM pg_catalog.pg_attribute t, aclexplode(t.attacl) a
+             WHERE t.attrelid = c AND t.attnum > 0 AND NOT t.attisdropped
+               AND a.grantee = ANY (everyone) AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE')),
+        wide AS (
+            SELECT DISTINCT a.grantee, a.privilege_type AS priv
+              FROM pg_catalog.pg_class k, aclexplode(k.relacl) a
+             WHERE k.oid = c AND a.grantee = ANY (everyone) AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE'))
+        SELECT w.grantee, w.priv,
+               (SELECT string_agg(quote_ident(t.attname), ', ' ORDER BY t.attnum)
+                  FROM pg_catalog.pg_attribute t, aclexplode(t.attacl) a
+                 WHERE t.attrelid = c AND t.attnum > 0 AND NOT t.attisdropped
+                   AND a.grantee = w.grantee AND a.privilege_type = w.priv) AS own_cols
+          FROM wide w
+         WHERE EXISTS (SELECT 1 FROM cols x WHERE x.priv = w.priv
+                         AND (x.grantee = w.grantee OR w.grantee = 0 OR (w.grantee = anon AND x.grantee = signed_in)))
     LOOP
         g := _platform.data_api_grantee(r.grantee);
         EXECUTE format('REVOKE %s ON %s FROM %s', r.priv, c::regclass, g);
-        EXECUTE format('GRANT %s (%s) ON %s TO %s', r.priv, r.cols, c::regclass, g);
+        IF r.own_cols IS NOT NULL THEN
+            EXECUTE format('GRANT %s (%s) ON %s TO %s', r.priv, r.own_cols, c::regclass, g);
+        END IF;
         IF warn THEN
-            RAISE WARNING 'Data API: % on all of % was taken back from %, which also has it on some columns: the narrower grant wins',
+            RAISE WARNING 'Data API: % on all of % was taken back from %: a narrower grant of it on some columns wins',
                 r.priv, c::regclass, g;
         END IF;
     END LOOP;
@@ -421,9 +454,9 @@ BEGIN
 END
 $f$;
 
--- One relation. `may_open`: grant when the condition starts to hold (an event trigger, switching
--- on, a schema that becomes exposed); otherwise only take away. `warn`: a WARNING for what is
--- taken back.
+-- One relation. `may_open`: a command (or switching on, or exposing a schema) may give what
+-- opening gives (not in a restore: `data_api_defaults()`); otherwise a pass only takes away and
+-- records. `warn`: a WARNING for what is taken back.
 CREATE OR REPLACE FUNCTION _platform.data_api_relation(c oid, may_open boolean, warn boolean)
     RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
 DECLARE
@@ -435,6 +468,7 @@ DECLARE
     service oid[] := ARRAY(SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'service_role');
     exposed boolean;
     shape boolean;
+    may boolean := may_open AND _platform.data_api_defaults();
     closing oid[];
 BEGIN
     SELECT r.oid, r.relkind, r.relnamespace, r.relacl, r.relpersistence INTO k
@@ -445,7 +479,7 @@ BEGIN
     END IF;
     exposed := _platform.data_api_exposed(k.relnamespace);
     shape := _platform.data_api_shape(c);
-    SELECT x.open, x.remembered INTO prev FROM _platform.data_api_relations x WHERE x.oid = c;
+    SELECT x.open, x.remembered, x.defaults INTO prev FROM _platform.data_api_relations x WHERE x.oid = c;
     seen := FOUND;
 
     -- Never, for any of them: TRUNCATE (RLS does not apply), REFERENCES, TRIGGER, MAINTAIN.
@@ -457,12 +491,12 @@ BEGIN
     END IF;
 
     IF seen AND prev.open AND NOT (exposed AND shape) THEN
-        -- It closes (RLS off, security_invoker off, its schema no longer exposed) and remembers.
+        -- It closes (RLS off, security_invoker off, out of the exposed schemas) and remembers.
         closing := visitors;
         IF NOT exposed OR k.relkind IN ('m', 'f') THEN
             closing := closing || service;
         END IF;
-        PERFORM _platform.data_api_save(c, closing);
+        PERFORM _platform.data_api_save(c, closing, true);
         PERFORM _platform.data_api_revoke(c, closing);
         UPDATE _platform.data_api_relations SET open = false, remembered = true WHERE oid = c;
         IF warn THEN
@@ -472,17 +506,35 @@ BEGIN
                      ELSE 'row level security is off' END;
         END IF;
     ELSIF exposed AND shape THEN
-        IF may_open AND (NOT seen OR NOT prev.open) THEN
-            PERFORM _platform.data_api_open(c, seen AND prev.remembered);
+        IF NOT seen OR NOT prev.open THEN
+            -- The condition starts to hold: once, what the project said while it was closed, or
+            -- the defaults, or (a pass, a restore, after a REVOKE) nothing. It is open either way:
+            -- a later ALTER TABLE gives nothing.
+            IF may AND seen AND prev.remembered THEN
+                PERFORM _platform.data_api_restore(c);
+            ELSIF may AND (NOT seen OR prev.defaults)
+                  AND NOT _platform.data_api_columns_held(c, visitors) THEN
+                -- A table whose columns the project granted one by one keeps that: a table-level
+                -- grant would override every column-level revoke.
+                EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %s TO anon, authenticated', c::regclass);
+            ELSIF seen AND prev.remembered THEN
+                -- Nothing comes back by itself, now or later.
+                DELETE FROM _platform.data_api_saved WHERE oid = c;
+            END IF;
             INSERT INTO _platform.data_api_relations (oid, open) VALUES (c, true)
                 ON CONFLICT (oid) DO UPDATE SET open = true, remembered = false;
         END IF;
     ELSIF NOT shape AND (_platform.data_api_held(k.relacl, visitors) OR _platform.data_api_columns_held(c, visitors)) THEN
         -- Not allowed anywhere: a table without RLS, a view without security_invoker, a
-        -- materialized view, a foreign table. PUBLIC's grants too, since anon is part of it.
+        -- materialized view, a foreign table. PUBLIC's grants too, since anon is part of it. What
+        -- the project granted is kept, and stands instead of the defaults when it opens.
+        PERFORM _platform.data_api_save(c, visitors, false);
         PERFORM _platform.data_api_revoke(c, visitors);
+        INSERT INTO _platform.data_api_relations (oid, open, remembered) VALUES (c, false, true)
+            ON CONFLICT (oid) DO UPDATE SET remembered = true;
         IF warn THEN
-            RAISE WARNING 'Data API: the grant on % was taken back from PUBLIC, anon and authenticated: %', c::regclass,
+            RAISE WARNING 'Data API: the grant on % was taken back from PUBLIC, anon and authenticated (%); it stands when the table opens',
+                c::regclass,
                 CASE WHEN k.relkind = 'v' THEN 'the view has no security_invoker'
                      WHEN k.relkind IN ('m', 'f') THEN 'materialized views and foreign tables are never open'
                      ELSE 'row level security is off' END;
@@ -491,20 +543,24 @@ BEGIN
     -- Outside the exposed schemas, a table with RLS and an invoker view keep the project's own
     -- grants (policies and invoker views need them); the API names nothing there.
 
-    -- service_role: what is in an exposed schema, from the first time it is seen.
+    -- service_role: what is in an exposed schema, from the first time a command shows it.
     IF exposed AND k.relkind IN ('r', 'p', 'v') THEN
-        IF may_open AND NOT seen AND NOT _platform.data_api_columns_held(c, service) THEN
+        IF may AND NOT seen AND NOT _platform.data_api_columns_held(c, service) THEN
             EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %s TO service_role', c::regclass);
         END IF;
     ELSIF (k.relkind IN ('m', 'f') OR NOT (exposed OR shape))
           AND (_platform.data_api_held(k.relacl, service) OR _platform.data_api_columns_held(c, service)) THEN
+        PERFORM _platform.data_api_save(c, service, false);
         PERFORM _platform.data_api_revoke(c, service);
+        -- Seen and remembered: moved into an exposed schema later, it gets no wider defaults.
+        INSERT INTO _platform.data_api_relations (oid, open, remembered) VALUES (c, false, true)
+            ON CONFLICT (oid) DO UPDATE SET remembered = true;
         IF warn THEN
             RAISE WARNING 'Data API: the grant on % was taken back from service_role', c::regclass;
         END IF;
     END IF;
     IF exposed THEN
-        INSERT INTO _platform.data_api_relations (oid, open) VALUES (c, false) ON CONFLICT (oid) DO NOTHING;
+        INSERT INTO _platform.data_api_relations (oid, open) VALUES (c, shape) ON CONFLICT (oid) DO NOTHING;
     END IF;
 
     PERFORM _platform.data_api_narrower(c, warn);
@@ -529,18 +585,53 @@ BEGIN
     END IF;
     SELECT x.open INTO prev FROM _platform.data_api_relations x WHERE x.oid = c;
     IF FOUND AND prev.open THEN
-        PERFORM _platform.data_api_save(c, grantees);
+        PERFORM _platform.data_api_save(c, grantees, true);
         UPDATE _platform.data_api_relations SET open = false, remembered = true WHERE oid = c;
     END IF;
     PERFORM _platform.data_api_revoke(c, grantees);
 END
 $f$;
 
--- One function. `created`: a CREATE (EXECUTE for PUBLIC goes, when it is new in an exposed
--- schema). A function is on while a role has an EXECUTE grant of its own; no trigger gives one.
--- Outside the exposed schemas, and for an extension's functions, nothing is done: a policy may
--- call `private.is_member()`.
-CREATE OR REPLACE FUNCTION _platform.data_api_function(f oid, created boolean, warn boolean)
+-- After a REVOKE on tables, nothing comes back by itself. Postgres does not tell an event trigger
+-- which table a REVOKE meant, so it counts for every closed relation that the statement's text
+-- names, and for all of them when the text says ALL TABLES or is dynamic (EXECUTE): what was
+-- kept is forgotten and they get no defaults. `everything`: all closed relations (a REVOKE whose
+-- check failed).
+CREATE OR REPLACE FUNCTION _platform.data_api_forget(q text, everything boolean) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE
+    r record;
+    names text[] := '{}';
+    all_of_them boolean := everything OR q IS NULL OR q LIKE '%all tables%' OR q LIKE '%execute%';
+BEGIN
+    FOR r IN SELECT k.oid FROM pg_catalog.pg_class k
+               JOIN pg_catalog.pg_namespace n ON n.oid = k.relnamespace
+               LEFT JOIN _platform.data_api_relations x ON x.oid = k.oid
+              WHERE k.relkind IN ('r', 'p', 'v', 'm', 'f') AND k.relpersistence <> 't'
+                AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', '_platform', 'auth')
+                AND (x.oid IS NULL OR NOT x.open)
+                AND (all_of_them OR strpos(q, lower(k.relname)) > 0)
+              ORDER BY k.oid
+    LOOP
+        INSERT INTO _platform.data_api_relations (oid, open, remembered, defaults) VALUES (r.oid, false, false, false)
+            ON CONFLICT (oid) DO UPDATE SET remembered = false, defaults = false;
+        DELETE FROM _platform.data_api_saved WHERE oid = r.oid;
+        IF cardinality(names) < 20 THEN
+            names := names || r.oid::regclass::text;
+        END IF;
+    END LOOP;
+    IF cardinality(names) > 0 THEN
+        RAISE WARNING 'Data API: after this REVOKE, % open with explicit grants only', array_to_string(names, ', ');
+    END IF;
+END
+$f$;
+
+-- One function. `by_command`: a command shows it (CREATE, or moved in by ALTER … SET SCHEMA): new
+-- in an exposed schema, it loses EXECUTE for PUBLIC. Functions there at switch-on keep it. A
+-- function is on while a role has an EXECUTE grant of its own; no trigger gives one. Outside the
+-- exposed schemas, and for an extension's functions, nothing is done: a policy may call
+-- `private.is_member()`.
+CREATE OR REPLACE FUNCTION _platform.data_api_function(f oid, by_command boolean, warn boolean)
     RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
 DECLARE
     p record;
@@ -555,7 +646,7 @@ BEGIN
         RETURN;
     END IF;
     SELECT * INTO prev FROM _platform.data_api_functions x WHERE x.oid = f;
-    IF created AND prev.oid IS NULL THEN
+    IF by_command AND prev.oid IS NULL THEN
         -- `regprocedure`: an ordered-set aggregate's identity arguments do not parse in a REVOKE.
         EXECUTE format('REVOKE EXECUTE ON ROUTINE %s FROM PUBLIC', f::regprocedure);
     END IF;
@@ -582,61 +673,76 @@ $f$;
 
 -- One schema. `made`: created or renamed now; under an exposed name it gets USAGE at once (a
 -- preview has the settings before its migrations). CREATE for nobody of the three, nor PUBLIC.
--- Outside the exposed schemas USAGE is the project's: a policy may need it.
-CREATE OR REPLACE FUNCTION _platform.data_api_schema(n oid, made boolean, relations boolean DEFAULT true) RETURNS void
-    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+-- Outside the exposed schemas USAGE is the project's: a policy may need it. `contents`: what is
+-- in it is checked as moved in by this command (a rename).
+CREATE OR REPLACE FUNCTION _platform.data_api_schema(n oid, made boolean, contents boolean DEFAULT true)
+    RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
 DECLARE
     s record;
     r record;
 BEGIN
-    SELECT oid, nspacl FROM pg_catalog.pg_namespace WHERE oid = n INTO s;
+    SELECT oid, nspname, nspacl FROM pg_catalog.pg_namespace WHERE oid = n INTO s;
     IF NOT FOUND THEN
         RETURN;
     END IF;
     IF made AND _platform.data_api_exposed(n) THEN
-        EXECUTE format('GRANT USAGE ON SCHEMA %I TO anon, authenticated, service_role',
-                       (SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = n));
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO anon, authenticated, service_role', s.nspname);
     END IF;
     IF _platform.data_api_held(s.nspacl, _platform.data_api_roles() || 0::oid, ARRAY['CREATE']) THEN
-        EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM PUBLIC, anon, authenticated, service_role',
-                       (SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = n));
+        EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM PUBLIC, anon, authenticated, service_role', s.nspname);
     END IF;
-    IF made AND relations THEN
-        -- A rename moves every relation in it in or out of the exposed schemas.
+    IF made AND contents THEN
+        -- A rename moves every relation and function in it in or out of the exposed schemas.
         FOR r IN SELECT oid FROM pg_catalog.pg_class WHERE relnamespace = n AND relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY oid LOOP
             PERFORM _platform.data_api_relation(r.oid, true, true);
+        END LOOP;
+        FOR r IN SELECT oid FROM pg_catalog.pg_proc WHERE pronamespace = n ORDER BY oid LOOP
+            PERFORM _platform.data_api_function(r.oid, true, true);
         END LOOP;
     END IF;
 END
 $f$;
 
--- The reconciliation. `opening` (switching on, a newly exposed schema): objects of the exposed
--- schemas whose condition holds are opened; otherwise it only takes away. `only_mine`: just the
--- catalog rows this transaction wrote (a GRANT in a migration; `age(xmin) <= 0` includes its
--- subtransactions). Event triggers do not see restores, PITR, pg_restore or imports; the full
--- check runs at every start of the server.
-CREATE OR REPLACE FUNCTION _platform.data_api_sync(opening boolean, only_mine boolean DEFAULT false)
+-- The reconciliation. `opening` (switching on, a newly exposed schema): what holds in the exposed
+-- schemas opens; otherwise it only takes away and records (every relation of an exposed schema
+-- gets its row, so that "seen for the first time" in a trigger means made or moved in by that
+-- command). `since`: only the catalog rows this command wrote, i.e. this transaction's
+-- (`age(xmin) <= 0`, with its subtransactions) newer than the command id `since` (a GRANT in a
+-- migration). Event triggers do not see restores, PITR or imports; the full check runs at every
+-- start of the server.
+CREATE OR REPLACE FUNCTION _platform.data_api_sync(opening boolean, since bigint DEFAULT NULL)
     RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
 DECLARE
     roles oid[] := _platform.data_api_roles();
     everyone oid[] := _platform.data_api_roles() || 0::oid;
+    candidates oid[];
     r record;
 BEGIN
+    IF since IS NOT NULL THEN
+        -- Built-in functions only: a function with SET clauses for each of thousands of rows is
+        -- most of the cost of a GRANT.
+        candidates := ARRAY(
+            SELECT k.oid FROM pg_catalog.pg_class k
+             WHERE age(k.xmin) <= 0 AND k.cmin::text::bigint > since
+            UNION
+            SELECT t.attrelid FROM pg_catalog.pg_attribute t
+             WHERE age(t.xmin) <= 0 AND t.cmin::text::bigint > since AND t.attnum > 0);
+    END IF;
     FOR r IN SELECT DISTINCT coalesce(d.refobjid, k.oid) AS oid
                FROM pg_catalog.pg_class k
                JOIN pg_catalog.pg_namespace n ON n.oid = k.relnamespace
                LEFT JOIN pg_catalog.pg_depend d
                       ON k.relkind = 'S' AND d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = k.oid
                      AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype IN ('a', 'i')
-              WHERE k.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND k.relpersistence <> 't'
+              WHERE (since IS NULL OR k.oid = ANY (candidates))
+                AND k.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND k.relpersistence <> 't'
                 AND (k.relkind <> 'S' OR d.refobjid IS NOT NULL)
-                AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-                AND (NOT only_mine OR age(k.xmin) <= 0
-                     OR EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = k.oid AND age(a.xmin) <= 0))
-                AND ((opening AND _platform.data_api_exposed(k.relnamespace))
-                     OR _platform.data_api_held(k.relacl, everyone)
-                     OR _platform.data_api_columns_held(k.oid, everyone)
-                     OR EXISTS (SELECT 1 FROM _platform.data_api_relations x WHERE x.oid = k.oid AND x.open))
+                AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', '_platform')
+                AND (EXISTS (SELECT 1 FROM aclexplode(k.relacl) a WHERE a.grantee = ANY (everyone))
+                     OR EXISTS (SELECT 1 FROM pg_catalog.pg_attribute t, aclexplode(t.attacl) a
+                                 WHERE t.attrelid = k.oid AND t.attnum > 0 AND a.grantee = ANY (everyone))
+                     OR EXISTS (SELECT 1 FROM _platform.data_api_relations x WHERE x.oid = k.oid AND x.open)
+                     OR (since IS NULL AND _platform.data_api_exposed(k.relnamespace)))
               ORDER BY 1
     LOOP
         IF NOT _platform.data_api_of_extension('pg_catalog.pg_class', r.oid) THEN
@@ -645,19 +751,20 @@ BEGIN
     END LOOP;
     FOR r IN SELECT q.oid FROM pg_catalog.pg_proc q JOIN pg_catalog.pg_namespace n ON n.oid = q.pronamespace
               WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'auth', '_platform')
-                AND (NOT only_mine OR age(q.xmin) <= 0)
-                AND (_platform.data_api_held(q.proacl, roles) OR (opening AND _platform.data_api_exposed(q.pronamespace)))
+                AND (since IS NULL OR (age(q.xmin) <= 0 AND q.cmin::text::bigint > since))
+                AND (EXISTS (SELECT 1 FROM aclexplode(q.proacl) a WHERE a.grantee = ANY (roles))
+                     OR (opening AND _platform.data_api_exposed(q.pronamespace)))
               ORDER BY q.oid
     LOOP
         PERFORM _platform.data_api_function(r.oid, false, NOT opening);
     END LOOP;
     FOR r IN SELECT s.oid FROM pg_catalog.pg_namespace s
               WHERE s.nspname !~ '^pg_' AND s.nspname <> 'information_schema'
-                AND (NOT only_mine OR age(s.xmin) <= 0)
+                AND (since IS NULL OR (age(s.xmin) <= 0 AND s.cmin::text::bigint > since))
     LOOP
         PERFORM _platform.data_api_schema(r.oid, opening AND _platform.data_api_exposed(r.oid), false);
     END LOOP;
-    IF NOT only_mine THEN
+    IF since IS NULL THEN
         DELETE FROM _platform.data_api_relations x WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class k WHERE k.oid = x.oid);
         DELETE FROM _platform.data_api_saved x WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class k WHERE k.oid = x.oid);
         DELETE FROM _platform.data_api_functions x WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc q WHERE q.oid = x.oid);
@@ -665,19 +772,43 @@ BEGIN
 END
 $f$;
 
--- A schema change: the version goes up when the change commits, and the service's open
--- connections hear `pgrst` then too.
-CREATE OR REPLACE FUNCTION _platform.data_api_changed() RETURNS void
-    LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
-    UPDATE _platform.data_api SET schema_version = schema_version + 1;
-    SELECT pg_notify('pgrst', 'reload schema');
+-- A schema change: a version row that nobody else holds goes up (or a new one is added), and the
+-- service's open connections hear `pgrst` at the commit. Returns the command id of this
+-- transaction's previous raise (-1 without one): the catalog rows newer than it are this
+-- command's. The writer is read from the transaction itself, never from a setting the tenant
+-- could write.
+CREATE OR REPLACE FUNCTION _platform.data_api_changed() RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE
+    me bigint := pg_current_xact_id()::text::bigint;
+    since bigint;
+    s bigint;
+BEGIN
+    SELECT max(v.cmin::text::bigint), min(v.slot) INTO since, s FROM _platform.data_api_versions v WHERE v.writer = me;
+    IF s IS NULL THEN
+        BEGIN
+            SELECT v.slot INTO s FROM _platform.data_api_versions v ORDER BY v.slot LIMIT 1 FOR UPDATE SKIP LOCKED;
+        EXCEPTION WHEN serialization_failure THEN
+            -- REPEATABLE READ, and another transaction raised that row since this one began.
+            s := NULL;
+        END;
+    END IF;
+    IF s IS NULL THEN
+        INSERT INTO _platform.data_api_versions (n, writer) VALUES (1, me);
+    ELSE
+        UPDATE _platform.data_api_versions SET n = n + 1, writer = me WHERE slot = s;
+    END IF;
+    PERFORM pg_notify('pgrst', 'reload schema');
+    RETURN coalesce(since, -1);
+END
 $f$;
 
 -- What the service compares with its cache when it opens a connection (after `LISTEN pgrst`).
 -- Only the two logins may call it; after `SET ROLE` to a visitor's role it is out of reach.
 CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text
     LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
-    SELECT d.schema_epoch::text || ':' || d.schema_version::text FROM _platform.data_api d
+    SELECT d.schema_epoch::text || ':' || (SELECT coalesce(sum(v.n), 0) FROM _platform.data_api_versions v)::text
+      FROM _platform.data_api d
 $f$;
 
 -- ddl_command_end: grant when a condition starts to hold, take away when it stops, in the same
@@ -689,6 +820,7 @@ CREATE OR REPLACE FUNCTION _platform.data_api_ddl() RETURNS event_trigger
 DECLARE
     cmd record;
     mine boolean := false;
+    since bigint;
     state text;
     settings record;
 BEGIN
@@ -703,15 +835,20 @@ BEGIN
                     WHERE c.schema_name IS DISTINCT FROM 'pg_temp' AND NOT c.in_extension) THEN
         RETURN;
     END IF;
-    PERFORM _platform.data_api_changed();
+    since := _platform.data_api_changed();
     BEGIN
         FOR cmd IN SELECT * FROM pg_event_trigger_ddl_commands() c
                     WHERE c.schema_name IS DISTINCT FROM 'pg_temp' AND NOT c.in_extension LOOP
             IF cmd.command_tag IN ('GRANT', 'REVOKE') THEN
-                -- A GRANT names no object here: the catalog rows it wrote.
+                -- A GRANT names no object here: the catalog rows this command wrote.
                 mine := true;
+                IF cmd.command_tag = 'REVOKE' AND upper(cmd.object_type) = 'TABLE' THEN
+                    PERFORM _platform.data_api_forget(lower(current_query()), false);
+                END IF;
             ELSIF cmd.classid = 'pg_catalog.pg_class'::regclass THEN
-                IF settings.auto_rls AND cmd.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+                -- Auto-RLS gives nothing, but a restore keeps the tables as they were at the source.
+                IF settings.auto_rls AND _platform.data_api_defaults()
+                   AND cmd.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
                    AND EXISTS (SELECT 1 FROM pg_catalog.pg_class k
                                 WHERE k.oid = cmd.objid AND k.relkind IN ('r', 'p') AND NOT k.relrowsecurity
                                   AND _platform.data_api_exposed(k.relnamespace)) THEN
@@ -719,23 +856,28 @@ BEGIN
                 END IF;
                 PERFORM _platform.data_api_relation(cmd.objid, true, true);
             ELSIF cmd.classid = 'pg_catalog.pg_proc'::regclass THEN
-                PERFORM _platform.data_api_function(cmd.objid, cmd.command_tag LIKE 'CREATE %', true);
+                PERFORM _platform.data_api_function(cmd.objid, true, true);
             ELSIF cmd.classid = 'pg_catalog.pg_namespace'::regclass THEN
                 PERFORM _platform.data_api_schema(cmd.objid, true);
             END IF;
         END LOOP;
         IF mine THEN
-            PERFORM _platform.data_api_sync(false, true);
+            PERFORM _platform.data_api_sync(false, since);
         END IF;
     EXCEPTION WHEN OTHERS THEN
         GET STACKED DIAGNOSTICS state = RETURNED_SQLSTATE;
-        -- What cannot be closed (a function, a grant, a schema) is refused.
+        -- What cannot be closed (a grant, a function, a schema) is refused.
         IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() c
                     WHERE NOT c.in_extension AND c.schema_name IS DISTINCT FROM 'pg_temp'
-                      AND (c.command_tag IN ('GRANT', 'REVOKE')
+                      AND (c.command_tag = 'GRANT'
                            OR c.classid IN ('pg_catalog.pg_proc'::regclass, 'pg_catalog.pg_namespace'::regclass))) THEN
             RAISE EXCEPTION USING ERRCODE = state,
                 MESSAGE = format('the Data API could not check this command (SQLSTATE %s), so it is refused', state);
+        END IF;
+        -- A REVOKE is what somebody runs in an emergency: it goes through, and everything that
+        -- was kept for closed relations is forgotten.
+        IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() c WHERE c.command_tag = 'REVOKE') THEN
+            PERFORM _platform.data_api_forget('', true);
         END IF;
         -- Fails closed: what this command touched is closed; the reason is kept for the console.
         -- If this fails too, the command is refused.
@@ -771,6 +913,11 @@ BEGIN
     END;
 END
 $f$;
+
+-- Signatures of an earlier draft: `data_api_sync(opening)` would be ambiguous next to them.
+DROP FUNCTION IF EXISTS _platform.data_api_sync(boolean, boolean);
+DROP FUNCTION IF EXISTS _platform.data_api_open(oid, boolean);
+DROP FUNCTION IF EXISTS _platform.data_api_save(oid, oid[]);
 
 DO $do$ DECLARE f regprocedure; BEGIN
     FOR f IN SELECT p.oid::pg_catalog.regprocedure FROM pg_catalog.pg_proc p
@@ -869,7 +1016,7 @@ mod tests {
                 assert!(f.starts_with("auth.") && !head.contains("SET ") && f.contains("RETURN "), "{head}");
             }
         }
-        assert_eq!(seen, 22);
+        assert_eq!(seen, 24);
         assert!(!all.contains("search_path = ''"));
     }
 
@@ -939,7 +1086,16 @@ mod tests {
                     .arg(&data)
                     .arg("-k")
                     .arg(dir.path())
-                    .args(["-c", "listen_addresses=", "-c", "fsync=off", "-c", "max_connections=30"])
+                    .args([
+                        "-c",
+                        "listen_addresses=",
+                        "-c",
+                        "fsync=off",
+                        "-c",
+                        "max_connections=30",
+                        "-c",
+                        "track_functions=pl",
+                    ])
                     .stdout(Stdio::null())
                     .stderr(std::fs::File::create(dir.path().join("server.log")).unwrap())
                     .spawn()
@@ -1395,12 +1551,15 @@ mod tests {
                 "SET session_replication_role = replica",
                 "DROP FUNCTION _platform.data_api_ddl()",
                 "ALTER FUNCTION _platform.data_api_relation(oid, boolean, boolean) SECURITY INVOKER",
-                "CREATE OR REPLACE FUNCTION _platform.data_api_sync(boolean, boolean) RETURNS void LANGUAGE sql AS ''",
+                "CREATE OR REPLACE FUNCTION _platform.data_api_sync(boolean, bigint) RETURNS void LANGUAGE sql AS ''",
                 "UPDATE _platform.data_api SET enabled = false",
                 "DELETE FROM _platform.data_api_relations",
+                "UPDATE _platform.data_api_relations SET defaults = true",
                 "INSERT INTO _platform.data_api_saved VALUES (1, 0, 0, 'SELECT')",
-                "SELECT _platform.data_api_sync(true, false)",
-                "SELECT _platform.data_api_open(0, false)",
+                "INSERT INTO _platform.data_api_versions (n, writer) VALUES (-1000, 0)",
+                "SELECT _platform.data_api_sync(true, -1)",
+                "SELECT _platform.data_api_restore(0)",
+                "SELECT _platform.data_api_forget('', true)",
                 "DROP FUNCTION auth.uid()",
                 "CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid'",
                 "CREATE FUNCTION auth.mine() RETURNS int LANGUAGE sql AS 'SELECT 1'",
@@ -1467,31 +1626,36 @@ mod tests {
             let (epoch, counter) = v0.split_once(':').unwrap();
             assert_eq!((epoch.len(), counter), (36, "0"));
 
-            // Not before the commit, and two transactions in line: the second one's raise waits
-            // for the first to commit, so the values commit in order.
+            // Not before the commit, and no schema change waits for another: B's DDL commits while
+            // A's is open, and the version moves at each commit.
             let mut a = pg.tenant().await;
             let mut b = pg.tenant().await;
             ok(&mut a, "BEGIN; CREATE TABLE first (x int);").await;
             assert_eq!(version(&mut service).await, v0);
-            let second =
-                tokio::spawn(async move { b.query("BEGIN; CREATE TABLE second (x int); COMMIT;", T).await.map(drop) });
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(!second.is_finished(), "the second DDL waits for the first");
-            assert_eq!(version(&mut service).await, v0);
-            ok(&mut a, "COMMIT").await;
-            second.await.unwrap().unwrap();
-            assert_eq!(version(&mut service).await, format!("{epoch}:2"));
+            tokio::time::timeout(Duration::from_secs(10), b.query("BEGIN; CREATE TABLE second (x int); COMMIT;", T))
+                .await
+                .expect("B's DDL waited for A's transaction")
+                .unwrap();
+            assert_eq!(version(&mut service).await, format!("{epoch}:1"), "at B's commit");
+            ok(&mut a, "CREATE TABLE third (x int); COMMIT;").await;
+            assert_eq!(version(&mut service).await, format!("{epoch}:3"), "at A's commit, both of its commands");
+
+            // REPEATABLE READ: B raised the row A would take after A's snapshot; A adds one.
+            ok(&mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM pg_class;").await;
+            ok(&mut b, "CREATE TABLE fourth (x int)").await;
+            ok(&mut a, "CREATE TABLE fifth (x int); COMMIT;").await;
+            assert_eq!(version(&mut service).await, format!("{epoch}:5"));
 
             // A revoke and a drop count; temporary objects do not.
             ok(&mut a, "REVOKE SELECT ON first FROM anon; DROP TABLE second;").await;
-            assert_eq!(version(&mut service).await, format!("{epoch}:4"));
+            assert_eq!(version(&mut service).await, format!("{epoch}:7"));
             ok(&mut a, "CREATE TEMP TABLE scratch (x int); DROP TABLE scratch;").await;
-            assert_eq!(version(&mut service).await, format!("{epoch}:4"));
+            assert_eq!(version(&mut service).await, format!("{epoch}:7"));
 
             // Every convergence (a start, a restore) draws a new epoch.
             pg.on().await.unwrap();
             let v1 = version(&mut service).await;
-            assert!(v1.ends_with(":0") && !v1.starts_with(epoch), "{v1}");
+            assert!(!v1.starts_with(epoch), "{v1}");
 
             // Out of a visitor's reach, and of the tenant's.
             ok(&mut service, "SET ROLE anon").await;
@@ -1533,17 +1697,38 @@ mod tests {
                 r.unwrap();
             }
             ok(&mut m, "CREATE TABLE was_open (x int)").await;
+            ok(
+                &mut m,
+                "CREATE TABLE kept (x int); ALTER TABLE kept DISABLE ROW LEVEL SECURITY; \
+                 CREATE FUNCTION public.pub() RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+                 GRANT EXECUTE ON FUNCTION pub() TO anon, authenticated;",
+            )
+            .await;
+            let kept = "SELECT count(*) FROM _platform.data_api_saved WHERE oid = 'public.kept'::regclass";
+            assert_ne!(pg.ask(kept).await, "0");
 
-            // The trigger fails (here: its own state cannot be written).
+            // The trigger fails (here: its own state cannot be written). A REVOKE is what somebody
+            // runs in an emergency: it goes through, and nothing kept comes back by itself.
             let mut su = pg.su().await;
             ok(
                 &mut su,
                 "CREATE FUNCTION _platform.test_only_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'test'; END$$; \
-                 CREATE TRIGGER test_only BEFORE INSERT OR UPDATE ON _platform.data_api_relations FOR EACH ROW EXECUTE FUNCTION _platform.test_only_fail(); \
                  CREATE TRIGGER test_only BEFORE INSERT OR UPDATE ON _platform.data_api_functions FOR EACH ROW EXECUTE FUNCTION _platform.test_only_fail();",
             )
             .await;
-            let v = pg.ask("SELECT schema_version FROM _platform.data_api").await;
+            ok(&mut m, "REVOKE EXECUTE ON FUNCTION pub() FROM authenticated").await;
+            assert!(!pg.yes("SELECT has_function_privilege('authenticated', 'public.pub()', 'EXECUTE')").await);
+            assert!(pg.ask(STATE).await.contains("SQLSTATE P0001"));
+            assert_eq!(pg.ask(kept).await, "0");
+            ok(&mut m, "ALTER TABLE kept ENABLE ROW LEVEL SECURITY").await;
+            assert!(!pg.yes(&table("anon", "public.kept", "SELECT")).await, "forgotten: explicit grants only");
+            ok(
+                &mut su,
+                "UPDATE _platform.data_api SET error = NULL, error_at = NULL; \
+                 CREATE TRIGGER test_only BEFORE INSERT OR UPDATE ON _platform.data_api_relations FOR EACH ROW EXECUTE FUNCTION _platform.test_only_fail();",
+            )
+            .await;
+            let v = pg.ask("SELECT _platform.data_api_version()").await;
             // A table: the DDL goes through, closed for all three, the reason is kept.
             ok(&mut m, "CREATE TABLE broken (x int)").await;
             for role in ["anon", "authenticated", "service_role"] {
@@ -1553,7 +1738,9 @@ mod tests {
             let (state, error) = parse_state(Some(answer.as_str()));
             assert_eq!(state, "on");
             assert!(error.unwrap().contains("SQLSTATE P0001"));
-            assert_ne!(pg.ask("SELECT schema_version FROM _platform.data_api").await, v, "the change still counts");
+            assert_ne!(pg.ask("SELECT _platform.data_api_version()").await, v, "the change still counts");
+            // A REVOKE whose forgetting fails too is refused.
+            assert_eq!(refused(&mut m, "REVOKE SELECT ON broken FROM anon").await, "P0001");
             // What cannot be closed is refused: a grant, a function.
             assert_eq!(refused(&mut m, "GRANT SELECT ON was_open TO authenticated").await, "P0001");
             assert_eq!(
@@ -1582,6 +1769,238 @@ mod tests {
                     .await
             );
             assert_eq!(pg.ask(STATE).await, "off|");
+        }
+
+        /// The columns of `t` that `role` can read.
+        async fn readable(pg: &Server, role: &str, t: &str) -> String {
+            pg.ask(&format!(
+                "SELECT coalesce(string_agg(attname, ',' ORDER BY attnum), '') FROM pg_attribute \
+                 WHERE attrelid = '{t}'::regclass AND attnum > 0 AND NOT attisdropped \
+                 AND has_column_privilege('{role}', attrelid, attnum, 'SELECT')"
+            ))
+            .await
+        }
+
+        fn without_auto_rls() -> PostgresSpec {
+            spec_with(|v| v["data_api"]["auto_rls"] = serde_json::json!(false))
+        }
+
+        /// I1: a grant on a closed table is kept, and stands instead of the defaults when it opens.
+        #[tokio::test]
+        async fn a_grant_on_a_closed_table_stands_instead_of_the_defaults() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on_with(&without_auto_rls()).await.unwrap();
+            let mut m = pg.tenant().await;
+            ok(&mut m, "CREATE TABLE users (id int, name text, secret text)").await;
+            ok(&mut m, "GRANT SELECT (id, name) ON users TO authenticated").await;
+            ok(&mut m, "ALTER TABLE users ENABLE ROW LEVEL SECURITY").await;
+            assert_eq!(readable(&pg, "authenticated", "public.users").await, "id,name");
+            assert_eq!(readable(&pg, "anon", "public.users").await, "");
+            assert!(!pg.yes(&table("anon", "public.users", "INSERT")).await, "no defaults over the project's grant");
+
+            // Already closed and remembered: what it is granted then is added to what is kept.
+            ok(&mut m, "CREATE TABLE posts (id int, draft text); ALTER TABLE posts ENABLE ROW LEVEL SECURITY;").await;
+            ok(&mut m, "GRANT SELECT (id) ON posts TO anon; ALTER TABLE posts DISABLE ROW LEVEL SECURITY;").await;
+            ok(&mut m, "GRANT SELECT (id) ON posts TO authenticated").await;
+            assert_eq!(readable(&pg, "authenticated", "public.posts").await, "");
+            ok(&mut m, "ALTER TABLE posts ENABLE ROW LEVEL SECURITY").await;
+            assert_eq!(readable(&pg, "anon", "public.posts").await, "id");
+            assert_eq!(readable(&pg, "authenticated", "public.posts").await, "id");
+        }
+
+        /// I2: a REVOKE while a table is closed is the project's last word; nothing comes back.
+        #[tokio::test]
+        async fn a_revoke_while_closed_is_not_undone_by_opening() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let mut m = pg.tenant().await;
+            ok(&mut m, "CREATE TABLE notes (id int, body text); ALTER TABLE notes DISABLE ROW LEVEL SECURITY;").await;
+            ok(&mut m, "REVOKE ALL ON notes FROM anon").await;
+            ok(&mut m, "ALTER TABLE notes ENABLE ROW LEVEL SECURITY").await;
+            for role in ["anon", "authenticated"] {
+                assert_eq!(readable(&pg, role, "public.notes").await, "", "{role}");
+                assert!(!pg.yes(&table(role, "public.notes", "INSERT")).await, "{role}");
+            }
+            ok(&mut m, "GRANT SELECT ON notes TO authenticated").await;
+            assert_eq!(readable(&pg, "authenticated", "public.notes").await, "id,body", "explicit grants still work");
+            // ALL TABLES, and a REVOKE in dynamic SQL, count for every closed table.
+            ok(&mut m, "CREATE TABLE a1 (x int); CREATE TABLE b1 (x int); ALTER TABLE a1 DISABLE ROW LEVEL SECURITY;")
+                .await;
+            ok(&mut m, "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM anon").await;
+            ok(&mut m, "ALTER TABLE b1 DISABLE ROW LEVEL SECURITY").await;
+            // The table's name is not in the text: dynamic SQL counts for every closed table.
+            ok(&mut m, "DO $$BEGIN EXECUTE 'REVOKE SELECT ON b' || '1 FROM authenticated'; END$$").await;
+            ok(&mut m, "ALTER TABLE a1 ENABLE ROW LEVEL SECURITY; ALTER TABLE b1 ENABLE ROW LEVEL SECURITY;").await;
+            for t in ["public.a1", "public.b1"] {
+                assert!(!pg.yes(&table("anon", t, "INSERT")).await, "{t}");
+                assert!(!pg.yes(&table("authenticated", t, "INSERT")).await, "{t}");
+            }
+            // Opening again after closing still restores what was granted since.
+            ok(&mut m, "ALTER TABLE notes DISABLE ROW LEVEL SECURITY; ALTER TABLE notes ENABLE ROW LEVEL SECURITY;")
+                .await;
+            assert_eq!(readable(&pg, "authenticated", "public.notes").await, "id,body");
+        }
+
+        /// I3: open means the condition held; a later ALTER TABLE gives nothing to a table that
+        /// somebody closed or that opened without defaults.
+        #[tokio::test]
+        async fn a_later_alter_table_gives_nothing() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let mut m = pg.tenant().await;
+            ok(&mut m, "CREATE TABLE shut (x int); REVOKE ALL ON shut FROM anon, authenticated, service_role;").await;
+            // Made with the event triggers off (the agent, a restore of the catalog): the next
+            // start sees it with its condition holding and gives nothing.
+            let mut su = pg.su().await;
+            ok(
+                &mut su,
+                "CREATE TABLE public.quiet (x int); ALTER TABLE public.quiet ENABLE ROW LEVEL SECURITY; \
+                 ALTER TABLE public.quiet OWNER TO migration;",
+            )
+            .await;
+            pg.on().await.unwrap();
+            for t in ["shut", "quiet"] {
+                ok(&mut m, &format!("ALTER TABLE {t} ADD COLUMN y int; COMMENT ON TABLE {t} IS 'x';")).await;
+                for role in ["anon", "authenticated", "service_role"] {
+                    assert!(!pg.yes(&table(role, &format!("public.{t}"), "INSERT")).await, "{t} {role}");
+                    assert_eq!(readable(&pg, role, &format!("public.{t}")).await, "", "{t} {role}");
+                }
+            }
+            assert!(pg.yes("SELECT open FROM _platform.data_api_relations WHERE oid = 'public.quiet'::regclass").await);
+        }
+
+        /// I4: a restore keeps the dump's grants and gets no defaults, no RLS of its own.
+        #[tokio::test]
+        async fn a_restore_gets_no_defaults() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            // pg_restore names itself so in application_name.
+            let mut r = pg.tenant().await;
+            ok(&mut r, "SET application_name = 'pg_restore'").await;
+            ok(
+                &mut r,
+                "CREATE TABLE dumped (id int, secret text); CREATE TABLE plain_dumped (x int); \
+                 ALTER TABLE dumped ENABLE ROW LEVEL SECURITY; \
+                 GRANT SELECT (id) ON dumped TO anon; GRANT SELECT ON dumped TO service_role;",
+            )
+            .await;
+            assert_eq!(readable(&pg, "anon", "public.dumped").await, "id");
+            assert_eq!(readable(&pg, "authenticated", "public.dumped").await, "");
+            assert!(!pg.yes(&table("service_role", "public.dumped", "INSERT")).await);
+            assert!(!pg.yes("SELECT relrowsecurity FROM pg_class WHERE oid = 'public.plain_dumped'::regclass").await);
+            assert!(!pg.yes(&table("anon", "public.plain_dumped", "SELECT")).await);
+            assert!(!pg.yes(&table("service_role", "public.plain_dumped", "SELECT")).await);
+            // The importer's way, open to any role; switching it back gives nothing afterwards.
+            let mut m = pg.tenant().await;
+            ok(&mut m, "SET oxarium.data_api_defaults = off; CREATE TABLE imported (x int); ALTER TABLE imported ENABLE ROW LEVEL SECURITY;").await;
+            ok(&mut m, "RESET oxarium.data_api_defaults; ALTER TABLE imported ADD COLUMN y int;").await;
+            for role in ["anon", "authenticated", "service_role"] {
+                assert!(!pg.yes(&table(role, "public.imported", "SELECT")).await, "{role}");
+            }
+        }
+
+        /// I5: a visitor never holds more than a signed-in user, nor PUBLIC more than a role's
+        /// columns.
+        #[tokio::test]
+        async fn narrower_wins_across_roles() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let mut m = pg.tenant().await;
+            ok(&mut m, "CREATE TABLE profiles (id int, name text, phone text)").await;
+            ok(&mut m, "GRANT SELECT (id, name) ON profiles TO authenticated").await;
+            assert_eq!(readable(&pg, "authenticated", "public.profiles").await, "id,name");
+            assert_eq!(readable(&pg, "anon", "public.profiles").await, "");
+            assert!(pg.yes(&table("anon", "public.profiles", "INSERT")).await, "other kinds stay");
+            ok(&mut m, "CREATE TABLE cards (id int, number text); GRANT SELECT ON cards TO PUBLIC; GRANT SELECT (id) ON cards TO service_role;").await;
+            assert!(!pg.yes(&column("public", "public.cards", "number", "SELECT")).await);
+            assert_eq!(readable(&pg, "service_role", "public.cards").await, "id");
+            assert_eq!(readable(&pg, "anon", "public.cards").await, "id,number", "anon's own defaults stand");
+        }
+
+        /// I6: a function moved into an exposed schema is new there; one there at switch-on keeps
+        /// PUBLIC.
+        #[tokio::test]
+        async fn a_function_moved_into_an_exposed_schema_is_new_there() {
+            let Some(pg) = Server::start().await else { return };
+            let mut m = pg.tenant().await;
+            ok(&mut m, "CREATE FUNCTION public.old() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+            pg.on().await.unwrap();
+            let exec = |f: &str| format!("SELECT has_function_privilege('anon', '{f}', 'EXECUTE')");
+            assert!(pg.yes(&exec("public.old()")).await);
+            ok(&mut m, "CREATE OR REPLACE FUNCTION public.old() RETURNS int LANGUAGE sql AS 'SELECT 2'").await;
+            assert!(pg.yes(&exec("public.old()")).await);
+            ok(&mut m, "CREATE SCHEMA private; CREATE FUNCTION private.f() RETURNS int LANGUAGE sql AS 'SELECT 1';")
+                .await;
+            assert!(pg.yes(&exec("private.f()")).await, "outside the exposed schemas: the project's");
+            ok(&mut m, "ALTER FUNCTION private.f() SET SCHEMA public").await;
+            assert!(!pg.yes(&exec("public.f()")).await);
+            ok(&mut m, "CREATE SCHEMA staging; CREATE FUNCTION staging.g() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER SCHEMA staging RENAME TO api;").await;
+            assert!(!pg.yes(&exec("api.g()")).await);
+        }
+
+        /// I8: a check after a GRANT looks at what that command changed, not at the whole
+        /// transaction so far.
+        #[tokio::test]
+        async fn a_grant_checks_only_its_own_command() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let mut m = pg.tenant().await;
+            const N: usize = 20;
+            let creates: String = (0..N).map(|i| format!("CREATE TABLE g{i:02}_t (x int); ")).collect();
+            let grants: String = (0..N).map(|i| format!("GRANT SELECT ON g{i:02}_t TO app; ")).collect();
+            ok(&mut m, &format!("BEGIN; {creates}")).await;
+            let calls = "SELECT coalesce(sum(calls), 0) FROM pg_stat_xact_user_functions \
+                         WHERE schemaname = '_platform' AND funcname = 'data_api_relation'";
+            let before: usize = m.query_one(calls, T).await.unwrap().unwrap().parse().unwrap();
+            ok(&mut m, &grants).await;
+            let after: usize = m.query_one(calls, T).await.unwrap().unwrap().parse().unwrap();
+            ok(&mut m, "COMMIT").await;
+            // One table each, plus the last table the previous command opened: not N * N / 2.
+            assert!(after - before <= 2 * N, "{} checks for {N} GRANTs", after - before);
+        }
+
+        /// I1, I2 and I5 together: whatever the order, anon and authenticated end with no more
+        /// than the project's last word.
+        #[tokio::test]
+        async fn no_order_ends_wider_than_the_projects_last_word() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on_with(&without_auto_rls()).await.unwrap();
+            let mut m = pg.tenant().await;
+            let steps = ["enable", "revoke", "grant", "cycle"];
+            let mut n = 0;
+            for a in 0..4 {
+                for b in 0..4 {
+                    for c in 0..4 {
+                        for d in 0..4 {
+                            let order = [a, b, c, d];
+                            if (0..4).any(|i| !order.contains(&i)) {
+                                continue;
+                            }
+                            n += 1;
+                            let t = format!("perm_{n:02}_t");
+                            ok(&mut m, &format!("CREATE TABLE {t} (id int, name text, secret text)")).await;
+                            for &s in &order {
+                                let sql = match steps[s] {
+                                    "enable" => format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY"),
+                                    "revoke" => format!("REVOKE ALL ON {t} FROM anon, authenticated"),
+                                    "grant" => format!("GRANT SELECT (id, name) ON {t} TO authenticated"),
+                                    _ => format!(
+                                        "ALTER TABLE {t} DISABLE ROW LEVEL SECURITY; ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;"
+                                    ),
+                                };
+                                ok(&mut m, &sql).await;
+                            }
+                            let pos = |name: &str| order.iter().position(|&s| steps[s] == name);
+                            let last_word = if pos("grant") > pos("revoke") { "id,name" } else { "" };
+                            let named: Vec<&str> = order.iter().map(|&s| steps[s]).collect();
+                            let at = format!("public.{t}");
+                            assert_eq!(readable(&pg, "anon", &at).await, "", "{named:?}");
+                            assert_eq!(readable(&pg, "authenticated", &at).await, last_word, "{named:?}");
+                        }
+                    }
+                }
+            }
+            assert_eq!(n, 24);
         }
 
         /// H11: what a migration with many GRANTs costs in a large database. Run after changes to
