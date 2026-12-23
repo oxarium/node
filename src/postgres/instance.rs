@@ -149,6 +149,10 @@ pub fn restart_hash(spec: &PostgresSpec) -> String {
     h.update(b"pg-v2\0");
     h.update(spec.image.as_str().as_bytes());
     h.update(format!("\0{}\0{}\0{}\0", spec.resources.cpu_millis, spec.resources.memory_bytes, spec.volume.id));
+    // Only when sent: the specs of today keep their hash, and an agent upgrade restarts nothing.
+    if let Some(max) = spec.resources.cpu_max_millis {
+        h.update(format!("cpu_max={max}\0"));
+    }
     data_encoding::HEXLOWER.encode(&h.finalize()[..16])
 }
 

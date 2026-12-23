@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, HashSet};
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use crate::validate::{ImageRef, Ipv4Net, MAX_CPU_MILLIS, MIN_CPU_MILLIS, Resources, ValidationError, parse_uuid};
+use crate::validate::{
+    ImageRef, Ipv4Net, MAX_CPU_MILLIS, MIN_CPU_MILLIS, Resources, ValidationError, cpu_max_millis, parse_uuid,
+};
 
 const MIN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MEMORY_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
@@ -386,6 +388,8 @@ struct RawDataApi {
 struct RawResources {
     cpu_millis: u64,
     memory_bytes: u64,
+    #[serde(default)]
+    cpu_max_millis: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -916,6 +920,7 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         .ok_or_else(|| {
             invalid(format!("resources.cpu_millis must be between {MIN_CPU_MILLIS} and {MAX_CPU_MILLIS}"))
         })?;
+    let cpu_max_millis = cpu_max_millis(raw.resources.cpu_max_millis).map_err(invalid)?;
     if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&raw.resources.memory_bytes) {
         return Err(invalid("resources.memory_bytes must be between 64 MiB and 1 TiB"));
     }
@@ -1048,7 +1053,7 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         db_ref: raw.db_ref,
         kind,
         image,
-        resources: Resources { cpu_millis, memory_bytes: raw.resources.memory_bytes },
+        resources: Resources { cpu_millis, memory_bytes: raw.resources.memory_bytes, cpu_max_millis },
         volume: VolumeSpec {
             id: volume_id,
             quota_bytes: raw.volume.quota_bytes,

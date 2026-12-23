@@ -393,8 +393,36 @@ pub const DEFAULT_START_TIMEOUT_S: u32 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Resources {
+    /// What the scheduler counts, and the share when the CPUs are busy (`cpu.weight`).
     pub cpu_millis: u32,
     pub memory_bytes: u64,
+    /// `resources.cpu_max_millis` as sent: absent = capped at `cpu_millis`, `0` = no cap
+    /// (fleet-protocol.md "CPU is a share; it is a cap only where a size was sold").
+    pub cpu_max_millis: Option<u32>,
+}
+
+impl Resources {
+    /// The CFS cap in millicores, `None` when there is none.
+    pub fn cap_millis(&self) -> Option<u32> {
+        match self.cpu_max_millis {
+            None => Some(self.cpu_millis),
+            Some(0) => None,
+            Some(max) => Some(max),
+        }
+    }
+}
+
+/// `resources.cpu_max_millis`: absent, `0` (no cap) or within the CPU range.
+pub fn cpu_max_millis(raw: Option<u64>) -> Result<Option<u32>, String> {
+    match raw {
+        None => Ok(None),
+        Some(0) => Ok(Some(0)),
+        Some(max) => {
+            u32::try_from(max).ok().filter(|c| (MIN_CPU_MILLIS..=MAX_CPU_MILLIS).contains(c)).map(Some).ok_or_else(
+                || format!("resources.cpu_max_millis must be 0 or between {MIN_CPU_MILLIS} and {MAX_CPU_MILLIS}"),
+            )
+        }
+    }
 }
 
 /// Service identity of a system workload (contract: "Service identity and
@@ -570,6 +598,8 @@ fn parse_host_ports(raw: Vec<RawHostPort>) -> Result<Vec<HostPort>, ValidationEr
 struct RawResources {
     cpu_millis: u64,
     memory_bytes: u64,
+    #[serde(default)]
+    cpu_max_millis: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -693,6 +723,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         .ok_or_else(|| {
             invalid(format!("resources.cpu_millis must be between {MIN_CPU_MILLIS} and {MAX_CPU_MILLIS}"))
         })?;
+    let cpu_max_millis = cpu_max_millis(raw.resources.cpu_max_millis).map_err(invalid)?;
     let memory_bytes = raw.resources.memory_bytes;
     if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&memory_bytes) {
         return Err(invalid("resources.memory_bytes must be between 8 MiB and 1 TiB"));
@@ -810,7 +841,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         command,
         args,
         env,
-        resources: Resources { cpu_millis, memory_bytes },
+        resources: Resources { cpu_millis, memory_bytes, cpu_max_millis },
         ports,
         sandbox,
         health,
@@ -1472,6 +1503,22 @@ mod tests {
         assert_eq!(s.args.as_deref().map(<[String]>::len), Some(2));
         assert_eq!(s.health.as_ref().map(|h| h.port), Some(8080));
         assert_eq!(s.sandbox, Sandbox::Runc);
+    }
+
+    #[test]
+    fn cpu_max_millis_is_the_cap() {
+        let cap = |max: Option<serde_json::Value>| {
+            let mut s = spec();
+            if let Some(max) = max {
+                s["resources"]["cpu_max_millis"] = max;
+            }
+            parse_container_spec(&s).map(|s| s.resources.cap_millis())
+        };
+        assert_eq!(cap(None).ok(), Some(Some(100)), "absent: capped at cpu_millis");
+        assert_eq!(cap(Some(json!(0))).ok(), Some(None), "0: no cap");
+        assert_eq!(cap(Some(json!(2000))).ok(), Some(Some(2000)));
+        assert!(cap(Some(json!(5))).is_err(), "below the range");
+        assert!(cap(Some(json!(u64::MAX))).is_err(), "above the range");
     }
 
     #[test]

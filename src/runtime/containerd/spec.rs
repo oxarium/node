@@ -235,7 +235,11 @@ pub fn build(
     let cwd =
         image.working_dir.clone().filter(|w| w.starts_with('/') && !w.contains('\0')).unwrap_or_else(|| "/".into());
     let memory = spec.resources.memory_bytes + if is_router(request) { socket_memory_bytes() } else { 0 };
-    let quota = u64::from(spec.resources.cpu_millis) * CPU_PERIOD_US / 1000;
+    // No cap: -1, which runc (cgroupfs and systemd drivers) and runsc write as `max`.
+    let quota: i64 = match spec.resources.cap_millis() {
+        Some(millis) => i64::try_from(u64::from(millis) * CPU_PERIOD_US / 1000).unwrap_or(i64::MAX),
+        None => -1,
+    };
     let etc = |name: &str| request.etc_dir.join(name).to_string_lossy().into_owned();
     let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
     let capabilities: &[&str] = if request.locked_down { &[] } else { CAPABILITIES };
@@ -422,7 +426,7 @@ mod tests {
                 command: None,
                 args: None,
                 env: BTreeMap::new(),
-                resources: Resources { cpu_millis: 250, memory_bytes: 64 << 20 },
+                resources: Resources { cpu_millis: 250, memory_bytes: 64 << 20, cpu_max_millis: None },
                 ports: vec![],
                 sandbox: Sandbox::Runc,
                 health: None,
@@ -452,6 +456,14 @@ mod tests {
         assert_eq!(spec.pointer("/linux/resources/cpu/quota"), Some(&json!(25_000)));
         assert_eq!(spec.pointer("/linux/resources/pids/limit"), Some(&json!(4096)));
         assert_eq!(spec.pointer("/linux/namespaces/5/path"), Some(&json!("/run/oxarium-node/netns/x")));
+        // No cap: -1, written as `max` by runc and runsc; the period stays.
+        let mut uncapped = request.spec.clone();
+        uncapped.resources.cpu_max_millis = Some(0);
+        let uncapped = CreateRequest { spec: uncapped, ..request.clone() };
+        let open = build(&uncapped, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(open.pointer("/linux/resources/cpu/quota"), Some(&json!(-1)));
+        assert_eq!(open.pointer("/linux/resources/cpu/period"), Some(&json!(CPU_PERIOD_US)));
         assert_eq!(spec.pointer("/process/noNewPrivileges"), Some(&json!(true)));
         let caps =
             spec.pointer("/process/capabilities/bounding").and_then(|v| v.as_array()).cloned().unwrap_or_default();
