@@ -856,6 +856,12 @@ cmd_install() {
   install -m 0644 "$RELEASE_DIR/selfhost/oxarium-node.service" "$UNITS/oxarium-node.service"
   install -d -m 0755 "$UNITS/oxarium-node.service.d" /etc/oxarium-node
   install -d -m 0700 /var/lib/oxarium-node /var/log/oxarium-node
+  # containerd is needed only to change containers: the agent stops it after a minute without a
+  # change and starts it again for the next one (~0.1 s). The operator's own file stays; 0 = off.
+  if [ ! -e /etc/oxarium-node/config.toml ]; then
+    echo "containerd_idle_stop_seconds = 60" > /etc/oxarium-node/config.toml
+    chmod 0644 /etc/oxarium-node/config.toml
+  fi
   {
     echo "OXARIUM_NODE_ADVERTISE_ADDRESS=$address"
     [ -z "$insecure_registries" ] || echo "OXARIUM_NODE_INSECURE_REGISTRIES=$insecure_registries"
@@ -994,11 +1000,14 @@ cmd_rollback() {
 # --- status, uninstall --------------------------------------------------------
 
 cmd_status() {
-  local cur prev u
+  local cur prev u state
   cur=$(version_of current || echo "-") prev=$(version_of previous || echo "-")
   echo "release: $cur (previous: $prev)"
   for u in postgresql@$PG_MAJOR-main containerd oxarium-backend oxarium-node $([ -f "$UNITS/oxarium-analytics.service" ] && echo oxarium-analytics); do
-    printf '  %-24s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
+    state=$(systemctl is-active "$u" 2>/dev/null || true)
+    # The node agent stops containerd while no container changes (containerd_idle_stop_seconds).
+    [ "$u $state" != "containerd inactive" ] || state="resting (starts when a container changes)"
+    printf '  %-24s %s\n' "$u" "$state"
   done
   printf '  %-24s %s\n' health "$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null || echo unreachable)"
   status_memory
@@ -1081,6 +1090,8 @@ cmd_uninstall() {
   systemctl disable -q --now oxarium-api.socket oxarium-agent.socket oxarium-auth.socket oxarium-backend 2>/dev/null || true
   systemctl disable -q --now oxarium-analytics 2>/dev/null || true
   systemctl disable -q --now oxarium-garage 2>/dev/null || true
+  # It may be resting while its containers run.
+  [ ! -f "$ETC/.installed-containerd" ] || systemctl start containerd 2>/dev/null || true
   if [ -S /run/containerd/containerd.sock ] && command -v ctr >/dev/null; then
     local ns c
     for ns in $(ctr namespaces ls -q 2>/dev/null); do
