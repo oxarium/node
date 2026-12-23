@@ -784,6 +784,9 @@ cmd_install() {
       echo "DB_PAID_MEMORY_MB=256"
       echo "APP_FREE_MEMORY_MB=128"
       echo "APP_PAID_MEMORY_MB=256"
+      # The routers bound themselves to their limit (fleet-protocol.md "The routers bound themselves").
+      echo "ROUTER_MEMORY_MB=128"
+      echo "HTTP_ROUTER_MEMORY_MB=128"
     fi
     if [ -n "$acme_email" ]; then
       # Certificates for custom domains (HTTP-01; port 80 must be reachable).
@@ -989,14 +992,63 @@ cmd_status() {
     printf '  %-24s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
   done
   printf '  %-24s %s\n' health "$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null || echo unreachable)"
-  echo "memory (RSS, MiB):"
-  ps -eo rss=,args= | awk '
-    { name = $2; sub(".*/", "", name)
-      if (name ~ /^postgres/) name = "postgres (all processes)"
-      if (name ~ /^containerd-shim/) name = "containerd-shim (all)"
-      rss[name] += $1; total += $1 }
-    END { for (n in rss) if (rss[n] >= 1024) printf "  %-32s %7.1f\n", n, rss[n] / 1024
-          printf "  %-32s %7.1f\n", "total (all processes)", total / 1024 }' | sort -k2 -t$'\t'
+  status_memory
+}
+
+# PSS of the processes in a cgroup and below (KiB): shared pages are counted once, split among
+# the processes that share them, so the lines add up (RSS would count them once per process).
+cgroup_pss() {
+  [ -d "$1" ] || { echo 0; return; }
+  find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | while read -r pid; do
+    awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null
+  done | awk '{ s += $1 } END { print s + 0 }'
+}
+
+# One line per service of ours and their sum, then databases and apps by cgroup, then the rest.
+status_memory() {
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "memory: run as root to see it (the other services' memory maps are readable by root only)"
+    return 0
+  fi
+  local sys=/sys/fs/cgroup/system.slice ours=0 kib u label dir comms kind
+  local db_kib=0 db_n=0 app_kib=0 app_n=0 used_kib
+  local -A router_kib=([db-router]=0 [http-router]=0)
+  line() { printf '  %-36s %7.1f\n' "$1" "$(awk -v k="$2" 'BEGIN { print k / 1024 }')"; }
+  echo "memory (PSS, MiB):"
+  for u in "oxarium-backend:control plane" "postgresql@$PG_MAJOR-main:its Postgres" "containerd:containerd (with the shims)" \
+    "oxarium-node:node agent" "oxarium-analytics:analytics" "oxarium-garage:object storage"; do
+    label=${u#*:} u=${u%%:*}
+    [ -d "$sys/$u.service" ] || continue
+    kib=$(cgroup_pss "$sys/$u.service")
+    ours=$((ours + kib))
+    line "$label" "$kib"
+  done
+  # The agent's workloads: /sys/fs/cgroup/oxarium/<container id>, told apart by their processes.
+  for dir in /sys/fs/cgroup/oxarium/*/; do
+    [ -d "$dir" ] || continue
+    comms=$(find "$dir" -name cgroup.procs -exec cat {} + 2>/dev/null | while read -r pid; do cat "/proc/$pid/comm" 2>/dev/null; done)
+    kib=$(cgroup_pss "$dir")
+    case "$comms" in
+      *oxarium-router*) kind=db-router ;;
+      *oxarium-http*) kind=http-router ;;
+      *postgres*) kind=database ;;
+      *) kind=app ;;
+    esac
+    case "$kind" in
+      db-router|http-router) router_kib[$kind]=$((${router_kib[$kind]} + kib)); ours=$((ours + kib)) ;;
+      database) db_kib=$((db_kib + kib)) db_n=$((db_n + 1)) ;;
+      *) app_kib=$((app_kib + kib)) app_n=$((app_n + 1)) ;;
+    esac
+  done
+  line "db-router" "${router_kib[db-router]}"
+  line "http-router" "${router_kib[http-router]}"
+  line "Oxarium together" "$ours"
+  line "databases ($db_n)" "$db_kib"
+  line "apps ($app_n)" "$app_kib"
+  used_kib=$(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { print t - a }' /proc/meminfo)
+  kib=$((used_kib - ours - db_kib - app_kib))
+  [ "$kib" -ge 0 ] || kib=0
+  line "the rest of the machine (kernel, other)" "$kib"
 }
 
 # Removes a directory; one that is a mount point (a separate disk) is emptied and left.
