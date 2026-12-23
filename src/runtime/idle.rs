@@ -525,7 +525,16 @@ impl CgroupWatch {
             let wd = inotify.add_watch(file.as_path(), AddWatchFlags::IN_MODIFY).map_err(std::io::Error::from)?;
             watched.insert(wd, file.clone());
         }
-        Ok(Self { fd: AsyncFd::with_interest(InotifyFd(inotify), Interest::READABLE)?, files: watched })
+        // tokio 1.54 deprecates the safe constructor for types that merely
+        // implement `AsRawFd` (tokio#8587: such a type could close or swap
+        // its descriptor while it is registered). `InotifyFd` owns its
+        // descriptor, never closes or replaces it, and lives inside the
+        // `AsyncFd` until both are dropped, which is the contract of
+        // `register_with_interest`; that one is `unsafe fn`, and this crate
+        // forbids unsafe code.
+        #[allow(deprecated)]
+        let fd = AsyncFd::with_interest(InotifyFd(inotify), Interest::READABLE)?;
+        Ok(Self { fd, files: watched })
     }
 
     /// Returns once one of the cgroups is empty (or gone).
