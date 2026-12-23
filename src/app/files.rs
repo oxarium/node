@@ -7,7 +7,12 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+
+/// Readable by every user of the container: many images run as another user than root, and
+/// without these files such an app finds neither its database nor any name.
+const MODE: u32 = 0o644;
 
 /// The hosts file: loopback, the instance's own name, static entries of
 /// the agent configuration (dev only), then the names of the spec.
@@ -32,19 +37,23 @@ pub fn render_hosts(
 
 /// Writes `bytes` to `path`, keeping the inode of an existing file.
 fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o644).open(path)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
     file.write_all(bytes)?;
     file.set_len(bytes.len() as u64)?;
     Ok(())
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    if std::fs::read(path).is_ok_and(|current| current == bytes) {
-        return Ok(false);
+    let changed = !std::fs::read(path).is_ok_and(|current| current == bytes);
+    if changed {
+        write_in_place(path, bytes)?;
     }
-    write_in_place(path, bytes)?;
-    Ok(true)
+    // Set apart from the creation, whose mode the umask cuts (`UMask=0077` in
+    // oxarium-node.service), and also on an unchanged file that an earlier agent left unreadable.
+    if std::fs::metadata(path)?.permissions().mode() & 0o777 != MODE {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(MODE))?;
+    }
+    Ok(changed)
 }
 
 /// Writes `resolv.conf`, `hosts` and `hostname` (checked before every
@@ -94,6 +103,33 @@ mod tests {
             "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.96.7.5\ti-abc-g1\n\
              172.18.0.9\toxarium-s3\n10.90.0.4\tapi.internal\n10.90.0.3\tdb.oxarium.internal\n"
         );
+    }
+
+    #[test]
+    fn every_user_of_the_container_can_read_the_files() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = tmp.path().join("x");
+        let write = |last: u8| {
+            let entries = hosts(&[("db.oxarium.internal", [10, 90, 0, last])]);
+            write_etc_files(&dir, "i-abc-g1", Ipv4Addr::new(10, 96, 7, 5), &[Ipv4Addr::new(1, 1, 1, 1)], &[], &entries)
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let modes = || {
+            ["hosts", "resolv.conf", "hostname"].map(|f| {
+                std::fs::metadata(dir.join(f)).map(|m| m.permissions().mode() & 0o777).unwrap_or_else(|e| panic!("{e}"))
+            })
+        };
+        assert!(write(3));
+        assert_eq!(modes(), [MODE; 3]);
+        // As the service's umask left them: the same content and changed content.
+        for (last, changed) in [(3, false), (4, true)] {
+            for f in ["hosts", "resolv.conf", "hostname"] {
+                std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o600))
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            assert_eq!(write(last), changed);
+            assert_eq!(modes(), [MODE; 3]);
+        }
     }
 
     #[test]
