@@ -179,6 +179,40 @@ fn ambient_capabilities(request: &CreateRequest) -> &'static [&'static str] {
     if router { &["CAP_NET_BIND_SERVICE"] } else { &[] }
 }
 
+/// What the kernel may keep in socket buffers on this machine: the top of `net.ipv4.tcp_mem`
+/// (pages, for all sockets together). A router's socket buffers are charged to its container,
+/// where no budget of the router's sees them. The router bounds what it holds itself by
+/// `resources.memory_bytes` (its memory variable); its container's limit is that plus this, so
+/// that what the kernel holds for it cannot kill it. The scheduler counts `memory_bytes` only.
+fn socket_memory_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let pages = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_mem")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(2)?.parse::<u64>().ok())
+            .unwrap_or(0);
+        pages.saturating_mul(page_size())
+    })
+}
+
+/// The page size, from the auxiliary vector (`AT_PAGESZ`); 4 KiB if it cannot be read.
+fn page_size() -> u64 {
+    const AT_PAGESZ: u64 = 6;
+    let auxv = std::fs::read("/proc/self/auxv").unwrap_or_default();
+    auxv.chunks_exact(16)
+        .map(|pair| {
+            let word = |b: &[u8]| u64::from_ne_bytes(b.try_into().unwrap_or([0; 8]));
+            (word(&pair[..8]), word(&pair[8..]))
+        })
+        .find(|&(key, _)| key == AT_PAGESZ)
+        .map_or(4096, |(_, value)| value)
+}
+
+/// A router: a system workload with a service identity (crate::validate::ServiceIdentity).
+fn is_router(request: &CreateRequest) -> bool {
+    request.kind == crate::runtime::WorkloadKind::Container && !request.locked_down && request.spec.identity.is_some()
+}
+
 pub struct ProcessIdentity {
     pub uid: u32,
     pub gid: u32,
@@ -197,7 +231,7 @@ pub fn build(
     }
     let cwd =
         image.working_dir.clone().filter(|w| w.starts_with('/') && !w.contains('\0')).unwrap_or_else(|| "/".into());
-    let memory = spec.resources.memory_bytes;
+    let memory = spec.resources.memory_bytes + if is_router(request) { socket_memory_bytes() } else { 0 };
     let quota = u64::from(spec.resources.cpu_millis) * CPU_PERIOD_US / 1000;
     let etc = |name: &str| request.etc_dir.join(name).to_string_lossy().into_owned();
     let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
@@ -439,6 +473,9 @@ mod tests {
         router.spec.identity = Some(ServiceIdentity::HttpRouter);
         let built = build(&router, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));
+        // A router's container has room for the kernel's socket buffers beside its own limit.
+        assert!(socket_memory_bytes() > 0);
+        assert_eq!(built.pointer("/linux/resources/memory/limit"), Some(&json!((64u64 << 20) + socket_memory_bytes())));
         assert_eq!(built.pointer("/process/capabilities/ambient"), Some(&json!(["CAP_NET_BIND_SERVICE"])));
         assert_eq!(built.pointer("/process/capabilities/inheritable"), Some(&json!(["CAP_NET_BIND_SERVICE"])));
         assert_eq!(
