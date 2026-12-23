@@ -10,7 +10,7 @@
 
 use std::fmt::Write as _;
 
-use super::spec::{DbKind, Extension, PostgresSpec, TenantRole};
+use super::spec::{DbKind, Extension, PostgresSpec, TableGrant, TenantRole};
 
 /// `"name"` with embedded quotes doubled.
 pub fn ident(s: &str) -> String {
@@ -108,6 +108,22 @@ pub fn roles(spec: &PostgresSpec) -> String {
         );
         let _ = writeln!(out, "ALTER ROLE {} SET statement_timeout = {};", ident(&p.role), spec.statement_timeout_ms);
         tenant_transaction_timeouts(&mut out, &ident(&p.role), spec.statement_timeout_ms);
+        if let Some(verifier) = &p.preview {
+            let preview = p.preview_role();
+            create_role_if_missing(&mut out, &preview, true);
+            let _ = writeln!(
+                out,
+                "ALTER ROLE {} {TENANT_ATTRIBUTES} PASSWORD {};",
+                ident(&preview),
+                literal(verifier.expose())
+            );
+            let _ =
+                writeln!(out, "ALTER ROLE {} SET statement_timeout = {};", ident(&preview), spec.statement_timeout_ms);
+            tenant_transaction_timeouts(&mut out, &ident(&preview), spec.statement_timeout_ms);
+            // A write gets "read-only transaction" rather than a bare
+            // permission error; the grants are what refuses it.
+            let _ = writeln!(out, "ALTER ROLE {} SET default_transaction_read_only = on;", ident(&preview));
+        }
     }
     // A cluster made since `main` is initdb's `postgres` renamed has no
     // `postgres`; this runs again after every restore, move and spec change.
@@ -289,10 +305,44 @@ END $do$;
 fn projects(out: &mut String, spec: &PostgresSpec) {
     let projects = spec.workspace.as_deref().unwrap_or_default();
     for p in projects {
-        let role = ident(&p.role);
-        let role_lit = literal(&p.role);
-        let _ = writeln!(out, "GRANT CONNECT ON DATABASE main TO {role};");
-        let _ = writeln!(
+        project_access(out, &p.role, &p.grants);
+        if p.preview.is_some() {
+            project_access(out, &p.preview_role(), &p.preview_grants());
+        }
+    }
+    let listed: Vec<String> = projects.iter().map(|p| literal(&p.role)).collect();
+    let previews: Vec<String> =
+        projects.iter().filter(|p| p.preview.is_some()).map(|p| literal(&p.preview_role())).collect();
+    for (pattern, listed) in [("^project_[a-z0-9]{1,54}$", listed), ("^project_[a-z0-9]{1,54}_preview$", previews)] {
+        drop_unlisted(out, pattern, &listed);
+    }
+}
+
+/// Drops the roles whose names match `pattern` and that are not `listed`.
+fn drop_unlisted(out: &mut String, pattern: &str, listed: &[String]) {
+    let _ = writeln!(
+        out,
+        "DO $do$ DECLARE r record; BEGIN
+    FOR r IN SELECT rolname FROM pg_roles
+             WHERE rolname ~ {pattern} AND rolname <> ALL (ARRAY[{listed}]::text[])
+    LOOP
+        PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = r.rolname;
+        EXECUTE format('DROP OWNED BY %I', r.rolname);
+        EXECUTE format('DROP ROLE %I', r.rolname);
+    END LOOP;
+END $do$;",
+        pattern = literal(pattern),
+        listed = listed.join(", ")
+    );
+}
+
+/// One login's access to a Workspace DB: the default (the auth views,
+/// `shared`), the listed table grants, and nothing else.
+fn project_access(out: &mut String, role_name: &str, grants: &[TableGrant]) {
+    let role = ident(role_name);
+    let role_lit = literal(role_name);
+    let _ = writeln!(out, "GRANT CONNECT ON DATABASE main TO {role};");
+    let _ = writeln!(
             out,
             "DO $do$ BEGIN
     IF to_regnamespace('auth') IS NOT NULL THEN EXECUTE 'GRANT USAGE ON SCHEMA auth TO ' || quote_ident({role_lit}); END IF;
@@ -301,16 +351,16 @@ fn projects(out: &mut String, spec: &PostgresSpec) {
     IF to_regnamespace('shared') IS NOT NULL THEN EXECUTE 'GRANT USAGE ON SCHEMA shared TO ' || quote_ident({role_lit}); END IF;
 END $do$;"
         );
-        let mut keep_schemas: Vec<String> = vec![literal("auth"), literal("shared")];
-        for g in &p.grants {
-            let schema = literal(&g.schema);
-            if !keep_schemas.contains(&schema) {
-                keep_schemas.push(schema);
-            }
+    let mut keep_schemas: Vec<String> = vec![literal("auth"), literal("shared")];
+    for g in grants {
+        let schema = literal(&g.schema);
+        if !keep_schemas.contains(&schema) {
+            keep_schemas.push(schema);
         }
-        let _ = writeln!(
-            out,
-            "DO $do$ DECLARE r record; BEGIN
+    }
+    let _ = writeln!(
+        out,
+        "DO $do$ DECLARE r record; BEGIN
     FOR r IN SELECT DISTINCT n.nspname, c.relname FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) a
              WHERE a.grantee = {role_lit}::regrole AND NOT (n.nspname = 'auth' AND c.relname = 'users_view')
@@ -323,37 +373,22 @@ END $do$;"
         EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', r.nspname, {role_lit});
     END LOOP;
 END $do$;",
-            keep = keep_schemas.join(", ")
-        );
-        for g in &p.grants {
-            let qualified = format!("{}.{}", ident(&g.schema), ident(&g.table));
-            let privileges: Vec<&str> = g.privileges.iter().map(|p| p.as_sql()).collect();
-            let _ = writeln!(
-                out,
-                "DO $do$ BEGIN IF to_regclass({reg}) IS NOT NULL THEN
+        keep = keep_schemas.join(", ")
+    );
+    for g in grants {
+        let qualified = format!("{}.{}", ident(&g.schema), ident(&g.table));
+        let privileges: Vec<&str> = g.privileges.iter().map(|p| p.as_sql()).collect();
+        let _ = writeln!(
+            out,
+            "DO $do$ BEGIN IF to_regclass({reg}) IS NOT NULL THEN
     GRANT USAGE ON SCHEMA {schema} TO {role};
     GRANT {privs} ON TABLE {qualified} TO {role};
 END IF; END $do$;",
-                reg = literal(&qualified),
-                schema = ident(&g.schema),
-                privs = privileges.join(", "),
-            );
-        }
+            reg = literal(&qualified),
+            schema = ident(&g.schema),
+            privs = privileges.join(", "),
+        );
     }
-    let listed: Vec<String> = projects.iter().map(|p| literal(&p.role)).collect();
-    let _ = writeln!(
-        out,
-        "DO $do$ DECLARE r record; BEGIN
-    FOR r IN SELECT rolname FROM pg_roles
-             WHERE rolname ~ '^project_[a-z0-9]{{1,54}}$' AND rolname <> ALL (ARRAY[{}]::text[])
-    LOOP
-        PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = r.rolname;
-        EXECUTE format('DROP OWNED BY %I', r.rolname);
-        EXECUTE format('DROP ROLE %I', r.rolname);
-    END LOOP;
-END $do$;",
-        listed.join(", ")
-    );
 }
 
 /// One row: client backends (tenant sessions), database size, archiver
@@ -571,6 +606,53 @@ mod tests {
         assert!(
             m.contains("rolname = 'auth_reader') THEN EXECUTE 'GRANT auth_reader TO ' || quote_ident('project_ab12')")
         );
+    }
+
+    #[test]
+    fn a_preview_login_reads_and_sees_what_the_project_reads() {
+        let mut v = sample();
+        v["kind"] = serde_json::json!("workspace");
+        v["workspace"] = serde_json::json!({ "projects": [
+            { "role": "project_ab12", "verifier": VERIFIER, "preview_verifier": VERIFIER,
+              "grants": [
+                { "schema": "shared", "table": "Orders", "privileges": ["select", "insert"] },
+                { "schema": "shared", "table": "Log", "privileges": ["insert"] } ] },
+            { "role": "project_cd34", "verifier": VERIFIER, "grants": [] } ] });
+        let s = spec(v.clone());
+        let r = roles(&s);
+        assert!(r.contains("CREATE ROLE \"project_ab12_preview\" LOGIN"), "{r}");
+        assert!(r.contains("ALTER ROLE \"project_ab12_preview\" SET default_transaction_read_only = on;"));
+        assert!(r.contains("ALTER ROLE \"project_ab12_preview\" SET statement_timeout = 30000;"));
+        assert!(!r.contains("project_cd34_preview"));
+        let m = main(&s);
+        // Reads what the project reads; writes nothing.
+        assert!(m.contains("GRANT SELECT ON TABLE \"shared\".\"Orders\" TO \"project_ab12_preview\";"), "{m}");
+        assert!(!m.contains("INSERT ON TABLE \"shared\".\"Orders\" TO \"project_ab12_preview\""));
+        assert!(!m.contains("\"shared\".\"Log\" TO \"project_ab12_preview\""));
+        assert!(m.contains("quote_ident('project_ab12_preview')"), "auth views through auth_reader");
+        // Everything else it holds is revoked on every convergence.
+        assert!(m.contains("WHERE a.grantee = 'project_ab12_preview'::regrole"));
+        // Unlisted preview roles go, and the name pattern is the derived one.
+        assert!(m.contains("WHERE rolname ~ '^project_[a-z0-9]{1,54}_preview$' AND rolname <> ALL (ARRAY['project_ab12_preview']::text[])"));
+        assert!(!m.contains("project_cd34_preview"));
+        // The spec cannot name a preview role, and its verifier is a verifier.
+        let mut bad = v.clone();
+        bad["workspace"]["projects"][0]["preview_verifier"] = serde_json::json!("md5abc");
+        assert!(parse_postgres_spec(&bad).is_err());
+        let mut named = v;
+        named["workspace"]["projects"][1]["role"] = serde_json::json!("project_ab12_preview");
+        assert!(parse_postgres_spec(&named).is_err());
+    }
+
+    #[test]
+    fn without_previews_every_preview_role_is_dropped() {
+        let mut v = sample();
+        v["kind"] = serde_json::json!("workspace");
+        v["workspace"] =
+            serde_json::json!({ "projects": [ { "role": "project_ab12", "verifier": VERIFIER, "grants": [] } ] });
+        let m = main(&spec(v));
+        assert!(m.contains("WHERE rolname ~ '^project_[a-z0-9]{1,54}_preview$' AND rolname <> ALL (ARRAY[]::text[])"));
+        assert!(!m.contains("TO \"project_ab12_preview\""));
     }
 
     /// The role `platform` (Unified Auth) belongs to the control plane's

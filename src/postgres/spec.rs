@@ -134,7 +134,33 @@ pub struct ProjectAccess {
     pub role: String,
     pub verifier: Secret,
     pub grants: Vec<TableGrant>,
+    /// The verifier of the project's preview login, if it has previews
+    /// (`database.md`, "Previews have a Workspace DB login of their own").
+    pub preview: Option<Secret>,
 }
+
+impl ProjectAccess {
+    /// `<role>_preview`: derived, never taken from the spec.
+    pub fn preview_role(&self) -> String {
+        format!("{}{PREVIEW_SUFFIX}", self.role)
+    }
+
+    /// What the preview login may do with the project's tables: read them.
+    pub fn preview_grants(&self) -> Vec<TableGrant> {
+        self.grants
+            .iter()
+            .filter(|g| g.privileges.contains(&TablePrivilege::Select))
+            .map(|g| TableGrant {
+                schema: g.schema.clone(),
+                table: g.table.clone(),
+                privileges: vec![TablePrivilege::Select],
+            })
+            .collect()
+    }
+}
+
+/// Appended to a project role for its preview login.
+pub const PREVIEW_SUFFIX: &str = "_preview";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackupMode {
@@ -272,6 +298,7 @@ impl PostgresSpec {
         let mut out: Vec<&str> = self.roles.iter().map(|r| r.verifier.expose()).collect();
         if let Some(projects) = &self.workspace {
             out.extend(projects.iter().map(|p| p.verifier.expose()));
+            out.extend(projects.iter().filter_map(|p| p.preview.as_ref()).map(Secret::expose));
         }
         if let Some(b) = &self.backup {
             out.push(b.storage.secret_access_key.expose());
@@ -349,6 +376,8 @@ struct RawProject {
     verifier: String,
     #[serde(default)]
     grants: Vec<RawGrant>,
+    #[serde(default)]
+    preview_verifier: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -723,6 +752,17 @@ fn parse_workspace(raw: RawWorkspace) -> Result<Vec<ProjectAccess>, ValidationEr
         if !valid_verifier(&p.verifier) {
             return Err(invalid(format!("workspace.projects[{i}].verifier is not a SCRAM-SHA-256 verifier")));
         }
+        if let Some(v) = &p.preview_verifier {
+            if !valid_verifier(v) {
+                return Err(invalid(format!(
+                    "workspace.projects[{i}].preview_verifier is not a SCRAM-SHA-256 verifier"
+                )));
+            }
+            // Postgres names have at most 63 bytes.
+            if p.role.len() + PREVIEW_SUFFIX.len() > 63 {
+                return Err(invalid(format!("workspace.projects[{i}].role is too long to have a preview login")));
+            }
+        }
         if p.grants.len() > MAX_GRANTS {
             return Err(invalid(format!("workspace.projects[{i}].grants has more than {MAX_GRANTS} entries")));
         }
@@ -758,7 +798,12 @@ fn parse_workspace(raw: RawWorkspace) -> Result<Vec<ProjectAccess>, ValidationEr
             privileges.sort();
             grants.push(TableGrant { schema: g.schema, table: g.table, privileges });
         }
-        out.push(ProjectAccess { role: p.role, verifier: Secret::new(p.verifier), grants });
+        out.push(ProjectAccess {
+            role: p.role,
+            verifier: Secret::new(p.verifier),
+            grants,
+            preview: p.preview_verifier.map(Secret::new),
+        });
     }
     Ok(out)
 }
