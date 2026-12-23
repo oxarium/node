@@ -24,6 +24,11 @@ pub struct Config {
     pub log_dir: PathBuf,
     pub containerd_socket: PathBuf,
     pub containerd_namespace: String,
+    /// Stop containerd after this long without a change (`compute.md`,
+    /// "containerd while nothing changes"); `None`: never (the default).
+    pub containerd_idle_stop: Option<Duration>,
+    /// The systemd unit that runs containerd.
+    pub containerd_unit: String,
     pub snapshotter: String,
     pub cni_bin_dir: PathBuf,
     pub nft_binary: PathBuf,
@@ -98,6 +103,8 @@ impl Default for Config {
             log_dir: PathBuf::from("/var/log/oxarium-node"),
             containerd_socket: PathBuf::from("/run/containerd/containerd.sock"),
             containerd_namespace: "oxarium".to_owned(),
+            containerd_idle_stop: None,
+            containerd_unit: "containerd.service".to_owned(),
             snapshotter: "overlayfs".to_owned(),
             cni_bin_dir: PathBuf::from("/opt/cni/bin"),
             nft_binary: PathBuf::from("/usr/sbin/nft"),
@@ -181,6 +188,8 @@ struct FileConfig {
     log_dir: Option<PathBuf>,
     containerd_socket: Option<PathBuf>,
     containerd_namespace: Option<String>,
+    containerd_idle_stop_seconds: Option<u64>,
+    containerd_unit: Option<String>,
     snapshotter: Option<String>,
     cni_bin_dir: Option<PathBuf>,
     nft_binary: Option<PathBuf>,
@@ -378,6 +387,18 @@ impl Config {
             match parsed {
                 Ok(v) if !v.is_empty() && v.len() <= 3 => c.instance_dns = v,
                 _ => errors.push("instance_dns must list 1–3 IPv4 addresses".to_owned()),
+            }
+        }
+        match file.containerd_idle_stop_seconds {
+            None | Some(0) => c.containerd_idle_stop = None,
+            Some(s) if (30..=86_400).contains(&s) => c.containerd_idle_stop = Some(Duration::from_secs(s)),
+            Some(_) => errors.push("containerd_idle_stop_seconds must be 0 (off) or between 30 and 86400".to_owned()),
+        }
+        if let Some(unit) = file.containerd_unit {
+            if crate::runtime::idle::valid_unit(&unit) {
+                c.containerd_unit = unit;
+            } else {
+                errors.push("containerd_unit must be a systemd service name such as containerd.service".to_owned());
             }
         }
         if let Some(s) = file.stop_timeout_seconds {
@@ -579,6 +600,22 @@ mod tests {
         for bad in ["80", "5432", "8491", "x", "70000"] {
             let err = port("", &[("OXARIUM_NODE_LOCAL_STORAGE_PORT", bad)]).err().unwrap_or_default();
             assert!(err.contains("local_storage_port"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn containerd_idle_stop_is_off_by_default() {
+        let idle =
+            |file: &str| build(file, &[], Overrides::default()).map(|c| (c.containerd_idle_stop, c.containerd_unit));
+        assert_eq!(idle(""), Ok((None, "containerd.service".to_owned())));
+        assert_eq!(idle("containerd_idle_stop_seconds = 0\n").map(|c| c.0), Ok(None));
+        assert_eq!(
+            idle("containerd_idle_stop_seconds = 300\ncontainerd_unit = \"containerd2.service\"\n"),
+            Ok((Some(Duration::from_secs(300)), "containerd2.service".to_owned()))
+        );
+        for bad in ["containerd_idle_stop_seconds = 5\n", "containerd_unit = \"x; reboot\"\n"] {
+            let err = idle(bad).err().unwrap_or_default();
+            assert!(err.contains("containerd_"), "{bad}: {err}");
         }
     }
 

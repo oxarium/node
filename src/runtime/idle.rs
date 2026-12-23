@@ -1,0 +1,854 @@
+//! containerd stopped while nothing changes (`compute.md`, "containerd while
+//! nothing changes").
+//!
+//! [`Idle`] wraps the runtime driver. Running containers live on their shims
+//! (or, for direct tasks, on nothing at all), so containerd is needed only to
+//! change something. After `after` without a change, and with no call in
+//! flight, the wrapper takes a snapshot of what `list` answered and stops
+//! the systemd unit. While it is stopped:
+//!
+//! * reads (`list`, `inspect`, an image seen ready) are answered from the
+//!   snapshot as long as every task's init is the same live process (pid and
+//!   the start time the kernel recorded);
+//! * an inotify watch on each task's `cgroup.events` notices at once when a
+//!   container's cgroup empties, which is how a task ends. That starts
+//!   containerd, which reads the exit status from the shim;
+//! * every call that changes something starts containerd first, and so does
+//!   [`RuntimeDriver::prewarm`] (the first sign of a wake);
+//! * image GC waits for the next start.
+//!
+//! After every start, the exit channel fires, so the reconciler runs a full
+//! pass from a fresh `list`, never from the snapshot. Logs, metrics and OOM
+//! counters come from files and the cgroup, never from containerd.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, WatchDescriptor};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::time::Instant;
+
+use super::containerd::start_time;
+use super::{
+    CreateRequest, Created, ExecOutput, ExecRequest, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError,
+    TaskStatus,
+};
+use crate::validate::{ImageRef, Sandbox};
+
+/// How long containerd may take to answer after its start.
+pub const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// A `systemctl` command that takes longer is killed.
+const UNIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The idle timer looks again at most this often while calls are in flight.
+const RECHECK: Duration = Duration::from_secs(1);
+/// `PATH` of the `systemctl` commands.
+const SYSTEMCTL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Starts and stops containerd.
+pub trait Unit: Send + Sync + 'static {
+    fn start(&self) -> impl Future<Output = Result<(), String>> + Send;
+    fn stop(&self) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// The systemd unit of containerd. Its `KillMode=process` keeps the shims
+/// when it stops.
+pub struct Systemd {
+    unit: String,
+}
+
+impl Systemd {
+    /// `None` unless `unit` is a plain service name (`containerd.service`).
+    pub fn new(unit: &str) -> Option<Self> {
+        valid_unit(unit).then(|| Self { unit: unit.to_owned() })
+    }
+
+    async fn systemctl(&self, verb: &str) -> Result<(), String> {
+        let mut command = tokio::process::Command::new("systemctl");
+        command
+            .arg(verb)
+            .arg("--")
+            .arg(&self.unit)
+            .env_clear()
+            .env("PATH", SYSTEMCTL_PATH)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(UNIT_TIMEOUT, command.output())
+            .await
+            .map_err(|_| format!("systemctl {verb} {} timed out", self.unit))?
+            .map_err(|e| format!("systemctl {verb} {}: {e}", self.unit))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(format!("systemctl {verb} {}: {}", self.unit, stderr.trim().chars().take(500).collect::<String>()))
+        }
+    }
+}
+
+impl Unit for Systemd {
+    async fn start(&self) -> Result<(), String> {
+        self.systemctl("start").await
+    }
+
+    async fn stop(&self) -> Result<(), String> {
+        self.systemctl("stop").await
+    }
+}
+
+/// A systemd service name: letters, digits, `@._-`, ending in `.service`.
+pub fn valid_unit(unit: &str) -> bool {
+    unit.len() <= 128
+        && unit.strip_suffix(".service").is_some_and(|stem| {
+            !stem.is_empty()
+                && !stem.starts_with(['-', '.'])
+                && stem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-'))
+        })
+}
+
+/// What `list` answered when containerd was stopped.
+struct Snapshot {
+    workloads: Vec<ObservedWorkload>,
+    /// Pid and kernel start time of the init of every running task.
+    inits: Vec<(u32, u64)>,
+    /// Dropping it ends the cgroup watch.
+    _watch: oneshot::Sender<()>,
+}
+
+impl Snapshot {
+    fn alive(&self) -> bool {
+        self.inits.iter().all(|&(pid, start)| start_time(pid) == Some(start))
+    }
+}
+
+enum Phase {
+    Up,
+    Down(Snapshot),
+}
+
+enum Read<'a, T> {
+    Cached(T),
+    Live(Busy<'a>),
+}
+
+/// A call in flight. A change also restarts the idle timer, at its start and
+/// at its end.
+struct Busy<'a> {
+    count: &'a AtomicUsize,
+    last_change: Option<&'a StdMutex<Instant>>,
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        if let Some(last) = self.last_change {
+            *lock(last) = Instant::now();
+        }
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn lock<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct Idle<R, U> {
+    inner: Arc<R>,
+    unit: U,
+    /// `None`: never stopped (the wrapper only passes calls on).
+    after: Option<Duration>,
+    me: Weak<Self>,
+    /// Held across a start or a stop, so calls wait for them.
+    phase: Mutex<Phase>,
+    busy: AtomicUsize,
+    last_change: StdMutex<Instant>,
+    /// Images `image_ready` found (nothing removes one while containerd is
+    /// stopped: GC waits for it).
+    ready_images: StdMutex<HashSet<ImageRef>>,
+    exits: StdMutex<Option<mpsc::Sender<()>>>,
+    starts: AtomicU64,
+    stops: AtomicU64,
+}
+
+impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
+    /// Wraps `inner`; with `after`, stops `unit` after that long without a
+    /// change. Must be called inside a Tokio runtime.
+    pub fn new(inner: Arc<R>, unit: U, after: Option<Duration>) -> Arc<Self> {
+        let idle = Arc::new_cyclic(|me| Self {
+            inner,
+            unit,
+            after,
+            me: me.clone(),
+            phase: Mutex::new(Phase::Up),
+            busy: AtomicUsize::new(0),
+            last_change: StdMutex::new(Instant::now()),
+            ready_images: StdMutex::new(HashSet::new()),
+            exits: StdMutex::new(None),
+            starts: AtomicU64::new(0),
+            stops: AtomicU64::new(0),
+        });
+        if let Some(after) = after {
+            idle.spawn_timer(after);
+        }
+        idle
+    }
+
+    /// How often containerd was started and stopped by this wrapper.
+    pub fn counts(&self) -> (u64, u64) {
+        (self.starts.load(Ordering::SeqCst), self.stops.load(Ordering::SeqCst))
+    }
+
+    fn touch(&self) {
+        *lock(&self.last_change) = Instant::now();
+    }
+
+    /// Asks the reconciler for a full pass.
+    fn resync(&self) {
+        if let Some(tx) = lock(&self.exits).as_ref() {
+            let _ = tx.try_send(());
+        }
+    }
+
+    fn spawn_timer(&self, after: Duration) {
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            loop {
+                let due = match me.upgrade() {
+                    Some(this) => *lock(&this.last_change) + after,
+                    None => return,
+                };
+                tokio::time::sleep_until(due.max(Instant::now() + RECHECK.min(after))).await;
+                let Some(this) = me.upgrade() else { return };
+                this.try_stop(after).await;
+            }
+        });
+    }
+
+    async fn try_stop(&self, after: Duration) {
+        let mut phase = self.phase.lock().await;
+        if !matches!(*phase, Phase::Up)
+            || self.busy.load(Ordering::SeqCst) > 0
+            || lock(&self.last_change).elapsed() < after
+        {
+            return;
+        }
+        let snapshot = match self.snapshot().await {
+            Ok(snapshot) => snapshot,
+            Err(why) => {
+                tracing::debug!(why = %why, "containerd stays running");
+                self.touch();
+                return;
+            }
+        };
+        let tasks = snapshot.inits.len();
+        // Down even when the stop failed: the snapshot is right either way,
+        // and the next change starts the unit again (a no-op if it runs).
+        if let Err(e) = self.unit.stop().await {
+            tracing::warn!(error = %e, "cannot stop containerd");
+        }
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(tasks, "containerd stopped while nothing changes");
+        *phase = Phase::Down(snapshot);
+    }
+
+    /// The snapshot to stop with, or why containerd must keep running.
+    async fn snapshot(&self) -> Result<Snapshot, String> {
+        let workloads = self.inner.list().await.map_err(|e| e.to_string())?;
+        let mut inits = Vec::new();
+        let mut files = Vec::new();
+        for w in &workloads {
+            let Some(task) = &w.task else { continue };
+            match task.status {
+                TaskStatus::Running | TaskStatus::Paused => {}
+                TaskStatus::Stopped { .. } => continue,
+                TaskStatus::Created | TaskStatus::Unknown => return Err(format!("{} is changing", w.container_id)),
+            }
+            let start = start_time(task.pid).ok_or_else(|| format!("{} has just ended", w.container_id))?;
+            inits.push((task.pid, start));
+            let dir =
+                self.inner.cgroup_dir(&w.container_id).ok_or_else(|| format!("{} has no cgroup", w.container_id))?;
+            files.push(dir.join("cgroup.events"));
+        }
+        let watch = CgroupWatch::new(&files).map_err(|e| format!("cannot watch the cgroups: {e}"))?;
+        let (cancel, cancelled) = oneshot::channel();
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                ended = watch.emptied() => {
+                    if let Err(e) = ended {
+                        tracing::warn!(error = %e, "cgroup watch failed");
+                    }
+                    if let Some(this) = me.upgrade() {
+                        this.task_ended().await;
+                    }
+                }
+                _ = cancelled => {}
+            }
+        });
+        Ok(Snapshot { workloads, inits, _watch: cancel })
+    }
+
+    async fn task_ended(&self) {
+        let mut phase = self.phase.lock().await;
+        if matches!(*phase, Phase::Down(_)) {
+            tracing::info!("a task ended while containerd was stopped");
+            if let Err(e) = self.start_locked(&mut phase).await {
+                tracing::warn!(error = %e, "cannot start containerd");
+            }
+        }
+    }
+
+    async fn start_locked(&self, phase: &mut Phase) -> Result<(), RuntimeError> {
+        if matches!(phase, Phase::Up) {
+            return Ok(());
+        }
+        let began = Instant::now();
+        self.unit.start().await.map_err(|e| RuntimeError::Unavailable(format!("cannot start containerd: {e}")))?;
+        // containerd answers once it has loaded its shims.
+        loop {
+            match self.inner.list().await {
+                Ok(_) => break,
+                Err(e) if began.elapsed() >= START_TIMEOUT => {
+                    return Err(RuntimeError::Unavailable(format!("containerd does not answer after its start: {e}")));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
+        *phase = Phase::Up;
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+        tracing::info!(duration_ms = began.elapsed().as_millis() as u64, "containerd started");
+        self.resync();
+        Ok(())
+    }
+
+    fn enter_locked(&self, change: bool) -> Busy<'_> {
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        if change {
+            self.touch();
+        }
+        Busy { count: &self.busy, last_change: change.then_some(&self.last_change) }
+    }
+
+    /// Before a call that changes something: containerd runs.
+    async fn change(&self) -> Result<Busy<'_>, RuntimeError> {
+        let mut phase = self.phase.lock().await;
+        self.start_locked(&mut phase).await?;
+        Ok(self.enter_locked(true))
+    }
+
+    /// Before a read: the snapshot's answer while containerd is stopped and
+    /// every task alive, otherwise a live call.
+    async fn read<T>(&self, cached: impl FnOnce(&Snapshot) -> Option<T>) -> Result<Read<'_, T>, RuntimeError> {
+        let mut phase = self.phase.lock().await;
+        if let Phase::Down(snapshot) = &*phase {
+            if snapshot.alive()
+                && let Some(answer) = cached(snapshot)
+            {
+                return Ok(Read::Cached(answer));
+            }
+            self.start_locked(&mut phase).await?;
+        }
+        Ok(Read::Live(self.enter_locked(false)))
+    }
+}
+
+impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
+    fn sandbox_available(&self, sandbox: Sandbox) -> bool {
+        self.inner.sandbox_available(sandbox)
+    }
+
+    async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
+        let _busy = match self.read(|s| Some(s.workloads.clone())).await? {
+            Read::Cached(list) => return Ok(list),
+            Read::Live(busy) => busy,
+        };
+        self.inner.list().await
+    }
+
+    async fn image_ready(&self, image: &ImageRef) -> Result<bool, RuntimeError> {
+        let known = lock(&self.ready_images).contains(image);
+        let _busy = match self.read(|_| known.then_some(true)).await? {
+            Read::Cached(ready) => return Ok(ready),
+            Read::Live(busy) => busy,
+        };
+        let ready = self.inner.image_ready(image).await?;
+        if ready {
+            lock(&self.ready_images).insert(image.clone());
+        }
+        Ok(ready)
+    }
+
+    async fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.pull(image, auth).await
+    }
+
+    async fn create(&self, request: &CreateRequest) -> Result<Created, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.create(request).await
+    }
+
+    async fn inspect(&self, container_id: &str) -> Result<Option<ObservedWorkload>, RuntimeError> {
+        let found = |s: &Snapshot| Some(s.workloads.iter().find(|w| w.container_id == container_id).cloned());
+        let _busy = match self.read(found).await? {
+            Read::Cached(answer) => return Ok(answer),
+            Read::Live(busy) => busy,
+        };
+        self.inner.inspect(container_id).await
+    }
+
+    async fn signal(&self, container_id: &str, signal: u32) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.signal(container_id, signal).await
+    }
+
+    async fn wait_stopped(&self, container_id: &str, timeout: Duration) -> Result<bool, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.wait_stopped(container_id, timeout).await
+    }
+
+    async fn delete_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.delete_task(container_id).await
+    }
+
+    async fn exec(&self, container_id: &str, request: ExecRequest) -> Result<ExecOutput, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.exec(container_id, request).await
+    }
+
+    async fn start(&self, container_id: &str) -> Result<u32, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.start(container_id).await
+    }
+
+    async fn stop(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.stop(container_id, timeout).await
+    }
+
+    async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.remove(container_id, timeout).await
+    }
+
+    async fn gc_images(&self, keep: &HashSet<String>) -> Result<usize, RuntimeError> {
+        // GC waits for the next start; it never starts containerd itself.
+        let _busy = match self.read(|_| Some(())).await? {
+            Read::Cached(()) => return Ok(0),
+            Read::Live(busy) => busy,
+        };
+        self.touch();
+        lock(&self.ready_images).clear();
+        self.inner.gc_images(keep).await
+    }
+
+    async fn prune_images(
+        &self,
+        keep_digests: &HashSet<String>,
+        in_use: &HashSet<String>,
+    ) -> Result<u64, RuntimeError> {
+        let _busy = self.change().await?;
+        lock(&self.ready_images).clear();
+        self.inner.prune_images(keep_digests, in_use).await
+    }
+
+    fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {
+        self.inner.cgroup_dir(container_id)
+    }
+
+    fn watch_exits(&self) -> Option<mpsc::Receiver<()>> {
+        let (tx, rx) = mpsc::channel(1);
+        if let Some(mut inner) = self.inner.watch_exits() {
+            let forward = tx.clone();
+            tokio::spawn(async move {
+                while inner.recv().await.is_some() {
+                    if forward.is_closed() {
+                        return;
+                    }
+                    let _ = forward.try_send(());
+                }
+            });
+        }
+        *lock(&self.exits) = Some(tx);
+        Some(rx)
+    }
+
+    fn prewarm(&self) {
+        if self.after.is_none() {
+            return;
+        }
+        self.touch();
+        let Some(this) = self.me.upgrade() else { return };
+        tokio::spawn(async move {
+            let mut phase = this.phase.lock().await;
+            if let Err(e) = this.start_locked(&mut phase).await {
+                tracing::warn!(error = %e, "cannot start containerd for a wake");
+            }
+        });
+    }
+}
+
+/// The inotify descriptor, for [`AsyncFd`].
+struct InotifyFd(Inotify);
+
+impl AsRawFd for InotifyFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_fd().as_raw_fd()
+    }
+}
+
+/// Watches `cgroup.events` files. The kernel sends a modify event when a
+/// value in it changes, `populated` among them: 0 once every process of
+/// the cgroup is gone, which is how a container's task ends (its init dies
+/// and the kernel kills the rest of its pid namespace). No polling, and a
+/// reused pid cannot fool it.
+struct CgroupWatch {
+    fd: AsyncFd<InotifyFd>,
+    files: HashMap<WatchDescriptor, PathBuf>,
+}
+
+impl CgroupWatch {
+    fn new(files: &[PathBuf]) -> std::io::Result<Self> {
+        let inotify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC).map_err(std::io::Error::from)?;
+        let mut watched = HashMap::new();
+        for file in files {
+            let wd = inotify.add_watch(file.as_path(), AddWatchFlags::IN_MODIFY).map_err(std::io::Error::from)?;
+            watched.insert(wd, file.clone());
+        }
+        Ok(Self { fd: AsyncFd::with_interest(InotifyFd(inotify), Interest::READABLE)?, files: watched })
+    }
+
+    /// Returns once one of the cgroups is empty (or gone).
+    async fn emptied(&self) -> std::io::Result<()> {
+        // A cgroup may have emptied between the list and the watch.
+        if self.files.values().any(|f| !populated(f)) {
+            return Ok(());
+        }
+        loop {
+            let mut guard = self.fd.readable().await?;
+            match guard.try_io(|fd| fd.get_ref().0.read_events().map_err(std::io::Error::from)) {
+                Ok(Ok(events)) => {
+                    if events.iter().any(|e| self.files.get(&e.wd).is_none_or(|f| !populated(f))) {
+                        return Ok(());
+                    }
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => {}
+            }
+        }
+    }
+}
+
+/// `populated 1` in a `cgroup.events` file (false once the cgroup is gone).
+fn populated(events: &Path) -> bool {
+    std::fs::read_to_string(events).is_ok_and(|text| text.lines().any(|l| l.trim() == "populated 1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Child, Command};
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::runtime::{TaskState, WorkloadKey, WorkloadKind};
+
+    const ID: &str = "i-0193aaaa-bbbb-7ccc-8ddd-000000000001-g1";
+
+    /// containerd as the wrapper sees it: answers only while `up`.
+    struct Fake {
+        up: Arc<AtomicBool>,
+        lists: AtomicUsize,
+        pid: u32,
+        status: StdMutex<TaskStatus>,
+        cgroups: PathBuf,
+        exec_for: Duration,
+    }
+
+    impl Fake {
+        fn check(&self) -> Result<(), RuntimeError> {
+            if self.up.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(RuntimeError::Unavailable("containerd is stopped".into()))
+            }
+        }
+
+        fn workload(&self) -> ObservedWorkload {
+            ObservedWorkload {
+                key: WorkloadKey::new("0193aaaa-bbbb-7ccc-8ddd-000000000001", 1),
+                container_id: ID.into(),
+                image: "docker.io/library/alpine:3.20".into(),
+                sandbox: Sandbox::Runc,
+                address: None,
+                spec_hash: String::new(),
+                task: Some(TaskState { pid: self.pid, status: *lock(&self.status), exited_at: None }),
+                kind: WorkloadKind::Container,
+                user: None,
+                volume: None,
+            }
+        }
+    }
+
+    impl RuntimeDriver for Fake {
+        fn sandbox_available(&self, _sandbox: Sandbox) -> bool {
+            true
+        }
+        async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
+            self.check()?;
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![self.workload()])
+        }
+        async fn image_ready(&self, _image: &ImageRef) -> Result<bool, RuntimeError> {
+            self.check().map(|()| true)
+        }
+        async fn pull(&self, _image: &ImageRef, _auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
+            self.check()
+        }
+        async fn create(&self, _request: &CreateRequest) -> Result<Created, RuntimeError> {
+            self.check().map(|()| Created { uid: 0, gid: 0 })
+        }
+        async fn inspect(&self, _id: &str) -> Result<Option<ObservedWorkload>, RuntimeError> {
+            self.check().map(|()| Some(self.workload()))
+        }
+        async fn signal(&self, _id: &str, _signal: u32) -> Result<(), RuntimeError> {
+            self.check()
+        }
+        async fn wait_stopped(&self, _id: &str, _timeout: Duration) -> Result<bool, RuntimeError> {
+            self.check().map(|()| true)
+        }
+        async fn delete_task(&self, _id: &str) -> Result<(), RuntimeError> {
+            self.check()
+        }
+        async fn exec(&self, _id: &str, _request: ExecRequest) -> Result<ExecOutput, RuntimeError> {
+            self.check()?;
+            tokio::time::sleep(self.exec_for).await;
+            self.check()?;
+            Ok(ExecOutput { exit_code: 0, stdout: String::new(), stderr: String::new() })
+        }
+        async fn start(&self, _id: &str) -> Result<u32, RuntimeError> {
+            self.check().map(|()| self.pid)
+        }
+        async fn stop(&self, _id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
+            self.check()
+        }
+        async fn remove(&self, _id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
+            self.check()
+        }
+        async fn gc_images(&self, _keep: &HashSet<String>) -> Result<usize, RuntimeError> {
+            self.check().map(|()| 0)
+        }
+        async fn prune_images(&self, _keep: &HashSet<String>, _in_use: &HashSet<String>) -> Result<u64, RuntimeError> {
+            self.check().map(|()| 0)
+        }
+        fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {
+            Some(self.cgroups.join(container_id))
+        }
+    }
+
+    struct FakeUnit {
+        up: Arc<AtomicBool>,
+    }
+
+    impl Unit for FakeUnit {
+        async fn start(&self) -> Result<(), String> {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.up.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn stop(&self) -> Result<(), String> {
+            self.up.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct Setup {
+        idle: Arc<Idle<Fake, FakeUnit>>,
+        fake: Arc<Fake>,
+        up: Arc<AtomicBool>,
+        child: Child,
+        events: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    const AFTER: Duration = Duration::from_millis(150);
+
+    fn setup(exec_for: Duration) -> Setup {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let cgroup = dir.path().join(ID);
+        std::fs::create_dir_all(&cgroup).unwrap_or_else(|e| panic!("{e}"));
+        let events = cgroup.join("cgroup.events");
+        std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(cgroup.join("memory.events"), "oom 1\noom_kill 1\n").unwrap_or_else(|e| panic!("{e}"));
+        // The task's init: a real process, so its pid and start time are real.
+        let child = Command::new("sleep").arg("60").spawn().unwrap_or_else(|e| panic!("{e}"));
+        let up = Arc::new(AtomicBool::new(true));
+        let fake = Arc::new(Fake {
+            up: up.clone(),
+            lists: AtomicUsize::new(0),
+            pid: child.id(),
+            status: StdMutex::new(TaskStatus::Running),
+            cgroups: dir.path().to_path_buf(),
+            exec_for,
+        });
+        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone() }, Some(AFTER));
+        Setup { idle, fake, up, child, events, _dir: dir }
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn image() -> ImageRef {
+        "alpine:3.20".parse().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[tokio::test]
+    async fn it_stops_when_idle_and_reads_come_from_the_snapshot() {
+        let s = setup(Duration::ZERO);
+        assert_eq!(s.idle.image_ready(&image()).await, Ok(true));
+        until("stopped", || s.idle.counts().1 == 1).await;
+        assert!(!s.up.load(Ordering::SeqCst));
+        let lists = s.fake.lists.load(Ordering::SeqCst);
+        // Reads: answered without containerd.
+        let list = s.idle.list().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(list.len(), 1);
+        assert!(list[0].is_running());
+        assert!(s.idle.inspect(ID).await.unwrap_or_else(|e| panic!("{e}")).is_some());
+        assert_eq!(s.idle.inspect("other").await, Ok(None));
+        assert_eq!(s.idle.image_ready(&image()).await, Ok(true));
+        // GC waits for the next start.
+        assert_eq!(s.idle.gc_images(&HashSet::new()).await, Ok(0));
+        // The OOM counter is the cgroup's, readable while containerd is stopped.
+        let cgroup = s.idle.cgroup_dir(ID).unwrap_or_else(|| panic!("no cgroup"));
+        assert_eq!(crate::cgroup::oom_kills(&cgroup), Some(1));
+        assert_eq!(s.fake.lists.load(Ordering::SeqCst), lists);
+        assert_eq!(s.idle.counts(), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_change_starts_it_and_asks_for_a_full_pass() {
+        let s = setup(Duration::ZERO);
+        let mut exits = s.idle.watch_exits().unwrap_or_else(|| panic!("no exit channel"));
+        until("stopped", || s.idle.counts().1 == 1).await;
+        assert_eq!(s.idle.signal(ID, 15).await, Ok(()));
+        assert!(s.up.load(Ordering::SeqCst));
+        assert_eq!(s.idle.counts().0, 1);
+        assert_eq!(exits.recv().await, Some(()));
+        // The pass after the start lists from containerd, not the snapshot.
+        let lists = s.fake.lists.load(Ordering::SeqCst);
+        s.idle.list().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(s.fake.lists.load(Ordering::SeqCst), lists + 1);
+    }
+
+    #[tokio::test]
+    async fn an_emptied_cgroup_starts_it_at_once() {
+        let s = setup(Duration::ZERO);
+        let mut exits = s.idle.watch_exits().unwrap_or_else(|| panic!("no exit channel"));
+        until("stopped", || s.idle.counts().1 == 1).await;
+        std::fs::write(&s.events, "populated 0\nfrozen 0\n").unwrap_or_else(|e| panic!("{e}"));
+        let began = Instant::now();
+        until("started", || s.idle.counts().0 == 1).await;
+        assert!(began.elapsed() < Duration::from_secs(1), "noticed after {:?}", began.elapsed());
+        assert_eq!(exits.recv().await, Some(()));
+    }
+
+    #[tokio::test]
+    async fn a_read_after_the_init_died_goes_to_containerd() {
+        let mut s = setup(Duration::ZERO);
+        until("stopped", || s.idle.counts().1 == 1).await;
+        s.child.kill().unwrap_or_else(|e| panic!("{e}"));
+        s.child.wait().unwrap_or_else(|e| panic!("{e}"));
+        *lock(&s.fake.status) = TaskStatus::Stopped { exit_code: 137 };
+        let list = s.idle.list().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(list[0].task.as_ref().map(|t| t.status), Some(TaskStatus::Stopped { exit_code: 137 }));
+        assert_eq!(s.idle.counts().0, 1);
+    }
+
+    #[tokio::test]
+    async fn the_first_sign_of_a_wake_starts_it() {
+        let s = setup(Duration::ZERO);
+        until("stopped", || s.idle.counts().1 == 1).await;
+        s.idle.prewarm();
+        until("started", || s.idle.counts().0 == 1).await;
+        assert!(s.up.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn it_never_stops_under_a_call_in_flight() {
+        let s = setup(AFTER * 4);
+        let request = ExecRequest {
+            args: vec!["true".into()],
+            env: Vec::new(),
+            uid: 0,
+            gid: 0,
+            cwd: "/".into(),
+            timeout: Duration::from_secs(5),
+            max_output: 1024,
+        };
+        // Fails if containerd were stopped under it.
+        assert!(s.idle.exec(ID, request).await.is_ok());
+        assert_eq!(s.idle.counts().1, 0);
+        until("stopped", || s.idle.counts().1 == 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_task_in_between_keeps_it_running() {
+        let s = setup(Duration::ZERO);
+        *lock(&s.fake.status) = TaskStatus::Created;
+        tokio::time::sleep(AFTER * 4).await;
+        assert_eq!(s.idle.counts().1, 0);
+        *lock(&s.fake.status) = TaskStatus::Running;
+        until("stopped", || s.idle.counts().1 == 1).await;
+    }
+
+    #[tokio::test]
+    async fn off_means_it_only_passes_calls_on() {
+        let up = Arc::new(AtomicBool::new(true));
+        let fake = Arc::new(Fake {
+            up: up.clone(),
+            lists: AtomicUsize::new(0),
+            pid: std::process::id(),
+            status: StdMutex::new(TaskStatus::Running),
+            cgroups: PathBuf::from("/nonexistent"),
+            exec_for: Duration::ZERO,
+        });
+        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone() }, None);
+        idle.prewarm();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(idle.list().await.map(|l| l.len()), Ok(1));
+        assert_eq!(idle.counts(), (0, 0));
+    }
+
+    #[test]
+    fn unit_names_are_plain_service_names() {
+        assert!(valid_unit("containerd.service"));
+        assert!(valid_unit("containerd@node-1.service"));
+        assert!(!valid_unit("containerd"));
+        assert!(!valid_unit(".service"));
+        assert!(!valid_unit("-x.service"));
+        assert!(!valid_unit("a b.service"));
+        assert!(!valid_unit("../x.service"));
+        assert!(Systemd::new("x;rm.service").is_none());
+    }
+}

@@ -93,7 +93,7 @@ fn other(context: &str, e: impl std::fmt::Display) -> RuntimeError {
 /// The start time (field 22 of `/proc/<pid>/stat`) of a live process;
 /// `None` once it is gone or a zombie (its parent, the init of the
 /// server, may reap it late).
-fn start_time(pid: u32) -> Option<u64> {
+pub(crate) fn start_time(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name is in parentheses and may contain spaces.
     let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();

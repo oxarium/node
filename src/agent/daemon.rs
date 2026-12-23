@@ -49,6 +49,7 @@ use crate::reconciler::identity::CertificateIssuer;
 use crate::reconciler::{self, NodeStatus, Reconciler, ReportAcks, Services, Settings};
 use crate::runtime::RuntimeDriver;
 use crate::runtime::containerd::{Containerd, ContainerdConfig};
+use crate::runtime::idle::{Idle, Systemd, Unit as _};
 use crate::state::{NodeRecord, StateDir};
 use crate::storage::{AnyStorage, UsageMonitor, dir::DirStorage, zfs};
 use crate::tls::NodeCertResolver;
@@ -270,6 +271,14 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         direct_runc: config.direct_runc.clone(),
     })
     .map_err(|e| AgentError::Runtime(e.to_string()))?;
+    let unit = Systemd::new(&config.containerd_unit)
+        .ok_or_else(|| AgentError::Runtime(format!("invalid containerd unit {:?}", config.containerd_unit)))?;
+    if config.containerd_idle_stop.is_some() {
+        // An agent that restarts while containerd is stopped starts it.
+        if let Err(e) = unit.start().await {
+            tracing::warn!(error = %e, "cannot start containerd");
+        }
+    }
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -294,7 +303,12 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
     let network =
         HostNetwork::new(&config.run_dir, &config.cni_bin_dir, &config.nft_binary, wg, config.local_storage_port)
             .map_err(|e| AgentError::Runtime(format!("network driver: {e}")))?;
-    run_with(config, state, Arc::new(runtime), Arc::new(network), wg_public, shutdown).await
+    let idle_stop = config.containerd_idle_stop;
+    if let Some(after) = idle_stop {
+        tracing::info!(after_s = after.as_secs(), "containerd is stopped while nothing changes");
+    }
+    let runtime = Idle::new(Arc::new(runtime), unit, idle_stop);
+    run_with(config, state, runtime, Arc::new(network), wg_public, shutdown).await
 }
 
 /// The daemon with injected drivers (used by `run` and by tests).
@@ -366,6 +380,14 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
     };
     tokio::spawn(crate::storage::disk::watch(config.storage_dir.clone(), zpool));
     let registry = Registry::default();
+    {
+        let runtime = Arc::downgrade(&runtime);
+        registry.set_prewarm(Arc::new(move || {
+            if let Some(runtime) = runtime.upgrade() {
+                runtime.prewarm();
+            }
+        }));
+    }
     let services = Services {
         storage: storage.clone(),
         usage: UsageMonitor::spawn(storage, VOLUME_USAGE_INTERVAL),

@@ -8,6 +8,7 @@
 //! agent never touches workloads it did not create.
 
 pub mod containerd;
+pub mod idle;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -332,6 +333,10 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     fn watch_exits(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
         None
     }
+
+    /// The first sign of a wake: a driver that stopped its runtime while
+    /// nothing changed starts it now, in parallel with the rest of the wake.
+    fn prewarm(&self) {}
 }
 
 type PullWaiter = watch::Receiver<Option<Result<(), RuntimeError>>>;

@@ -46,6 +46,9 @@ use self::api::containerd::types::transfer::{ImageStore, OciRegistry, RegistryRe
 use self::api::containerd::v1::types::Status as ProcStatus;
 use self::channel::UdsChannel;
 use self::image::{ImageConfig, ImageUser, Resolved};
+
+/// The kernel's start time of a live process (`None` once it is gone).
+pub(crate) use self::direct::start_time;
 use super::{
     CreateRequest, Created, ExecOutput, ExecRequest, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE, LABEL_KIND,
     LABEL_MANAGED, LABEL_SANDBOX, LABEL_SPEC_HASH, LABEL_USER, LABEL_VOLUME, ObservedWorkload, PullAuth, RuntimeDriver,

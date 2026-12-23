@@ -59,7 +59,12 @@ pub enum Target {
 #[derive(Clone, Default)]
 pub struct Registry {
     inner: Arc<RwLock<HashMap<String, Target>>>,
+    /// Called on every wake of an instance that is not ready: the runtime
+    /// starts what it stopped while nothing changed.
+    prewarm: Arc<RwLock<Option<Prewarm>>>,
 }
+
+type Prewarm = Arc<dyn Fn() + Send + Sync>;
 
 impl Registry {
     pub fn insert(&self, id: String, target: Target) {
@@ -80,6 +85,17 @@ impl Registry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn set_prewarm(&self, prewarm: Prewarm) {
+        *self.prewarm.write().unwrap_or_else(|p| p.into_inner()) = Some(prewarm);
+    }
+
+    fn prewarm(&self) {
+        let prewarm = self.prewarm.read().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(prewarm) = prewarm {
+            prewarm();
+        }
     }
 }
 
@@ -143,8 +159,12 @@ fn app_snapshot(v: &app::AppView) -> Snapshot {
 /// Wakes the instance (if needed) and waits until it is ready.
 pub async fn wake(registry: &Registry, id: &str) -> Response<Full<Bytes>> {
     match registry.get(id) {
-        Some(Target::Postgres(h)) => wake_on(id, h.view, &h.wake, POSTGRES_WAKE_TIMEOUT, postgres_snapshot).await,
-        Some(Target::App(h)) => wake_on(id, h.view, &h.wake, APP_WAKE_TIMEOUT, app_snapshot).await,
+        Some(Target::Postgres(h)) => {
+            wake_on(id, h.view, &h.wake, POSTGRES_WAKE_TIMEOUT, postgres_snapshot, || registry.prewarm()).await
+        }
+        Some(Target::App(h)) => {
+            wake_on(id, h.view, &h.wake, APP_WAKE_TIMEOUT, app_snapshot, || registry.prewarm()).await
+        }
         None => problem(StatusCode::NOT_FOUND, "instance_not_found"),
     }
 }
@@ -155,11 +175,16 @@ async fn wake_on<V>(
     notify: &Notify,
     timeout: Duration,
     read: fn(&V) -> Snapshot,
+    prewarm: impl FnOnce(),
 ) -> Response<Full<Bytes>> {
     let began = Instant::now();
     let initial = read(&view.borrow_and_update());
     if !initial.wakeable {
         return problem(StatusCode::CONFLICT, "instance_not_wakeable");
+    }
+    if !initial.ready {
+        // In parallel with the instance's own start, not after it.
+        prewarm();
     }
     // Also a "touch" for a running instance: it is about to get a client.
     notify.notify_one();
@@ -355,6 +380,33 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(v["woke"], true);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_of_a_sleeping_instance_prewarms_the_runtime_first() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (registry, tx, notify) = registry_with(Phase::Sleeping);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let seen_before_start = Arc::new(AtomicUsize::new(usize::MAX));
+        registry.set_prewarm(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        let waker = tokio::spawn({
+            let r = registry.clone();
+            async move { body(wake(&r, ID).await).await }
+        });
+        // The instance's task is told to start; the runtime was asked already.
+        notify.notified().await;
+        seen_before_start.store(calls.load(Ordering::SeqCst), Ordering::SeqCst);
+        tx.send_modify(|v| v.phase = Phase::Running);
+        let (status, _) = waker.await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(seen_before_start.load(Ordering::SeqCst), 1);
+        // A running instance does not touch the runtime.
+        let (status, _) = body(wake(&registry, ID).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
