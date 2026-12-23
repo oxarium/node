@@ -284,8 +284,8 @@ mod tests {
 
     #[test]
     fn a_short_disk_turns_on_below_the_reserve_and_off_from_one_and_a_half() {
-        // Small disk (25 GiB): reserve 1 GiB, off again from 1.5 GiB.
-        let total = 25 * GIB;
+        // Small disk (10 GiB): 5 % is 0.5 GiB, so the reserve is 1 GiB; off again from 1.5 GiB.
+        let total = 10 * GIB;
         assert!(!disk_short(space(total, GIB), false), "exactly the reserve is not short");
         assert!(disk_short(space(total, GIB - 1), false));
         assert!(disk_short(space(total, GIB + GIB / 4), true), "stays on between 1 and 1.5 times");
