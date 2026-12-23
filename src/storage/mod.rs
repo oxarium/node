@@ -110,9 +110,13 @@ pub fn disk_short(space: DiskSpace, was_short: bool) -> bool {
     space.available_bytes < threshold
 }
 
-/// Less room than twice the reserve: the room is measured every few seconds.
-pub fn disk_close(space: DiskSpace) -> bool {
-    space.available_bytes < disk_reserve(space.total_bytes).saturating_mul(2)
+/// Close to [`disk_short`]: on below twice the reserve, off again from two and a half times it.
+/// The databases warn (`disk_high`, the only warning when they have no quota), and the room is
+/// measured every few seconds.
+pub fn disk_close(space: DiskSpace, was_close: bool) -> bool {
+    let reserve = disk_reserve(space.total_bytes);
+    let threshold = if was_close { reserve.saturating_mul(5) / 2 } else { reserve.saturating_mul(2) };
+    space.available_bytes < threshold
 }
 
 /// Volume ids become path components and dataset names:
@@ -252,7 +256,11 @@ impl UsageMonitor {
                 if tx.is_closed() {
                     return;
                 }
-                let next = if disk.is_some_and(disk_close) { DISK_CLOSE_INTERVAL.min(interval) } else { interval };
+                let next = if disk.is_some_and(|d| disk_close(d, false)) {
+                    DISK_CLOSE_INTERVAL.min(interval)
+                } else {
+                    interval
+                };
                 tokio::select! {
                     () = tokio::time::sleep(next) => {}
                     () = notify.notified() => listed = None,
@@ -300,8 +308,15 @@ mod tests {
     }
 
     #[test]
-    fn the_room_is_watched_closely_below_twice_the_reserve() {
-        assert!(disk_close(space(100 * GIB, 9 * GIB)), "reserve 5 GiB");
-        assert!(!disk_close(space(100 * GIB, 10 * GIB)));
+    fn the_disk_warns_below_twice_the_reserve_until_two_and_a_half() {
+        // 100 GiB: reserve 5 GiB, warning from under 10 GiB until 12.5 GiB.
+        let total = 100 * GIB;
+        assert!(disk_close(space(total, 9 * GIB), false));
+        assert!(!disk_close(space(total, 10 * GIB), false), "exactly twice is not close");
+        assert!(disk_close(space(total, 12 * GIB), true), "stays on between 2 and 2.5 times");
+        assert!(!disk_close(space(total, 12 * GIB + GIB / 2), true), "off from 2.5 times");
+        assert!(!disk_close(space(total, 12 * GIB), false), "not on again before it is below");
+        // It comes before the databases are read-only.
+        assert!(disk_close(space(total, 4 * GIB), false) && disk_short(space(total, 4 * GIB), false));
     }
 }

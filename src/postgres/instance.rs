@@ -2494,7 +2494,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.save().await;
         }
         let limit = spec.volume.write_limit();
-        let high = disk_high(used, limit, self.persisted.report.disk_high);
+        // 75 % of the quota, or the server's disk close to its reserve: with no quota (64 TiB) the
+        // second is the only warning before writes stop (fleet-protocol.md `disk_high`).
+        let was_high = self.persisted.report.disk_high;
+        let high = disk_high(used, limit, was_high) || disk.is_some_and(|d| crate::storage::disk_close(d, was_high));
         if high != self.persisted.report.disk_high {
             tracing::info!(instance = %self.id, used, limit, high, "volume use crossed the warning level");
             self.persisted.report.disk_high = high;
