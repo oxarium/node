@@ -1119,6 +1119,8 @@ cmd_uninstall() {
   ip -o link show 2>/dev/null | awk -F': ' '/oxa/ {print $2}' | cut -d@ -f1 | while read -r link; do ip link delete "$link" 2>/dev/null || true; done
   if [ -f "$ETC/.installed-containerd" ]; then
     systemctl disable -q --now containerd 2>/dev/null || true
+    # What the runtimes keep there outlives them: runsc leaves a network namespace mounted.
+    remove_dir /run/containerd
     rm -f "$UNITS/containerd.service" /usr/local/bin/containerd /usr/local/bin/containerd-shim-runc-v2 \
       /usr/local/bin/containerd-stress /usr/local/bin/ctr /usr/local/bin/runsc /usr/local/bin/containerd-shim-runsc-v1 \
       /usr/local/sbin/runc /opt/cni/bin/bridge /opt/cni/bin/static /opt/cni/bin/loopback
