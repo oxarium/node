@@ -1852,6 +1852,13 @@ mod tests {
             for r in login(&pg).await {
                 assert!(matches!(r, Err(PgError::Server { ref code, .. }) if code == "28000"), "{r:?}");
             }
+            // The agent's attempts are its own sessions (`postgres`): while one runs, the idle sleep
+            // counts as many clients as without it, so a failing change does not keep the database
+            // awake.
+            let clients = pg.ask(crate::postgres::sql::STATS).await;
+            let attempt = pg.su().await;
+            assert_eq!(pg.ask(crate::postgres::sql::STATS).await, clients, "an attempt is no activity");
+            drop(attempt);
             ok(&mut m, "DROP SCHEMA auth").await;
             pg.on().await.unwrap();
             for r in login(&pg).await {

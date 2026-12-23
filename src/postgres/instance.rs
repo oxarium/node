@@ -57,6 +57,12 @@ use crate::validate::{ContainerSpec, NetworkMode, RunState, Sandbox};
 const TICK: Duration = Duration::from_secs(15);
 /// How often the Data API's recorded error is read again while it is on.
 const DATA_API_CHECK: Duration = Duration::from_secs(60);
+
+/// A failed change of the Data API is tried again after 15 s, then once a minute (fleet-protocol.md
+/// "Failure"): the console says so beside the reason.
+fn data_api_backoff() -> Backoff {
+    Backoff::new(Duration::from_secs(15), Duration::from_secs(60))
+}
 const SMART_STOP: Duration = Duration::from_secs(10);
 const FAST_STOP: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -564,7 +570,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         retry_at: None,
         backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300)),
         data_api_retry: None,
-        data_api_backoff: Backoff::new(Duration::from_secs(15), Duration::from_secs(600)),
+        data_api_backoff: data_api_backoff(),
         data_api_checked_at: Instant::now(),
         next_tick: Instant::now() + TICK,
         idle_since: None,
@@ -2592,6 +2598,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_failed_data_api_change_is_tried_again_once_a_minute() {
+        let mut b = data_api_backoff();
+        assert_eq!(b.ceiling(), Duration::from_secs(15));
+        for _ in 0..50 {
+            assert!(b.next_delay() <= Duration::from_secs(60));
+        }
+        assert_eq!(b.ceiling(), Duration::from_secs(60));
+    }
     use crate::postgres::spec::parse_postgres_spec;
     use crate::postgres::spec::tests::sample;
 
