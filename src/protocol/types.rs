@@ -261,6 +261,11 @@ pub struct PostgresReport {
     /// tenant is warned before writes stop (YouTube P0 #45).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_high: bool,
+    /// The file system of the volumes has less room than its reserve: the database is read-only
+    /// (`over_quota` too) until there is one and a half times the reserve (fleet-protocol.md "A
+    /// disk that is almost full stops writes before Postgres does").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_full: bool,
     /// A setting changed in the configuration that takes effect only when
     /// the server starts next (it is never restarted for it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

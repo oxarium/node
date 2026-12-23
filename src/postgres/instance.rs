@@ -2464,13 +2464,35 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     /// Quota and plan write limit: read-only database and closed sessions
-    /// while over (database.md "Tiers" and "Plan limits").
+    /// while over (database.md "Tiers" and "Plan limits"); the same while the
+    /// file system of the volumes is short of its reserve, measured once per
+    /// node and tick for every database (fleet-protocol.md "A disk that is
+    /// almost full stops writes before Postgres does").
     async fn check_quota(&mut self) {
         let Some(spec) = self.spec() else { return };
-        let used = match self.usage.borrow().volumes.get(&spec.volume.id) {
-            Some(v) => v.used_bytes,
-            None => return,
+        let (used, disk) = {
+            let usage = self.usage.borrow();
+            match usage.volumes.get(&spec.volume.id) {
+                Some(v) => (v.used_bytes, usage.disk),
+                None => return,
+            }
         };
+        let disk_full = disk.map_or(self.persisted.report.disk_full, |d| {
+            crate::storage::disk_short(d, self.persisted.report.disk_full)
+        });
+        if disk_full != self.persisted.report.disk_full {
+            match disk {
+                Some(d) if disk_full => tracing::warn!(
+                    instance = %self.id,
+                    available_bytes = d.available_bytes,
+                    reserve_bytes = crate::storage::disk_reserve(d.total_bytes),
+                    "the disk of the volumes is almost full: database is read-only"
+                ),
+                _ => tracing::info!(instance = %self.id, "the disk of the volumes has room again"),
+            }
+            self.persisted.report.disk_full = disk_full;
+            self.save().await;
+        }
         let limit = spec.volume.write_limit();
         let high = disk_high(used, limit, self.persisted.report.disk_high);
         if high != self.persisted.report.disk_high {
@@ -2478,7 +2500,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.persisted.report.disk_high = high;
             self.save().await;
         }
-        let over = used >= limit;
+        let over = used >= limit || disk_full;
         if over == self.persisted.report.over_quota {
             return;
         }
