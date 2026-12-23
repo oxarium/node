@@ -953,8 +953,10 @@ mod tests {
             async fn converge_base(&self, spec: &PostgresSpec) {
                 let mut admin = self.su_db(sql::ADMIN_DB).await;
                 admin.query(&sql::roles(spec), T).await.unwrap();
-                let postgres = admin.query_one(sql::POSTGRES_EXISTS, T).await.unwrap();
-                admin.query(sql::make_main(postgres.as_deref() == Some("1")), T).await.unwrap();
+                if admin.query_one(sql::MAIN_EXISTS, T).await.unwrap().as_deref() == Some("0") {
+                    let postgres = admin.query_one(sql::POSTGRES_EXISTS, T).await.unwrap();
+                    admin.query(sql::make_main(postgres.as_deref() == Some("1")), T).await.unwrap();
+                }
                 admin.close().await;
                 self.su().await.query(&sql::main(spec), T).await.unwrap();
             }
@@ -1170,14 +1172,23 @@ mod tests {
             assert!(!pg.yes("SELECT has_function_privilege('anon', 'public.f(int)', 'EXECUTE')").await);
             ok(&mut m, "CREATE FUNCTION g() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 5'; GRANT EXECUTE ON FUNCTION g() TO anon;").await;
             assert!(!pg.yes("SELECT has_function_privilege('anon', 'public.g()', 'EXECUTE')").await);
-            // An ordered-set aggregate: its identity arguments print an ORDER BY.
+            // An ordered-set aggregate: its identity arguments print an ORDER BY, which a REVOKE
+            // cannot read. Only a superuser may make one with an `internal` state, so it is made
+            // here as one, with the event triggers on.
+            let mut su = pg.su().await;
             ok(
-                &mut m,
-                "CREATE AGGREGATE my_pct(float8 ORDER BY float8) (sfunc = ordered_set_transition, stype = internal, \
-                 finalfunc = percentile_disc_final, finalfunc_extra); GRANT EXECUTE ON FUNCTION my_pct(float8, float8) TO anon;",
+                &mut su,
+                "SET event_triggers = on; \
+                 CREATE AGGREGATE public.my_pct(float8 ORDER BY float8) (sfunc = ordered_set_transition, stype = internal, \
+                 finalfunc = percentile_disc_final, finalfunc_extra);",
             )
             .await;
-            assert!(pg.yes("SELECT has_function_privilege('anon', 'public.my_pct(float8, float8)', 'EXECUTE')").await);
+            let pct = "SELECT has_function_privilege('anon', 'public.my_pct(float8, float8)', 'EXECUTE')";
+            assert!(!pg.yes(pct).await, "new in an exposed schema: closed");
+            ok(&mut su, "GRANT EXECUTE ON ROUTINE public.my_pct(float8, float8) TO anon; SET event_triggers = off;")
+                .await;
+            assert!(pg.yes(pct).await);
+            drop(su);
 
             // A restore (or anything with event triggers off) is reconciled at the next start.
             let mut su = pg.su().await;
@@ -1238,7 +1249,7 @@ mod tests {
                 "CREATE TABLE ledger_rows (amount int); ALTER TABLE ledger_rows DISABLE ROW LEVEL SECURITY; \
                  INSERT INTO ledger_rows VALUES (100); \
                  CREATE VIEW totals WITH (security_invoker = true) AS SELECT sum(amount) AS s FROM ledger_rows; \
-                 GRANT SELECT ON ALL TABLES IN SCHEMA public TO PUBLIC; GRANT ALL ON SEQUENCES IN SCHEMA public TO PUBLIC;",
+                 GRANT SELECT ON ALL TABLES IN SCHEMA public TO PUBLIC; GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO PUBLIC;",
             )
             .await;
             assert!(!pg.yes(&table("public", "public.ledger_rows", "SELECT")).await);
