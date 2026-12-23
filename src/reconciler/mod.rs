@@ -1180,6 +1180,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let Some(t) = self.trackers.get_mut(&d.id) else { return false };
         match result {
             Ok(pid) => {
+                // The built-in routers (a service identity) get the routers' weight.
+                let cgroup = self.runtime.cgroup_dir(container_id);
+                crate::cgroup::set_cpu_weight(
+                    cgroup.as_deref(),
+                    d.spec.resources.cpu_millis,
+                    d.spec.identity.is_some(),
+                );
                 t.last_pid = Some(pid);
                 t.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(OffsetDateTime::now_utc()));
                 t.set(InstanceState::Running, None);

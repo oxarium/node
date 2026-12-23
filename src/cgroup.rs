@@ -1,6 +1,6 @@
-//! Small cgroup v2 helpers shared by the instance supervisors: the start
-//! boost of a starting task (and of a restore's replay) and the OOM-kill
-//! counter.
+//! Small cgroup v2 helpers shared by the instance supervisors: the CPU
+//! weight and the start boost of a starting task (and of a restore's
+//! replay), and the OOM-kill counter.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -92,6 +92,26 @@ impl Drop for StartBoost {
     }
 }
 
+/// `cpu.weight` of the built-in routers: everything waits for them.
+pub const ROUTER_CPU_WEIGHT: u64 = 2_000;
+
+/// A task's share of the CPUs while they are busy (fleet-protocol.md "CPU is
+/// a share"): `cpu_millis` × 0.4, from 100 (the kernel's default) to 10 000.
+pub fn cpu_weight(cpu_millis: u32, router: bool) -> u64 {
+    if router { ROUTER_CPU_WEIGHT } else { (u64::from(cpu_millis) * 2 / 5).clamp(100, 10_000) }
+}
+
+/// Writes [`cpu_weight`] into a task's cgroup right after its start. runc
+/// and runsc convert a spec's shares each their own way, so the agent writes
+/// the weight itself. A failure is a warning: the task runs with weight 100.
+pub fn set_cpu_weight(cgroup_dir: Option<&Path>, cpu_millis: u32, router: bool) {
+    let Some(dir) = cgroup_dir else { return };
+    let weight = cpu_weight(cpu_millis, router);
+    if let Err(e) = std::fs::write(dir.join("cpu.weight"), weight.to_string()) {
+        tracing::warn!(cgroup = %dir.display(), weight, error = %e, "cannot set the CPU weight of a task");
+    }
+}
+
 /// `oom_kill` of the cgroup's `memory.events`: how many processes of the
 /// cgroup the kernel killed for memory. `None` when the cgroup is gone.
 pub fn oom_kills(cgroup_dir: &Path) -> Option<u64> {
@@ -106,6 +126,22 @@ fn parse_oom_kills(events: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_weight_follows_cpu_millis() {
+        assert_eq!(cpu_weight(10, false), 100, "at least the kernel's default");
+        assert_eq!(cpu_weight(250, false), 100);
+        assert_eq!(cpu_weight(500, false), 200);
+        assert_eq!(cpu_weight(2_000, false), 800);
+        assert_eq!(cpu_weight(256_000, false), 10_000, "at most 10 000");
+        assert_eq!(cpu_weight(250, true), ROUTER_CPU_WEIGHT);
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        set_cpu_weight(Some(dir.path()), 1_000, false);
+        assert_eq!(std::fs::read_to_string(dir.path().join("cpu.weight")).unwrap_or_default(), "400");
+        // A cgroup that is gone: a warning, nothing else.
+        set_cpu_weight(Some(&dir.path().join("gone")), 1_000, false);
+        set_cpu_weight(None, 1_000, false);
+    }
 
     #[test]
     fn start_boost_lifts_the_cpu_limit_and_puts_it_back() {

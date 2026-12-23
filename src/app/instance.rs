@@ -918,7 +918,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     Some(b) => {
                         self.begin_build(b, cgroup.as_deref(), began);
                     }
-                    None => self.boost = Some(StartBoost::begin(cgroup, START_BOOST)),
+                    None => {
+                        crate::cgroup::set_cpu_weight(
+                            cgroup.as_deref(),
+                            d.spec.resources.cpu_millis,
+                            d.spec.identity.is_some(),
+                        );
+                        self.boost = Some(StartBoost::begin(cgroup, START_BOOST));
+                    }
                 }
                 self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(self.ctx.clock.now()));
                 let restarted = std::mem::take(&mut self.restart_pending);

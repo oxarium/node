@@ -1199,6 +1199,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
         // A new task has a new cgroup: its kills count from here.
         self.oom_seen = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
+        crate::cgroup::set_cpu_weight(cgroup.as_deref(), d.spec.resources.cpu_millis, false);
         self.activity.clear();
         let replaying = restoring && !d.spec.verifying();
         self.boost = Some(if replaying {
