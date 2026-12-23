@@ -530,13 +530,14 @@ mod tests {
     /// lines and then its reject lines before any line for `all` users.
     #[test]
     fn hba_admits_the_data_api_logins_only_from_routers() {
-        let router: Ipv4Net = "10.90.0.3/32".parse().unwrap();
-        let app: Ipv4Net = "10.90.1.0/24".parse().unwrap();
+        let router: Ipv4Net = "10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"));
+        let app: Ipv4Net = "10.90.1.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
         let hba = pg_hba(&[router, app], &[router], false);
         assert!(hba.contains("host main authenticator,oxa_service 10.90.0.3/32 scram-sha-256"));
         assert!(!hba.contains("authenticator,oxa_service 10.90.1.0/24"));
-        let reject = hba.find("host all authenticator,oxa_service 0.0.0.0/0 reject").unwrap();
-        assert!(reject < hba.find("host main all").unwrap(), "{hba}");
+        let reject = hba.find("host all authenticator,oxa_service 0.0.0.0/0 reject");
+        let general = hba.find("host main all");
+        assert!(reject.is_some() && general.is_some() && reject < general, "{hba}");
         assert!(pg_hba(&[router], &[router], true).contains("host all authenticator,oxa_service 0.0.0.0/0 reject"));
         assert!(!pg_hba(&[router], &[router], true).contains("host main authenticator"));
     }

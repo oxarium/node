@@ -55,6 +55,8 @@ use crate::storage::{AnyStorage, StorageDriver, VolumeUsage};
 use crate::validate::{ContainerSpec, NetworkMode, RunState, Sandbox};
 
 const TICK: Duration = Duration::from_secs(15);
+/// How often the Data API's recorded error is read again while it is on.
+const DATA_API_CHECK: Duration = Duration::from_secs(60);
 const SMART_STOP: Duration = Duration::from_secs(10);
 const FAST_STOP: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -410,6 +412,10 @@ struct Actor<R, N> {
     persisted: Persisted,
     retry_at: Option<Instant>,
     backoff: Backoff,
+    /// A failed convergence of the Data API, tried again then.
+    data_api_retry: Option<Instant>,
+    data_api_backoff: Backoff,
+    data_api_checked_at: Instant,
     next_tick: Instant,
     idle_since: Option<Instant>,
     /// Asked to sleep now by the memory-pressure rule.
@@ -557,6 +563,9 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         persisted,
         retry_at: None,
         backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300)),
+        data_api_retry: None,
+        data_api_backoff: Backoff::new(Duration::from_secs(15), Duration::from_secs(600)),
+        data_api_checked_at: Instant::now(),
         next_tick: Instant::now() + TICK,
         idle_since: None,
         sleep_now: Arc::new(Notify::new()),
@@ -1221,7 +1230,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         // Before anybody is sent here: a restore or PITR may have brought back old grants and an
         // old login. A clean wake from sleep changed nothing, unless the field did.
-        self.converge_data_api(d, !trust_status).await;
+        self.converge_data_api(d, true, !trust_status).await;
         self.phase = Phase::Running;
         self.wake_requested = false;
         self.persisted.sleeping = false;
@@ -1544,8 +1553,20 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return Ok(());
         }
         let mut c = self.connect(sql::ADMIN_DB).await.map_err(|e| format!("database setup: {e}"))?;
+        let bypassing = c.query_one(sql::BYPASSING, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
         // Carries verifiers: the server's message is never passed on.
         c.query(&roles, SQL_TIMEOUT).await.map_err(|e| format!("role setup failed: {}", e.redacted()))?;
+        // A role that loses BYPASSRLS: its sessions end, a prepared statement keeps its plan.
+        let lost: Vec<&str> = bypassing
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .filter(|name| d.spec.roles.iter().any(|r| r.role.as_str() == *name && !r.bypass_rls))
+            .collect();
+        if !lost.is_empty() {
+            c.query(&sql::end_sessions_of(&lost), SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+            tracing::info!(instance = %self.id, roles = %lost.join(","), "BYPASSRLS taken away; sessions ended");
+        }
         let exists = c.query_one(sql::MAIN_EXISTS, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
         if exists.as_deref() == Some("0") {
             let postgres = c.query_one(sql::POSTGRES_EXISTS, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
@@ -1564,9 +1585,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     /// The Data API (`data_api` of the spec, fleet-protocol "Data API in a project's database"):
-    /// on (converged again), or off. `force`: also when the field did not change. A failure
-    /// leaves the database running and the API off, both logins `NOLOGIN`.
-    async fn converge_data_api(&mut self, d: &PgDesired, force: bool) {
+    /// on (converged again), or off. `at_start`: before the instance reports `running`; `force`:
+    /// also when the field did not change.
+    ///
+    /// A failure is tried again with backoff. At a start it leaves the API off (both logins
+    /// `NOLOGIN`): a restore may have brought back old grants. On a change while the API serves,
+    /// everything stays as it was and the report keeps `on` with the error: a long migration that
+    /// holds a lock must not take a serving API down.
+    async fn converge_data_api(&mut self, d: &PgDesired, at_start: bool, force: bool) {
         if d.spec.verifying() {
             return;
         }
@@ -1578,11 +1604,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if !force && self.persisted.data_api_hash.as_deref() == Some(hash.as_str()) {
             return;
         }
+        let serving = !at_start && self.persisted.report.data_api.as_ref().is_some_and(|r| r.state == "on");
         let mut m = match self.connect("main").await {
             Ok(m) => m,
             Err(e) => {
-                // Not recorded as applied: the next start or spec change tries again.
-                tracing::warn!(instance = %self.id, error = %e, "data api: cannot connect");
+                tracing::warn!(instance = %self.id, error = %e, "data api: cannot connect; trying again");
+                self.data_api_failed();
                 return;
             }
         };
@@ -1590,17 +1617,27 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Some(sql) => match m.query(sql, SQL_TIMEOUT).await {
                 Ok(_) => {
                     let answer = m.query_one(data_api::STATE, SQL_TIMEOUT).await.ok().flatten();
-                    let (state, error) = data_api::parse_state(answer.as_deref());
-                    (state, error)
+                    data_api::parse_state(answer.as_deref())
                 }
                 Err(e) => {
                     // Carries verifiers: only the SQLSTATE is kept.
                     let code = e.code().map(str::to_owned);
                     let _ = m.query("ROLLBACK", SQL_TIMEOUT).await;
+                    let sentence = data_api::failure_sentence(code.as_deref());
+                    self.data_api_failed();
+                    if serving {
+                        tracing::warn!(instance = %self.id, sqlstate = ?code, "data api: change failed; left as it was, trying again");
+                        m.close().await;
+                        if let Some(r) = self.persisted.report.data_api.as_mut() {
+                            r.error = Some(sentence);
+                        }
+                        self.save().await;
+                        return;
+                    }
                     let _ = m.query(data_api::NOLOGIN, SQL_TIMEOUT).await;
                     let _ = m.query(data_api::END_SESSIONS, SQL_TIMEOUT).await;
-                    tracing::warn!(instance = %self.id, sqlstate = ?code, "data api: setup failed; both logins stay NOLOGIN");
-                    ("failed", Some(data_api::failure_sentence(code.as_deref())))
+                    tracing::warn!(instance = %self.id, sqlstate = ?code, "data api: setup failed; both logins stay NOLOGIN, trying again");
+                    ("failed", Some(sentence))
                 }
             },
             None => {
@@ -1608,9 +1645,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 let nologin = m.query(data_api::NOLOGIN, SQL_TIMEOUT).await;
                 let _ = m.query(data_api::END_SESSIONS, SQL_TIMEOUT).await;
                 if let Err(e) = off.and(nologin) {
-                    tracing::warn!(instance = %self.id, error = %e, "data api: switching off failed");
+                    tracing::warn!(instance = %self.id, error = %e, "data api: switching off failed; trying again");
                     let _ = m.query("ROLLBACK", SQL_TIMEOUT).await;
                     m.close().await;
+                    self.data_api_failed();
                     return;
                 }
                 ("off", None)
@@ -1622,8 +1660,40 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if script.is_some() || self.persisted.report.data_api.is_some() {
             self.persisted.report.data_api = Some(DataApiReport { state: state.to_owned(), error });
         }
-        self.persisted.data_api_hash = Some(hash);
+        if state != "failed" {
+            self.persisted.data_api_hash = Some(hash);
+            self.data_api_retry = None;
+            self.data_api_backoff.reset();
+        }
         self.save().await;
+    }
+
+    fn data_api_failed(&mut self) {
+        self.data_api_retry = Some(Instant::now() + self.data_api_backoff.next_delay());
+    }
+
+    /// The error a trigger recorded, read again about once a minute while the API is on (not
+    /// while a failed change waits for its retry: that error is the one to show).
+    async fn refresh_data_api(&mut self) {
+        if Instant::now() < self.data_api_checked_at
+            || self.data_api_retry.is_some()
+            || !self.persisted.report.data_api.as_ref().is_some_and(|r| r.state == "on")
+        {
+            return;
+        }
+        self.data_api_checked_at = Instant::now() + DATA_API_CHECK;
+        let Ok(mut m) = self.connect("main").await else { return };
+        let answer = m.query_one(data_api::STATE, SQL_TIMEOUT).await;
+        m.close().await;
+        if let Ok(answer) = answer {
+            let (_, error) = data_api::parse_state(answer.as_deref());
+            if let Some(r) = self.persisted.report.data_api.as_mut()
+                && r.error != error
+            {
+                r.error = error;
+                self.save().await;
+            }
+        }
     }
 
     async fn converge_running(&mut self, d: &PgDesired) {
@@ -1658,7 +1728,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     if self.message.as_deref().is_some_and(|m| m.contains("failed")) {
                         self.message = None;
                     }
-                    self.converge_data_api(d, false).await;
+                    self.converge_data_api(d, false, false).await;
                 }
                 Err(e) => {
                     tracing::warn!(instance = %self.id, error = %e, "postgres convergence failed");
@@ -1672,8 +1742,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if Instant::now() >= self.wal_tail_at {
             self.ship_wal_tail(d).await;
         }
+        if self.data_api_retry.is_some_and(|at| Instant::now() >= at) {
+            self.converge_data_api(d, false, true).await;
+        }
         if Instant::now() >= self.next_tick {
             self.tick(d).await;
+            self.refresh_data_api().await;
         }
     }
 

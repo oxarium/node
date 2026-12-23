@@ -94,6 +94,9 @@ impl Extension {
 pub struct RoleSecret {
     pub role: TenantRole,
     pub verifier: Secret,
+    /// `BYPASSRLS` (`docs/data-api.md`, "The app's own server is not a visitor"): `app` and
+    /// `readonly` of a project database only.
+    pub bypass_rls: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -399,6 +402,8 @@ struct RawVolume {
 struct RawRole {
     name: String,
     verifier: String,
+    #[serde(default)]
+    bypass_rls: bool,
 }
 
 #[derive(Deserialize)]
@@ -953,7 +958,10 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         if !valid_verifier(&r.verifier) {
             return Err(invalid(format!("roles[{i}].verifier is not a SCRAM-SHA-256 verifier")));
         }
-        roles.push(RoleSecret { role, verifier: Secret::new(r.verifier) });
+        if r.bypass_rls && (role == TenantRole::Migration || kind != DbKind::Project) {
+            return Err(invalid(format!("roles[{i}].bypass_rls is only for app and readonly of a project database")));
+        }
+        roles.push(RoleSecret { role, verifier: Secret::new(r.verifier), bypass_rls: r.bypass_rls });
     }
     if roles.len() != 3 {
         return Err(invalid("roles must list app, migration and readonly"));
@@ -1354,10 +1362,11 @@ pub mod tests {
             json!({ "schemas": schemas, "auto_rls": true, "authenticator_verifier": VERIFIER,
                     "service_verifier": second })
         };
-        assert_eq!(api(json!(null)).unwrap().data_api, None);
+        assert_eq!(api(json!(null)).map(|s| s.data_api), Ok(None));
         let spec = api(field(json!(["public", "api", "public"]), &other)).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(spec.data_api.as_ref().unwrap().schemas, ["api", "public"]);
-        assert!(spec.data_api.as_ref().unwrap().auto_rls);
+        let Some(got) = spec.data_api.as_ref() else { panic!("no data_api") };
+        assert_eq!(got.schemas, ["api", "public"]);
+        assert!(got.auto_rls);
         assert!(spec.secrets().contains(&other.as_str()));
         let many: Vec<String> = (0..17).map(|i| format!("s{i}")).collect();
         for (schemas, second) in [
@@ -1371,7 +1380,8 @@ pub mod tests {
             (json!(["public"]), VERIFIER),
             (json!(["public"]), "md5abc"),
         ] {
-            let err = api(field(schemas.clone(), second)).expect_err(&schemas.to_string()).to_string();
+            let Err(err) = api(field(schemas.clone(), second)) else { panic!("{schemas} was taken") };
+            let err = err.to_string();
             assert!(!err.contains("SCRAM-SHA-256$"), "{err}");
         }
         let mut extra = field(json!(["public"]), &other);
@@ -1381,6 +1391,23 @@ pub mod tests {
         workspace["kind"] = json!("workspace");
         workspace["data_api"] = field(json!(["public"]), &other);
         assert!(parse_postgres_spec(&workspace).is_err());
+    }
+
+    #[test]
+    fn bypass_rls_is_for_the_apps_server_and_the_table_view_only() {
+        let mut v = sample();
+        v["roles"][0]["bypass_rls"] = json!(true);
+        v["roles"][2]["bypass_rls"] = json!(true);
+        let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+        let bypassing: Vec<&str> = spec.roles.iter().filter(|r| r.bypass_rls).map(|r| r.role.as_str()).collect();
+        assert_eq!(bypassing, ["app", "readonly"]);
+        let mut v = sample();
+        v["roles"][1]["bypass_rls"] = json!(true);
+        assert!(parse_postgres_spec(&v).is_err(), "never migration");
+        let mut v = sample();
+        v["roles"][0]["bypass_rls"] = json!("yes");
+        assert!(parse_postgres_spec(&v).is_err());
+        assert!(parse_postgres_spec(&sample()).is_ok_and(|s| s.roles.iter().all(|r| !r.bypass_rls)));
     }
 
     #[test]

@@ -59,6 +59,19 @@ fn tenant_transaction_timeouts(out: &mut String, role: &str, statement_timeout_m
 }
 
 const TENANT_ATTRIBUTES: &str = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT";
+/// [`TENANT_ATTRIBUTES`] of `app` and `readonly` with `roles[].bypass_rls`.
+const TENANT_ATTRIBUTES_BYPASS: &str = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS INHERIT";
+
+/// The tenant roles that have `BYPASSRLS` now (before [`roles`] runs): those that lose it have
+/// their sessions ended afterwards, because a prepared statement keeps the plan it was made with.
+pub const BYPASSING: &str = "SELECT string_agg(rolname, ',' ORDER BY rolname) FROM pg_roles WHERE rolbypassrls AND rolname IN ('app', 'readonly')";
+
+/// Ends the sessions of the tenant roles in `roles` (names from [`BYPASSING`] that the spec no
+/// longer lets bypass RLS).
+pub fn end_sessions_of(roles: &[&str]) -> String {
+    let names: Vec<String> = roles.iter().map(|r| literal(r)).collect();
+    format!("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename IN ({})", names.join(", "))
+}
 
 /// Cluster-wide part, run on [`ADMIN_DB`]: platform and tenant roles
 /// with their verifiers and settings. Secret.
@@ -71,8 +84,8 @@ pub fn roles(spec: &PostgresSpec) -> String {
     for r in &spec.roles {
         let name = r.role.as_str();
         create_role_if_missing(&mut out, name, true);
-        let _ =
-            writeln!(out, "ALTER ROLE {} {TENANT_ATTRIBUTES} PASSWORD {};", ident(name), literal(r.verifier.expose()));
+        let attributes = if r.bypass_rls { TENANT_ATTRIBUTES_BYPASS } else { TENANT_ATTRIBUTES };
+        let _ = writeln!(out, "ALTER ROLE {} {attributes} PASSWORD {};", ident(name), literal(r.verifier.expose()));
         match r.role {
             TenantRole::Migration => {
                 let _ = writeln!(out, "ALTER ROLE migration SET lock_timeout = '10s';");
