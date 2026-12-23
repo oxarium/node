@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use super::{StorageDriver, StorageError, VolumeInfo, VolumeMeta, read_meta, valid_volume_id, write_meta};
+use super::{DiskSpace, StorageDriver, StorageError, VolumeInfo, VolumeMeta, read_meta, valid_volume_id, write_meta};
 
 pub struct DirStorage {
     root: PathBuf,
@@ -148,6 +148,23 @@ impl StorageDriver for DirStorage {
     fn path(&self, volume_id: &str) -> PathBuf {
         self.root.join(volume_id)
     }
+
+    /// `statvfs` of the root: the file system the volumes are on.
+    async fn space(&self) -> Option<DiskSpace> {
+        match nix::sys::statvfs::statvfs(&self.root) {
+            Ok(s) => {
+                let block = s.fragment_size();
+                Some(DiskSpace {
+                    total_bytes: s.blocks().saturating_mul(block),
+                    available_bytes: s.blocks_available().saturating_mul(block),
+                })
+            }
+            Err(e) => {
+                tracing::debug!(root = %self.root.display(), error = %e, "cannot measure the file system of the volumes");
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +191,17 @@ mod tests {
         for bad in ["../x", "", "A", "a/b", ".."] {
             assert!(driver.prepare(bad, 1, "i").await.is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn no_quota_is_64_tib_and_the_space_is_the_file_system() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let driver = DirStorage::new(tmp.path().join("volumes"));
+        // Nothing enforces a `dir` quota but the database supervisor: 64 TiB is only a number.
+        let v = driver.prepare("pg-0194", 64 << 40, "i-1").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(v.quota_bytes, Some(64 << 40));
+        let space = driver.space().await.unwrap_or_else(|| panic!("statvfs of the root"));
+        assert!(space.total_bytes > 0 && space.available_bytes <= space.total_bytes, "{space:?}");
     }
 
     #[test]

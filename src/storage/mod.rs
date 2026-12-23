@@ -78,6 +78,41 @@ pub trait StorageDriver: Send + Sync + 'static {
 
     /// Where the volume is (or would be) mounted.
     fn path(&self, volume_id: &str) -> PathBuf;
+
+    /// Size and room left of the file system (or pool) that holds the volumes; `None` when it
+    /// cannot be measured.
+    fn space(&self) -> impl Future<Output = Option<DiskSpace>> + Send {
+        async { None }
+    }
+}
+
+/// The file system of the volumes, measured once per node and tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+const GIB: u64 = 1 << 30;
+
+/// Room kept free so that Postgres never runs out of room for its WAL (autovacuum writes WAL
+/// too): 5 % of the file system, at least 1 GiB, at most 10 GiB (fleet-protocol.md "A disk that
+/// is almost full stops writes before Postgres does").
+pub fn disk_reserve(total_bytes: u64) -> u64 {
+    (total_bytes / 20).clamp(GIB, 10 * GIB)
+}
+
+/// Whether the databases are read-only for the disk: on below the reserve, off again from one
+/// and a half times it.
+pub fn disk_short(space: DiskSpace, was_short: bool) -> bool {
+    let reserve = disk_reserve(space.total_bytes);
+    let threshold = if was_short { reserve + reserve / 2 } else { reserve };
+    space.available_bytes < threshold
+}
+
+/// Less room than twice the reserve: the room is measured every few seconds.
+pub fn disk_close(space: DiskSpace) -> bool {
+    space.available_bytes < disk_reserve(space.total_bytes).saturating_mul(2)
 }
 
 /// Volume ids become path components and dataset names:
@@ -150,6 +185,13 @@ impl StorageDriver for AnyStorage {
             Self::Zfs(z) => z.path(volume_id),
         }
     }
+
+    async fn space(&self) -> Option<DiskSpace> {
+        match self {
+            Self::Dir(d) => d.space().await,
+            Self::Zfs(z) => z.space().await,
+        }
+    }
 }
 
 /// Usage of every volume, refreshed every `interval` (and on demand).
@@ -158,7 +200,12 @@ pub struct VolumeUsage {
     pub volumes: HashMap<String, VolumeInfo>,
     /// Last listing error, if the last refresh failed.
     pub error: Option<String>,
+    /// The file system of the volumes (`None` until measured, or when it cannot be).
+    pub disk: Option<DiskSpace>,
 }
+
+/// How often the room left is measured while it is close to the reserve.
+const DISK_CLOSE_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct UsageMonitor {
     pub rx: watch::Receiver<Arc<VolumeUsage>>,
@@ -172,14 +219,26 @@ impl UsageMonitor {
         let refresh = Arc::new(tokio::sync::Notify::new());
         let notify = refresh.clone();
         tokio::spawn(async move {
+            // The volumes are listed every `interval` (and on demand); the room left also every
+            // few seconds while it is close to the reserve.
+            let mut listed: Option<tokio::time::Instant> = None;
             loop {
-                let usage = match storage.list().await {
-                    Ok(list) => {
-                        VolumeUsage { volumes: list.into_iter().map(|v| (v.id.clone(), v)).collect(), error: None }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "cannot measure volumes");
-                        VolumeUsage { volumes: tx.borrow().volumes.clone(), error: Some(e.0) }
+                let disk = storage.space().await;
+                let usage = if listed.is_some_and(|at| at.elapsed() < interval) {
+                    let current = tx.borrow();
+                    VolumeUsage { volumes: current.volumes.clone(), error: current.error.clone(), disk }
+                } else {
+                    listed = Some(tokio::time::Instant::now());
+                    match storage.list().await {
+                        Ok(list) => VolumeUsage {
+                            volumes: list.into_iter().map(|v| (v.id.clone(), v)).collect(),
+                            error: None,
+                            disk,
+                        },
+                        Err(e) => {
+                            tracing::warn!(error = %e, "cannot measure volumes");
+                            VolumeUsage { volumes: tx.borrow().volumes.clone(), error: Some(e.0), disk }
+                        }
                     }
                 };
                 tx.send_if_modified(|current| {
@@ -193,9 +252,10 @@ impl UsageMonitor {
                 if tx.is_closed() {
                     return;
                 }
+                let next = if disk.is_some_and(disk_close) { DISK_CLOSE_INTERVAL.min(interval) } else { interval };
                 tokio::select! {
-                    () = tokio::time::sleep(interval) => {}
-                    () = notify.notified() => {}
+                    () = tokio::time::sleep(next) => {}
+                    () = notify.notified() => listed = None,
                 }
             }
         });
@@ -204,5 +264,44 @@ impl UsageMonitor {
 
     pub fn refresh(&self) {
         self.refresh.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn space(total: u64, available: u64) -> DiskSpace {
+        DiskSpace { total_bytes: total, available_bytes: available }
+    }
+
+    #[test]
+    fn the_reserve_is_five_percent_between_one_and_ten_gib() {
+        assert_eq!(disk_reserve(10 * GIB), GIB, "a small disk: at least 1 GiB");
+        assert_eq!(disk_reserve(100 * GIB), 5 * GIB);
+        assert_eq!(disk_reserve(1 << 40), 10 * GIB, "a large disk: at most 10 GiB");
+    }
+
+    #[test]
+    fn a_short_disk_turns_on_below_the_reserve_and_off_from_one_and_a_half() {
+        // Small disk (25 GiB): reserve 1 GiB, off again from 1.5 GiB.
+        let total = 25 * GIB;
+        assert!(!disk_short(space(total, GIB), false), "exactly the reserve is not short");
+        assert!(disk_short(space(total, GIB - 1), false));
+        assert!(disk_short(space(total, GIB + GIB / 4), true), "stays on between 1 and 1.5 times");
+        assert!(!disk_short(space(total, GIB + GIB / 2), true), "off from 1.5 times");
+        assert!(!disk_short(space(total, GIB + GIB / 4), false), "not on again before it is below");
+        // Large disk (1 TiB): reserve 10 GiB.
+        let total = 1 << 40;
+        assert!(disk_short(space(total, 9 * GIB), false));
+        assert!(disk_short(space(total, 14 * GIB), true));
+        assert!(!disk_short(space(total, 15 * GIB), true));
+        assert!(!disk_short(space(total, 50 * GIB), false));
+    }
+
+    #[test]
+    fn the_room_is_watched_closely_below_twice_the_reserve() {
+        assert!(disk_close(space(100 * GIB, 9 * GIB)), "reserve 5 GiB");
+        assert!(!disk_close(space(100 * GIB, 10 * GIB)));
     }
 }

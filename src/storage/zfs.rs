@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use super::{StorageDriver, StorageError, VolumeInfo, VolumeMeta, read_meta, valid_volume_id, write_meta};
+use super::{DiskSpace, StorageDriver, StorageError, VolumeInfo, VolumeMeta, read_meta, valid_volume_id, write_meta};
 
 const ZFS_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -213,6 +213,27 @@ impl<C: ZfsCommand> StorageDriver for ZfsStorage<C> {
     fn path(&self, volume_id: &str) -> PathBuf {
         Path::new(&self.mount_root).join(volume_id)
     }
+
+    /// The parent dataset's `used` and `avail`: what the pool holds for the volumes. A volume's
+    /// quota may be above the pool's size (64 TiB on a self-hosted server), so the pool is what
+    /// runs out.
+    async fn space(&self) -> Option<DiskSpace> {
+        let out = self
+            .zfs
+            .run(args(&["list", "-H", "-p", "-o", "used,avail", "-t", "filesystem", self.parent.as_str()]))
+            .await;
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                tracing::debug!(error = %e, "cannot measure the pool of the volumes");
+                return None;
+            }
+        };
+        let mut fields = out.lines().next()?.split('\t');
+        let used: u64 = fields.next()?.parse().ok()?;
+        let available: u64 = fields.next()?.parse().ok()?;
+        Some(DiskSpace { total_bytes: used.saturating_add(available), available_bytes: available })
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +262,9 @@ mod tests {
             let mut datasets = self.datasets.lock().map_err(|_| StorageError("poisoned".into()))?;
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
             match a.as_slice() {
+                ["list", "-H", "-p", "-o", "used,avail", "-t", "filesystem", _] => {
+                    Ok(format!("1000\t{}\n", 1u64 << 40))
+                }
                 ["list", "-H", "-p", "-o", "used,quota", "-t", "filesystem", name] => match datasets.get(*name) {
                     Some((used, quota)) => Ok(format!("{used}\t{quota}\n")),
                     None => Err(StorageError(format!("cannot open '{name}': dataset does not exist"))),
@@ -313,6 +337,20 @@ mod tests {
         assert_eq!(listed.len(), 1, "the parent itself is not a volume");
         assert_eq!(listed[0].quota_bytes, Some(2 << 30));
         assert_eq!(listed[0].instance_id.as_deref(), Some("inst"));
+
+        // No quota on a self-hosted server: 64 TiB, above the pool's size, which ZFS allows.
+        zfs.prepare(id, 64 << 40, "inst").await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            fake.calls()
+                .iter()
+                .any(|c| c
+                    == &args(&["set", "quota=70368744177664", "tank/oxarium/0193aaaa-bbbb-7ccc-8ddd-0000000000f1"]))
+        );
+        assert_eq!(
+            zfs.space().await,
+            Some(DiskSpace { total_bytes: 1000 + (1 << 40), available_bytes: 1 << 40 }),
+            "the pool, from the parent dataset"
+        );
 
         zfs.remove(id).await.unwrap_or_else(|e| panic!("{e}"));
         zfs.remove(id).await.unwrap_or_else(|e| panic!("{e}"));
