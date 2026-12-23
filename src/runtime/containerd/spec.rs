@@ -199,10 +199,13 @@ fn socket_memory_bytes() -> u64 {
 fn page_size() -> u64 {
     const AT_PAGESZ: u64 = 6;
     let auxv = std::fs::read("/proc/self/auxv").unwrap_or_default();
-    auxv.chunks_exact(16)
+    let (pairs, _) = auxv.as_chunks::<16>();
+    pairs
+        .iter()
         .map(|pair| {
+            let (key, value) = pair.split_at(8);
             let word = |b: &[u8]| u64::from_ne_bytes(b.try_into().unwrap_or([0; 8]));
-            (word(&pair[..8]), word(&pair[8..]))
+            (word(key), word(value))
         })
         .find(|&(key, _)| key == AT_PAGESZ)
         .map_or(4096, |(_, value)| value)
