@@ -390,7 +390,9 @@ pub fn prepare_dirs(spec_dir: &Path, workspace: &Path, build: &BuildSpec) -> std
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o711))?;
     }
     if let Some(parent) = workspace.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o711).create(parent)?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        // Set apart: the agent's umask (`UMask=0077`) cuts the mode given at creation.
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o711))?;
     }
     private_dir(spec_dir)?;
     private_dir(workspace)?;

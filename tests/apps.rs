@@ -291,6 +291,34 @@ async fn a_service_starts_with_secrets_and_hosts_and_is_replaced_only_when_neede
     }
 }
 
+/// Many images run as another user than root: the three files bind-mounted into `/etc` must
+/// be readable by every user, also when the agent's umask (`UMask=0077`) or an earlier agent
+/// left them 0600.
+#[tokio::test]
+async fn an_app_that_does_not_run_as_root_can_read_its_etc_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::plain();
+    let cid = format!("i-{ID}-g1");
+    let dir = w.ctx.run_dir.join("instances").join(&cid);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    const FILES: [&str; 3] = ["hosts", "resolv.conf", "hostname"];
+    for f in FILES {
+        std::fs::write(dir.join(f), b"left behind\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o600)).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let s =
+        w.start(ID, Ipv4Addr::new(10, 96, 7, 21), 1, &spec(json!({ "hosts": { "db.oxarium.internal": "10.90.0.3" } })));
+    assert_eq!(container_id(&running(&s).await), cid);
+    for f in FILES {
+        let mode = std::fs::metadata(dir.join(f)).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+        assert_eq!(mode, 0o644, "{f}");
+    }
+    let text = std::fs::read_to_string(dir.join("hosts")).unwrap_or_default();
+    assert!(text.contains("10.90.0.3\tdb.oxarium.internal"), "{text}");
+    s.desired.send_replace(None);
+    until(&s, "gone", |v| v.phase == Phase::Gone).await;
+}
+
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
