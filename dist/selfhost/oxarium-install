@@ -753,7 +753,7 @@ cmd_install() {
     echo "DATABASE_URL=postgres://oxarium_app:$app_pw@localhost/oxarium?host=$PG_SOCKET_DIR"
     echo "MIGRATION_DATABASE_URL=postgres://oxarium_owner:$owner_pw@localhost/oxarium?host=$PG_SOCKET_DIR"
     echo "DB_MAX_CONNECTIONS=$DB_POOL"
-    echo "DB_CONNECTION_LIFETIME_SECS=300"
+    echo "DB_CONNECTION_LIFETIME_SECS=1800"
     echo "ENCRYPTION_KEY=$(openssl rand -base64 32)"
     echo "ENCRYPTION_KEY_ID=k1"
     echo "SETUP_TOKEN=$setup_token"
