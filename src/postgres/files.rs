@@ -282,6 +282,16 @@ pub fn pg_hba(allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
         }
     }
     out.push_str("host all platform 0.0.0.0/0 reject\nhost all platform ::/0 reject\n");
+    // The Data API's logins (docs/data-api.md section 4): from the DB routers only, which use them
+    // on their `data` listener alone. Without the API both are NOLOGIN as well.
+    if !locked {
+        for net in routers {
+            let _ = writeln!(out, "host main authenticator,oxa_service {net} scram-sha-256");
+        }
+    }
+    out.push_str(
+        "host all authenticator,oxa_service 0.0.0.0/0 reject\nhost all authenticator,oxa_service ::/0 reject\n",
+    );
     if !locked {
         for net in allow {
             let _ = writeln!(out, "host main all {net} scram-sha-256");
@@ -518,6 +528,19 @@ mod tests {
 
     /// Postgres uses the first matching line: `platform` meets its router
     /// lines and then its reject lines before any line for `all` users.
+    #[test]
+    fn hba_admits_the_data_api_logins_only_from_routers() {
+        let router: Ipv4Net = "10.90.0.3/32".parse().unwrap();
+        let app: Ipv4Net = "10.90.1.0/24".parse().unwrap();
+        let hba = pg_hba(&[router, app], &[router], false);
+        assert!(hba.contains("host main authenticator,oxa_service 10.90.0.3/32 scram-sha-256"));
+        assert!(!hba.contains("authenticator,oxa_service 10.90.1.0/24"));
+        let reject = hba.find("host all authenticator,oxa_service 0.0.0.0/0 reject").unwrap();
+        assert!(reject < hba.find("host main all").unwrap(), "{hba}");
+        assert!(pg_hba(&[router], &[router], true).contains("host all authenticator,oxa_service 0.0.0.0/0 reject"));
+        assert!(!pg_hba(&[router], &[router], true).contains("host main authenticator"));
+    }
+
     #[test]
     fn hba_admits_platform_only_from_routers() {
         let net = |s: &str| -> Ipv4Net { s.parse().unwrap_or_else(|e| panic!("{e}")) };

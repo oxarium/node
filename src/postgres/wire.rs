@@ -22,7 +22,7 @@ const MAX_ROWS: usize = 100_000;
 pub const AGENT_OPTIONS: &str = "-c log_statement=none -c log_min_error_statement=panic -c log_min_duration_statement=-1 \
      -c pg_stat_statements.track=none -c pg_stat_statements.track_utility=off -c statement_timeout=0 \
      -c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c standard_conforming_strings=on \
-     -c default_transaction_read_only=off -c search_path=pg_catalog";
+     -c default_transaction_read_only=off -c search_path=pg_catalog -c event_triggers=off";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PgError {
@@ -151,18 +151,30 @@ fn parse_data_row(body: &[u8]) -> Result<Row, PgError> {
 impl PgConn {
     /// Connects to the server's socket as `user` (peer authentication).
     pub async fn connect(socket: &Path, user: &str, database: &str, timeout: Duration) -> Result<Self, PgError> {
-        tokio::time::timeout(timeout, Self::connect_inner(socket, user, database))
+        Self::connect_with(socket, user, database, AGENT_OPTIONS, timeout).await
+    }
+
+    /// [`Self::connect`] with other startup `options` (the SQL tests' tenant sessions, which may
+    /// not set the superuser settings of [`AGENT_OPTIONS`]).
+    pub(crate) async fn connect_with(
+        socket: &Path,
+        user: &str,
+        database: &str,
+        options: &str,
+        timeout: Duration,
+    ) -> Result<Self, PgError> {
+        tokio::time::timeout(timeout, Self::connect_inner(socket, user, database, options))
             .await
             .map_err(|_| PgError::Timeout)?
     }
 
-    async fn connect_inner(socket: &Path, user: &str, database: &str) -> Result<Self, PgError> {
+    async fn connect_inner(socket: &Path, user: &str, database: &str, options: &str) -> Result<Self, PgError> {
         let stream = UnixStream::connect(socket).await.map_err(io)?;
         let mut conn = Self { stream: BufReader::with_capacity(16 * 1024, stream) };
         let mut body = Vec::with_capacity(512);
         body.extend_from_slice(&PROTOCOL_3_0.to_be_bytes());
         for (k, v) in
-            [("user", user), ("database", database), ("application_name", "oxarium-node"), ("options", AGENT_OPTIONS)]
+            [("user", user), ("database", database), ("application_name", "oxarium-node"), ("options", options)]
         {
             put_cstr(&mut body, k)?;
             put_cstr(&mut body, v)?;

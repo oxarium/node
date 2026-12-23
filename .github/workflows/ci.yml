@@ -1,4 +1,5 @@
-# Every push and pull request: formatting, clippy (warnings are errors), the workspace's tests,
+# Every push and pull request: formatting, clippy (warnings are errors), the workspace's tests
+# (the Data API's SQL tests against PostgreSQL 18 from the PGDG repository),
 # licence and advisory checks (cargo-deny), the third-party notices kept in step with Cargo.lock,
 # and shellcheck of the self-host installer.
 # Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
@@ -71,7 +72,19 @@ jobs:
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: PostgreSQL 18 for the SQL tests (binaries only, no cluster)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg /etc/postgresql-common/createcluster.d
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/no-main.conf >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql-18
+          /usr/lib/postgresql/18/bin/postgres --version
       - name: Build
         run: cargo test --locked --workspace --all-targets --no-run
       - name: Tests
+        env:
+          OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
+          OXA_TEST_PG_REQUIRED: "1"
         run: cargo test --locked --workspace --all-targets

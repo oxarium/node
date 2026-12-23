@@ -289,6 +289,10 @@ pub struct PostgresReport {
     /// Unexpected exits of the last 10 minutes, oldest first (at most 10).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_exits: Vec<ExitRecord>,
+    /// The Data API in this database (fleet-protocol "Data API in a project's database"): from
+    /// the first spec that had `data_api` on, so an older control plane never sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_api: Option<DataApiReport>,
     /// When the server is started again (the restart backoff); `None`
     /// while it runs.
     #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
@@ -375,6 +379,15 @@ pub const VERIFY_ERROR_MAX: usize = 500;
 
 /// Exits in the window above which the server is in a crash loop.
 pub const CRASH_LOOP_EXITS: usize = 3;
+
+/// `postgres.data_api` of a report.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DataApiReport {
+    /// `on`, `off` or `failed` (failed: the database runs, the API is off, both logins `NOLOGIN`).
+    pub state: String,
+    /// One sentence without values, or `None`.
+    pub error: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExitRecord {

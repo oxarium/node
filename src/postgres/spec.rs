@@ -267,7 +267,30 @@ pub struct PostgresSpec {
     /// `None`: no archiving and no backups (allowed, e.g. for tests).
     pub backup: Option<BackupSpec>,
     pub init: InitSpec,
+    /// The Data API in this database (`docs/data-api.md`); project databases only. `None`:
+    /// off, both logins `NOLOGIN`.
+    pub data_api: Option<DataApiSpec>,
 }
+
+/// `data_api` of a project database's spec (`fleet-protocol.md`, "Data API in a project's
+/// database").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataApiSpec {
+    /// Exposed schemas, never a system one; sorted, without repeats.
+    pub schemas: Vec<String>,
+    /// Tables made by SQL in an exposed schema get row level security at once.
+    pub auto_rls: bool,
+    pub authenticator: Secret,
+    pub service: Secret,
+}
+
+/// Schemas that are never exposed, whatever the spec says (`docs/data-api.md` section 2). The
+/// agent also refuses any schema that the system owns when it converges.
+pub const NEVER_EXPOSED: &[&str] =
+    &["auth", "auth_private", "billing", "ledger", "extensions", "information_schema", "_platform"];
+
+/// Exposed schemas per database.
+pub const MAX_EXPOSED_SCHEMAS: usize = 16;
 
 impl PostgresSpec {
     /// A restore verification copy (iteration 8).
@@ -304,6 +327,10 @@ impl PostgresSpec {
             out.push(b.storage.secret_access_key.expose());
             out.push(b.encryption_key.expose());
         }
+        if let Some(api) = &self.data_api {
+            out.push(api.authenticator.expose());
+            out.push(api.service.expose());
+        }
         out.retain(|s| !s.is_empty());
         out
     }
@@ -338,6 +365,17 @@ struct RawSpec {
     #[serde(default)]
     backup: Option<RawBackup>,
     init: RawInit,
+    #[serde(default)]
+    data_api: Option<RawDataApi>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDataApi {
+    schemas: Vec<String>,
+    auto_rls: bool,
+    authenticator_verifier: String,
+    service_verifier: String,
 }
 
 #[derive(Deserialize)]
@@ -808,6 +846,50 @@ fn parse_workspace(raw: RawWorkspace) -> Result<Vec<ProjectAccess>, ValidationEr
     Ok(out)
 }
 
+/// A schema name the Data API may expose: a plain lower-case name (as PostgREST takes it from
+/// `Accept-Profile`) that is not a system schema.
+pub fn exposable_schema(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && all_bytes(name, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        && !name.starts_with("pg_")
+        && !NEVER_EXPOSED.contains(&name)
+}
+
+fn parse_data_api(raw: RawDataApi) -> Result<DataApiSpec, ValidationError> {
+    if raw.schemas.is_empty() || raw.schemas.len() > MAX_EXPOSED_SCHEMAS {
+        return Err(invalid(format!("data_api.schemas must list 1–{MAX_EXPOSED_SCHEMAS} schemas")));
+    }
+    let mut schemas = Vec::with_capacity(raw.schemas.len());
+    for (i, name) in raw.schemas.into_iter().enumerate() {
+        if !exposable_schema(&name) {
+            return Err(invalid(format!("data_api.schemas[{i}] is not a schema the Data API may expose")));
+        }
+        if !schemas.contains(&name) {
+            schemas.push(name);
+        }
+    }
+    schemas.sort();
+    for (field, v) in
+        [("authenticator_verifier", &raw.authenticator_verifier), ("service_verifier", &raw.service_verifier)]
+    {
+        if !valid_verifier(v) {
+            return Err(invalid(format!("data_api.{field} is not a SCRAM-SHA-256 verifier")));
+        }
+    }
+    if raw.authenticator_verifier == raw.service_verifier {
+        return Err(invalid("data_api: the two logins must have different passwords"));
+    }
+    Ok(DataApiSpec {
+        schemas,
+        auto_rls: raw.auto_rls,
+        authenticator: Secret::new(raw.authenticator_verifier),
+        service: Secret::new(raw.service_verifier),
+    })
+}
+
 pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, ValidationError> {
     let raw: RawSpec = serde_json::from_value(value.clone()).map_err(|e| {
         // serde's messages quote unknown field names but never values.
@@ -911,6 +993,12 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         }
     }
 
+    let data_api = match (kind, raw.data_api) {
+        (_, None) => None,
+        (DbKind::Project, Some(api)) => Some(parse_data_api(api)?),
+        (DbKind::Workspace, Some(_)) => return Err(invalid("data_api: a Workspace DB never has the Data API")),
+    };
+
     let backup = raw.backup.map(parse_backup).transpose()?;
     let init = match raw.init.mode.as_str() {
         "new" if raw.init.from_prefix.is_none() && raw.init.target.is_none() => InitSpec::New,
@@ -967,6 +1055,7 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         ingress_from,
         backup,
         init,
+        data_api,
     })
 }
 
@@ -1251,6 +1340,47 @@ pub mod tests {
                 "grants": [ { "schema": "pg_catalog", "table": "pg_authid", "privileges": ["select"] } ] } ] }),
         );
         assert!(parse_postgres_spec(&bad).is_err());
+    }
+
+    #[test]
+    fn data_api_field() {
+        let other = VERIFIER.replace("c2FsdHNhbHRzYWx0c2FsdA==", "dGxhc3RsYXN0bGFzdGxhcw==");
+        let api = |field: serde_json::Value| {
+            let mut v = sample();
+            v["data_api"] = field;
+            parse_postgres_spec(&v)
+        };
+        let field = |schemas: serde_json::Value, second: &str| {
+            json!({ "schemas": schemas, "auto_rls": true, "authenticator_verifier": VERIFIER,
+                    "service_verifier": second })
+        };
+        assert_eq!(api(json!(null)).unwrap().data_api, None);
+        let spec = api(field(json!(["public", "api", "public"]), &other)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.data_api.as_ref().unwrap().schemas, ["api", "public"]);
+        assert!(spec.data_api.as_ref().unwrap().auto_rls);
+        assert!(spec.secrets().contains(&other.as_str()));
+        let many: Vec<String> = (0..17).map(|i| format!("s{i}")).collect();
+        for (schemas, second) in [
+            (json!([]), other.as_str()),
+            (json!(many), other.as_str()),
+            (json!(["auth"]), other.as_str()),
+            (json!(["pg_toast"]), other.as_str()),
+            (json!(["Public"]), other.as_str()),
+            (json!(["a\"b"]), other.as_str()),
+            (json!(["_platform"]), other.as_str()),
+            (json!(["public"]), VERIFIER),
+            (json!(["public"]), "md5abc"),
+        ] {
+            let err = api(field(schemas.clone(), second)).expect_err(&schemas.to_string()).to_string();
+            assert!(!err.contains("SCRAM-SHA-256$"), "{err}");
+        }
+        let mut extra = field(json!(["public"]), &other);
+        extra["extra"] = json!(1);
+        assert!(api(extra).is_err(), "unknown fields are refused");
+        let mut workspace = sample();
+        workspace["kind"] = json!("workspace");
+        workspace["data_api"] = field(json!(["public"]), &other);
+        assert!(parse_postgres_spec(&workspace).is_err());
     }
 
     #[test]

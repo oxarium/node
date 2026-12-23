@@ -26,7 +26,7 @@ pub fn literal(s: &str) -> String {
 /// Creates the role unless it exists. Two sessions that do it at once both pass the check; the
 /// later one then gets `duplicate_object`, or `unique_violation` on `pg_authid_rolname_index`
 /// when both reach the catalog together. Either means the role is there.
-fn create_role_if_missing(out: &mut String, role: &str, login: bool) {
+pub(crate) fn create_role_if_missing(out: &mut String, role: &str, login: bool) {
     let _ = writeln!(
         out,
         "DO $do$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {lit}) THEN \

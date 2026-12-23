@@ -36,13 +36,14 @@ use tokio::time::Instant;
 use super::files::{self, Layout};
 use super::spec::{BackupMode, InitSpec, PostgresSpec};
 use super::wire::{PgConn, PgError};
-use super::{OpResult, PgDesired, PgOp, PgView, Phase, sql, walg};
+use super::{OpResult, PgDesired, PgOp, PgView, Phase, data_api, sql, walg};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
 use crate::protocol::types::{
-    BackupReport, CRASH_LOOP_EXITS, DumpReport, ExitRecord, OOM_ACTIVITY_MAX, OomActivity, OomReport, PostgresReport,
-    RETENTION_ERROR_MAX, TableRows, VERIFY_ERROR_MAX, VERIFY_TABLE_NAME_MAX, VERIFY_TABLES_MAX, VerificationReport,
+    BackupReport, CRASH_LOOP_EXITS, DataApiReport, DumpReport, ExitRecord, OOM_ACTIVITY_MAX, OomActivity, OomReport,
+    PostgresReport, RETENTION_ERROR_MAX, TableRows, VERIFY_ERROR_MAX, VERIFY_TABLE_NAME_MAX, VERIFY_TABLES_MAX,
+    VerificationReport,
 };
 use crate::reconciler::support;
 use crate::runtime::{
@@ -364,6 +365,8 @@ struct Persisted {
     sleeping: bool,
     stopped: bool,
     sql_hash: Option<String>,
+    /// What [`Actor::converge_data_api`] last applied (a hash of the `data_api` field).
+    data_api_hash: Option<String>,
     restore_done: bool,
     #[serde(with = "time::serde::rfc3339::option")]
     last_backup_at: Option<OffsetDateTime>,
@@ -1216,6 +1219,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         } else {
             self.message = None;
         }
+        // Before anybody is sent here: a restore or PITR may have brought back old grants and an
+        // old login. A clean wake from sleep changed nothing, unless the field did.
+        self.converge_data_api(d, !trust_status).await;
         self.phase = Phase::Running;
         self.wake_requested = false;
         self.persisted.sleeping = false;
@@ -1557,6 +1563,69 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         Ok(())
     }
 
+    /// The Data API (`data_api` of the spec, fleet-protocol "Data API in a project's database"):
+    /// on (converged again), or off. `force`: also when the field did not change. A failure
+    /// leaves the database running and the API off, both logins `NOLOGIN`.
+    async fn converge_data_api(&mut self, d: &PgDesired, force: bool) {
+        if d.spec.verifying() {
+            return;
+        }
+        let script = d.spec.data_api.as_ref().map(data_api::on);
+        let mut h = Sha256::new();
+        h.update(b"data-api-v1\0");
+        h.update(script.as_deref().unwrap_or("off").as_bytes());
+        let hash = data_encoding::HEXLOWER.encode(&h.finalize()[..16]);
+        if !force && self.persisted.data_api_hash.as_deref() == Some(hash.as_str()) {
+            return;
+        }
+        let mut m = match self.connect("main").await {
+            Ok(m) => m,
+            Err(e) => {
+                // Not recorded as applied: the next start or spec change tries again.
+                tracing::warn!(instance = %self.id, error = %e, "data api: cannot connect");
+                return;
+            }
+        };
+        let (state, error) = match &script {
+            Some(sql) => match m.query(sql, SQL_TIMEOUT).await {
+                Ok(_) => {
+                    let answer = m.query_one(data_api::STATE, SQL_TIMEOUT).await.ok().flatten();
+                    let (state, error) = data_api::parse_state(answer.as_deref());
+                    (state, error)
+                }
+                Err(e) => {
+                    // Carries verifiers: only the SQLSTATE is kept.
+                    let code = e.code().map(str::to_owned);
+                    let _ = m.query("ROLLBACK", SQL_TIMEOUT).await;
+                    let _ = m.query(data_api::NOLOGIN, SQL_TIMEOUT).await;
+                    let _ = m.query(data_api::END_SESSIONS, SQL_TIMEOUT).await;
+                    tracing::warn!(instance = %self.id, sqlstate = ?code, "data api: setup failed; both logins stay NOLOGIN");
+                    ("failed", Some(data_api::failure_sentence(code.as_deref())))
+                }
+            },
+            None => {
+                let off = m.query(data_api::OFF, SQL_TIMEOUT).await;
+                let nologin = m.query(data_api::NOLOGIN, SQL_TIMEOUT).await;
+                let _ = m.query(data_api::END_SESSIONS, SQL_TIMEOUT).await;
+                if let Err(e) = off.and(nologin) {
+                    tracing::warn!(instance = %self.id, error = %e, "data api: switching off failed");
+                    let _ = m.query("ROLLBACK", SQL_TIMEOUT).await;
+                    m.close().await;
+                    return;
+                }
+                ("off", None)
+            }
+        };
+        m.close().await;
+        tracing::info!(instance = %self.id, state, "data api converged");
+        // Reported from the first spec that had the field on: an older control plane never sees it.
+        if script.is_some() || self.persisted.report.data_api.is_some() {
+            self.persisted.report.data_api = Some(DataApiReport { state: state.to_owned(), error });
+        }
+        self.persisted.data_api_hash = Some(hash);
+        self.save().await;
+    }
+
     async fn converge_running(&mut self, d: &PgDesired) {
         if self.files_dirty {
             match self.write_files(d, false) {
@@ -1589,6 +1658,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     if self.message.as_deref().is_some_and(|m| m.contains("failed")) {
                         self.message = None;
                     }
+                    self.converge_data_api(d, false).await;
                 }
                 Err(e) => {
                     tracing::warn!(instance = %self.id, error = %e, "postgres convergence failed");

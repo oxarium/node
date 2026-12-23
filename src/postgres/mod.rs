@@ -13,6 +13,7 @@
 //! Modules: [`spec`] (validation), [`sql`] and [`files`] (what is written),
 //! [`wire`] (the protocol client), [`walg`] (backup tool commands).
 
+pub mod data_api;
 pub mod files;
 pub mod instance;
 pub mod spec;
