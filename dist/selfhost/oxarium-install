@@ -1975,6 +1975,11 @@ restore_preflight() {
   preflight
 }
 
+# A release candidate is older than its release ("~" sorts before the end of a version).
+not_older() { # version than
+  [ "$(printf '%s\n%s\n' "$1" "$2" | tr - '~' | sort -V | tail -1 | tr '~' -)" = "$1" ]
+}
+
 # `oxarium-install restore --recovery-key-file <file> (--s3-* | --file <object>) [--at <time>]
 #   --version <v> | --from <dir> [install's machine options: --advertise-address, --tls*, --sandbox,
 #   --public-port, ...] [--yes]`
@@ -2055,9 +2060,7 @@ cmd_restore() {
   made=$(jq -er .meta.created_at <<<"$opened") release=$(jq -er .meta.release <<<"$opened")
   host=$(jq -r '.meta.console_host // "?"' <<<"$opened")
   # The backup's release or a newer one, never an older one.
-  if [ "$(printf '%s\n%s\n' "$release" "$v" | sort -V | head -1)" != "$release" ]; then
-    die "the backup was made by release $release: give --version $release or newer (this is $v)"
-  fi
+  not_older "$v" "$release" || die "the backup was made by release $release: give --version $release or newer (this is $v)"
   echo "Backup of $host, made $made by release $release:"
   jq -r '.meta.counts | "  \(.workspaces) workspaces, \(.projects) projects, \(.databases) databases"' <<<"$opened"
   jq -r '.entries[] | "  \(.name) (\(.bytes) bytes)"' <<<"$opened"
