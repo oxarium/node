@@ -445,7 +445,8 @@ pub const STATS: &str = "SELECT \
     floor(extract(epoch FROM a.last_failed_time))::bigint::text, \
     pg_snapshot_xmax(pg_current_snapshot())::text, \
     pg_is_in_recovery()::text, \
-    (SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready')::text \
+    (SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready')::text, \
+    current_setting('max_connections') \
     FROM pg_stat_archiver a";
 
 /// What runs now, for the report of a later OOM kill: query id, duration

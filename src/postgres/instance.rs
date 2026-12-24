@@ -1860,6 +1860,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             if archived_at.is_some() {
                 r.last_archived_wal_at = archived_at;
             }
+            if let Some(max) = num(8).and_then(|n| u32::try_from(n).ok()) {
+                r.max_connections = Some(max);
+            }
             let ready = num(7).unwrap_or(0);
             r.archive_failing = d.spec.archives().is_some()
                 && match (failed_at, archived_at) {

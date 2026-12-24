@@ -270,6 +270,11 @@ pub struct PostgresReport {
     /// the server starts next (it is never restarted for it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_restart: bool,
+    /// `max_connections` of the running server (read at its start, so a new value waits for the
+    /// next one): the control plane promises no more connections than this (database.md
+    /// "Self-hosted servers", *Connections and settings*). Absent until the first tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
     pub backups: Vec<BackupReport>,
     /// The instance cgroup's `oom_kill` count since the instance was created
     /// (fleet-protocol "Out-of-memory kills").
@@ -533,5 +538,16 @@ mod tests {
         assert!(old.notable_change(&other));
         let json = serde_json::to_value(PostgresReport::default()).unwrap_or_default();
         assert!(json.get("cpu_millis").is_none(), "omitted while unknown: {json}");
+    }
+
+    #[test]
+    fn the_running_max_connections_is_reported_once_known() {
+        let json = serde_json::to_value(PostgresReport::default()).unwrap_or_default();
+        assert!(json.get("max_connections").is_none(), "{json}");
+        let known = PostgresReport { max_connections: Some(75), ..PostgresReport::default() };
+        let json = serde_json::to_value(&known).unwrap_or_default();
+        assert_eq!(json["max_connections"], 75);
+        // A change of it is worth a report: the routes follow it.
+        assert!(PostgresReport::default().notable_change(&known));
     }
 }
