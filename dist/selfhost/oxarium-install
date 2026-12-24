@@ -46,6 +46,10 @@
 # and --instance-hosts <name=ip,...> are passed to the agent.
 set -euo pipefail
 umask 077
+# A locale that every system has: ssh hands on the laptop's, which a new server often lacks. What
+# the programs called here say is English then, as this script expects.
+export LC_ALL=C.UTF-8
+unset LANGUAGE
 
 PREFIX=/opt/oxarium
 ETC=/etc/oxarium
@@ -408,7 +412,7 @@ setup_postgres() { # owner_pw app_pw
   systemctl restart "postgresql@$PG_MAJOR-main"
   for _ in $(seq 1 30); do runuser -u postgres -- pg_isready -q && break; sleep 1; done
   [ "$(runuser -u postgres -- psql -qAt -c "SELECT 1 FROM pg_database WHERE datname = 'oxarium'")" = 1 ] ||
-    runuser -u postgres -- createdb oxarium
+    runuser -u postgres -- createdb --template template0 --encoding UTF8 --locale-provider libc --locale C.UTF-8 oxarium
   runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 -d oxarium -v owner_password="$1" -v app_password="$2" \
     -f - < "$RELEASE_DIR/db-roles.sql" >/dev/null
   ensure_pg_hba
