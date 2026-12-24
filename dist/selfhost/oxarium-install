@@ -1107,7 +1107,8 @@ cmd_install() {
     [[ "$admin_email" =~ ^[^@[:space:],]+@[^@[:space:],]+\.[^@[:space:],]+$ ]] || die "--admin-email must be an email address"
     one_line --admin-name "$admin_name" >/dev/null
     [ "$(secret_from --admin-password-file "$admin_pw_file" | wc -m)" -ge 10 ] || die "the admin password needs at least 10 characters"
-    [ -n "$workspace_name" ] || workspace_name="$admin_name's workspace"
+    # Its slug goes into the address of its sign-in pages: "Ada's workspace" would be ada-s-workspace.
+    [ -n "$workspace_name" ] || workspace_name="$admin_name"
     one_line --workspace-name "$workspace_name" >/dev/null
     admin=true
   fi
