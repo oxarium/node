@@ -1,5 +1,5 @@
 [Unit]
-Description=Oxarium: the platform's own backup every 10 minutes (it ends at once when nothing changed)
+Description=Oxarium: the platform's own backup every 10 minutes (it ends at once when nothing changed, or without a bucket)
 
 [Timer]
 OnBootSec=5min

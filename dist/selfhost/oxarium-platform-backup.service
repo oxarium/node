@@ -1,7 +1,8 @@
 [Unit]
 Description=Oxarium: the platform's own backup (control-plane database and settings) to the bucket
 Documentation=https://github.com/oxarium/oxarium/blob/main/docs/usage.md
-# self-host.md "The platform's own backup, and a lost server". The timer exists only with a bucket.
+# self-host.md "The platform's own backup, and a lost server". Without a bucket a run ends at once
+# (one may be set later).
 After=postgresql.service oxarium-backend.service
 ConditionPathExists=/etc/oxarium/recovery.key
 
