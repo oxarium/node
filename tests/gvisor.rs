@@ -292,7 +292,7 @@ async fn a_sandbox_that_crawls_at_its_limit_is_ended_at_once() {
     let began = Instant::now();
     ok(sandbox.runtime.start(&sandbox.id).await, "start again");
     let task = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect").and_then(|w| w.task);
-    assert!(task.is_some_and(|t| t.status == TaskStatus::Running), "{task:?}");
+    assert!(task.as_ref().is_some_and(|t| t.status == TaskStatus::Running), "{task:?}");
     println!(
         "crawl: started again in {} ms; away {} ms from the limit",
         began.elapsed().as_millis(),
