@@ -326,7 +326,12 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
         args: None,
         env: Default::default(),
         // A build keeps its cap (and its low weight).
-        resources: Resources { cpu_millis: narrow(cpu_millis), memory_bytes, cpu_max_millis: None },
+        resources: Resources {
+            cpu_millis: narrow(cpu_millis),
+            memory_bytes,
+            cpu_max_millis: None,
+            memory_max_bytes: None,
+        },
         ports: Vec::new(),
         // BuildKit rootless does not run under gVisor (compute.md "Risks").
         sandbox: Sandbox::Runc,

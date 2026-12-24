@@ -399,9 +399,18 @@ pub struct Resources {
     /// `resources.cpu_max_millis` as sent: absent = capped at `cpu_millis`, `0` = no cap
     /// (fleet-protocol.md "CPU is a share; it is a cap only where a size was sold").
     pub cpu_max_millis: Option<u32>,
+    /// `resources.memory_max_bytes` (databases only): the container's limit, while
+    /// `memory_bytes` is what it is guaranteed (`memory.low`). Absent: the limit is
+    /// `memory_bytes` (fleet-protocol.md "A self-hosted database's memory is a guarantee").
+    pub memory_max_bytes: Option<u64>,
 }
 
 impl Resources {
+    /// The container's memory limit.
+    pub fn memory_limit(&self) -> u64 {
+        self.memory_max_bytes.unwrap_or(self.memory_bytes)
+    }
+
     /// The CFS cap in millicores, `None` when there is none.
     pub fn cap_millis(&self) -> Option<u32> {
         match self.cpu_max_millis {
@@ -841,7 +850,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         command,
         args,
         env,
-        resources: Resources { cpu_millis, memory_bytes, cpu_max_millis },
+        resources: Resources { cpu_millis, memory_bytes, cpu_max_millis, memory_max_bytes: None },
         ports,
         sandbox,
         health,

@@ -234,7 +234,9 @@ pub fn build(
     }
     let cwd =
         image.working_dir.clone().filter(|w| w.starts_with('/') && !w.contains('\0')).unwrap_or_else(|| "/".into());
-    let memory = spec.resources.memory_bytes + if is_router(request) { socket_memory_bytes() } else { 0 };
+    // A database's limit may be above its guarantee (`memory_max_bytes`); the guarantee
+    // (`memory.low`) is written by the agent after the start (crate::cgroup::set_memory).
+    let memory = spec.resources.memory_limit() + if is_router(request) { socket_memory_bytes() } else { 0 };
     // No cap: -1, which runc (cgroupfs and systemd drivers) and runsc write as `max`.
     let quota: i64 = match spec.resources.cap_millis() {
         Some(millis) => i64::try_from(u64::from(millis) * CPU_PERIOD_US / 1000).unwrap_or(i64::MAX),
@@ -426,7 +428,12 @@ mod tests {
                 command: None,
                 args: None,
                 env: BTreeMap::new(),
-                resources: Resources { cpu_millis: 250, memory_bytes: 64 << 20, cpu_max_millis: None },
+                resources: Resources {
+                    cpu_millis: 250,
+                    memory_bytes: 64 << 20,
+                    cpu_max_millis: None,
+                    memory_max_bytes: None,
+                },
                 ports: vec![],
                 sandbox: Sandbox::Runc,
                 health: None,
@@ -464,6 +471,14 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(open.pointer("/linux/resources/cpu/quota"), Some(&json!(-1)));
         assert_eq!(open.pointer("/linux/resources/cpu/period"), Some(&json!(CPU_PERIOD_US)));
+        // A database's limit above its guarantee is the container's limit (no swap either).
+        let mut roomy = request.spec.clone();
+        roomy.resources.memory_max_bytes = Some(1 << 30);
+        let roomy = CreateRequest { spec: roomy, ..request.clone() };
+        let big = build(&roomy, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(big.pointer("/linux/resources/memory/limit"), Some(&json!(1u64 << 30)));
+        assert_eq!(big.pointer("/linux/resources/memory/swap"), Some(&json!(1u64 << 30)));
         assert_eq!(spec.pointer("/process/noNewPrivileges"), Some(&json!(true)));
         let caps =
             spec.pointer("/process/capabilities/bounding").and_then(|v| v.as_array()).cloned().unwrap_or_default();

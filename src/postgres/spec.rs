@@ -390,6 +390,8 @@ struct RawResources {
     memory_bytes: u64,
     #[serde(default)]
     cpu_max_millis: Option<u64>,
+    #[serde(default)]
+    memory_max_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -924,6 +926,10 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
     if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&raw.resources.memory_bytes) {
         return Err(invalid("resources.memory_bytes must be between 64 MiB and 1 TiB"));
     }
+    // The limit is at least the guarantee.
+    if raw.resources.memory_max_bytes.is_some_and(|m| !(raw.resources.memory_bytes..=MAX_MEMORY_BYTES).contains(&m)) {
+        return Err(invalid("resources.memory_max_bytes must be between resources.memory_bytes and 1 TiB"));
+    }
     let volume_id = parse_uuid(&raw.volume.id).map_err(|e| invalid(format!("volume.id: {e}")))?;
     if !(MIN_QUOTA_BYTES..=MAX_QUOTA_BYTES).contains(&raw.volume.quota_bytes) {
         return Err(invalid("volume.quota_bytes must be between 64 MiB and 64 TiB"));
@@ -1053,7 +1059,12 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         db_ref: raw.db_ref,
         kind,
         image,
-        resources: Resources { cpu_millis, memory_bytes: raw.resources.memory_bytes, cpu_max_millis },
+        resources: Resources {
+            cpu_millis,
+            memory_bytes: raw.resources.memory_bytes,
+            cpu_max_millis,
+            memory_max_bytes: raw.resources.memory_max_bytes,
+        },
         volume: VolumeSpec {
             id: volume_id,
             quota_bytes: raw.volume.quota_bytes,
@@ -1127,6 +1138,22 @@ pub mod tests {
         assert_eq!(spec.sleep_after_s, Some(600));
         assert_eq!(spec.init, InitSpec::New);
         assert_eq!(spec.secrets().len(), 5);
+    }
+
+    #[test]
+    fn the_memory_limit_is_at_least_the_guarantee() {
+        let limit = |max: Option<serde_json::Value>| {
+            let mut v = sample();
+            if let Some(max) = max {
+                v["resources"]["memory_max_bytes"] = max;
+            }
+            parse_postgres_spec(&v).map(|s| (s.resources.memory_max_bytes, s.resources.memory_limit()))
+        };
+        assert_eq!(limit(None).ok(), Some((None, 268_435_456)), "absent: the limit is memory_bytes");
+        assert_eq!(limit(Some(json!(2_147_483_648u64))).ok(), Some((Some(2_147_483_648), 2_147_483_648)));
+        assert_eq!(limit(Some(json!(268_435_456u64))).ok(), Some((Some(268_435_456), 268_435_456)));
+        assert!(limit(Some(json!(134_217_728u64))).is_err(), "below the guarantee");
+        assert!(limit(Some(json!(u64::MAX))).is_err(), "above 1 TiB");
     }
 
     #[test]
