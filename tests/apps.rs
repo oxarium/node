@@ -922,13 +922,13 @@ async fn an_app_that_crawls_at_its_memory_limit_is_ended_as_out_of_memory() {
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(w.runtime.ends().is_empty(), "an app at its limit that works is left alone");
     assert_eq!(view(&s).phase, Phase::Running);
-    // Back below its limit, then at it again, waiting 90 % of the time.
-    write("memory.current", LIMIT / 2);
+    // Below its limit but still watched (93 %), then at it again, waiting 90 % of the time.
+    write("memory.current", LIMIT * 93 / 100);
     tokio::time::sleep(Duration::from_secs(2)).await;
     percent.store(90, Ordering::SeqCst);
     write("memory.current", LIMIT - 4096);
     let began = tokio::time::Instant::now();
-    let v = until(&s, "out of memory", |v| v.report.last_exit == Some(LastExit::Oom)).await;
+    let v = within(&s, "out of memory", Duration::from_secs(30), |v| v.report.last_exit == Some(LastExit::Oom)).await;
     let took = began.elapsed();
     write("memory.current", 1 << 20);
     assert!(took >= Duration::from_secs(10) && took < Duration::from_secs(12), "{took:?}");

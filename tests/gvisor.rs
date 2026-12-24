@@ -46,7 +46,7 @@ while not stop:
     for i in range(0, len(b), 4096):
         b[i] = 1
     held.append(b)
-    time.sleep(0.02)
+    time.sleep(0.05)
 print("holding", len(held), "MiB", flush=True)
 files = [os.path.join(r, f) for p in sys.path if os.path.isdir(p) for r, _, fs in os.walk(p) for f in fs]
 while True:
@@ -248,28 +248,32 @@ async fn a_sandbox_that_crawls_at_its_limit_is_ended_at_once() {
     let mut crawl = Crawl::default();
     let (mut told, mut at_limit) = (false, None::<Instant>);
     let deadline = Instant::now() + Duration::from_secs(180);
+    // Looked at every 100 ms (it takes 20 MiB/s), the rule fed once a second as the agent does.
+    let mut tick = 0u32;
     let outcome = loop {
         assert!(Instant::now() < deadline, "neither the crawl rule nor the kernel ended it: {:?}", memory_stall(&dir));
         let look = memory_stall(&dir);
         if let Some(m) = look
             && let Some(max) = m.max
         {
-            // Enough taken: from now on it only reads its files.
-            if !told && m.current * 100 >= max * 96 {
+            // Enough taken: from now on it only reads its files, whose cache fills the rest.
+            if !told && m.current * 100 >= max * 88 {
                 ok(sandbox.runtime.signal(&sandbox.id, 10).await, "SIGUSR1");
+                println!("crawl: told to stop taking at {} MiB of {}", m.current / MIB, max / MIB);
                 told = true;
             }
             if m.current * 100 >= max * 95 {
                 at_limit.get_or_insert_with(Instant::now);
             }
         }
-        if crawl.observe(tokio::time::Instant::now(), look) {
+        if tick % 10 == 0 && crawl.observe(tokio::time::Instant::now(), look) {
             break "the crawl rule";
         }
         if !sandbox.running().await {
             break "the kernel";
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tick += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     };
     let since = at_limit.map(|t| t.elapsed()).unwrap_or_default();
     let began = Instant::now();
