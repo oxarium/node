@@ -895,6 +895,8 @@ pub struct RejectedInstance {
     pub id: String,
     pub generation: u64,
     pub message: String,
+    /// Its entry asks for `desired_state: stopped`: followed whatever the rest says.
+    pub stopped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -977,6 +979,10 @@ pub struct DesiredState {
     pub instances: Vec<DesiredInstance>,
     pub postgres: Vec<DesiredPostgres>,
     pub rejected: Vec<RejectedInstance>,
+    /// Refused entries that go on with the last spec the agent accepted, which is listed in
+    /// `instances` or `postgres` in their place (fleet-protocol.md "A refused spec stops
+    /// nothing"): reported `failed` with the refusal, under its new generation.
+    pub carried: Vec<RejectedInstance>,
     pub network: Option<NetworkConfig>,
     /// Why the network section was ignored (the previous one stays applied).
     pub network_error: Option<String>,
@@ -1039,6 +1045,7 @@ impl DesiredState {
             instances: vec![],
             postgres: vec![],
             rejected: vec![],
+            carried: vec![],
             network: None,
             network_error: None,
             operations: vec![],
@@ -1085,6 +1092,7 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
                         id: instance.id.clone(),
                         generation: instance.generation,
                         message: format!("invalid_spec: volume is already used by instance {}", other.id),
+                        stopped: instance.desired == RunState::Stopped,
                     });
                 } else {
                     postgres.push(instance);
@@ -1130,12 +1138,64 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
         instances,
         postgres,
         rejected,
+        carried: vec![],
         network,
         network_error,
         operations,
         log_tails,
         prefetch,
     })
+}
+
+/// A refused spec stops nothing (fleet-protocol.md "Semantics the agent must follow"): each entry
+/// of `body` the agent refuses whose `id` had an accepted entry in `previous` (the document kept
+/// on disk) is replaced by that one, as it was: its old `generation` and spec. Only its
+/// `desired_state` comes from the new entry when that reads, so a stop is always followed. The
+/// refusal is kept in `carried` for the report. Returns the document to keep on disk, so an agent
+/// restarted goes on supervising, and the state to run.
+pub fn carry_accepted(
+    body: &[u8],
+    previous: Option<&[u8]>,
+    own_wg_public_key: Option<[u8; 32]>,
+) -> Result<(Vec<u8>, DesiredState), ValidationError> {
+    let state = parse_desired_state(body, own_wg_public_key)?;
+    let Some(previous) = previous.filter(|_| !state.rejected.is_empty()) else { return Ok((body.to_vec(), state)) };
+    // A previous document that no longer reads carries nothing.
+    let Ok(before) = parse_desired_state(previous, own_wg_public_key) else { return Ok((body.to_vec(), state)) };
+    let accepted: HashSet<&str> =
+        before.instances.iter().map(|i| i.id.as_str()).chain(before.postgres.iter().map(|p| p.id.as_str())).collect();
+    let carry: HashSet<&str> =
+        state.rejected.iter().map(|r| r.id.as_str()).filter(|id| accepted.contains(id)).collect();
+    if carry.is_empty() {
+        return Ok((body.to_vec(), state));
+    }
+    let id_of = |entry: &serde_json::Value| entry.get("id").and_then(|v| v.as_str()).and_then(|id| parse_uuid(id).ok());
+    let old: serde_json::Value =
+        serde_json::from_slice(previous).map_err(|e| invalid(format!("desired state: {e}")))?;
+    let old_entries = old.get("instances").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
+    let mut new: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| invalid(format!("desired state: {e}")))?;
+    let Some(entries) = new.get_mut("instances").and_then(|v| v.as_array_mut()) else {
+        return Ok((body.to_vec(), state));
+    };
+    for entry in entries.iter_mut() {
+        let Some(id) = id_of(entry).filter(|id| carry.contains(id.as_str())) else { continue };
+        // The first entry of that id is the one the parser accepted.
+        let Some(mut kept) = old_entries.iter().find(|e| id_of(e).as_deref() == Some(id.as_str())).cloned() else {
+            continue;
+        };
+        if let Some(run @ ("running" | "stopped")) = entry.get("desired_state").and_then(|v| v.as_str()) {
+            kept["desired_state"] = serde_json::Value::from(run);
+        }
+        *entry = kept;
+    }
+    let merged = serde_json::to_vec(&new).map_err(|e| invalid(format!("desired state: {e}")))?;
+    let mut run = parse_desired_state(&merged, own_wg_public_key)?;
+    let listed: HashSet<&str> =
+        run.instances.iter().map(|i| i.id.as_str()).chain(run.postgres.iter().map(|p| p.id.as_str())).collect();
+    let carried = state.rejected.into_iter().filter(|r| listed.contains(r.id.as_str())).collect();
+    run.carried = carried;
+    Ok((merged, run))
 }
 
 fn parse_node_info(value: &serde_json::Value) -> NodeInfo {
@@ -1157,7 +1217,9 @@ fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> 
         .get("generation")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| invalid(format!("instance {id}: no generation")))?;
-    let reject = |message: String| Ok(Parsed::Rejected(RejectedInstance { id: id.clone(), generation, message }));
+    let stopped = value.get("desired_state").and_then(|v| v.as_str()) == Some("stopped");
+    let reject =
+        |message: String| Ok(Parsed::Rejected(RejectedInstance { id: id.clone(), generation, message, stopped }));
 
     let workload_id = match value.get("workload_id").and_then(|v| v.as_str()) {
         Some(w) => match parse_uuid(w) {
@@ -1645,6 +1707,65 @@ mod tests {
         );
         assert_eq!(state.operations[0].kind, OperationKind::InstanceRun { instance_id: app.to_owned() });
         assert!(matches!(&state.operations[1].kind, OperationKind::ImagePrune { keep } if keep.len() == 1));
+    }
+
+    /// fleet-protocol.md "A refused spec stops nothing": a refused entry goes on with the one
+    /// accepted before (raw, its generation and spec), the refusal kept for the report; a stop
+    /// is followed; an entry never accepted, or one that is no longer listed, carries nothing.
+    #[test]
+    fn a_refused_entry_goes_on_with_the_one_accepted_before() {
+        let pg = "0193aaaa-bbbb-7ccc-8ddd-000000000003";
+        let good = |generation: u64| {
+            json!([
+                { "id": ID, "generation": generation, "kind": "container", "desired_state": "running", "spec": spec() },
+                { "id": pg, "generation": generation, "kind": "postgres", "desired_state": "running",
+                  "spec": crate::postgres::spec::tests::sample() },
+            ])
+        };
+        let before = doc(good(1), network(), json!([]));
+        let mut refused = good(2);
+        refused[0]["spec"]["no_such_field"] = json!(1);
+        refused[1]["spec"]["no_such_field"] = json!(1);
+        let after = doc(refused.clone(), network(), json!([]));
+
+        let (kept, run) = carry_accepted(&after, Some(&before), None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(run.rejected.is_empty(), "{:?}", run.rejected);
+        assert_eq!((run.instances.len(), run.instances[0].generation), (1, 1));
+        assert_eq!((run.postgres.len(), run.postgres[0].generation), (1, 1));
+        assert_eq!(run.carried.len(), 2);
+        assert!(
+            run.carried.iter().all(|r| r.generation == 2 && r.message.starts_with("invalid_spec: ")),
+            "{:?}",
+            run.carried
+        );
+        // Kept on disk as run: an agent started on it runs the accepted entries, and a second
+        // refusal against it carries them again.
+        let on_disk = parse_desired_state(&kept, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((on_disk.generation, on_disk.instances[0].generation), (42, 1));
+        let (_, again) = carry_accepted(&after, Some(&kept), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(again.carried.len(), 2);
+
+        // A stop is followed whatever the rest says.
+        refused[0]["desired_state"] = json!("stopped");
+        let stop = doc(refused.clone(), network(), json!([]));
+        let (_, run) = carry_accepted(&stop, Some(&before), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((run.instances[0].desired, run.instances[0].generation), (RunState::Stopped, 1));
+        assert_eq!(run.postgres[0].desired, RunState::Running);
+
+        // Nothing accepted before: refused, and the document is the one received.
+        let (kept, run) = carry_accepted(&after, None, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((run.rejected.len(), run.carried.len(), kept), (2, 0, after.clone()));
+        let other = doc(json!([]), network(), json!([]));
+        let (_, run) = carry_accepted(&after, Some(&other), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((run.rejected.len(), run.carried.len()), (2, 0));
+        assert!(run.rejected.iter().all(|r| !r.stopped));
+        // Not listed any more: gone, as before.
+        let (_, run) = carry_accepted(&other, Some(&before), None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(run.instances.is_empty() && run.postgres.is_empty() && run.carried.is_empty());
+        // A good new spec replaces the old as usual.
+        let (_, run) =
+            carry_accepted(&doc(good(3), network(), json!([])), Some(&kept), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((run.instances[0].generation, run.carried.len()), (3, 0));
     }
 
     #[test]

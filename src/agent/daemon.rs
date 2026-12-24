@@ -521,14 +521,17 @@ async fn poll_loop(
     // Full snapshot first after every start.
     let mut since = 0u64;
     let mut backoff = Backoff::control_plane();
+    // The document last run, as kept on disk: a refused entry goes on with its accepted one.
+    let mut kept = state.read_limited(&state.desired_path(), MAX_DESIRED_BYTES).ok();
     loop {
         let client = shared.client();
         match client.desired(since, LONG_POLL_WAIT_S).await {
-            Ok(Some(body)) => match validate::parse_desired_state(&body, Some(wg_public)) {
-                Ok(desired) => {
-                    if let Err(e) = crate::state::write_atomic(&state.desired_path(), &body) {
+            Ok(Some(body)) => match validate::carry_accepted(&body, kept.as_deref(), Some(wg_public)) {
+                Ok((document, desired)) => {
+                    if let Err(e) = crate::state::write_atomic(&state.desired_path(), &document) {
                         tracing::warn!(error = %e, "cannot cache the desired state");
                     }
+                    kept = Some(document);
                     since = desired.generation;
                     tracing::info!(
                         generation = desired.generation,
@@ -540,6 +543,13 @@ async fn poll_loop(
                     );
                     for r in &desired.rejected {
                         tracing::warn!(instance = %r.id, reason = %r.message, "instance rejected");
+                    }
+                    for r in &desired.carried {
+                        tracing::warn!(
+                            instance = %r.id,
+                            reason = %r.message,
+                            "instance spec rejected; the last accepted one goes on"
+                        );
                     }
                     if let Some(e) = &desired.network_error {
                         tracing::warn!(error = %e, "network section rejected; keeping the previous one");

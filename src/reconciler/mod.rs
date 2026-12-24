@@ -737,10 +737,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             }
             self.converge(d, workloads, &mut used).await;
         }
+        // Refused and never accepted here (a refused entry with an accepted one is carried in
+        // `instances`): it starts nothing, and what runs under its id (an agent restarted without
+        // the document it ran) stops only when the entry asks for it.
         for r in &desired.rejected {
             listed.insert(r.id.as_str());
             let workloads = by_instance.remove(&r.id).unwrap_or_default();
-            self.remove_all(&workloads).await;
+            if r.stopped {
+                self.remove_all(&workloads).await;
+            }
             let restarts = self.restarts_of(&r.id, r.generation);
             let t = self.trackers.entry(r.id.clone()).or_insert_with(|| Tracker::new(r.generation, restarts));
             if t.generation != r.generation {
@@ -1509,7 +1514,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         app_by_instance: HashMap<String, Vec<ObservedWorkload>>,
         rules_ok: bool,
     ) {
-        let rejected: HashSet<&str> = desired.rejected.iter().map(|r| r.id.as_str()).collect();
+        // Refused without an accepted spec, and not asked to stop: what runs is left alone.
+        let rejected: HashSet<&str> = desired.rejected.iter().filter(|r| !r.stopped).map(|r| r.id.as_str()).collect();
         for (id, entry) in &mut self.apps {
             match desired.instances.iter().find(|d| &d.id == id && d.spec.is_app()) {
                 Some(d) if !entry.retiring => {
@@ -1725,7 +1731,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             .and_then(|g| Ipv4Net::new(g, 32).ok())
             .into_iter()
             .collect();
-        let rejected: HashSet<&str> = desired.rejected.iter().map(|r| r.id.as_str()).collect();
+        // Refused without an accepted spec, and not asked to stop: what runs is left alone.
+        let rejected: HashSet<&str> = desired.rejected.iter().filter(|r| !r.stopped).map(|r| r.id.as_str()).collect();
         let to_pg = |p: &crate::validate::DesiredPostgres| PgDesired {
             generation: p.generation,
             run: p.desired,
@@ -2022,6 +2029,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             report.state = InstanceState::Failed;
             report.message = Some(r.message.clone());
             instances.push(report);
+        }
+        // Going on with the last accepted spec: the refusal is what the control plane hears.
+        for r in &desired.carried {
+            if let Some(report) = instances.iter_mut().find(|i| i.id == r.id) {
+                report.generation = r.generation;
+                report.state = InstanceState::Failed;
+                report.message = Some(r.message.clone());
+            }
         }
         let listed: Vec<String> = desired.operations.iter().map(|o| o.id.clone()).collect();
         let attached: HashMap<&str, &str> =
