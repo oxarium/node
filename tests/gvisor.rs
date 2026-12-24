@@ -121,6 +121,7 @@ impl Sandbox {
                 shim_search_path: vec![shims.into()],
                 cgroup_root: "/sys/fs/cgroup".into(),
                 insecure_registries: Vec::new(),
+                registry_hosts_dir: None,
                 direct_runc: None,
             }),
             "containerd",

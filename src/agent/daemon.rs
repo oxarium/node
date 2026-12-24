@@ -268,6 +268,7 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         shim_search_path: config.shim_search_path.clone(),
         cgroup_root: "/sys/fs/cgroup".into(),
         insecure_registries: config.insecure_registries.clone(),
+        registry_hosts_dir: config.registry_hosts_dir.clone(),
         direct_runc: config.direct_runc.clone(),
     })
     .map_err(|e| AgentError::Runtime(e.to_string()))?;

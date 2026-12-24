@@ -48,6 +48,10 @@ pub struct Config {
     pub storage_dir: PathBuf,
     /// Registries pulled from over plain HTTP (`host[:port]`). Dev only.
     pub insecure_registries: Vec<String>,
+    /// `registry_hosts_dir` / `OXARIUM_NODE_REGISTRY_HOSTS_DIR`: containerd's
+    /// hosts directory for the registries that have one there (the installer's
+    /// registry, pulled over loopback). An absolute path.
+    pub registry_hosts_dir: Option<PathBuf>,
     /// Static `/etc/hosts` entries for instances (`name=ip`). Dev only.
     pub instance_hosts: Vec<(String, Ipv4Addr)>,
     /// Port of the wake API on the overlay address (0 disables it).
@@ -117,6 +121,7 @@ impl Default for Config {
             zfs_parent: None,
             storage_dir: PathBuf::from("/var/lib/oxarium-node/volumes"),
             insecure_registries: Vec::new(),
+            registry_hosts_dir: None,
             instance_hosts: Vec::new(),
             wake_port: 8491,
             local_storage_port: None,
@@ -218,6 +223,7 @@ struct FileConfig {
     backup_network_rate_limit: Option<u64>,
     storage: Option<FileStorage>,
     insecure_registries: Option<Vec<String>>,
+    registry_hosts_dir: Option<PathBuf>,
     instance_hosts: Option<Vec<String>>,
 }
 
@@ -336,6 +342,13 @@ impl Config {
                 }
             }
             c.insecure_registries = registries;
+        }
+        if let Some(dir) = env("OXARIUM_NODE_REGISTRY_HOSTS_DIR").map(PathBuf::from).or(file.registry_hosts_dir) {
+            if dir.is_absolute() {
+                c.registry_hosts_dir = Some(dir);
+            } else {
+                errors.push(format!("registry_hosts_dir {} must be an absolute path", dir.display()));
+            }
         }
         if let Some(hosts) = env("OXARIUM_NODE_INSECURE_UPLOAD_HOSTS").map(list).or(file.insecure_upload_hosts) {
             for h in &hosts {

@@ -95,6 +95,10 @@ pub struct ContainerdConfig {
     pub cgroup_root: PathBuf,
     /// Registries (`host[:port]`) pulled from over plain HTTP. Dev only.
     pub insecure_registries: Vec<String>,
+    /// containerd's hosts directory (`<dir>/<host[:port]>/hosts.toml`) for
+    /// the registries that have one: the registry on a self-hosted server
+    /// is pulled over loopback under its public name.
+    pub registry_hosts_dir: Option<PathBuf>,
     /// Run the tasks of host-network system containers (the routers) with
     /// runc directly, without a shim ([`direct`]); `None`: every task has
     /// a shim.
@@ -608,21 +612,12 @@ impl Containerd {
     }
 
     fn resolver_for(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Option<RegistryResolver> {
-        let domain = image.registry();
-        let insecure = self.config.insecure_registries.iter().any(|r| r == domain);
-        // The credential goes to its own registry only.
-        let auth = auth.filter(|a| a.registry == domain);
-        if !insecure && auth.is_none() {
-            return None;
-        }
-        let mut resolver = RegistryResolver::default();
-        if insecure {
-            resolver.default_scheme = "http".to_owned();
-        }
-        if let Some(auth) = auth {
-            resolver.headers.insert("Authorization".to_owned(), format!("Bearer {}", auth.token.expose()));
-        }
-        Some(resolver)
+        registry_resolver(
+            &self.config.insecure_registries,
+            self.config.registry_hosts_dir.as_deref(),
+            image.registry(),
+            auth,
+        )
     }
 
     /// Bytes held by the content store and by the snapshots of the
@@ -1483,10 +1478,60 @@ fn kernel_at_least(release: &str, major: u32, minor: u32) -> bool {
     }
 }
 
+/// How containerd reaches an image's registry: plain HTTP for a dev
+/// registry, the hosts directory for a registry that has one there (only
+/// its own directory is read), and the pull token for its own registry only.
+fn registry_resolver(
+    insecure: &[String],
+    hosts_dir: Option<&Path>,
+    domain: &str,
+    auth: Option<&PullAuth>,
+) -> Option<RegistryResolver> {
+    let insecure = insecure.iter().any(|r| r == domain);
+    let plain_name = !domain.is_empty() && !domain.contains('/') && !domain.starts_with('.');
+    let hosts_dir = hosts_dir.filter(|dir| plain_name && dir.join(domain).join("hosts.toml").is_file());
+    // The credential goes to its own registry only.
+    let auth = auth.filter(|a| a.registry == domain);
+    if !insecure && auth.is_none() && hosts_dir.is_none() {
+        return None;
+    }
+    let mut resolver = RegistryResolver::default();
+    if insecure {
+        resolver.default_scheme = "http".to_owned();
+    }
+    if let Some(dir) = hosts_dir {
+        resolver.host_dir = dir.to_string_lossy().into_owned();
+    }
+    if let Some(auth) = auth {
+        resolver.headers.insert("Authorization".to_owned(), format!("Bearer {}", auth.token.expose()));
+    }
+    Some(resolver)
+}
+
 #[cfg(test)]
 mod tests {
     use super::api::containerd::types::Mount;
     use super::*;
+    use crate::secret::Secret;
+
+    #[test]
+    fn the_hosts_directory_is_used_only_for_a_registry_that_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("console.example.com")).unwrap();
+        std::fs::write(dir.path().join("console.example.com/hosts.toml"), "").unwrap();
+        let auth = PullAuth { registry: "console.example.com".to_owned(), token: Secret::new("t0ken".to_owned()) };
+        let ours = registry_resolver(&[], Some(dir.path()), "console.example.com", Some(&auth)).unwrap();
+        assert_eq!(ours.host_dir, dir.path().to_string_lossy());
+        assert_eq!(ours.headers.get("Authorization").map(String::as_str), Some("Bearer t0ken"));
+        assert_eq!(ours.default_scheme, "");
+        // Another registry: no directory of its own, no token of ours, nothing changed.
+        assert!(registry_resolver(&[], Some(dir.path()), "ghcr.io", Some(&auth)).is_none());
+        // Names that would leave the directory are never looked up.
+        assert!(registry_resolver(&[], Some(dir.path()), "../etc", None).is_none());
+        // Without the setting the token alone, as before.
+        let before = registry_resolver(&[], None, "console.example.com", Some(&auth)).unwrap();
+        assert_eq!(before.host_dir, "");
+    }
 
     fn overlay(work: &Path) -> Mount {
         Mount {
