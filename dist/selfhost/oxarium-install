@@ -10,6 +10,10 @@
 #                                 HTTP-01 from Let's Encrypt, whose terms this accepts; with
 #                                 --tls self-signed the platform's own hosts get them too) \
 #       [--version <v> [--base-url <url>] | --from <release dir>] [--sandbox gvisor|runc] \
+#       [--console-host <host>]   (instead of console.<domain>. A server without a domain of its
+#                                 own: its IPv4 address, 203.0.113.5, with --domain
+#                                 203-0-113-5.nip.io, a name that leads there) \
+#       [--public-address <address>]  (behind address translation: the one the internet uses) \
 #       [--public-port <port>]   (443 is forwarded from another port: the console, sign-in and
 #                                 app URLs carry it; PUBLIC_EDGE_PORT) \
 #       [--direct-runc systemd|off]  (default systemd: the agent runs the routers on runc
@@ -48,7 +52,8 @@
 #                                 (prints the key; --new: a new one, a backup with it, older ones go)
 #   oxarium-install restore --recovery-key-file <f> (--s3-* | --file <object>) [--at <time>]
 #       (--version <v> | --from <dir>) [install's machine options] [--yes]
-#                                 (a lost server back from the bucket and the key, on a fresh one)
+#                                 (a lost server back from the bucket and the key, on a fresh one;
+#                                 names made of the old one's address are made of this one's)
 #   oxarium-install uninstall [--purge]
 #
 # A release is a directory (or oxarium-<v>-linux-amd64.tar.gz) holding oxarium-backend,
@@ -641,10 +646,12 @@ ca_said() { # host since
 CERTIFICATE=""
 await_certificate() { # host address since
   log "certificate for $1"
-  local deadline=$((SECONDS + 180)) said
+  local deadline=$((SECONDS + 180)) said names="the name points at this server" ask=(-servername "$1")
+  # Nobody names an address in a handshake.
+  ! is_ipv4 "$1" || { names="this is the server's address" ask=(-noservername); }
   while [ $SECONDS -lt $deadline ]; do
     # The fallback is signed by the CA that this script made.
-    if openssl s_client -connect "$2:443" -servername "$1" </dev/null 2>/dev/null |
+    if openssl s_client -connect "$2:443" "${ask[@]}" </dev/null 2>/dev/null |
       openssl x509 -noout -issuer 2>/dev/null | grep -v 'Oxarium local CA' >/dev/null; then
       CERTIFICATE="  $1 has its certificate."
       return 0
@@ -654,7 +661,7 @@ await_certificate() { # host address since
   done
   said=$(ca_said "$1" "@$3")
   CERTIFICATE="  Let's Encrypt: no certificate yet for $1: ${said:-no answer so far}
-  Browsers warn until it is there. When the name points at this server and port 80 is open from the
+  Browsers warn until it is there. When $names and port 80 is open from the
   internet: oxarium-install certificates --retry (by itself the next try comes within 15 minutes)."
 }
 
@@ -683,17 +690,18 @@ cmd_certificates() {
   $found || echo "None: every name is served with the installation's own certificate."
 }
 
-make_self_signed() { # domain
-  log "self-signed certificate for console.$1, *.apps.$1, *.auth.$1"
-  local d="$ETC/tls"
+make_self_signed() { # domain console_host
+  log "self-signed certificate for $2, *.apps.$1, *.auth.$1"
+  local d="$ETC/tls" console="DNS:$2"
+  ! is_ipv4 "$2" || console="IP:$2"
   (
     cd "$d"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
       -subj "/CN=Oxarium local CA ($1)" -keyout ca-key.pem -out ca.pem 2>/dev/null
-    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=console.$1" \
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$2" \
       -keyout key.pem -out req.pem 2>/dev/null
-    printf 'subjectAltName=DNS:%s,DNS:console.%s,DNS:*.apps.%s,DNS:*.auth.%s\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
-      "$1" "$1" "$1" "$1" > ext.cnf
+    printf 'subjectAltName=DNS:%s,%s,DNS:*.apps.%s,DNS:*.auth.%s\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
+      "$1" "$console" "$1" "$1" > ext.cnf
     openssl x509 -req -in req.pem -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 825 -extfile ext.cnf \
       -out cert.pem 2>/dev/null
     rm -f req.pem ext.cnf ca.srl
@@ -930,8 +938,8 @@ install_registry() { # registry_host console_url
 }
 
 # The registry host of an installation: the console's host (with the forwarded port).
-registry_host_of() { # domain public_port
-  if [ "$2" = 443 ]; then echo "console.$1"; else echo "console.$1:$2"; fi
+registry_host_of() { # console_host public_port
+  if [ "$2" = 443 ]; then echo "$1"; else echo "$1:$2"; fi
 }
 
 cmd_garage_dry_run() {
@@ -963,8 +971,30 @@ default_address() {
   ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'
 }
 
+is_ipv4() { # host
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local octet
+  for octet in "${BASH_REMATCH[@]:1}"; do
+    [ "$octet" = "$((10#$octet))" ] && [ "$octet" -le 255 ] || return 1
+  done
+}
+
+# An address that the internet does not lead to.
+is_private() { # ipv4
+  [[ "$1" =~ ^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]]
+}
+
+# The address that a host is, or that a name below nip.io carries and leads to; else nothing.
+address_in() { # host
+  if is_ipv4 "$1"; then
+    echo "$1"
+  elif [[ "$1" =~ (^|[^0-9])([0-9]{1,3})[.-]([0-9]{1,3})[.-]([0-9]{1,3})[.-]([0-9]{1,3})\.nip\.io$ ]]; then
+    echo "${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.${BASH_REMATCH[4]}.${BASH_REMATCH[5]}"
+  fi
+}
+
 cmd_install() {
-  local domain="" s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
+  local domain="" console_host="" public_address="" s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
   local tls="" tls_cert="" tls_key="" from="" version="" base="$BASE_URL_DEFAULT" address="" sandbox=gvisor
   local direct_runc=systemd
   local smtp_url_file="" mail_from="" insecure_registries="" insecure_uploads="" instance_hosts="" public_port=443
@@ -976,6 +1006,8 @@ cmd_install() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --domain) domain="$2" ;;
+      --console-host) console_host="$2" ;;
+      --public-address) public_address="$2" ;;
       --s3-endpoint) s3_endpoint="$2" ;;
       --s3-region) s3_region="$2" ;;
       --s3-bucket) s3_bucket="$2" ;;
@@ -1021,6 +1053,12 @@ cmd_install() {
     shift 2
   done
   [[ "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || die "--domain must be a lowercase DNS name"
+  ! is_ipv4 "$domain" || die "--domain must be a name. For a server without one: --console-host $domain --domain ${domain//./-}.nip.io"
+  [ -n "$console_host" ] || console_host="console.$domain"
+  # A name ends in letters; what does not has to be an address.
+  is_ipv4 "$console_host" || [[ "$console_host" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z]([a-z0-9-]*[a-z0-9])?$ ]] ||
+    die "--console-host is this server's IPv4 address or a lowercase DNS name (default: console.$domain)"
+  [ -z "$public_address" ] || is_ipv4 "$public_address" || die "--public-address is an IPv4 address"
   [[ "$registry" =~ ^(on|off)$ ]] || die "--registry takes on or off"
   # Object storage (Cloudflare R2 or any S3) is optional: without it databases run without
   # backups, WAL archive or point-in-time restore, and the platform says "storage not configured".
@@ -1046,7 +1084,7 @@ cmd_install() {
   [ -z "$acme_ca_file" ] || [ -r "$acme_ca_file" ] || die "--acme-ca-file: cannot read $acme_ca_file"
   # Behind a port forward (443 taken on the public address): the console URL carries the port.
   [[ "$public_port" =~ ^[0-9]+$ ]] && [ "$public_port" -ge 1 ] && [ "$public_port" -le 65535 ] || die "--public-port is a port number"
-  local console="https://console.$domain"
+  local console="https://$console_host"
   [ "$public_port" = 443 ] || console="$console:$public_port"
   [ -z "$smtp_url_file" ] || { [ -r "$smtp_url_file" ] && [ -n "$mail_from" ]; } ||
     die "--smtp-url-file needs a readable file and --mail-from"
@@ -1101,7 +1139,7 @@ cmd_install() {
   install_runtime "$sandbox"
 
   if [ "$tls" = self-signed ]; then
-    make_self_signed "$domain"
+    make_self_signed "$domain" "$console_host"
   else
     install -m 0640 "$tls_cert" "$ETC/tls/cert.pem" && install -m 0640 "$tls_key" "$ETC/tls/key.pem"
   fi
@@ -1150,7 +1188,7 @@ cmd_install() {
     if [ "$registry" = on ]; then
       # The registry on this server: images are named after the console's host; the router sends
       # its /v2/ there, retention deletes over loopback.
-      echo "REGISTRY_HOST=$(registry_host_of "$domain" "$public_port")"
+      echo "REGISTRY_HOST=$(registry_host_of "$console_host" "$public_port")"
       echo "REGISTRY_INTERNAL_URL=http://127.0.0.1:$REGISTRY_PORT"
     else
       echo "# REGISTRY=off (oxarium-install --registry off: images come from a registry of your own)"
@@ -1227,7 +1265,7 @@ cmd_install() {
   systemctl enable -q --now containerd oxarium-api.socket oxarium-agent.socket oxarium-auth.socket
   systemctl enable -q --now oxarium-backend
   healthy "$v" 180 || die "the backend did not become healthy (journalctl -u oxarium-backend)"
-  [ "$registry" = off ] || install_registry "$(registry_host_of "$domain" "$public_port")" "$console"
+  [ "$registry" = off ] || install_registry "$(registry_host_of "$console_host" "$public_port")" "$console"
   if $admin; then
     log "admin account $admin_email"
     if create_admin "$admin_email" "$admin_name" "$admin_pw_file" "$workspace_name" "$setup_token" "$console"; then
@@ -1302,25 +1340,29 @@ cmd_install() {
 
   log "waiting for the edge (the agent pulls and starts the HTTP router)"
   local deadline=$((SECONDS + 300))
-  until curl -ksf -m 5 --resolve "console.$domain:443:$address" -o /dev/null "https://console.$domain/healthz"; do
+  until curl -ksf -m 5 --connect-to "$console_host:443:$address:443" -o /dev/null "https://$console_host/healthz"; do
     [ $SECONDS -lt $deadline ] || die "the console is not reachable through the edge after 5 minutes (journalctl -u oxarium-node)"
     sleep 2
   done
 
   if [ "$tls" = self-signed ] && [ -n "$acme_email" ]; then
-    await_certificate "console.$domain" "$address" "$started"
+    await_certificate "$console_host" "$address" "$started"
   fi
 
   # The recovery key (a restore brought its own), the backup's units, the timer with a bucket.
   platform_backup_install "$storage"
 
   # Behind a provider's NAT the server knows only its private address.
-  local at="$address"
-  [[ ! "$address" =~ ^(10|192\.168|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]] ||
-    at="this server's public address (here it is $address)"
+  local at="${public_address:-$address}" names="*.apps.$domain and *.auth.$domain"
+  ! is_private "$at" || at="this server's public address (here it is $address)"
+  is_ipv4 "$console_host" || names="$console_host, $names"
   echo
   echo "Oxarium $v is running."
-  echo "  Point console.$domain, *.apps.$domain and *.auth.$domain at $at."
+  if [ -n "$(address_in "$domain")" ]; then
+    echo "  The console is at $console. Apps and sign-in pages get names below $domain."
+  else
+    echo "  Point $names at $at."
+  fi
   if [ -n "$CERTIFICATE" ]; then
     echo "$CERTIFICATE"
   elif [ "$tls" = self-signed ]; then
@@ -1458,6 +1500,7 @@ cmd_status() {
   echo "release: $cur (previous: $prev)"
   # What release.env says runs: the platform backup records it too.
   [ ! -f "$ETC/release.env" ] || echo "release.env: $(sed -n 's/^OXARIUM_RELEASE=//p' "$ETC/release.env")"
+  [ ! -r "$ETC/backend.env" ] || echo "console: $(sed -n 's/^PUBLIC_DASHBOARD_URL=//p' "$ETC/backend.env" | tail -1)"
   for u in postgresql@$PG_MAJOR-main containerd oxarium-backend oxarium-node $([ -f "$UNITS/oxarium-analytics.service" ] && echo oxarium-analytics); do
     state=$(systemctl is-active "$u" 2>/dev/null || true)
     # The node agent stops containerd while no container changes (containerd_idle_stop_seconds).
@@ -1987,7 +2030,7 @@ cmd_restore() {
   restore_preflight
   local key_file="" file="" at="" from="" version="" base="$BASE_URL_DEFAULT" yes=false
   local s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
-  local tls_given=false
+  local tls_given=false public_address=""
   local -a pass=()
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2009,8 +2052,9 @@ cmd_restore() {
       --s3-secret-access-key-file) s3_secret_file="$2" ;;
       --s3-path-style) s3_path_style=true; shift; continue ;;
       --s3-prefix) s3_prefix="$2" ;;
-      --domain | --registry | --analytics | --local-s3 | --admin-* | --workspace-name | --setup-*)
+      --domain | --console-host | --registry | --analytics | --local-s3 | --admin-* | --workspace-name | --setup-*)
         die "$1 comes from the backup" ;;
+      --public-address) public_address="$2"; pass+=("$1" "$2") ;;
       --tls | --tls-cert | --tls-key) tls_given=true; pass+=("$1" "$2") ;;
       --s3-*) die "unknown argument: $1" ;;
       *) pass+=("$1" "$2") ;;
@@ -2078,17 +2122,20 @@ cmd_restore() {
   RESTORE_CREATED_AT=$made
 
   # The install's choices come from the backup's backend.env; the machine's from here.
-  local env="$RESTORE_DIR/content/backend.env" apps domain port
-  apps=$(sed -n 's/^APPS_DOMAIN=//p' "$env" | tail -1)
-  domain=${apps#apps.}
+  local env="$RESTORE_DIR/content/backend.env" domain console_host port
+  restore_names "$env" "$public_address"
+  domain=$(sed -n 's/^APPS_DOMAIN=apps\.//p' "$env" | tail -1)
   [[ "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || die "the backup's backend.env has no usable APPS_DOMAIN"
+  console_host=$(console_host_of "$env")
   port=$(sed -n 's/^PUBLIC_EDGE_PORT=//p' "$env" | tail -1)
-  local -a args=(--domain "$domain" --from "$PREFIX/releases/$v")
+  local -a args=(--domain "$domain" --console-host "$console_host" --from "$PREFIX/releases/$v")
   [ -z "$port" ] || args+=(--public-port "$port")
   grep -q '^REGISTRY_HOST=' "$env" || args+=(--registry off)
   case "$(sed -n 's/^ANALYTICS_V2=//p' "$env" | tail -1)" in on) args+=(--analytics full) ;; off) args+=(--analytics off) ;; esac
   if ! $tls_given; then
-    if [ -f "$RESTORE_DIR/content/operator-cert.pem" ]; then
+    # A certificate that the old server's installer signed names the old address.
+    if [ -f "$RESTORE_DIR/content/operator-cert.pem" ] &&
+      ! { [ -n "$RESTORE_ADDRESS_WAS" ] && [ -f "$RESTORE_DIR/content/operator-ca.pem" ]; }; then
       args+=(--tls-cert "$RESTORE_DIR/content/operator-cert.pem" --tls-key "$RESTORE_DIR/content/operator-key.pem")
     else
       args+=(--tls self-signed)
@@ -2110,6 +2157,10 @@ cmd_restore() {
   # 5. What has to point here, and what did not come back.
   echo
   echo "Restored from the backup of $made."
+  if [ -n "$RESTORE_ADDRESS_WAS" ]; then
+    echo "  Names made of the old server's address, $RESTORE_ADDRESS_WAS, are made of this one's now: the console shows"
+    echo "  the new ones. Change them where they are written down (GitHub or Google sign-in, links, the oxa CLI)."
+  fi
   echo "  Custom domains of apps have to point here too."
   [ "${RESTORE_IMAGE_LOST:-0}" = 0 ] ||
     echo "  $RESTORE_IMAGE_LOST app(s) had their image in the old server's registry: deploy them again."
@@ -2118,6 +2169,35 @@ cmd_restore() {
     echo "  If $RESTORE_OLD_NODES still runs, stop it: its apps go on using its old databases, and within 10 minutes it stops its backups."
   [ -z "${RESTORE_NO_BACKUP:-}" ] ||
     echo "  Not in the bucket, so not coming back (never backed up): $RESTORE_NO_BACKUP"
+}
+
+console_host_of() { # backend.env
+  sed -n 's|^PUBLIC_DASHBOARD_URL=https://\([^/:]*\).*|\1|p' "$1" | tail -1
+}
+
+# A server without a domain of its own has names made of its address, which no DNS record can move.
+# On a server with another address they are made of that one, in the backup's settings before anything
+# reads them. The old address is then in $RESTORE_ADDRESS_WAS, the old registry's host in
+# $RESTORE_REGISTRY_WAS.
+RESTORE_ADDRESS_WAS="" RESTORE_REGISTRY_WAS=""
+restore_names() { # backend.env public_address
+  local was now="$2"
+  was=$(address_in "$(console_host_of "$1")")
+  [ -n "$was" ] || was=$(address_in "$(sed -n 's/^APPS_DOMAIN=//p' "$1" | tail -1)")
+  [ -n "$was" ] || return 0
+  if [ -z "$now" ]; then
+    now=$(default_address)
+    is_private "$was" || ! is_private "$now" ||
+      die "the backup's names are made of the old server's address ($was), and this server knows only a private one ($now): give --public-address <the address it is reached at>"
+  fi
+  is_ipv4 "$now" || die "--public-address is an IPv4 address"
+  [ "$was" != "$now" ] || return 0
+  RESTORE_REGISTRY_WAS=$(sed -n 's/^REGISTRY_HOST=//p' "$1" | tail -1)
+  sed -E -i "/^(PUBLIC_DASHBOARD_URL|ALLOWED_ORIGINS|APPS_DOMAIN|AUTH_DOMAIN|REGISTRY_HOST)=/ {
+    s/(^|[^0-9])${was//./\\.}([^0-9]|\$)/\1$now\2/g
+    s/(^|[^0-9])${was//./-}([^0-9]|\$)/\1${now//./-}\2/g
+  }" "$1"
+  RESTORE_ADDRESS_WAS=$was
 }
 
 # Inside cmd_install, after it wrote backend.env: the backup's settings, but this machine's
@@ -2160,7 +2240,8 @@ restore_database() {
     die "pg_restore failed (nothing restored; the backend was never started): oxarium-install uninstall --purge, then the same restore"
   rm -f "$RESTORE_DIR/content/db.dump"
   local answer
-  answer=$(with_backend_env "$PREFIX/current/oxarium-backend" recover --backup-time "$RESTORE_CREATED_AT") ||
+  answer=$(with_backend_env "$PREFIX/current/oxarium-backend" recover --backup-time "$RESTORE_CREATED_AT" \
+    ${RESTORE_REGISTRY_WAS:+--registry-was "$RESTORE_REGISTRY_WAS"}) ||
     die "recover failed (the database is restored but not fenced, and nothing starts the backend): oxarium-install uninstall --purge, then the same restore"
   RESTORE_IMAGE_LOST=$(jq -r '.image_lost // 0' <<<"$answer")
   log "recovered: epoch $(jq -r .epoch <<<"$answer"), $(jq -r '.databases_restoring | length' <<<"$answer") database(s) to restore"
