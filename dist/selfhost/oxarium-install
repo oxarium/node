@@ -1001,8 +1001,7 @@ cmd_install() {
   fi
 
   log "node agent (pool system)"
-  # Workloads ask for huge pages only where they madvise it.
-  [ -w /sys/kernel/mm/transparent_hugepage/enabled ] && echo madvise > /sys/kernel/mm/transparent_hugepage/enabled || true
+  huge_pages
   ln -sfn "$PREFIX/current/oxarium-node" /usr/local/bin/oxarium-node
   install -m 0644 "$RELEASE_DIR/selfhost/oxarium-node.service" "$UNITS/oxarium-node.service"
   install -d -m 0755 "$UNITS/oxarium-node.service.d" /etc/oxarium-node
@@ -1088,6 +1087,17 @@ cmd_install() {
 
 # --- upgrade, rollback --------------------------------------------------------
 
+# Transparent huge pages only where a program asks for them (madvise), at every start of the machine:
+# Debian's kernel starts with "always", and then each small heap of ours takes 2 MiB pages (+17 MiB
+# at rest after a restart, measured). systemd applies the file at boot; the install applies it now.
+TMPFILES_CONF=/etc/tmpfiles.d/oxarium.conf
+huge_pages() {
+  printf '%s\n' "# Written by oxarium-install: huge pages only where a program asks for them (madvise)." \
+    "w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise" > "$TMPFILES_CONF"
+  chmod 0644 "$TMPFILES_CONF"
+  if [ -w /sys/kernel/mm/transparent_hugepage/enabled ]; then systemd-tmpfiles --create "$TMPFILES_CONF" || true; fi
+}
+
 # After the new release runs: brings the registry to the release's units and pinned build.
 upgrade_registry() {
   if [ -f "$UNITS/oxarium-registry.socket" ]; then
@@ -1145,6 +1155,7 @@ cmd_upgrade() {
   systemctl daemon-reload
   apply_containerd
   ensure_pg_hba
+  huge_pages
   if ! switch_to "$new"; then
     log "release $new is not healthy: back to $old"
     switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"
@@ -1322,7 +1333,7 @@ cmd_uninstall() {
   for r in $REGISTRY_UNITS; do rm -f "$UNITS/$r"; done
   rm -f /usr/local/bin/oxarium-registry
   rm -f "$UNITS"/oxarium-backend.service "$UNITS"/oxarium-{api,agent,auth}.socket "$UNITS/oxarium-node.service"
-  rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install
+  rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install "$TMPFILES_CONF"
   if [ -f "$RESOLVED_CONF" ]; then
     rm -f "$RESOLVED_CONF"
     ! systemctl is-active -q systemd-resolved 2>/dev/null || systemctl reload-or-restart systemd-resolved || true
