@@ -609,6 +609,7 @@ registry_fetch() { # dest_dir; leaves dest_dir/registry
   fetch "https://github.com/distribution/distribution/releases/download/v$REGISTRY_VERSION/registry_${REGISTRY_VERSION}_linux_amd64.tar.gz" "$1/registry.tar.gz"
   check_sum sha256 "$REGISTRY_SHA256" "$1/registry.tar.gz"
   tar -xzf "$1/registry.tar.gz" -C "$1" registry
+  rm -f "$1/registry.tar.gz"
 }
 
 # Its configuration: a unix socket in its runtime directory (the socket unit's proxy is the only
@@ -662,6 +663,7 @@ install_registry() { # registry_host console_url
   tmpdir
   registry_fetch "$TMP"
   install -m 0755 "$TMP/registry" /usr/local/bin/oxarium-registry
+  rm -f "$TMP/registry"   # the temporary directory is often in memory (Debian's /tmp)
   getent group oxarium-registry >/dev/null || groupadd --system oxarium-registry
   getent passwd oxarium-registry >/dev/null ||
     useradd --system --gid oxarium-registry --home-dir /nonexistent --shell /usr/sbin/nologin oxarium-registry
@@ -1103,6 +1105,7 @@ upgrade_registry() {
       tmpdir
       registry_fetch "$TMP"
       install -m 0755 "$TMP/registry" /usr/local/bin/oxarium-registry
+      rm -f "$TMP/registry"   # the temporary directory is often in memory (Debian's /tmp)
     fi
     systemctl daemon-reload
   fi
