@@ -1,0 +1,24 @@
+#!/bin/sh
+# ExecStartPre of oxarium-garage.service: waits until the address of Garage's S3 API (api_bind_addr
+# in [s3_api] of garage.toml, the one source) is an address of this machine. Garage runs each API as
+# a task of its own: when the S3 API cannot bind (at boot the agent brings the instance bridge up
+# later), it only logs that and goes on without it, never exits, and Restart= never helps.
+# Runs as the unit's user inside its sandbox, which has no netlink: the local addresses come from
+# /proc/net/fib_trie (a "/32 host LOCAL" entry under the whole address, so 10.96.1.1 is not
+# 10.96.1.10).
+#
+#   oxarium-garage-wait [GARAGE.TOML [FIB_TRIE]]
+set -eu
+conf=${1:-/etc/oxarium-garage/garage.toml}
+trie=${2:-/proc/net/fib_trie}
+addr=$(awk '/^\[/ { s = $0 } s == "[s3_api]" && $1 == "api_bind_addr" { v = $3; gsub(/"/, "", v); sub(/:[0-9]+$/, "", v); print v; exit }' "$conf")
+[ -n "$addr" ] || { echo "oxarium-garage-wait: no api_bind_addr in [s3_api] of $conf" >&2; exit 1; }
+is_local() {
+  awk -v a="$addr" '$1 == "|--" { ip = $2; next } index($0, "/32 host LOCAL") && ip == a { found = 1 } END { exit !found }' "$trie"
+}
+n=0
+until is_local; do
+  [ $((n % 30)) -ne 0 ] || echo "oxarium-garage-wait: waiting for $addr (the instance bridge) before Garage's S3 API binds it"
+  n=$((n + 1))
+  sleep 1
+done

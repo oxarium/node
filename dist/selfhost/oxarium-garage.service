@@ -7,14 +7,18 @@ Documentation=https://garagehq.deuxfleurs.fr/documentation/
 # secrets live in /etc/oxarium-garage, apart from the platform's.
 After=network-online.target oxarium-node.service
 Wants=network-online.target
-# At boot the bridge's address appears once the agent has its network: retry until then.
 StartLimitIntervalSec=0
 
 [Service]
 Type=exec
 User=oxarium-garage
 Group=oxarium-garage
+# At boot the agent brings the bridge up after Garage could start. Garage does not exit when its
+# S3 API cannot bind (it logs that and serves the rest), so Restart= cannot help: it starts only
+# once the S3 address is on this machine (oxarium-garage-wait, as this user, inside this sandbox).
+ExecStartPre=/usr/local/libexec/oxarium-garage-wait /etc/oxarium-garage/garage.toml
 ExecStart=/usr/local/bin/oxarium-garage -c /etc/oxarium-garage/garage.toml server
+TimeoutStartSec=infinity
 StateDirectory=oxarium/garage/meta oxarium/garage/data
 StateDirectoryMode=0700
 Restart=always

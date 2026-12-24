@@ -56,6 +56,7 @@ fi
 cp -a "$dashboard" "$out/dashboard"
 install -m 0644 "$root/backend/scripts/db-roles.sql" "$out/db-roles.sql"
 install -m 0755 "$here/oxarium-install" "$out/selfhost/oxarium-install"
+install -m 0755 "$here/oxarium-garage-wait" "$out/selfhost/oxarium-garage-wait"
 for f in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket \
   containerd.service containerd.toml postgresql.conf oxarium-analytics.service oxarium-garage.service \
   oxarium-registry.socket oxarium-registry-proxy.service oxarium-registry.service oxarium-registry-gc.service \

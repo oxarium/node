@@ -66,6 +66,7 @@ GVISOR_SHA512=0cc9a088a613570655f801da5c6ca259d3c9581fa58bc2c52d50e058e5f50807e0
 GARAGE_VERSION=2.6.0
 GARAGE_SHA256=c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7
 GARAGE_ETC=/etc/oxarium-garage
+GARAGE_WAIT=/usr/local/libexec/oxarium-garage-wait   # the unit's ExecStartPre
 GARAGE_S3_PORT=3900
 GARAGE_BUCKET=oxarium-backups
 # The image registry on the server (self-host.md "The registry on the server"): CNCF Distribution,
@@ -608,6 +609,7 @@ install_garage() { # address
   chmod 0600 "$GARAGE_ETC/rpc_secret" "$GARAGE_ETC/admin_token"
   garage_config "$1" "$GARAGE_ETC" > "$GARAGE_ETC/garage.toml"
   chown root:oxarium-garage "$GARAGE_ETC/garage.toml" && chmod 0640 "$GARAGE_ETC/garage.toml"
+  install -D -m 0755 "$RELEASE_DIR/selfhost/oxarium-garage-wait" "$GARAGE_WAIT"
   install -m 0644 "$RELEASE_DIR/selfhost/oxarium-garage.service" "$UNITS/oxarium-garage.service"
   systemctl daemon-reload
   systemctl enable -q --now oxarium-garage
@@ -728,6 +730,7 @@ cmd_garage_dry_run() {
   echo "checksum ok: garage $GARAGE_VERSION ($GARAGE_SHA256)"
   garage_config "$address" "$GARAGE_ETC" > "$dir/garage.toml"
   install -m 0644 "$(dirname "$0")/oxarium-garage.service" "$dir/oxarium-garage.service"
+  install -m 0755 "$(dirname "$0")/oxarium-garage-wait" "$dir/oxarium-garage-wait"
   echo "wrote $dir/garage.toml and $dir/oxarium-garage.service"
   echo "would run, as root, after starting oxarium-garage.service:"
   garage_steps | sed 's/^/  /'
@@ -1132,6 +1135,12 @@ cmd_upgrade() {
       die "release $new has no oxa-analytics, which this server runs (--analytics full)"
     install -m 0644 "$RELEASE_DIR/selfhost/oxarium-analytics.service" "$UNITS/oxarium-analytics.service"
   fi
+  # Garage's unit and its wait come with the release (a running Garage keeps going; the new unit
+  # holds from its next start).
+  if [ -f "$UNITS/oxarium-garage.service" ]; then
+    install -D -m 0755 "$RELEASE_DIR/selfhost/oxarium-garage-wait" "$GARAGE_WAIT"
+    install -m 0644 "$RELEASE_DIR/selfhost/oxarium-garage.service" "$UNITS/oxarium-garage.service"
+  fi
   protect_platform
   systemctl daemon-reload
   apply_containerd
@@ -1308,7 +1317,7 @@ cmd_uninstall() {
   rm -rf "$UNITS/oxarium-node.service.d" "$UNITS/oxarium-backend.service.d"
   rm -f "$UNITS/postgresql@$PG_MAJOR-main.service.d/oxarium-memory.conf" "$UNITS/system.slice.d/oxarium.conf"
   rmdir "$UNITS/postgresql@$PG_MAJOR-main.service.d" "$UNITS/system.slice.d" 2>/dev/null || true
-  rm -f "$UNITS/oxarium-analytics.service" "$UNITS/oxarium-garage.service" /usr/local/bin/oxarium-garage
+  rm -f "$UNITS/oxarium-analytics.service" "$UNITS/oxarium-garage.service" /usr/local/bin/oxarium-garage "$GARAGE_WAIT"
   local r
   for r in $REGISTRY_UNITS; do rm -f "$UNITS/$r"; done
   rm -f /usr/local/bin/oxarium-registry
