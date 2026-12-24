@@ -46,6 +46,11 @@
 #   oxarium-install status
 #   oxarium-install certificates [--retry]
 #                                 (Let's Encrypt's, one per name; --retry asks again for the failed)
+#   oxarium-install domain <domain or address> [--console-host <host>] [--public-address <address>] \
+#       [--tls letsencrypt|self-signed | --tls-cert <f> --tls-key <f>] [--acme-email <address>] \
+#       [--no-dns-check] [--yes]
+#                                 (other names for this server: its data stays, its apps start again
+#                                 one environment after another, the names it had go on for 90 days)
 #   oxarium-install backup [--now] | --to <file>
 #                                 (the platform's own backup: to the bucket, or to a file)
 #   oxarium-install recovery-key [--new]
@@ -692,23 +697,34 @@ cmd_certificates() {
   $found || echo "None: every name is served with the installation's own certificate."
 }
 
-make_self_signed() { # domain console_host
+# Of this server's own CA, which is made once: whoever trusts it trusts the next certificate too.
+make_self_signed() { # domain console_host, and the same of names that it had
   log "self-signed certificate for $2, *.apps.$1, *.auth.$1"
-  local d="$ETC/tls" console="DNS:$2"
-  ! is_ipv4 "$2" || console="IP:$2"
+  # A common name holds 64 characters; browsers read the names below it.
+  local ca="/CN=Oxarium local CA (${1:0:44})" leaf="/CN=${2:0:64}" names="" name
+  while [ $# -ge 2 ]; do
+    name="DNS:$2"
+    ! is_ipv4 "$2" || name="IP:$2"
+    names="${names:+$names,}DNS:$1,$name,DNS:*.apps.$1,DNS:*.auth.$1"
+    shift 2
+  done
   (
-    cd "$d"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-      -subj "/CN=Oxarium local CA ($1)" -keyout ca-key.pem -out ca.pem 2>/dev/null
-    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$2" \
-      -keyout key.pem -out req.pem 2>/dev/null
-    printf 'subjectAltName=DNS:%s,%s,DNS:*.apps.%s,DNS:*.auth.%s\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
-      "$1" "$console" "$1" "$1" > ext.cnf
+    cd "$ETC/tls"
+    [ -f ca.pem ] && [ -f ca-key.pem ] ||
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj "$ca" \
+        -keyout ca-key.pem -out ca.pem 2>/dev/null
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "$leaf" \
+      -keyout key.new -out req.pem 2>/dev/null
+    printf 'subjectAltName=%s\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
+      "$names" > ext.cnf
     openssl x509 -req -in req.pem -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 825 -extfile ext.cnf \
-      -out cert.pem 2>/dev/null
+      -out cert.new 2>/dev/null
+    mv -T key.new key.pem && mv -T cert.new cert.pem
     rm -f req.pem ext.cnf ca.srl
   )
+  own_certificate
 }
+own_certificate() { chgrp oxarium "$ETC/tls/cert.pem" "$ETC/tls/key.pem" && chmod 0640 "$ETC/tls/cert.pem" "$ETC/tls/key.pem"; }
 
 # Runs a command with the backend's environment, read the way systemd reads EnvironmentFile=
 # (KEY=value per line, no shell parsing: values may hold spaces and <>).
@@ -916,6 +932,14 @@ registry_hosts() { # registry_host
   printf 'server = "https://%s"\n\n[host."http://127.0.0.1:%s"]\n  capabilities = ["pull", "resolve"]\n' "$1" "$REGISTRY_PORT"
 }
 
+registry_named() { # registry_host console_url
+  registry_config "$1" "$2" "$(openssl rand -hex 32)" > "$REGISTRY_ETC/config.yml"
+  chown root:oxarium-registry "$REGISTRY_ETC/config.yml" && chmod 0640 "$REGISTRY_ETC/config.yml"
+  install -d -m 0755 "$REGISTRY_HOSTS_DIR" "$REGISTRY_HOSTS_DIR/$1"
+  registry_hosts "$1" > "$REGISTRY_HOSTS_DIR/$1/hosts.toml"
+  chmod 0644 "$REGISTRY_HOSTS_DIR/$1/hosts.toml"
+}
+
 # Installs the registry and opens its socket; nothing of it runs until the first connection.
 install_registry() { # registry_host console_url
   log "image registry: Distribution $REGISTRY_VERSION at $1/v2/ (runs only while it is used)"
@@ -928,11 +952,7 @@ install_registry() { # registry_host console_url
   getent passwd oxarium-registry >/dev/null ||
     useradd --system --gid oxarium-registry --home-dir /nonexistent --shell /usr/sbin/nologin oxarium-registry
   install -d -m 0750 -o root -g oxarium-registry "$REGISTRY_ETC"
-  registry_config "$1" "$2" "$(openssl rand -hex 32)" > "$REGISTRY_ETC/config.yml"
-  chown root:oxarium-registry "$REGISTRY_ETC/config.yml" && chmod 0640 "$REGISTRY_ETC/config.yml"
-  install -d -m 0755 "$REGISTRY_HOSTS_DIR" "$REGISTRY_HOSTS_DIR/$1"
-  registry_hosts "$1" > "$REGISTRY_HOSTS_DIR/$1/hosts.toml"
-  chmod 0644 "$REGISTRY_HOSTS_DIR/$1/hosts.toml"
+  registry_named "$1" "$2"
   local u
   for u in $REGISTRY_UNITS; do install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"; done
   systemctl daemon-reload
@@ -1152,6 +1172,11 @@ cmd_install() {
   install_packages
   [ -n "$address" ] || address=$(default_address)
   [ -n "$address" ] || die "cannot tell this server's address; give --advertise-address"
+  if [ "$tls" != self-signed ]; then
+    belongs "$tls_cert" "$tls_key" || die "--tls-key is not the key of --tls-cert, or it needs a password"
+    covers "$tls_cert" "$domain" "$console_host" ||
+      log "WARNING: --tls-cert is not for all of $console_host, *.apps.$domain and *.auth.$domain; browsers refuse the others"
+  fi
 
   install -d -m 0755 "$PREFIX" && install -d -m 0750 "$ETC" && install -d -m 0750 "$ETC/tls"
   getent group oxarium >/dev/null || groupadd --system oxarium
@@ -1170,7 +1195,7 @@ cmd_install() {
   else
     install -m 0640 "$tls_cert" "$ETC/tls/cert.pem" && install -m 0640 "$tls_key" "$ETC/tls/key.pem"
   fi
-  chgrp oxarium "$ETC/tls/cert.pem" "$ETC/tls/key.pem" && chmod 0640 "$ETC/tls/cert.pem" "$ETC/tls/key.pem"
+  own_certificate
   [ -z "$acme_ca_file" ] || install -m 0644 "$acme_ca_file" "$ETC/tls/acme-ca.pem"
 
   local owner_pw app_pw setup_token
@@ -1411,6 +1436,233 @@ cmd_install() {
   ! $storage || platform_key_notice
 }
 
+# --- other names for an installed server ----------------------------------------
+
+# Moves this server to other names in place. The backend carries them into its data at its next start
+# (images, variables, addresses that people typed), the apps start again one environment after
+# another, and the names it had lead here for 90 days more.
+cmd_domain() {
+  need_root
+  local domain="" console="" public_address="" tls="" tls_cert="" tls_key="" acme_email="" dns=true yes=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes) yes=true; shift; continue ;;
+      --no-dns-check) dns=false; shift; continue ;;
+      --*) [ $# -ge 2 ] || die "$1 needs a value" ;;
+      *) [ -z "$domain" ] || die "unknown argument: $1"; domain=${1,,}; shift; continue ;;
+    esac
+    case "$1" in
+      --console-host) console=${2,,} ;;
+      --public-address) public_address="$2" ;;
+      --tls) tls="$2" ;;
+      --tls-cert) tls_cert="$2" ;;
+      --tls-key) tls_key="$2" ;;
+      --acme-email) acme_email="$2" ;;
+      *) die "unknown argument: $1" ;;
+    esac
+    shift 2
+  done
+  [ -n "$domain" ] || die "give the domain: oxarium-install domain example.com (or this server's address)"
+  [ -e "$PREFIX/current" ] && [ -f "$ETC/backend.env" ] || die "not installed"
+  [ -f "$ETC/node.env" ] || die "$ETC/node.env is missing"
+  # Without a domain: the console at the address, the rest at names that lead there.
+  if is_ipv4 "$domain"; then
+    [ -n "$console" ] || console=$domain
+    domain=${domain//./-}.nip.io
+  fi
+  [ -n "$console" ] || console="console.$domain"
+  check_names "$domain" "$console" "$public_address"
+
+  local env="$ETC/backend.env" d="$ETC/tls" address port url was_domain was_console
+  address=$(sed -n 's/^OXARIUM_NODE_ADVERTISE_ADDRESS=//p' "$ETC/node.env" | tail -1)
+  port=$(sed -n 's/^PUBLIC_EDGE_PORT=//p' "$env" | tail -1)
+  url="https://$console${port:+:$port}"
+  was_domain=$(domain_of "$env") was_console=$(console_host_of "$env")
+  if [ "$domain $console" = "$was_domain $was_console" ]; then
+    echo "This server's names are $console, *.apps.$domain and *.auth.$domain already."
+    return 0
+  fi
+  [ "$(platform_db "SELECT count(*) FROM information_schema.columns
+    WHERE table_name = 'platform_installation' AND column_name = 'former_names'")" = 1 ] ||
+    die "release $(version_of current) cannot change its names in place: upgrade first"
+
+  # 1. Where the names lead, who signs for them, and the person's word.
+  ! $dns || names_lead_here "$domain" "$console" "$address $public_address"
+  if [ -n "$tls_cert$tls_key" ]; then
+    [ -z "$tls" ] && [ -r "$tls_cert" ] && [ -r "$tls_key" ] ||
+      die "a certificate of your own needs readable files for --tls-cert and --tls-key, and no --tls"
+    belongs "$tls_cert" "$tls_key" || die "--tls-key is not the key of --tls-cert, or it needs a password"
+    covers "$tls_cert" "$domain" "$console" ||
+      die "--tls-cert is not for $console, *.apps.$domain and *.auth.$domain"
+    tls=files
+  fi
+  case "$tls" in
+    files | letsencrypt | self-signed) ;;
+    "")
+      if grep -q '^ACME_HOSTS=true' "$env"; then
+        tls=letsencrypt
+      elif [ ! -f "$d/ca.pem" ]; then
+        covers "$d/cert.pem" "$domain" "$console" ||
+          die "this server uses a certificate of your own, which is not for $console, *.apps.$domain and *.auth.$domain: give --tls-cert and --tls-key, or --tls letsencrypt"
+        tls=kept
+      else
+        # Let's Encrypt signs for what the internet leads to.
+        local at="${public_address:-$(address_of "$console")}"
+        if [ -z "$at" ] || is_private "$at"; then tls=self-signed; else tls=letsencrypt; fi
+      fi ;;
+    *) die "--tls takes letsencrypt or self-signed" ;;
+  esac
+  if [ "$tls" = letsencrypt ]; then
+    [ -n "$acme_email" ] || acme_email=$(sed -n 's/^ACME_CONTACT_EMAIL=//p' "$env" | tail -1)
+    [ -n "$acme_email" ] || acme_email=$(platform_db "SELECT email FROM accounts ORDER BY created_at LIMIT 1")
+    [[ "$acme_email" =~ ^[^@[:space:],]+@[^@[:space:],]+\.[^@[:space:],]+$ ]] || die "give --acme-email <address> for Let's Encrypt"
+  fi
+  echo "This server moves to other names. Everything on it stays."
+  printf '  %-8s %s  (now %s)\n' console "$console" "$was_console" apps "*.apps.$domain" "*.apps.$was_domain" \
+    sign-in "*.auth.$domain" "*.auth.$was_domain"
+  echo "The apps start again, one environment after another. The present names go on for 90 days: a page"
+  echo "opened there leads to its new address."
+  if ! $yes; then
+    [ -t 0 ] || die "give --yes to move without a question"
+    local answer
+    read -r -p "Move now? [Y/n] " answer
+    [[ "$answer" =~ ^([Yy].*)?$ ]] || die "nothing changed"
+  fi
+
+  # 2. Everything is written before the one file changes that decides, backend.env; what was, is kept.
+  local kept="$ETC/names-before" registry started
+  started=$(date +%s)
+  rm -rf "$kept"
+  install -d -m 0700 "$kept"
+  cp -p "$env" "$d/cert.pem" "$d/key.pem" "$kept/"
+  [ ! -f "$REGISTRY_ETC/config.yml" ] || cp -p "$REGISTRY_ETC/config.yml" "$kept/"
+  case "$tls" in
+    files) install -m 0640 "$tls_cert" "$d/cert.pem" && install -m 0640 "$tls_key" "$d/key.pem" && own_certificate ;;
+    kept) ;;
+    *) make_self_signed "$domain" "$console" "$was_domain" "$was_console" ;;
+  esac
+  cp -p "$env" "$env.new"
+  restore_names "$env.new" "" "$domain" "$console"
+  sed -i '/^ACME_HOSTS=/d' "$env.new"
+  if [ "$tls" = letsencrypt ]; then
+    grep -q '^ACME_DIRECTORY_URL=' "$env.new" ||
+      echo "ACME_DIRECTORY_URL=https://acme-v02.api.letsencrypt.org/directory" >> "$env.new"
+    sed -i '/^ACME_CONTACT_EMAIL=/d' "$env.new"
+    printf '%s\n' "ACME_CONTACT_EMAIL=$acme_email" "ACME_HOSTS=true" >> "$env.new"
+  fi
+  registry=$(sed -n 's/^REGISTRY_HOST=//p' "$env.new" | tail -1)
+  [ ! -f "$REGISTRY_ETC/config.yml" ] || registry_named "$registry" "$url"
+  mv -T "$env.new" "$env"
+
+  log "restarting the control plane (requests wait, the apps run on)"
+  systemctl restart oxarium-backend
+  # The registry reads its configuration when somebody uses it next.
+  systemctl stop oxarium-registry.service 2>/dev/null || true
+  if ! healthy current 180 || [ "$(platform_db "SELECT names->>'console' FROM platform_installation")" != "$console" ]; then
+    log "the new names did not take: back to the ones before"
+    cp -p "$kept/backend.env" "$env.new" && mv -T "$env.new" "$env"
+    cp -p "$kept/cert.pem" "$kept/key.pem" "$d/"
+    [ ! -f "$kept/config.yml" ] || cp -p "$kept/config.yml" "$REGISTRY_ETC/config.yml"
+    systemctl restart oxarium-backend
+    systemctl stop oxarium-registry.service 2>/dev/null || true
+    healthy current 180 || die "the backend does not start with the names before either (journalctl -u oxarium-backend)"
+    rm -rf "$kept"
+    die "this server has its names from before (why: journalctl -u oxarium-backend)"
+  fi
+  rm -rf "$kept"
+
+  log "waiting for the edge to know the new names"
+  local deadline=$((SECONDS + 120))
+  until curl -ksf -m 5 --connect-to "$console:443:$address:443" -o /dev/null "https://$console/healthz"; do
+    [ $SECONDS -lt $deadline ] || die "the console does not answer as $console yet (journalctl -u oxarium-node -u oxarium-backend)"
+    sleep 1
+  done
+  [ "$tls" != letsencrypt ] || await_certificate "$console" "$address" "$started"
+
+  echo
+  echo "The console is at $url now: sign in again there."
+  if [ -n "$CERTIFICATE" ]; then
+    echo "$CERTIFICATE"
+  elif [ "$tls" = self-signed ]; then
+    echo "  Self-signed: browsers warn until they trust $d/ca.pem (sha256 $(openssl x509 -in "$d/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
+  fi
+  echo "  The apps are taking their new addresses, one environment after another."
+  echo "To be changed by you, where the address before is written down (it leads here for 90 days):"
+  written_elsewhere "$url" "$domain" "$port"
+}
+
+# Where a name leads, as this server sees it (an address leads to itself); nothing without a record.
+address_of() { getent ahostsv4 "$1" | awk 'NR == 1 {print $1}' || true; }
+
+# Whether the names of a domain lead to this server. The console's old address sends people to the
+# new one, so with names that lead elsewhere nobody would reach the console any more.
+names_lead_here() { # domain console addresses
+  local probe name shown at here trouble=false
+  probe=check-$(openssl rand -hex 4)
+  # Its own addresses; behind address translation also the one that its present names lead to, and the
+  # one that others see.
+  here=" $(ip -o -4 addr show scope global | awk '{sub("/.*", "", $4); print $4}' | tr '\n' ' ')$3 $(address_of "$(console_host_of "$ETC/backend.env")") "
+  ! is_private "$(default_address)" ||
+    here+="$(curl -sf -m 5 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' || true) "
+  for name in "$2" "$probe.apps.$1" "$probe.auth.$1"; do
+    shown=${name/#$probe/\*}
+    at=$(address_of "$name")
+    if [ -z "$at" ]; then
+      echo "  $shown: no DNS record"
+      trouble=true
+    elif [[ "$here" != *" $at "* ]]; then
+      echo "  $shown leads to $at, which this server does not know as its own"
+      trouble=true
+    fi
+  done
+  ! $trouble || die "nothing changed. $2, *.apps.$1 and *.auth.$1 have to lead to this server first: three DNS
+records of type A (at Cloudflare as 'DNS only', the grey cloud). New ones can take some minutes to be seen. When
+they lead here in a way that this server cannot see (a load balancer, your network's own DNS): --no-dns-check"
+}
+
+# Whether a key is the one of a certificate.
+belongs() { # cert_file key_file
+  local public
+  public=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null) &&
+    [ "$public" = "$(openssl pkey -in "$2" -passin pass: -pubout 2>/dev/null)" ]
+}
+
+# Whether a certificate is for all names of a domain.
+covers() { # cert_file domain console_host
+  local host
+  for host in "$3" "a.apps.$2" "a.auth.$2"; do
+    if is_ipv4 "$host"; then
+      openssl x509 -in "$1" -noout -checkip "$host" 2>/dev/null | grep -q 'does match' || return 1
+    else
+      openssl x509 -in "$1" -noout -checkhost "$host" 2>/dev/null | grep -q 'does match' || return 1
+    fi
+  done
+}
+
+# Where people wrote this server's addresses down outside of it, with what belongs there now.
+written_elsewhere() { # console_url domain port
+  local provider workspace slug key id
+  echo "  - oxa on your computers and in GitHub Actions: OXA_API_URL=$1"
+  for provider in github google; do
+    if grep -q "^${provider^^}_OAUTH_CLIENT_ID=." "$ETC/backend.env" ||
+      [ "$(platform_db "SELECT count(*) FROM instance_settings WHERE settings_group = 'oauth' AND vals ? '${provider}_client_id'")" != 0 ]; then
+      echo "  - signing in to the console with ${provider^}: its callback is $1/v1/auth/oauth/$provider/callback"
+    fi
+  done
+  [ "$(platform_db "SELECT count(*) FROM instance_secrets WHERE name = 'github-app'")" = 0 ] ||
+    echo "  - your GitHub App: its homepage is $1, its webhook $1/webhooks/github, its setup URL $1/github/setup"
+  while IFS='|' read -r workspace slug key; do
+    echo "  - sign-in with ${key#custom-} in $workspace: the callback is https://$slug.auth.$2${3:+:$3}/signin/$key/callback"
+  done < <(platform_db "SELECT w.name, w.slug, p.key FROM workspaces w JOIN (
+      SELECT workspace_id, 'google' AS key FROM workspace_auth WHERE google_client_id IS NOT NULL
+      UNION ALL SELECT workspace_id, key FROM auth_providers WHERE client_id IS NOT NULL) p ON p.workspace_id = w.id
+    ORDER BY w.slug, p.key")
+  while IFS='|' read -r workspace slug key id; do
+    echo "  - payments with $key in $workspace: the webhook is https://$slug.auth.$2${3:+:$3}/webhooks/$id"
+  done < <(platform_db "SELECT w.name, w.slug, c.provider, c.id FROM workspaces w
+    JOIN billing_connections c ON c.workspace_id = w.id WHERE c.provider <> 'manual' ORDER BY w.slug, c.provider")
+}
+
 # --- upgrade, rollback --------------------------------------------------------
 
 # Transparent huge pages only where a program asks for them (madvise), at every start of the machine:
@@ -1529,6 +1781,7 @@ cmd_status() {
   # What release.env says runs: the platform backup records it too.
   [ ! -f "$ETC/release.env" ] || echo "release.env: $(sed -n 's/^OXARIUM_RELEASE=//p' "$ETC/release.env")"
   [ ! -r "$ETC/backend.env" ] || echo "console: $(sed -n 's/^PUBLIC_DASHBOARD_URL=//p' "$ETC/backend.env" | tail -1)"
+  former_names
   for u in postgresql@$PG_MAJOR-main containerd oxarium-backend oxarium-node $([ -f "$UNITS/oxarium-analytics.service" ] && echo oxarium-analytics); do
     state=$(systemctl is-active "$u" 2>/dev/null || true)
     # The node agent stops containerd while no container changes (containerd_idle_stop_seconds).
@@ -1544,6 +1797,14 @@ cmd_status() {
   platform_backup_status
   printf '  %-24s %s\n' health "$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null || echo unreachable)"
   status_memory
+}
+
+# The names that this server had and that still lead to it.
+former_names() {
+  platform_db "SELECT format('was at:  %s, *.%s (these lead here until %s)', f->'names'->>'console', f->'names'->>'apps',
+      left(f->>'until', 10))
+    FROM platform_installation, jsonb_array_elements(former_names) f
+    WHERE (f->>'until')::timestamptz > now()" 2>/dev/null || true
 }
 
 # PSS of the processes in a cgroup and below (KiB): shared pages are counted once, split among
@@ -2307,6 +2568,7 @@ case "${1:-}" in
   rollback) shift; cmd_rollback ;;
   status) shift; cmd_status ;;
   certificates) shift; cmd_certificates "$@" ;;
+  domain) shift; cmd_domain "$@" ;;
   preflight) if [ "${2:-}" = restore ]; then restore_preflight; else preflight; fi ;;
   garage-dry-run) shift; cmd_garage_dry_run "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
@@ -2314,5 +2576,5 @@ case "${1:-}" in
   recovery-key) shift; cmd_recovery_key "$@" ;;
   restore) shift; cmd_restore "$@" ;;
   -h | --help | "") sed -n '2,/^# A release is/p' "$0" | sed '$d' ;;
-  *) die "unknown command: $1 (install, upgrade, rollback, status, certificates, backup, recovery-key, restore, uninstall)" ;;
+  *) die "unknown command: $1 (install, upgrade, rollback, status, certificates, domain, backup, recovery-key, restore, uninstall)" ;;
 esac
