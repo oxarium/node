@@ -1377,7 +1377,7 @@ cmd_install() {
     echo "  Self-signed: browsers warn until they trust $ETC/tls/ca.pem (sha256 $(openssl x509 -in "$ETC/tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
   fi
   ! $local_s3 || echo "  Backups go to Garage on this server: they are lost with its disk. Copy them off the server, or move to a bucket elsewhere."
-  $storage || echo "  No bucket yet: databases run without backups, and the console shows no app logs. Set one any time with 'oxa settings storage'."
+  $storage || echo "  No bucket yet: databases run without backups, and the console shows no app logs. Set one any time with 'oxa settings storage'; the console then asks about the recovery key."
   # The accounts, mail and certificates came back with the backup; restore says the rest.
   [ -z "$RESTORE_DIR" ] || return 0
   [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
@@ -1388,7 +1388,8 @@ cmd_install() {
     echo "  Create the owner account (the link works once):"
     echo "    $console/setup#token=$setup_token"
   fi
-  platform_key_notice
+  # Without a bucket there is nothing yet that the key could open.
+  ! $storage || platform_key_notice
 }
 
 # --- upgrade, rollback --------------------------------------------------------
