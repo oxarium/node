@@ -156,6 +156,13 @@ pub fn restart_hash(spec: &PostgresSpec) -> String {
     data_encoding::HEXLOWER.encode(&h.finalize()[..16])
 }
 
+/// A database's memory: `memory.low` is what it is guaranteed (`memory_bytes`, what its
+/// settings follow), `memory.max` its limit (`memory_max_bytes`, else the same). Not part of
+/// [`restart_hash`]: both are written to the running task.
+fn set_memory(cgroup: Option<&std::path::Path>, spec: &PostgresSpec) {
+    crate::cgroup::set_memory(cgroup, spec.resources.memory_bytes, Some(spec.resources.memory_limit()));
+}
+
 /// The label of containers created by agents before `pg-v2` (it covered
 /// `settings` too). An adopted container with this label for the current
 /// spec is current: upgrading the agent restarts nothing.
@@ -1200,6 +1207,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // A new task has a new cgroup: its kills count from here.
         self.oom_seen = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
         crate::cgroup::set_cpu_weight(cgroup.as_deref(), d.spec.resources.cpu_millis, false);
+        set_memory(cgroup.as_deref(), &d.spec);
         self.activity.clear();
         let replaying = restoring && !d.spec.verifying();
         self.boost = Some(if replaying {
@@ -1709,6 +1717,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     async fn converge_running(&mut self, d: &PgDesired) {
         if self.files_dirty {
+            // The limit and the guarantee are written to the running task: a change restarts nothing.
+            if let Some(c) = &self.container {
+                set_memory(self.ctx.runtime.cgroup_dir(&c.id).as_deref(), &d.spec);
+            }
             match self.write_files(d, false) {
                 Ok(changed) => {
                     self.files_dirty = false;
@@ -1884,8 +1896,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return;
         };
         let now = Instant::now();
+        // What is really in use: the page cache is no need for memory, the kernel takes it back
+        // as soon as anything else asks (fleet-protocol.md).
+        let cache = self.ctx.runtime.cgroup_dir(&c.id).as_deref().and_then(crate::cgroup::page_cache_bytes);
         let r = &mut self.persisted.report;
-        r.memory_bytes = Some(usage.memory_bytes);
+        r.memory_bytes = Some(usage.memory_bytes.saturating_sub(cache.unwrap_or(0)));
         if let Some((at, before)) = self.last_cpu {
             let wall = now.duration_since(at).as_micros().max(1) as u64;
             let used = usage.cpu_usage_usec.saturating_sub(before);
@@ -2742,6 +2757,10 @@ mod tests {
         v = sample();
         v["resources"]["memory_bytes"] = serde_json::json!(536_870_912u64);
         assert_ne!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
+        // The limit above the guarantee is written to the running task: no restart.
+        v = sample();
+        v["resources"]["memory_max_bytes"] = serde_json::json!(2_147_483_648u64);
+        assert_eq!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
     }
 
     #[test]

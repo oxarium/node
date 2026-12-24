@@ -245,6 +245,11 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
     for (name, value) in &spec.settings {
         let _ = writeln!(out, "{name} = '{value}'");
     }
+    // A limit above the guarantee is page cache the planner may count on: three quarters of it,
+    // after the spec's settings so that it wins (a reload; the rest stays bound to memory_bytes).
+    if let Some(max) = spec.resources.memory_max_bytes {
+        let _ = writeln!(out, "effective_cache_size = '{}MB'", (max / 4 * 3) >> 20);
+    }
     let _ = writeln!(out, "include_if_exists = '{MOUNT}/conf/restore.conf'");
     out
 }
@@ -480,6 +485,20 @@ mod tests {
 
     use crate::postgres::spec::parse_postgres_spec;
     use crate::postgres::spec::tests::{ENC_KEY, S3_SECRET, sample};
+
+    #[test]
+    fn the_planner_counts_on_three_quarters_of_the_limit() {
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!postgresql_conf(&spec, Ipv4Addr::LOCALHOST).contains("effective_cache_size"), "absent: the settings'");
+        let mut v = sample();
+        v["settings"]["effective_cache_size"] = serde_json::json!("192MB");
+        v["resources"]["memory_max_bytes"] = serde_json::json!(2_147_483_648u64);
+        let conf = postgresql_conf(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}")), Ipv4Addr::LOCALHOST);
+        // Later lines win: the limit's after the spec's; shared_buffers stays the spec's.
+        assert!(conf.contains("effective_cache_size = '192MB'") && conf.contains("effective_cache_size = '1536MB'"));
+        assert!(conf.find("effective_cache_size = '192MB'") < conf.find("effective_cache_size = '1536MB'"));
+        assert!(conf.contains("shared_buffers = '32MB'"));
+    }
 
     #[test]
     fn conf_and_hba() {
