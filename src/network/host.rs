@@ -151,6 +151,9 @@ fn at_most(current: u64, ceiling: u64) -> Option<u64> {
     (current > ceiling).then_some(ceiling)
 }
 
+/// What a setting should become from what it is; `None`: it stays.
+type Target = fn(u64) -> Option<u64>;
+
 /// Writes `path` when `target` says so. `Ok(None)`: nothing to do.
 fn adjust_sysctl(path: &Path, target: impl Fn(u64) -> Option<u64>) -> Result<Option<u64>, String> {
     let current = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -167,7 +170,7 @@ fn adjust_sysctl(path: &Path, target: impl Fn(u64) -> Option<u64>) -> Result<Opt
 /// effort like [`enable_request_migration`]: a warning, never a failed start.
 fn tune_conntrack() {
     static WARNED: std::sync::Once = std::sync::Once::new();
-    let settings: [(&str, fn(u64) -> Option<u64>); 2] = [
+    let settings: [(&str, Target); 2] = [
         ("/proc/sys/net/netfilter/nf_conntrack_max", |v| at_least(v, CONNTRACK_MAX)),
         ("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait", |v| at_most(v, CONNTRACK_TIME_WAIT_S)),
     ];
