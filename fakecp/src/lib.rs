@@ -806,13 +806,18 @@ impl Handle {
         logs::tail_lines(&self.inner.logs)
     }
 
-    /// `{ chunk_requests, tail_requests, storage_available }`.
+    /// `{ chunk_requests, refused, tail_requests, storage_available }`.
     pub fn log_stats(&self) -> Value {
         logs::stats(&self.inner.logs)
     }
 
     pub fn set_log_storage_available(&self, available: bool) {
         logs::set_storage_available(&self.inner.logs, available);
+    }
+
+    /// `false`: a control plane without log storage, which refuses every chunk (501).
+    pub fn set_log_storage_configured(&self, configured: bool) {
+        logs::set_storage_configured(&self.inner.logs, configured);
     }
 
     pub fn desired(&self, node_id: &str) -> Option<Value> {

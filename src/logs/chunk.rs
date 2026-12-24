@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Contract: 64 MiB of unsent chunks on disk.
 pub const MAX_PENDING_BYTES: u64 = 64 * 1024 * 1024;
+const DISK_BLOCK: u64 = 4096;
 
 /// What `POST /agent/v1/logs/chunks` is told about a chunk.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +40,16 @@ pub struct Chunk {
     /// File name without extension.
     pub name: String,
     pub meta: ChunkMeta,
+}
+
+impl Chunk {
+    /// What it takes on the disk: whole blocks, and its meta file. An app that
+    /// prints a line now and then closes a chunk of 200 bytes a minute: counted
+    /// by those, the cap would let hundreds of thousands of files wait, and as
+    /// many entries in memory.
+    fn on_disk(&self) -> u64 {
+        self.meta.bytes.next_multiple_of(DISK_BLOCK) + DISK_BLOCK
+    }
 }
 
 /// A reader or writer that remembers its first error and then behaves as
@@ -99,8 +110,10 @@ pub fn compress_file(source: &Path, target: &Path) -> io::Result<u64> {
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Chunk>,
+    /// On the disk ([`Chunk::on_disk`]).
     bytes: u64,
     next_seq: u64,
+    /// For the cap, since the last upload.
     dropped_chunks: u64,
 }
 
@@ -156,7 +169,7 @@ impl ChunkStore {
             }
         }
         found.sort_by(|a, b| a.name.cmp(&b.name));
-        let bytes = found.iter().map(|c| c.meta.bytes).sum();
+        let bytes = found.iter().map(Chunk::on_disk).sum();
         // Names sort by their sequence number: continue after the highest.
         let next_seq = found
             .iter()
@@ -217,9 +230,10 @@ impl ChunkStore {
             return Err(e);
         }
         {
+            let chunk = Chunk { name, meta };
             let mut inner = self.lock();
-            inner.bytes += meta.bytes;
-            inner.chunks.push_back(Chunk { name, meta });
+            inner.bytes += chunk.on_disk();
+            inner.chunks.push_back(chunk);
         }
         self.enforce_cap();
         Ok(())
@@ -230,37 +244,45 @@ impl ChunkStore {
         let _ = std::fs::remove_file(self.meta_path(name));
     }
 
-    /// Drops the oldest chunks beyond the cap.
+    /// Drops the oldest chunks beyond the cap; said once per outage.
     fn enforce_cap(&self) {
         let mut removed = Vec::new();
-        {
+        let first = {
             let mut inner = self.lock();
+            let first = inner.dropped_chunks == 0;
             while inner.bytes > self.max_bytes {
                 let Some(chunk) = inner.chunks.pop_front() else { break };
-                inner.bytes = inner.bytes.saturating_sub(chunk.meta.bytes);
+                inner.bytes = inner.bytes.saturating_sub(chunk.on_disk());
                 inner.dropped_chunks += 1;
                 removed.push(chunk);
             }
+            first
+        };
+        if first && !removed.is_empty() {
+            tracing::warn!("log storage is unreachable and the node holds its limit of chunks; dropping the oldest");
         }
         for chunk in removed {
-            tracing::warn!(
-                instance = %chunk.meta.instance_id,
-                lines = chunk.meta.lines,
-                "log storage is unreachable and the node holds its limit of chunks; dropping the oldest"
-            );
             self.remove_files(&chunk.name);
         }
     }
 
-    /// The oldest chunk that was not uploaded yet, skipping `skip` names.
-    pub fn next_to_upload(&self, skip: &[String]) -> Option<Chunk> {
-        self.lock().chunks.iter().find(|c| c.meta.chunk_id.is_none() && !skip.contains(&c.name)).cloned()
+    /// The newest chunk that was not uploaded yet: after an outage people look
+    /// for what happens now, and the backlog follows.
+    pub fn next_to_upload(&self) -> Option<Chunk> {
+        self.lock().chunks.iter().rfind(|c| c.meta.chunk_id.is_none()).cloned()
+    }
+
+    /// The chunks that were not uploaded yet, oldest first.
+    #[cfg(test)]
+    pub fn waiting(&self) -> Vec<Chunk> {
+        self.lock().chunks.iter().filter(|c| c.meta.chunk_id.is_none()).cloned().collect()
     }
 
     /// Records the id the control plane gave an uploaded chunk.
     pub fn mark_uploaded(&self, name: &str, chunk_id: &str) {
         let meta = {
             let mut inner = self.lock();
+            inner.dropped_chunks = 0;
             let Some(chunk) = inner.chunks.iter_mut().find(|c| c.name == name) else { return };
             chunk.meta.chunk_id = Some(chunk_id.to_owned());
             chunk.meta.clone()
@@ -277,10 +299,25 @@ impl ChunkStore {
             let mut inner = self.lock();
             let Some(at) = inner.chunks.iter().position(|c| c.name == name) else { return };
             if let Some(chunk) = inner.chunks.remove(at) {
-                inner.bytes = inner.bytes.saturating_sub(chunk.meta.bytes);
+                inner.bytes = inner.bytes.saturating_sub(chunk.on_disk());
             }
         }
         self.remove_files(name);
+    }
+
+    /// Removes every chunk that was not uploaded: there is no storage for them.
+    pub fn discard_waiting(&self) {
+        let waiting = {
+            let mut inner = self.lock();
+            let (kept, waiting): (VecDeque<Chunk>, VecDeque<Chunk>) =
+                inner.chunks.drain(..).partition(|c| c.meta.chunk_id.is_some());
+            inner.bytes = kept.iter().map(Chunk::on_disk).sum();
+            inner.chunks = kept;
+            waiting
+        };
+        for chunk in waiting {
+            self.remove_files(&chunk.name);
+        }
     }
 
     /// Ids of uploaded chunks, for the `log_chunks` list of a report (at
@@ -301,7 +338,7 @@ impl ChunkStore {
             let mut freed = 0;
             for chunk in inner.chunks.drain(..) {
                 if chunk.meta.chunk_id.as_ref().is_some_and(|id| ids.contains(id)) {
-                    freed += chunk.meta.bytes;
+                    freed += chunk.on_disk();
                     done.push(chunk.name);
                 } else {
                     kept.push_back(chunk);
@@ -315,7 +352,7 @@ impl ChunkStore {
         }
     }
 
-    /// `(chunks, bytes, chunks dropped for the cap)`.
+    /// `(chunks, bytes on the disk, chunks dropped for the cap since the last upload)`.
     pub fn stats(&self) -> (usize, u64, u64) {
         let inner = self.lock();
         (inner.chunks.len(), inner.bytes, inner.dropped_chunks)
@@ -363,14 +400,14 @@ mod tests {
         let source = spool(dir.path(), &content);
         store.close(&source, meta(A)).unwrap_or_else(|e| panic!("{e}"));
         assert!(!source.exists());
-        let chunk = store.next_to_upload(&[]).unwrap_or_else(|| panic!("no chunk"));
+        let chunk = store.next_to_upload().unwrap_or_else(|| panic!("no chunk"));
         assert_eq!(chunk.meta.instance_id, A);
         assert!(chunk.meta.bytes > 0 && chunk.meta.bytes < content.len() as u64 / 10, "{}", chunk.meta.bytes);
         assert_eq!(decompress(&store.path_of(&chunk)), content);
         assert!(store.uploaded(10).is_empty());
 
         store.mark_uploaded(&chunk.name, "chunk-1");
-        assert!(store.next_to_upload(&[]).is_none());
+        assert!(store.next_to_upload().is_none());
         assert_eq!(store.uploaded(10), vec!["chunk-1".to_owned()]);
         // A restart keeps the id: the chunk is confirmed, not uploaded again.
         let reopened =
@@ -395,21 +432,38 @@ mod tests {
             x ^= x << 17;
             noise.extend_from_slice(&x.to_le_bytes());
         }
-        let store = ChunkStore::open(&dir.path().join("chunks"), 80 * 1024).unwrap_or_else(|e| panic!("{e}"));
+        let store = ChunkStore::open(&dir.path().join("chunks"), 96 * 1024).unwrap_or_else(|e| panic!("{e}"));
         for instance in [A, B, A] {
             store.close(&spool(dir.path(), &noise), meta(instance)).unwrap_or_else(|e| panic!("{e}"));
         }
         let (chunks, bytes, dropped) = store.stats();
         assert_eq!((chunks, dropped), (2, 1));
-        assert!(bytes <= 80 * 1024);
-        // The first chunk (of A) went; B's is now the oldest.
-        assert_eq!(store.next_to_upload(&[]).map(|c| c.meta.instance_id), Some(B.to_owned()));
+        assert!(bytes <= 96 * 1024);
+        // The first chunk (of A) went; B's is now the oldest, and the newest is uploaded first.
+        let of = |chunks: Vec<Chunk>| chunks.into_iter().map(|c| c.meta.instance_id).collect::<Vec<_>>();
+        assert_eq!(of(store.waiting()), [B, A]);
+        assert_eq!(store.next_to_upload().map(|c| c.meta.instance_id), Some(A.to_owned()));
         // Sequence numbers continue after a restart.
-        let reopened = ChunkStore::open(&dir.path().join("chunks"), 80 * 1024).unwrap_or_else(|e| panic!("{e}"));
+        let reopened = ChunkStore::open(&dir.path().join("chunks"), 96 * 1024).unwrap_or_else(|e| panic!("{e}"));
         reopened.close(&spool(dir.path(), b"x\n"), meta(B)).unwrap_or_else(|e| panic!("{e}"));
-        let skip: Vec<String> = Vec::new();
-        assert_eq!(reopened.next_to_upload(&skip).map(|c| c.meta.instance_id), Some(B.to_owned()));
-        assert_eq!(reopened.stats().0, 3);
+        assert_eq!(of(reopened.waiting()), [B, A, B]);
+        // No storage at all: only what was uploaded and waits for its confirmation stays.
+        let newest = reopened.next_to_upload().unwrap_or_else(|| panic!("no chunk"));
+        assert!(newest.meta.bytes < 100, "{newest:?}");
+        reopened.mark_uploaded(&newest.name, "chunk-1");
+        reopened.discard_waiting();
+        assert_eq!(reopened.stats(), (1, 2 * DISK_BLOCK, 0));
+        assert_eq!(std::fs::read_dir(dir.path().join("chunks")).map(|d| d.count()).unwrap_or(9), 2);
+    }
+
+    #[test]
+    fn small_chunks_count_as_the_disk_counts_them() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let store = ChunkStore::open(&dir.path().join("chunks"), 10 * DISK_BLOCK).unwrap_or_else(|e| panic!("{e}"));
+        for _ in 0..20 {
+            store.close(&spool(dir.path(), b"tick\n"), meta(A)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert_eq!(store.stats(), (5, 10 * DISK_BLOCK, 15));
     }
 
     #[test]

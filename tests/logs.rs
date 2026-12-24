@@ -1,8 +1,9 @@
 //! Instance logs end to end against the fake control plane: chunks are
-//! requested, uploaded to storage and confirmed in a report; storage being
-//! down keeps them on the node; the live tail streams lines while
-//! `log_tails` lists the instance; an agent restart neither loses nor
-//! repeats lines; nothing of the lines reaches the agent's own log.
+//! requested, uploaded to storage and confirmed in a report; they wait on the
+//! node while storage is down, and not when there is none; the live tail
+//! streams lines while `log_tails` lists the instance; an agent restart
+//! neither loses nor repeats lines; nothing of the lines reaches the agent's
+//! own log.
 
 mod common;
 
@@ -179,6 +180,16 @@ async fn chunks_are_uploaded_and_confirmed_and_lines_are_tailed() {
         (cp.log_lines(INSTANCE).ok()?.len() == 4 && files(&chunk_dir).is_empty()).then_some(())
     })
     .await;
+
+    // A control plane without any log storage: nothing waits on the node.
+    cp.set_log_storage_configured(false);
+    append(&stdout, "nobody keeps this\n");
+    eventually("a chunk refused and dropped", WAIT, || {
+        (cp.log_stats()["refused"].as_u64() >= Some(1) && files(&chunk_dir).is_empty()).then_some(())
+    })
+    .await;
+    // One that comes later gets the next lines.
+    cp.set_log_storage_configured(true);
 
     // 4. Live tail: lines arrive within the request, not at its end.
     let until = (OffsetDateTime::now_utc() + Duration::from_secs(120))

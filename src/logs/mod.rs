@@ -10,7 +10,8 @@
 //! * The uploader asks the control plane for an upload URL per chunk
 //!   (`POST /agent/v1/logs/chunks`), `PUT`s the chunk to storage
 //!   ([`upload`]) and the reporter confirms it in the next report
-//!   (`log_chunks`). At most 64 MiB of chunks wait on the node.
+//!   (`log_chunks`). At most 64 MiB of chunks wait on the node, and none
+//!   when the control plane has no log storage.
 //! * While the desired state lists an instance in `log_tails`, its new
 //!   lines also go to `POST /agent/v1/logs/tail`, flushed every 500 ms, one
 //!   request for at most 55 s. The tail is best effort: when the request
@@ -248,6 +249,8 @@ enum UploadError {
     /// The control plane keeps no logs for this instance (`404`: a system
     /// workload or a database, contract "Logs"); its output stays local.
     NotTaken,
+    /// The control plane has no log storage (yet, `501`).
+    NoStorage,
     /// The control plane will never take this chunk.
     Rejected(String),
     Retry(String),
@@ -281,6 +284,7 @@ async fn upload_one<U: Upstream>(
             }
             return Err(match e {
                 ApiError::Http { status: 404, .. } => UploadError::NotTaken,
+                ApiError::Http { status: 501, .. } => UploadError::NoStorage,
                 // The chunk is refused for good.
                 ApiError::Http { status: 400 | 410 | 413 | 422, .. } => UploadError::Rejected(e.to_string()),
                 _ => UploadError::Retry(e.to_string()),
@@ -322,10 +326,11 @@ impl NotTaken {
     }
 }
 
-/// Uploads closed chunks, oldest first, one at a time.
+/// Uploads closed chunks, newest first, one at a time.
 async fn upload_loop<U: Upstream>(store: ChunkStore, uploader: Uploader, upstream: Arc<U>, wake: Arc<Notify>) {
-    let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(300));
+    let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
     let mut failing = false;
+    let mut no_storage = false;
     let mut rejected = 0u64;
     let mut not_taken = NotTaken::default();
     loop {
@@ -333,7 +338,7 @@ async fn upload_loop<U: Upstream>(store: ChunkStore, uploader: Uploader, upstrea
             () = wake.notified() => {}
             () = tokio::time::sleep(UPLOAD_IDLE) => {}
         }
-        while let Some(chunk) = store.next_to_upload(&[]) {
+        while let Some(chunk) = store.next_to_upload() {
             // Asked once: later chunks of such an instance are not offered.
             if not_taken.contains(&chunk.meta.instance_id, Instant::now()) {
                 let (store, name) = (store.clone(), chunk.name.clone());
@@ -346,7 +351,16 @@ async fn upload_loop<U: Upstream>(store: ChunkStore, uploader: Uploader, upstrea
                         tracing::info!("log chunks are being uploaded again");
                     }
                     failing = false;
+                    no_storage = false;
                     backoff.reset();
+                }
+                Err(UploadError::NoStorage) => {
+                    if !no_storage {
+                        tracing::info!("the control plane has no log storage; output stays in the local log");
+                    }
+                    no_storage = true;
+                    let store = store.clone();
+                    let _ = tokio::task::spawn_blocking(move || store.discard_waiting()).await;
                 }
                 Err(UploadError::NotTaken) => {
                     tracing::debug!(
@@ -358,8 +372,6 @@ async fn upload_loop<U: Upstream>(store: ChunkStore, uploader: Uploader, upstrea
                     let _ = tokio::task::spawn_blocking(move || store.discard(&name)).await;
                 }
                 Err(UploadError::Rejected(why)) => {
-                    // Said once: a control plane without log storage
-                    // answers every chunk like this.
                     if rejected == 0 {
                         tracing::warn!(
                             instance = %chunk.meta.instance_id,

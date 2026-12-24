@@ -522,9 +522,7 @@ mod tests {
 
         fn chunk_lines(&self) -> Vec<(ChunkMeta, Vec<serde_json::Value>)> {
             let mut all = Vec::new();
-            let mut skip = Vec::new();
-            while let Some(chunk) = self.store.next_to_upload(&skip) {
-                skip.push(chunk.name.clone());
+            for chunk in self.store.waiting() {
                 let file = std::fs::File::open(self.store.path_of(&chunk)).unwrap_or_else(|e| panic!("{e}"));
                 let mut text = String::new();
                 ruzstd::decoding::StreamingDecoder::new(file)
@@ -708,7 +706,7 @@ mod tests {
         let reopened =
             Collector::open(&logs, &spool, store.clone(), Duration::from_secs(60)).unwrap_or_else(|e| panic!("{e}"));
         drop(reopened);
-        let chunk = store.next_to_upload(&[]).unwrap_or_else(|| panic!("no chunk"));
+        let chunk = store.next_to_upload().unwrap_or_else(|| panic!("no chunk"));
         assert_eq!((chunk.meta.instance_id.as_str(), chunk.meta.lines), (A, 2));
         assert!(chunk.meta.first_ts < chunk.meta.last_ts);
         assert_eq!(std::fs::read_dir(&spool).map(|d| d.count()).unwrap_or(9), 0);

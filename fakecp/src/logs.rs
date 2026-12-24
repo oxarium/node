@@ -37,6 +37,9 @@ pub(crate) struct Logs {
     /// Grants handed out, per instance (a chunk asked for twice counts twice).
     requests: u64,
     storage_down: bool,
+    /// No log storage is configured: every chunk is refused with 501.
+    no_storage: bool,
+    refused: u64,
     tail: Vec<Value>,
     tail_requests: u64,
     started: Option<Instant>,
@@ -90,6 +93,10 @@ pub(crate) async fn chunk_request(
     let id = uuid();
     let signature = data_encoding::HEXLOWER.encode(&random_bytes::<16>());
     let mut logs = lock(&inner.logs);
+    if logs.no_storage {
+        logs.refused += 1;
+        return problem(StatusCode::NOT_IMPLEMENTED, "not_supported");
+    }
     if logs.chunks.len() >= MAX_CHUNKS {
         logs.chunks.remove(0);
     }
@@ -244,9 +251,18 @@ pub(crate) fn set_storage_available(logs: &LogState, available: bool) {
     lock(logs).storage_down = !available;
 }
 
+pub(crate) fn set_storage_configured(logs: &LogState, configured: bool) {
+    lock(logs).no_storage = !configured;
+}
+
 pub(crate) fn stats(logs: &LogState) -> Value {
     let logs = lock(logs);
-    json!({ "chunk_requests": logs.requests, "tail_requests": logs.tail_requests, "storage_available": !logs.storage_down })
+    json!({
+        "chunk_requests": logs.requests,
+        "refused": logs.refused,
+        "tail_requests": logs.tail_requests,
+        "storage_available": !logs.storage_down,
+    })
 }
 
 // --- admin -----------------------------------------------------------------
