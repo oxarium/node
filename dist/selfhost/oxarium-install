@@ -167,7 +167,8 @@ apt_get() {
     told=true
     sleep 3
   done
-  [ -z "$out" ] || printf '%s\n' "$out" >&2
+  # Warnings only: on Ubuntu the rest is needrestart's report of the services it restarted.
+  grep -iE '^[WEN]: |warning|error|fail' <<<"$out" >&2 || true
 }
 
 fetch() { # url dest; a failed connection is retried too (curl 7.71+), the checksum still decides
