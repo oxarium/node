@@ -1192,6 +1192,7 @@ mod tests {
 
         use super::super::*;
         use super::{spec, spec_with};
+        use crate::postgres::instance::parse_activity;
         use crate::postgres::spec::PostgresSpec;
         use crate::postgres::sql;
         use crate::postgres::wire::{PgConn, PgError};
@@ -1244,6 +1245,10 @@ mod tests {
                         "max_connections=30",
                         "-c",
                         "track_functions=pl",
+                        "-c",
+                        "track_commit_timestamp=on",
+                        "-c",
+                        "compute_query_id=on",
                     ])
                     .stdout(Stdio::null())
                     .stderr(std::fs::File::create(dir.path().join("server.log")).unwrap())
@@ -2357,6 +2362,54 @@ mod tests {
             ok(&mut m, "CREATE TABLE plain (x int); ALTER TABLE plain DISABLE ROW LEVEL SECURITY;").await;
             ok(&mut m, "GRANT SELECT (tableoid) ON plain TO anon").await;
             assert!(!pg.yes(&column("anon", "public.plain", "tableoid", "SELECT")).await);
+        }
+
+        /// The agent goes on without the answer when one of its own statements fails, so nothing
+        /// but the database's log would tell of one that the server does not know.
+        #[tokio::test]
+        async fn the_server_knows_every_statement_of_the_agent() {
+            let Some(pg) = Server::start().await else { return };
+            let mut admin = pg.su_db(sql::ADMIN_DB).await;
+            for statement in [
+                sql::BYPASSING,
+                sql::MAIN_EXISTS,
+                sql::POSTGRES_EXISTS,
+                sql::WAL_POSITION,
+                sql::WAL_TAIL_MARK,
+                sql::STATS,
+                sql::ACTIVITY,
+                sql::IN_RECOVERY,
+                sql::SWITCH_WAL,
+                sql::CHECKPOINT,
+                sql::READY_SEGMENTS,
+                sql::RELOAD,
+                sql::PENDING_RESTART,
+                sql::TERMINATE_TENANTS,
+                sql::QUOTA_ON,
+                sql::QUOTA_OFF,
+                sql::VERIFY_STATEMENT_TIMEOUT,
+                sql::VERIFY_TABLES,
+                sql::VERIFY_LARGEST,
+                sql::VERIFY_SIZE,
+                sql::VERIFY_CHECKSUMS,
+            ] {
+                ok(&mut admin, statement).await;
+            }
+
+            // What a kill for memory reports: the statement that runs, by its id, and whose it is.
+            let mut busy = pg.tenant().await;
+            let busy = tokio::spawn(async move { busy.query("SELECT pg_sleep(30)", T).await.map(drop) });
+            let mut running = Vec::new();
+            for _ in 0..100 {
+                running = parse_activity(admin.query(sql::ACTIVITY, T).await.unwrap());
+                if !running.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            busy.abort();
+            assert_eq!(running.len(), 1, "{running:?}");
+            assert_eq!((running[0].usename.as_str(), running[0].queryid.is_some()), ("migration", true));
         }
 
         /// H11: what a migration with many GRANTs costs in a large database. Run after changes to

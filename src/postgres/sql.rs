@@ -451,7 +451,7 @@ pub const STATS: &str = "SELECT \
 
 /// What runs now, for the report of a later OOM kill: query id, duration
 /// and role of the longest-running client backends. Never query text.
-pub const ACTIVITY: &str = "SELECT queryid::text, \
+pub const ACTIVITY: &str = "SELECT query_id::text, \
     floor(extract(epoch FROM (clock_timestamp() - query_start)) * 1000)::bigint::text, usename \
     FROM pg_stat_activity WHERE backend_type = 'client backend' AND state <> 'idle' \
     AND pid <> pg_backend_pid() AND query_start IS NOT NULL ORDER BY query_start LIMIT 10";

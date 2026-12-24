@@ -320,7 +320,7 @@ fn record_retention(report: &mut PostgresReport, retention: Result<(), String>, 
 }
 
 /// Rows of [`sql::ACTIVITY`]: query id, duration in ms, role name.
-fn parse_activity(rows: Vec<super::wire::Row>) -> Vec<OomActivity> {
+pub(super) fn parse_activity(rows: Vec<super::wire::Row>) -> Vec<OomActivity> {
     rows.into_iter()
         .filter_map(|row| {
             let mut cells = row.into_iter();
