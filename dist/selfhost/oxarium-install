@@ -123,6 +123,7 @@ SECRETS=""
 # A restore's private directory (the key, the dump, backend.env) and the backup timer an upgrade
 # stopped: cleanup undoes both. YES: --yes, the recovery key is never printed.
 RESTORE_DIR=""
+RESTORE_MADE_PREFIX=false
 PLATFORM_TIMER_STOPPED=false
 YES=false
 cleanup() {
@@ -1734,6 +1735,8 @@ platform_cleanup() {
     PLATFORM_TIMER_STOPPED=false
   fi
   if [ -n "$RESTORE_DIR" ]; then rm -rf "$RESTORE_DIR"; fi
+  # A restore that ended before the install: the release it unpacked goes too.
+  if $RESTORE_MADE_PREFIX && [ ! -e "$PREFIX/current" ]; then rm -rf "$PREFIX"; fi
 }
 
 # `oxarium-install backup [--now] | --to <file>`
@@ -1916,6 +1919,10 @@ cmd_restore() {
 
   tmp_room
   tmpdir
+  # The release is read with jq, which a fresh server may lack: the one thing added before the
+  # backup is open.
+  command -v jq >/dev/null || { export DEBIAN_FRONTEND=noninteractive; apt_get update; apt_get install -y --no-install-recommends jq; }
+  [ -e "$PREFIX" ] || RESTORE_MADE_PREFIX=true
   local v
   v=$(stage_release "$from" "$version" "$base")
   local bin="$PREFIX/releases/$v/oxarium-backend"
