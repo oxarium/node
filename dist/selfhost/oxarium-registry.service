@@ -1,0 +1,56 @@
+[Unit]
+Description=Oxarium image registry (CNCF Distribution; started and ended by its proxy)
+Documentation=https://distribution.github.io/distribution/
+# Never started on its own: oxarium-registry-proxy.service brings it up with the first connection
+# and it ends with the proxy (BindsTo). Idle, nothing of it runs.
+BindsTo=oxarium-registry-proxy.service
+After=network-online.target oxarium-backend.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=oxarium-registry
+Group=oxarium-registry
+RuntimeDirectory=oxarium-registry
+RuntimeDirectoryMode=0750
+StateDirectory=oxarium/registry
+StateDirectoryMode=0700
+# The control plane's public keys, read before every start: a rotated key is in use at the next push.
+ExecStartPre=/usr/bin/curl -fsS --max-time 10 -o /run/oxarium-registry/jwks.json http://127.0.0.1:8080/v1/registry/jwks
+ExecStart=/usr/local/bin/oxarium-registry serve /etc/oxarium-registry/config.yml
+# The proxy does not retry: the start counts once the registry's socket is there (about 0.2 s).
+ExecStartPost=/bin/sh -c 'i=0; while [ ! -S /run/oxarium-registry/registry.sock ]; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done'
+TimeoutStopSec=30
+# A push never costs an app or the control plane its memory.
+MemoryMax=128M
+OOMScoreAdjust=500
+TasksMax=256
+LimitNOFILE=65536
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# Loopback only: the keys from the control plane; nothing else leaves the server.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

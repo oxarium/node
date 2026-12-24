@@ -1,0 +1,10 @@
+[Unit]
+Description=Oxarium image registry: the night's collection
+
+[Timer]
+OnCalendar=*-*-* 03:40
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

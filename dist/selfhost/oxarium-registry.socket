@@ -1,0 +1,15 @@
+[Unit]
+Description=Oxarium image registry (listens; the registry runs only while it is used)
+Documentation=https://github.com/oxarium/oxarium/blob/main/docs/install.md
+# self-host.md "The registry on the server". Loopback only: the HTTP router (the console's host,
+# path /v2/), containerd (pulls) and the control plane (retention) reach it; instances have
+# network namespaces of their own and do not. A connection starts oxarium-registry-proxy.service,
+# which starts the registry and ends 60 s after the last connection, taking it along.
+
+[Socket]
+ListenStream=127.0.0.1:5050
+NoDelay=yes
+Service=oxarium-registry-proxy.service
+
+[Install]
+WantedBy=sockets.target

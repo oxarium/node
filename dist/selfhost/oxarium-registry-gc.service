@@ -1,0 +1,37 @@
+[Unit]
+Description=Oxarium image registry: free the layers that retention deleted
+Documentation=https://distribution.github.io/distribution/about/garbage-collection/
+# self-host.md "Disk": with the socket closed, since a push during a collection could lose layers.
+# Skipped while the registry runs (somebody pushes or pulls): the next night takes it.
+ConditionPathExists=/etc/oxarium-registry/config.yml
+
+[Service]
+Type=oneshot
+User=oxarium-registry
+Group=oxarium-registry
+ExecCondition=+/bin/sh -c '! systemctl is-active -q oxarium-registry.service'
+ExecStartPre=+/bin/systemctl stop oxarium-registry.socket
+ExecStartPre=+/bin/sh -c '! systemctl is-active -q oxarium-registry.service'
+ExecStart=/usr/local/bin/oxarium-registry garbage-collect /etc/oxarium-registry/config.yml
+ExecStopPost=+/bin/systemctl start oxarium-registry.socket
+StateDirectory=oxarium/registry
+MemoryMax=128M
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
