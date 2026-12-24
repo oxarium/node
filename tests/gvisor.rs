@@ -1,0 +1,302 @@
+//! gVisor on a real kernel: what the agent asks of a sandbox holds, read from
+//! the kernel, and the agent ends a sandbox without asking it.
+//!
+//! - a started sandbox ends as a whole at an OOM (`memory.oom.group`) and
+//!   every process of it has the spec's `oom_score_adj`;
+//! - a sandbox whose sentry does not answer (SIGSTOP) still stops within its
+//!   grace time and 2 s;
+//! - a sandbox that crawls at its memory limit is seen by the crawl rule
+//!   (or killed by the kernel as a whole) and ended at once.
+//!
+//! Needs root, cgroup v2 and a containerd at `$OXA_TEST_CONTAINERD_SOCKET`
+//! whose PATH has runsc and its shim; ignored by default. CI runs it as root
+//! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), with the versions
+//! the installer pins.
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use oxarium_node::app::crawl::Crawl;
+use oxarium_node::cgroup::{memory_stall, oom_group, processes};
+use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
+use oxarium_node::runtime::{
+    BindMount, CreateRequest, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
+};
+use oxarium_node::validate::{ImageRef, parse_container_spec};
+use serde_json::json;
+
+const IMAGE: &str =
+    "docker.io/library/python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e";
+const MIB: u64 = 1 << 20;
+const SLEEP: &str = "import time\ntime.sleep(3600)\n";
+/// Takes memory a mebibyte at a time until SIGUSR1, then reads its own files
+/// for ever: at its limit, that is the crawl.
+const CRAWL: &str = r#"
+import os, signal, sys, time
+stop = False
+def enough(*_):
+    global stop
+    stop = True
+signal.signal(signal.SIGUSR1, enough)
+held = []
+while not stop:
+    b = bytearray(1 << 20)
+    for i in range(0, len(b), 4096):
+        b[i] = 1
+    held.append(b)
+    time.sleep(0.02)
+print("holding", len(held), "MiB", flush=True)
+files = [os.path.join(r, f) for p in sys.path if os.path.isdir(p) for r, _, fs in os.walk(p) for f in fs]
+while True:
+    for f in files:
+        try:
+            with open(f, "rb") as h:
+                h.read()
+        except OSError:
+            pass
+"#;
+
+fn ok<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> T {
+    r.unwrap_or_else(|e| panic!("{what}: {e}"))
+}
+
+/// A network namespace of the test's own: runsc takes the interfaces of the
+/// one it starts in, never the runner's.
+struct Netns(String);
+
+impl Netns {
+    fn new(name: &str) -> Self {
+        let _ = Command::new("ip").args(["netns", "del", name]).status();
+        assert!(ok(Command::new("ip").args(["netns", "add", name]).status(), "ip netns add").success());
+        Self(name.to_owned())
+    }
+
+    fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/run/netns/{}", self.0))
+    }
+}
+
+impl Drop for Netns {
+    fn drop(&mut self) {
+        let _ = Command::new("ip").args(["netns", "del", &self.0]).status();
+    }
+}
+
+struct Sandbox {
+    runtime: Containerd,
+    id: String,
+    _netns: Netns,
+    _dir: tempfile::TempDir,
+}
+
+impl Sandbox {
+    /// A gVisor app container running `script` under `memory` bytes, started.
+    async fn start(name: &str, script: &str, memory: u64) -> Self {
+        let socket =
+            std::env::var("OXA_TEST_CONTAINERD_SOCKET").unwrap_or_else(|_| "/run/containerd/containerd.sock".into());
+        let shims = std::env::var("OXA_TEST_SHIM_DIR").unwrap_or_else(|_| "/usr/local/bin".into());
+        let dir = ok(tempfile::tempdir(), "tempdir");
+        for sub in ["logs", "run", "etc"] {
+            ok(std::fs::create_dir_all(dir.path().join(sub)), sub);
+        }
+        let etc = dir.path().join("etc");
+        ok(std::fs::write(etc.join("resolv.conf"), "nameserver 127.0.0.1\n"), "resolv.conf");
+        ok(std::fs::write(etc.join("hosts"), "127.0.0.1 localhost\n"), "hosts");
+        ok(std::fs::write(etc.join("hostname"), format!("{name}\n")), "hostname");
+        let runtime = ok(
+            Containerd::new(ContainerdConfig {
+                socket: socket.into(),
+                namespace: "oxarium-gvisor-test".into(),
+                snapshotter: "overlayfs".into(),
+                log_dir: dir.path().join("logs"),
+                run_dir: dir.path().join("run"),
+                shim_search_path: vec![shims.into()],
+                cgroup_root: "/sys/fs/cgroup".into(),
+                insecure_registries: Vec::new(),
+                direct_runc: None,
+            }),
+            "containerd",
+        );
+        assert!(runtime.sandbox_available(oxarium_node::validate::Sandbox::Gvisor), "no runsc shim");
+        let image: ImageRef = ok(IMAGE.parse(), "image reference");
+        ok(runtime.pull(&image, None).await, "pull");
+        let spec = ok(
+            parse_container_spec(&json!({
+                "image": IMAGE,
+                "command": ["python3", "-c", script],
+                "args": null,
+                "env": {},
+                "resources": { "cpu_millis": 1000, "memory_bytes": memory },
+                "ports": [],
+                "sandbox": "gvisor",
+                "health": null,
+                "restart": "always"
+            })),
+            "spec",
+        );
+        let netns = Netns::new(&format!("oxa-gvisor-{name}"));
+        let key = WorkloadKey::new(format!("0193dddd-0000-7000-8000-{:012x}", u64::from(std::process::id())), 1);
+        let id = key.container_id();
+        let request = CreateRequest {
+            key,
+            spec,
+            spec_hash: "test".into(),
+            network: WorkloadNetwork::Bridge { address: Ipv4Addr::new(10, 251, 0, 2), netns_path: netns.path() },
+            hostname: name.into(),
+            etc_dir: etc,
+            pids_limit: 256,
+            kind: WorkloadKind::App,
+            mounts: Vec::<BindMount>::new(),
+            user: Some((65534, 65534)),
+            locked_down: false,
+            volume: None,
+            builder: None,
+        };
+        // A container of an earlier run that did not end.
+        let _ = runtime.remove(&id, Duration::from_secs(1)).await;
+        ok(runtime.create(&request).await, "create");
+        let began = Instant::now();
+        ok(runtime.start(&id).await, "start");
+        println!("{name}: start took {} ms", began.elapsed().as_millis());
+        Self { runtime, id, _netns: netns, _dir: dir }
+    }
+
+    fn cgroup(&self) -> PathBuf {
+        self.runtime.cgroup_dir(&self.id).unwrap_or_else(|| panic!("no cgroup"))
+    }
+
+    async fn running(&self) -> bool {
+        ok(self.runtime.inspect(&self.id).await, "inspect").is_some_and(|w| w.is_running())
+    }
+
+    async fn remove(self) {
+        ok(self.runtime.remove(&self.id, Duration::from_secs(1)).await, "remove");
+    }
+}
+
+fn score(pid: u32) -> Option<i32> {
+    std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).ok()?.trim().parse().ok()
+}
+
+fn cmdline(pid: u32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
+fn field(dir: &Path, file: &str, name: &str) -> u64 {
+    std::fs::read_to_string(dir.join(file))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix(name).and_then(|v| v.strip_prefix(' ')).and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_sandbox_holds_to_its_spec_at_an_oom() {
+    let sandbox = Sandbox::start("rules", SLEEP, 128 * MIB).await;
+    // The rounds over the processes end within about two seconds.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let dir = sandbox.cgroup();
+    assert_eq!(oom_group(&dir), Some(true), "memory.oom.group of {}", dir.display());
+    let pids = processes(&dir);
+    assert!(pids.len() >= 2, "a sandbox and its gofer at least: {pids:?}");
+    for pid in &pids {
+        assert_eq!(score(*pid), Some(500), "oom_score_adj of {pid} ({})", cmdline(*pid));
+    }
+    println!("rules: {} processes, all at oom_score_adj 500, memory.oom.group 1", pids.len());
+    let began = Instant::now();
+    ok(sandbox.runtime.stop(&sandbox.id, Duration::from_secs(5)).await, "stop");
+    println!("rules: a plain stop took {} ms", began.elapsed().as_millis());
+    sandbox.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_sandbox_that_does_not_answer_still_stops() {
+    let sandbox = Sandbox::start("stopped", SLEEP, 128 * MIB).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let dir = sandbox.cgroup();
+    // The sentry: `runsc-sandbox boot …`. Stopped, it answers nothing.
+    let sentry: Vec<u32> = processes(&dir).into_iter().filter(|p| cmdline(*p).contains(" boot ")).collect();
+    assert!(!sentry.is_empty(), "no sentry among {:?}", processes(&dir));
+    for pid in &sentry {
+        assert!(ok(Command::new("kill").args(["-STOP", &pid.to_string()]).status(), "kill -STOP").success());
+    }
+    let grace = Duration::from_secs(3);
+    let began = Instant::now();
+    ok(sandbox.runtime.stop(&sandbox.id, grace).await, "stop");
+    let took = began.elapsed();
+    println!(
+        "stopped: a stop of a sandbox that does not answer took {} ms (grace {} s)",
+        took.as_millis(),
+        grace.as_secs()
+    );
+    assert!(took < grace + Duration::from_secs(2), "{took:?}");
+    assert!(processes(&dir).is_empty(), "every process is gone");
+    sandbox.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_sandbox_that_crawls_at_its_limit_is_ended_at_once() {
+    let sandbox = Sandbox::start("crawl", CRAWL, 128 * MIB).await;
+    let dir = sandbox.cgroup();
+    let mut crawl = Crawl::default();
+    let (mut told, mut at_limit) = (false, None::<Instant>);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let outcome = loop {
+        assert!(Instant::now() < deadline, "neither the crawl rule nor the kernel ended it: {:?}", memory_stall(&dir));
+        let look = memory_stall(&dir);
+        if let Some(m) = look
+            && let Some(max) = m.max
+        {
+            // Enough taken: from now on it only reads its files.
+            if !told && m.current * 100 >= max * 96 {
+                ok(sandbox.runtime.signal(&sandbox.id, 10).await, "SIGUSR1");
+                told = true;
+            }
+            if m.current * 100 >= max * 95 {
+                at_limit.get_or_insert_with(Instant::now);
+            }
+        }
+        if crawl.observe(tokio::time::Instant::now(), look) {
+            break "the crawl rule";
+        }
+        if !sandbox.running().await {
+            break "the kernel";
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let since = at_limit.map(|t| t.elapsed()).unwrap_or_default();
+    let began = Instant::now();
+    ok(sandbox.runtime.end_now(&sandbox.id).await, "end_now");
+    let ended = began.elapsed();
+    println!(
+        "crawl: {outcome} after {} ms at the limit; ended in {} ms; oom_kill {}, oom_group_kill {}",
+        since.as_millis(),
+        ended.as_millis(),
+        field(&dir, "memory.events", "oom_kill"),
+        field(&dir, "memory.events", "oom_group_kill"),
+    );
+    assert!(ended < Duration::from_secs(2), "{ended:?}");
+    assert!(processes(&dir).is_empty(), "every process is gone");
+    if outcome == "the kernel" {
+        assert!(field(&dir, "memory.events", "oom_group_kill") > 0, "the kernel ended the sandbox as a whole");
+    }
+    // Back at once.
+    ok(sandbox.runtime.delete_task(&sandbox.id).await, "delete");
+    let began = Instant::now();
+    ok(sandbox.runtime.start(&sandbox.id).await, "start again");
+    let task = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect").and_then(|w| w.task);
+    assert!(task.is_some_and(|t| t.status == TaskStatus::Running), "{task:?}");
+    println!(
+        "crawl: started again in {} ms; away {} ms from the limit",
+        began.elapsed().as_millis(),
+        (since + ended + began.elapsed()).as_millis()
+    );
+    sandbox.remove().await;
+}

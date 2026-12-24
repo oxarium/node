@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# For the CI job "gVisor on a real kernel": containerd and gVisor in the versions the self-host
+# installer pins (read from it, checked by its sums), in DIR, and a containerd of their own with
+# its own root, state and socket (DIR/containerd.sock), so the runner's Docker is not touched.
+#
+#   sudo dev/ci-gvisor-runtime.sh DIR
+set -euo pipefail
+dir=${1:?usage: ci-gvisor-runtime.sh DIR}
+here=$(cd "$(dirname "$0")" && pwd)
+installer="$here/../dist/selfhost/oxarium-install"
+pin() { sed -n "s/^$1=//p" "$installer"; }
+containerd_version=$(pin CONTAINERD_VERSION)
+containerd_sha256=$(pin CONTAINERD_SHA256)
+gvisor_release=$(pin GVISOR_RELEASE)
+gvisor_sha512=$(pin GVISOR_SHA512)
+[ -n "$containerd_version" ] && [ -n "$gvisor_release" ] || { echo "no pins in $installer" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+install -d -m 0755 "$dir/bin"
+curl -fsSL -o "$tmp/containerd.tgz" \
+  "https://github.com/containerd/containerd/releases/download/v$containerd_version/containerd-static-$containerd_version-linux-amd64.tar.gz"
+echo "$containerd_sha256  $tmp/containerd.tgz" | sha256sum -c -
+tar -C "$tmp" -xzf "$tmp/containerd.tgz"
+install -m 0755 "$tmp"/bin/* "$dir/bin/"
+curl -fsSL -o "$tmp/gvisor.tar.zst" "https://storage.googleapis.com/gvisor/releases/release/$gvisor_release/x86_64/gvisor.tar.zstd"
+echo "$gvisor_sha512  $tmp/gvisor.tar.zst" | sha512sum -c -
+mkdir -p "$tmp/gvisor" && tar -C "$tmp/gvisor" --zstd -xf "$tmp/gvisor.tar.zst"
+install -m 0755 "$tmp/gvisor/runsc" "$tmp/gvisor/containerd-shim-runsc-v1" "$dir/bin/"
+# runsc starts its sentry and gofers from gvisor-bin/ next to itself.
+cp -a "$tmp/gvisor/gvisor-bin" "$dir/bin/gvisor-bin"
+
+cat > "$dir/config.toml" <<EOF
+version = 3
+root = "$dir/root"
+state = "$dir/state"
+[grpc]
+  address = "$dir/containerd.sock"
+EOF
+# Its PATH finds the shims and runsc.
+PATH="$dir/bin:$PATH" nohup "$dir/bin/containerd" --config "$dir/config.toml" >"$dir/containerd.log" 2>&1 &
+for _ in $(seq 1 50); do
+  [ -S "$dir/containerd.sock" ] && "$dir/bin/ctr" --address "$dir/containerd.sock" version >/dev/null 2>&1 && break
+  sleep 0.2
+done
+"$dir/bin/ctr" --address "$dir/containerd.sock" version
+"$dir/bin/runsc" --version | head -1
