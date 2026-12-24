@@ -515,6 +515,13 @@ impl Containerd {
     }
 
     async fn remove_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let removed = self.drop_task(container_id).await;
+        // Its cgroup went with it: the workloads' guarantee is the sum of those left.
+        crate::cgroup::protect_children(&self.config.cgroup_root.join("oxarium"));
+        removed
+    }
+
+    async fn drop_task(&self, container_id: &str) -> Result<(), RuntimeError> {
         if let Some(direct) = self.direct_task(container_id) {
             return direct.delete(container_id).await;
         }

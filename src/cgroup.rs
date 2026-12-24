@@ -1,6 +1,6 @@
 //! Small cgroup v2 helpers shared by the instance supervisors: the CPU
 //! weight and the start boost of a starting task (and of a restore's
-//! replay), and the OOM-kill counter.
+//! replay), a task's memory guarantee and limit, and the OOM-kill counter.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -112,6 +112,69 @@ pub fn set_cpu_weight(cgroup_dir: Option<&Path>, cpu_millis: u32, router: bool) 
     }
 }
 
+/// `memory.low` of each built-in router: what every connection of the server
+/// depends on is protected before any tenant (fleet-protocol.md).
+pub const ROUTER_MEMORY_LOW_BYTES: u64 = 32 << 20;
+
+/// Writes a task's memory guarantee (`memory.low`) and, when given, its limit
+/// (`memory.max`) into its cgroup, live: nothing restarts. Then the parent's
+/// `memory.low` becomes the sum of its children's ([`protect_children`]). A
+/// failure is a warning: the task keeps what it has.
+pub fn set_memory(cgroup_dir: Option<&Path>, low: u64, max: Option<u64>) {
+    let Some(dir) = cgroup_dir else { return };
+    if let Some(max) = max
+        && let Err(e) = std::fs::write(dir.join("memory.max"), max.to_string())
+    {
+        tracing::warn!(cgroup = %dir.display(), max, error = %e, "cannot set the memory limit of a task");
+    }
+    if let Err(e) = std::fs::write(dir.join("memory.low"), low.to_string()) {
+        tracing::warn!(cgroup = %dir.display(), low, error = %e, "cannot set the memory guarantee of a task");
+    }
+    if let Some(parent) = dir.parent() {
+        protect_children(parent);
+    }
+}
+
+/// `memory.low` of `parent` (the agent's `/oxarium`) = exactly the sum of its
+/// children's. cgroup2 is mounted with `memory_recursiveprot`: protection the
+/// parent has beyond that would go to children that were promised nothing, and
+/// without it the children's would not hold. Run again when a child goes.
+pub fn protect_children(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let sum = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| std::fs::read_to_string(e.path().join("memory.low")).ok())
+        .filter_map(|v| v.trim().parse::<u64>().ok())
+        .fold(0u64, u64::saturating_add);
+    let file = parent.join("memory.low");
+    if std::fs::read_to_string(&file).ok().and_then(|v| v.trim().parse::<u64>().ok()) == Some(sum) {
+        return;
+    }
+    if let Err(e) = std::fs::write(&file, sum.to_string()) {
+        tracing::warn!(cgroup = %parent.display(), sum, error = %e, "cannot set the memory guarantee of the workloads");
+    }
+}
+
+/// The page cache of a cgroup: `file` less `shmem` of its `memory.stat`
+/// (shared memory is counted in `file` but is no cache the kernel can take
+/// back). `None` when the cgroup is gone.
+pub fn page_cache_bytes(cgroup_dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(cgroup_dir.join("memory.stat")).ok()?;
+    Some(parse_page_cache(&text))
+}
+
+fn parse_page_cache(stat: &str) -> u64 {
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|l| {
+                l.strip_prefix(name).and_then(|v| v.strip_prefix(' ')).and_then(|v| v.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    };
+    field("file").saturating_sub(field("shmem"))
+}
+
 /// `oom_kill` of the cgroup's `memory.events`: how many processes of the
 /// cgroup the kernel killed for memory. `None` when the cgroup is gone.
 pub fn oom_kills(cgroup_dir: &Path) -> Option<u64> {
@@ -141,6 +204,36 @@ mod tests {
         // A cgroup that is gone: a warning, nothing else.
         set_cpu_weight(Some(&dir.path().join("gone")), 1_000, false);
         set_cpu_weight(None, 1_000, false);
+    }
+
+    #[test]
+    fn a_guarantee_is_written_live_and_the_parent_holds_exactly_the_sum() {
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (db, router, app) = (root.path().join("db"), root.path().join("router"), root.path().join("app"));
+        for d in [&db, &router, &app] {
+            std::fs::create_dir(d).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        set_memory(Some(&db), 256 << 20, Some(2 << 30));
+        assert_eq!(read(&db.join("memory.max")), (2u64 << 30).to_string());
+        assert_eq!(read(&db.join("memory.low")), (256u64 << 20).to_string());
+        set_memory(Some(&router), ROUTER_MEMORY_LOW_BYTES, None);
+        assert!(!router.join("memory.max").exists(), "no limit given: the spec's stays");
+        // The app was promised nothing: no file, it adds nothing.
+        assert_eq!(read(&root.path().join("memory.low")), ((256u64 << 20) + ROUTER_MEMORY_LOW_BYTES).to_string());
+        // A child goes: the parent's shrinks with it.
+        std::fs::remove_dir_all(&db).unwrap_or_else(|e| panic!("{e}"));
+        protect_children(root.path());
+        assert_eq!(read(&root.path().join("memory.low")), ROUTER_MEMORY_LOW_BYTES.to_string());
+        set_memory(None, 1, None);
+    }
+
+    #[test]
+    fn the_page_cache_is_file_without_shared_memory() {
+        let stat = "anon 1000\nfile 9000\nkernel 50\nshmem 2000\nfile_mapped 700\nfile_dirty 10\n";
+        assert_eq!(parse_page_cache(stat), 7000);
+        assert_eq!(parse_page_cache("anon 1\n"), 0);
+        assert_eq!(parse_page_cache("file 10\nshmem 20\n"), 0, "never below zero");
     }
 
     #[test]
