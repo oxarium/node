@@ -374,6 +374,24 @@ impl Firewall {
         }
     }
 
+    /// Whether the agent's table is in the kernel (left by an earlier start of the agent).
+    pub async fn exists(&self) -> Result<bool, NetError> {
+        let mut child = tokio::process::Command::new(&self.nft)
+            .args(["list", "table", "inet", TABLE])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| NetError(format!("cannot run {}: {e}", self.nft.display())))?;
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .map_err(|_| NetError("nft timed out".to_owned()))?
+            .map_err(|e| NetError(format!("nft: {e}")))?;
+        Ok(status.success())
+    }
+
     pub async fn apply(&self, policy: &Policy) -> Result<(), NetError> {
         self.run(&ruleset(policy)).await
     }
