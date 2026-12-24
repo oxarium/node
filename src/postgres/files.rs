@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
 
-use super::spec::{BackupMode, BackupSpec, InitSpec, PostgresSpec, RestoreTarget};
+use super::spec::{BackupMode, BackupSpec, BackupStorage, InitSpec, PostgresSpec, RestoreTarget};
 use crate::state::write_atomic_owned;
 use crate::validate::Ipv4Net;
 
@@ -328,12 +328,27 @@ fn upload_concurrency(mode: BackupMode) -> &'static str {
     }
 }
 
+fn s3_prefix(s: &BackupStorage, prefix: &str) -> String {
+    format!("s3://{}/{}", s.bucket, prefix.trim_end_matches('/'))
+}
+
+/// Where a database's backups and WAL go: the storage's endpoint, its bucket and the prefix.
+pub fn backup_place(s: &BackupStorage) -> String {
+    format!("{} {}", s.endpoint, s3_prefix(s, &s.prefix))
+}
+
+/// [`backup_place`] of a configuration that [`walg_config`] wrote.
+pub fn configured_place(walg_config: &str) -> Option<String> {
+    let config: serde_json::Value = serde_json::from_str(walg_config).ok()?;
+    Some(format!("{} {}", config["AWS_ENDPOINT"].as_str()?, config["WALG_S3_PREFIX"].as_str()?))
+}
+
 /// WAL-G configuration (JSON, read with `--config`). Secret: 0600, owned
 /// by postgres.
 pub fn walg_config(backup: &BackupSpec, prefix: &str) -> String {
     let s = &backup.storage;
     let config = serde_json::json!({
-        "WALG_S3_PREFIX": format!("s3://{}/{}", s.bucket, prefix.trim_end_matches('/')),
+        "WALG_S3_PREFIX": s3_prefix(s, prefix),
         "AWS_ENDPOINT": s.endpoint,
         "AWS_REGION": s.region,
         "AWS_S3_FORCE_PATH_STYLE": if s.force_path_style { "true" } else { "false" },
@@ -598,6 +613,14 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(&walg_config(backup, &backup.storage.prefix)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(json["WALG_S3_PREFIX"], "s3://oxarium-backups/databases/0193aaaa-bbbb-7ccc-8ddd-000000000001");
+        let place = backup_place(&backup.storage);
+        assert_eq!(configured_place(&json.to_string()), Some(place.clone()));
+        let mut elsewhere = backup.storage.clone();
+        elsewhere.secret_access_key = crate::secret::Secret::new("other".to_owned());
+        assert_eq!(backup_place(&elsewhere), place, "a new key is no new place");
+        elsewhere.bucket = "other".into();
+        assert_ne!(backup_place(&elsewhere), place);
+        assert_eq!(configured_place("{}"), None);
         assert_eq!(json["AWS_SECRET_ACCESS_KEY"], S3_SECRET);
         assert_eq!(json["WALG_LIBSODIUM_KEY"], ENC_KEY);
         assert_eq!(json["WALG_UPLOAD_CONCURRENCY"], "4");

@@ -395,9 +395,51 @@ struct Persisted {
     xid_at_sleep: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     catalogue_at: Option<OffsetDateTime>,
+    /// Where the fields above and the report's backups are ([`files::backup_place`]): empty without
+    /// backup storage, `None` in the state of an agent that did not keep it.
+    backup_place: Option<String>,
+    /// Since when, if that changed: the server's archive statistics from before are of another place.
+    #[serde(with = "time::serde::rfc3339::option")]
+    backup_place_since: Option<OffsetDateTime>,
     report: PostgresReport,
     /// Unexpected exits of the server, the last [`EXITS_KEPT`] (#39).
     exits: Vec<ExitRecord>,
+}
+
+impl Persisted {
+    /// Backups go to `place` from now on: nothing recorded of `before` holds there. Returns whether
+    /// that is another place; its first base backup is then still to be planned.
+    fn backups_go_to(&mut self, place: String, before: &str, now: OffsetDateTime) -> bool {
+        let moved = place != before;
+        if moved {
+            self.last_backup_at = None;
+            self.next_backup_at = None;
+            self.xid_at_backup = None;
+            self.catalogue_at = None;
+            self.backup_place_since = now.replace_nanosecond(0).ok();
+            let r = &mut self.report;
+            r.backups.clear();
+            r.last_archived_wal = None;
+            r.last_archived_wal_at = None;
+            r.archive_failing = false;
+            (r.wal_tail_at, r.wal_tail_commit_at, r.wal_tail_commit_xid) = (None, None, None);
+            (r.retention_failures, r.retention_failed_at, r.retention_error) = (0, None, None);
+        }
+        self.backup_place = Some(place);
+        moved
+    }
+
+    /// The last segment archived and the time of the last failure, from a [`sql::STATS`] row.
+    fn archiver(&self, row: &[Option<String>]) -> (Option<(String, OffsetDateTime)>, Option<OffsetDateTime>) {
+        let col = |i: usize| row.get(i).cloned().flatten();
+        let at = |i: usize| {
+            col(i)
+                .and_then(|v| v.parse().ok())
+                .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+                .filter(|at| self.backup_place_since.is_none_or(|since| *at >= since))
+        };
+        (col(2).zip(at(3)), at(4))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -614,6 +656,8 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
 struct BackupJob {
     task: JoinHandle<Result<Pushed, String>>,
     began: Instant,
+    /// [`Persisted::backup_place`] when it started.
+    place: Option<String>,
     /// `postgres.backup` operations answered when this backup ends.
     waiters: Vec<oneshot::Sender<OpResult>>,
 }
@@ -900,6 +944,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
             }
         }
+        self.follow_backup_storage(&d).await;
         // Settings, resources or image changed: a new container.
         if let Some(c) = self.container.clone()
             && c.hash != restart_hash(&d.spec)
@@ -969,6 +1014,37 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
+    /// Backups were switched on or off, or go to another bucket (fleet-protocol "Backup storage of a
+    /// running instance"): what is recorded is of the place before, and the new one needs a base
+    /// backup before its WAL is worth anything. A sleeping database is woken for it in its turn.
+    async fn follow_backup_storage(&mut self, d: &PgDesired) {
+        let place = d.spec.archives().map(|b| files::backup_place(&b.storage)).unwrap_or_default();
+        if self.persisted.backup_place.as_ref() == Some(&place) {
+            return;
+        }
+        let before = self.persisted.backup_place.take().or_else(|| {
+            let config = std::fs::read_to_string(self.layout.as_ref()?.secret("walg.json")).ok()?;
+            files::configured_place(&config)
+        });
+        if self.persisted.backups_go_to(place, &before.unwrap_or_default(), OffsetDateTime::now_utc()) {
+            self.wal_tail = WalTail::default();
+            self.wal_tail_sent = None;
+            self.wal_tail_inflight = None;
+            if d.spec.archives().is_some() && matches!(self.phase, Phase::Running | Phase::Sleeping) {
+                tracing::info!(instance = %self.id, "new backup storage: a base backup comes first");
+                self.plan_first_backup();
+            }
+        }
+        self.save().await;
+    }
+
+    /// A database's first base backup in its storage comes right away.
+    fn plan_first_backup(&mut self) {
+        let delay = jitter(&self.id, "first", Duration::from_secs(30));
+        self.persisted.next_backup_at =
+            Some(OffsetDateTime::now_utc() + time::Duration::try_from(delay).unwrap_or(time::Duration::ZERO));
+    }
+
     /// A restore verification is background work: it waits for the node's
     /// background turn (a scheduled job's rules) before its restore.
     fn take_verify_turn(&mut self, d: &PgDesired) -> bool {
@@ -1030,6 +1106,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     fn write_files(&mut self, d: &PgDesired, locked: bool) -> Result<bool, String> {
         let restoring = matches!(d.spec.init, InitSpec::Restore { .. }) && !self.persisted.restore_done;
         let layout = self.layout()?.clone();
+        if restoring && d.spec.backup.is_none() && !layout.initialized() {
+            return Err("restore_failed: there is no backup storage to restore from".to_owned());
+        }
         let io = |e: std::io::Error| format!("cannot write instance files: {e}");
         let pg = Some((files::PG_UID, files::PG_GID));
         // `ingress_from` holds the DB routers' overlay addresses and
@@ -1297,9 +1376,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // A fresh database gets its first base backup right away (also the
         // first one in its own prefix after a restore).
         if self.persisted.next_backup_at.is_none() && d.spec.archives().is_some() {
-            let delay = jitter(&self.id, "first", Duration::from_secs(30));
-            self.persisted.next_backup_at =
-                Some(OffsetDateTime::now_utc() + time::Duration::try_from(delay).unwrap_or(time::Duration::ZERO));
+            self.plan_first_backup();
             self.save().await;
         }
         self.check_quota().await;
@@ -1844,6 +1921,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let num = |i: usize| col(i).and_then(|v| v.parse::<i64>().ok());
         let clients = num(0).unwrap_or(0).max(0) as u32;
         let now = OffsetDateTime::now_utc();
+        let archives = d.spec.archives().is_some();
+        let (archived, failed_at) = self.persisted.archiver(&row);
         {
             let r = &mut self.persisted.report;
             r.connections = clients;
@@ -1853,23 +1932,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             if clients > 0 {
                 r.last_active_at = Some(now);
             }
-            r.last_archived_wal = col(2).or(r.last_archived_wal.take());
-            let archived_at = num(3).and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
-            let failed_at = num(4).and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
-            if archived_at.is_some() {
-                r.last_archived_wal_at = archived_at;
-            }
             if let Some(max) = num(8).and_then(|n| u32::try_from(n).ok()) {
                 r.max_connections = Some(max);
             }
             let ready = num(7).unwrap_or(0);
-            r.archive_failing = d.spec.archives().is_some()
-                && match (failed_at, archived_at) {
-                    (Some(f), Some(a)) => f > a,
-                    (Some(_), None) => true,
-                    _ => false,
-                }
-                && ready > 0;
+            r.archive_failing =
+                archives && ready > 0 && failed_at.is_some_and(|f| archived.as_ref().is_none_or(|(_, a)| f > *a));
+            // Without storage `/bin/true` archives, which stores nothing.
+            if archives && let Some((wal, at)) = archived {
+                r.last_archived_wal = Some(wal);
+                r.last_archived_wal_at = Some(at);
+            }
         }
         if clients > 0 {
             self.idle_since = None;
@@ -1887,9 +1960,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.backup_job.is_none() {
             if self.backup_due_at().is_some_and(|at| at <= Instant::now()) {
                 self.start_backup(d, None, true);
-            } else if d.spec.archives().is_some()
-                && self.persisted.catalogue_at.is_none_or(|at| now - at >= CATALOGUE_INTERVAL)
-            {
+            } else if archives && self.persisted.catalogue_at.is_none_or(|at| now - at >= CATALOGUE_INTERVAL) {
                 self.refresh_catalogue(d).await;
             }
         }
@@ -1991,16 +2062,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Ok(rows) = c.query(sql::STATS, SQL_TIMEOUT).await
             && let Some(row) = rows.into_iter().next()
         {
-            let col = |i: usize| row.get(i).cloned().flatten();
-            if let Some(wal) = col(2) {
-                self.persisted.report.last_archived_wal = Some(wal);
-            }
-            if let Some(t) =
-                col(3).and_then(|t| t.parse().ok()).and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+            if d.spec.archives().is_some()
+                && let (Some((wal, at)), _) = self.persisted.archiver(&row)
             {
-                self.persisted.report.last_archived_wal_at = Some(t);
+                self.persisted.report.last_archived_wal = Some(wal);
+                self.persisted.report.last_archived_wal_at = Some(at);
             }
-            self.persisted.xid_at_sleep = col(5);
+            self.persisted.xid_at_sleep = row.get(5).cloned().flatten();
         }
         c.close().await;
         self.persisted.report.archive_failing = !done;
@@ -2418,13 +2486,26 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
             Ok(Pushed { out, retention })
         });
-        self.backup_job = Some(BackupJob { task, began: Instant::now(), waiters: waiter.into_iter().collect() });
+        self.backup_job = Some(BackupJob {
+            task,
+            began: Instant::now(),
+            place: self.persisted.backup_place.clone(),
+            waiters: waiter.into_iter().collect(),
+        });
     }
 
     /// Records a finished base backup (name, catalogue, schedule) and
     /// answers the operations that waited for it.
     async fn finish_backup(&mut self, result: Result<Pushed, String>) {
         let Some(job) = self.backup_job.take() else { return };
+        if job.place != self.persisted.backup_place {
+            tracing::info!(instance = %self.id, "a base backup ended for the storage used before");
+            for w in job.waiters {
+                let _ = w.send(Err("backup_failed: the backup storage changed meanwhile".into()));
+            }
+            self.next_tick = self.next_tick.min(Instant::now() + Duration::from_secs(1));
+            return;
+        }
         let now = OffsetDateTime::now_utc();
         let spec = self.spec();
         let (interval, spread) =
@@ -2805,6 +2886,40 @@ mod tests {
         assert_eq!(asleep_backup(true, budget.try_background(false).map(drop)), AsleepBackup::Defer(Defer::Turn));
         drop(held);
         assert_eq!(asleep_backup(true, budget.try_background(false).map(drop)), AsleepBackup::Wake);
+    }
+
+    #[test]
+    fn a_new_backup_storage_begins_with_nothing_recorded() {
+        let at = |s: i64| OffsetDateTime::from_unix_timestamp(s).unwrap_or_else(|e| panic!("{e}"));
+        let row = |wal: &str, archived: i64, failed: Option<i64>| {
+            let time = |t: Option<i64>| t.map(|t| t.to_string());
+            vec![None, None, Some(wal.to_owned()), time(Some(archived)), time(failed)]
+        };
+        let mut p = Persisted {
+            last_backup_at: Some(at(100)),
+            next_backup_at: Some(at(900)),
+            xid_at_backup: Some("7".into()),
+            xid_at_sleep: Some("7".into()),
+            catalogue_at: Some(at(100)),
+            ..Default::default()
+        };
+        p.report.last_archived_wal_at = Some(at(150));
+        p.report.archive_failing = true;
+        p.report.wal_tail_at = Some(at(155));
+        p.report.retention_failures = 2;
+        // The state of an older agent, with the storage it had: only written down.
+        assert!(!p.backups_go_to("here".into(), "here", at(300)));
+        assert_eq!((p.last_backup_at, p.next_backup_at), (Some(at(100)), Some(at(900))));
+        assert_eq!((p.backup_place.as_deref(), p.backup_place_since), (Some("here"), None));
+        assert_eq!(p.archiver(&row("a", 150, Some(160))), (Some(("a".into(), at(150))), Some(at(160))));
+        // Another bucket, or the first one: a base backup is due before the WAL counts.
+        assert!(p.backups_go_to("there".into(), "here", at(300)));
+        assert_eq!((p.last_backup_at, p.next_backup_at, p.catalogue_at), (None, None, None));
+        assert_eq!((p.xid_at_backup.as_deref(), p.xid_at_sleep.as_deref()), (None, Some("7")));
+        assert_eq!(p.report, PostgresReport::default());
+        // What the server archived until then, or failed to, was for the place before.
+        assert_eq!(p.archiver(&row("a", 299, Some(299))), (None, None));
+        assert_eq!(p.archiver(&row("b", 300, None)), (Some(("b".into(), at(300))), None));
     }
 
     #[test]

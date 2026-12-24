@@ -1027,7 +1027,9 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
             if !valid_prefix(&from_prefix) {
                 return Err(invalid("init.from_prefix must be path segments ending with '/'"));
             }
-            if backup.is_none() {
+            // A restored database keeps its `init` for life, its backups may end; a copy is a
+            // restore that is still to come.
+            if backup.is_none() && mode != "restore" {
                 return Err(invalid(format!("init.mode {mode} needs the backup storage settings")));
             }
             let dump = match (mode, raw.init.dump) {
@@ -1255,6 +1257,17 @@ pub mod tests {
         assert_eq!(normal.archives().is_some(), normal.backup.is_some());
         let unknown = with(sample(), "/init", json!({ "mode": "verify" }));
         assert!(parse_postgres_spec(&unknown).is_err(), "from_prefix is required");
+    }
+
+    #[test]
+    fn a_restored_database_goes_on_when_its_backups_end() {
+        let ended = |mode: &str| {
+            let init = json!({ "mode": mode, "from_prefix": "databases/x/", "target": "latest" });
+            parse_postgres_spec(&with(with(sample(), "/init", init), "/backup", serde_json::Value::Null))
+        };
+        let spec = ended("restore").unwrap_or_else(|e| panic!("{e}"));
+        assert!(!spec.verifying() && spec.archives().is_none());
+        assert!(ended("verify").is_err(), "a copy is a restore that is still to come");
     }
 
     #[test]
