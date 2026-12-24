@@ -1,5 +1,6 @@
 //! Linux network driver: WireGuard mesh + CNI bridge + nftables.
 
+use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use super::firewall::{Firewall, Policy};
 use super::wireguard::Netlink;
 use super::{
     BRIDGE_INTERFACE, Connections, InstanceRules, MeshStatus, NetError, NetworkDriver, WIREGUARD_INTERFACE, conntrack,
-    netns,
+    netns, tables,
 };
 use crate::identity::WireguardKey;
 use crate::validate::NetworkConfig;
@@ -49,7 +50,7 @@ impl Applied {
         local_storage_port: Option<u16>,
     ) -> Result<(), NetError> {
         let Some(config) = self.config.as_ref() else { return Ok(()) };
-        if !self.rules_known && self.policy.is_none() && firewall.exists().await? {
+        if !self.rules_known && self.policy.is_none() && tables::both_exist()? {
             tracing::info!("keeping the firewall of the previous start until the instances' rules are known");
             return Ok(());
         }
@@ -100,6 +101,38 @@ impl HostNetwork {
             applied: Mutex::new(Applied::default()),
             connections: Mutex::new(None),
         })
+    }
+
+    /// Writes the firewall again as soon as another program has deleted it (`nft flush ruleset`, with
+    /// which a reload of Debian's `/etc/nftables.conf` begins). For as long as the agent runs.
+    pub async fn guard_firewall(self: Arc<Self>) {
+        loop {
+            let Err(e) = self.watch_firewall().await;
+            tracing::error!(error = %e, "the firewall is not watched; trying again");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn watch_firewall(&self) -> Result<Infallible, NetError> {
+        let deletions = tables::Deletions::subscribe()?;
+        loop {
+            if self.restore_firewall().await? {
+                tracing::warn!("another program deleted the agent's firewall (nft flush ruleset?): written again");
+            }
+            deletions.next().await?;
+        }
+    }
+
+    /// Writes the firewall when the kernel does not have it any more; whether that was so.
+    async fn restore_firewall(&self) -> Result<bool, NetError> {
+        let mut applied = self.applied.lock().await;
+        // Without the node's network there is none yet, or (fenced) none any more.
+        if applied.config.is_none() || tables::both_exist()? {
+            return Ok(false);
+        }
+        applied.policy = None;
+        applied.converge_firewall(&self.firewall, self.local_storage_port).await?;
+        Ok(true)
     }
 
     fn marker(&self, container_id: &str) -> PathBuf {
@@ -364,6 +397,9 @@ impl NetworkDriver for HostNetwork {
     }
 
     async fn teardown(&self) -> Result<(), NetError> {
+        // First, so that the guard of the firewall does not write it again.
+        let mut applied = self.applied.lock().await;
+        *applied = Applied::default();
         let mut first_error = None;
         for name in [WIREGUARD_INTERFACE, BRIDGE_INTERFACE] {
             if let Err(e) = self.netlink.delete_link(name).await {
@@ -373,8 +409,6 @@ impl NetworkDriver for HostNetwork {
         if let Err(e) = self.firewall.remove().await {
             first_error.get_or_insert(e);
         }
-        let mut applied = self.applied.lock().await;
-        *applied = Applied::default();
         match first_error {
             Some(e) => Err(e),
             None => Ok(()),
