@@ -1515,6 +1515,7 @@ mod tests {
     use crate::secret::Secret;
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn the_hosts_directory_is_used_only_for_a_registry_that_has_one() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("console.example.com")).unwrap();
