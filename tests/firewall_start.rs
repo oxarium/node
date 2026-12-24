@@ -1,6 +1,7 @@
-//! A restarted agent never opens the firewall, on a real kernel: while a client tries a
+//! The agent's firewall on a real kernel. A restarted agent never opens it: while a client tries a
 //! database port it may not reach, in a loop, the agent starts again (the node's network first,
-//! the instances' rules a moment later, as a pass does) and no attempt gets through.
+//! the instances' rules a moment later, as a pass does) and no attempt gets through. And when
+//! another program deletes the agent's tables, they are back at once.
 //!
 //! The node and two instances are network namespaces wired as the agent wires them (bridge
 //! `oxarium-br0`); the agent's own network driver runs in the node's namespace (this test binary,
@@ -9,8 +10,9 @@
 
 use std::fmt::Display;
 use std::net::Ipv4Addr;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use oxarium_node::identity::WireguardKey;
 use oxarium_node::network::host::HostNetwork;
@@ -20,7 +22,7 @@ use oxarium_node::validate::{Ipv4Net, NetworkConfig};
 const NODE: &str = "oxafs-node";
 const CLIENT: &str = "oxafs-client";
 const DATABASE: &str = "oxafs-db";
-/// Set in the copy of this binary that plays the agent: `first` or `restart`.
+/// Set in the copy of this binary that plays the agent: `first`, `restart` or `stay`.
 const CHILD: &str = "OXA_TEST_FIREWALL_START";
 
 fn ok<T, E: Display>(r: Result<T, E>, what: &str) -> T {
@@ -42,8 +44,39 @@ fn ip(ns: &str, line: &str) {
     run(&args);
 }
 
+/// `nft` in the node's namespace; whether it went well.
+fn nft(line: &str) -> bool {
+    let mut args = vec!["netns", "exec", NODE, "nft"];
+    args.extend(line.split_whitespace());
+    let status = Command::new("ip").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    ok(status, "nft").success()
+}
+
+fn both_tables_within(limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    loop {
+        if ["inet", "bridge"].iter().all(|family| nft(&format!("list table {family} oxarium_node"))) {
+            return true;
+        }
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A process that ends with the test.
+struct Background(Child);
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 struct Lab {
-    listener: Option<std::process::Child>,
+    listener: Option<Background>,
 }
 
 impl Lab {
@@ -83,13 +116,13 @@ impl Lab {
                 .spawn(),
             "listener",
         );
-        lab.listener = Some(listener);
+        lab.listener = Some(Background(listener));
         lab
     }
 
     /// Tries `10.96.7.12:5432` from the client every few milliseconds for `seconds`:
     /// `(attempts, connected)`.
-    fn try_database(seconds: f64) -> std::process::Child {
+    fn try_database(seconds: f64) -> Child {
         ok(
             Command::new("ip")
                 .args(["netns", "exec", CLIENT, "python3", "-I", "-c", PROBE, &seconds.to_string()])
@@ -99,24 +132,26 @@ impl Lab {
         )
     }
 
-    fn result(probe: std::process::Child) -> (u64, u64) {
+    fn result(probe: Child) -> (u64, u64) {
         let out = ok(probe.wait_with_output(), "probe");
         let text = String::from_utf8_lossy(&out.stdout);
         let mut numbers = text.split_whitespace().map(|n| n.parse::<u64>().unwrap_or(0));
         (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
     }
 
-    /// Plays the agent's start in the node's namespace.
-    fn agent(phase: &str) {
+    fn agent_command(phase: &str) -> Command {
         let exe = ok(std::env::current_exe(), "current_exe");
         let exe = exe.to_string_lossy().into_owned();
-        let out = ok(
-            Command::new("ip")
-                .args(["netns", "exec", NODE, &exe, "--ignored", "--exact", "agent_start_in_the_lab", "--nocapture"])
-                .env(CHILD, phase)
-                .output(),
-            "agent",
-        );
+        let mut command = Command::new("ip");
+        command
+            .args(["netns", "exec", NODE, &exe, "--ignored", "--exact", "agent_start_in_the_lab", "--nocapture"])
+            .env(CHILD, phase);
+        command
+    }
+
+    /// Plays the agent's start in the node's namespace.
+    fn agent(phase: &str) {
+        let out = ok(Self::agent_command(phase).output(), "agent");
         assert!(
             out.status.success(),
             "agent ({phase}): {}\n{}",
@@ -128,10 +163,7 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        if let Some(mut c) = self.listener.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        drop(self.listener.take());
         Self::remove();
     }
 }
@@ -188,11 +220,37 @@ fn a_restarted_agent_never_opens_the_firewall() {
     assert_eq!(connected, 0, "during the restart {connected} of {attempts} attempts got through");
 }
 
-/// The agent's side, run by [`Lab::agent`] in the node's namespace: the network driver of a
+#[test]
+#[ignore = "needs root, ip, nft, python3 and WireGuard; CI runs it as root"]
+fn a_firewall_deleted_by_another_program_is_back_at_once() {
+    let _lab = Lab::build();
+    let _agent = Background(ok(Lab::agent_command("stay").stdout(Stdio::null()).spawn(), "agent"));
+    assert!(both_tables_within(Duration::from_secs(20)), "the agent wrote no firewall");
+    std::thread::sleep(Duration::from_millis(500));
+    // As a reload of Debian's nftables.conf does it, twice in a row; one family; one table.
+    for deletion in
+        ["flush ruleset", "flush ruleset", "flush ruleset inet", "delete table bridge oxarium_node", "flush ruleset"]
+    {
+        assert!(nft(deletion), "nft {deletion}");
+        let deleted = Instant::now();
+        assert!(both_tables_within(Duration::from_secs(5)), "not back 5 s after nft {deletion}");
+        println!("back {} ms after nft {deletion}", deleted.elapsed().as_millis());
+        let (attempts, connected) = Lab::result(Lab::try_database(0.5));
+        assert!(attempts > 5, "the probe hardly ran: {attempts}");
+        assert_eq!(connected, 0, "after nft {deletion} {connected} of {attempts} attempts got through");
+    }
+    // Written once each time, not again and again: the kernel has nothing more to tell.
+    let told =
+        ok(Command::new("timeout").args(["2", "ip", "netns", "exec", NODE, "nft", "monitor"]).output(), "nft monitor");
+    let told = String::from_utf8_lossy(&told.stdout);
+    assert!(told.trim().is_empty(), "the firewall keeps changing:\n{told}");
+}
+
+/// The agent's side, run by [`Lab::agent_command`] in the node's namespace: the network driver of a
 /// fresh process, the node's network first, the instances' rules after a pause (a pass lists the
 /// containers between the two).
 #[tokio::test]
-#[ignore = "run by a_restarted_agent_never_opens_the_firewall"]
+#[ignore = "run by the tests above"]
 async fn agent_start_in_the_lab() {
     let Ok(phase) = std::env::var(CHILD) else { return };
     let dir = ok(tempfile::tempdir(), "tempdir");
@@ -207,7 +265,10 @@ async fn agent_start_in_the_lab() {
     }
     let nft = ok(which("nft"), "nft");
     let key = ok(WireguardKey::generate(), "key");
-    let network = ok(HostNetwork::new(dir.path(), &cni, &nft, key, None), "network");
+    let network = Arc::new(ok(HostNetwork::new(dir.path(), &cni, &nft, key, None), "network"));
+    if phase == "stay" {
+        tokio::spawn(network.clone().guard_firewall());
+    }
     let config = NetworkConfig {
         overlay_cidr: net("10.90.0.0/16"),
         overlay_address: Ipv4Addr::new(10, 90, 0, 7),
@@ -228,6 +289,9 @@ async fn agent_start_in_the_lab() {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     ok(network.set_rules(&rules).await, "set_rules");
+    if phase == "stay" {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
 }
 
 fn which(name: &str) -> Result<std::path::PathBuf, String> {

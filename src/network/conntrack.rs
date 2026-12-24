@@ -22,6 +22,7 @@ use std::net::Ipv4Addr;
 
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_NETFILTER};
 
+use super::nfnetlink::{bad, find, messages};
 use crate::validate::Ipv4Net;
 
 /// Socket mark of the agent's own probes ("oxpr").
@@ -50,35 +51,9 @@ const CTA_PROTO_NUM: u16 = 1;
 const CTA_PROTO_DST_PORT: u16 = 3;
 const CTA_PROTOINFO_TCP: u16 = 1;
 const CTA_PROTOINFO_TCP_STATE: u16 = 1;
-const NLA_TYPE_MASK: u16 = 0x3fff;
 
 /// `SYN_SENT`, `SYN_RECV`, `ESTABLISHED` (of `enum tcp_conntrack`).
 const OPEN_STATES: [u8; 3] = [1, 2, 3];
-
-fn bad(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
-}
-
-/// Iterates netlink attributes (`len`, `type`, payload padded to 4 bytes).
-fn attributes(mut data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-    std::iter::from_fn(move || {
-        if data.len() < 4 {
-            return None;
-        }
-        let len = usize::from(u16::from_ne_bytes([data[0], data[1]]));
-        let kind = u16::from_ne_bytes([data[2], data[3]]) & NLA_TYPE_MASK;
-        if len < 4 || len > data.len() {
-            return None;
-        }
-        let payload = &data[4..len];
-        data = &data[((len + 3) & !3).min(data.len())..];
-        Some((kind, payload))
-    })
-}
-
-fn find(data: &[u8], kind: u16) -> Option<&[u8]> {
-    attributes(data).find(|(k, _)| *k == kind).map(|(_, p)| p)
-}
 
 /// The counted key of one conntrack entry, if it is an open, unmarked TCP
 /// connection.
@@ -104,14 +79,9 @@ fn open_tcp_flow(attrs: &[u8]) -> Option<(Ipv4Addr, u16)> {
 
 /// Adds the entries of one datagram of a dump to `out`; `true` when the
 /// dump is complete.
-fn count_datagram(mut data: &[u8], within: &Ipv4Net, out: &mut Connections) -> io::Result<bool> {
-    while data.len() >= 16 {
-        let len = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]) as usize;
-        let kind = u16::from_ne_bytes([data[4], data[5]]);
-        if len < 16 || len > data.len() {
-            return Err(bad("truncated netlink message"));
-        }
-        let payload = &data[16..len];
+fn count_datagram(data: &[u8], within: &Ipv4Net, out: &mut Connections) -> io::Result<bool> {
+    for message in messages(data) {
+        let (kind, payload) = message?;
         match kind {
             NLMSG_DONE => return Ok(true),
             NLMSG_ERROR => {
@@ -129,7 +99,6 @@ fn count_datagram(mut data: &[u8], within: &Ipv4Net, out: &mut Connections) -> i
             }
             _ => {}
         }
-        data = &data[((len + 3) & !3).min(data.len())..];
     }
     Ok(false)
 }
@@ -169,35 +138,8 @@ pub fn count_for(connections: &Connections, address: Ipv4Addr, ports: &[u16]) ->
 
 #[cfg(test)]
 mod tests {
+    use super::super::nfnetlink::write::{attr, message, nested};
     use super::*;
-
-    fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&((payload.len() + 4) as u16).to_ne_bytes());
-        out.extend_from_slice(&kind.to_ne_bytes());
-        out.extend_from_slice(payload);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        out
-    }
-
-    fn nested(kind: u16, children: &[Vec<u8>]) -> Vec<u8> {
-        // The kernel sets NLA_F_NESTED on nested attributes.
-        attr(kind | 0x8000, &children.concat())
-    }
-
-    fn message(kind: u16, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&((payload.len() + 16) as u32).to_ne_bytes());
-        out.extend_from_slice(&kind.to_ne_bytes());
-        out.extend_from_slice(&[0u8; 10]);
-        out.extend_from_slice(payload);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        out
-    }
 
     fn entry(dst: [u8; 4], port: u16, proto: u8, state: Option<u8>, mark: Option<u32>) -> Vec<u8> {
         let mut payload = vec![AF_INET, 0, 0, 0];

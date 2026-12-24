@@ -374,10 +374,11 @@ impl Firewall {
         }
     }
 
-    /// Whether the agent's table is in the kernel (left by an earlier start of the agent).
+    /// Whether the agent's tables are in the kernel, both of them (left by an earlier start of the
+    /// agent, or not deleted by another program).
     pub async fn exists(&self) -> Result<bool, NetError> {
         let mut child = tokio::process::Command::new(&self.nft)
-            .args(["list", "table", "inet", TABLE])
+            .arg(format!("list table inet {TABLE}; list table bridge {TABLE}"))
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())

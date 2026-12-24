@@ -11,13 +11,16 @@
 //!   subnet and records them on the container, so an address is stable
 //!   across task restarts and agent restarts).
 //! * [`firewall`]: an nftables table owned by the agent (default deny into
-//!   instances except from the overlay, masquerade for outbound).
+//!   instances except from the overlay, masquerade for outbound), written
+//!   again when another program deletes it.
 
 pub mod cni;
 pub mod conntrack;
 pub mod firewall;
 pub mod host;
 pub mod netns;
+mod nfnetlink;
+mod table_watch;
 pub mod wireguard;
 
 use std::fmt;

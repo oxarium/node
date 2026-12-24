@@ -309,7 +309,11 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         tracing::info!(after_s = after.as_secs(), "containerd is stopped while nothing changes");
     }
     let runtime = Idle::new(Arc::new(runtime), unit, idle_stop);
-    run_with(config, state, runtime, Arc::new(network), wg_public, shutdown).await
+    let network = Arc::new(network);
+    let guard = tokio::spawn(network.clone().guard_firewall());
+    let exit = run_with(config, state, runtime, network, wg_public, shutdown).await;
+    guard.abort();
+    exit
 }
 
 /// The daemon with injected drivers (used by `run` and by tests).
