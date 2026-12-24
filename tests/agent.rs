@@ -22,6 +22,7 @@ use oxarium_node::agent::daemon::{Exit, run_with};
 use oxarium_node::agent::join::{JoinArgs, join};
 use oxarium_node::config::Config;
 use oxarium_node::identity::WireguardKey;
+use oxarium_node::network::InstanceRules;
 use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -385,6 +386,69 @@ async fn system_workload_gets_a_service_identity_renewed_and_its_host_ports() {
     // Removal drops the identity.
     cp.set_instances(&node, vec![]);
     eventually("identity removed", WAIT, || (!dir.exists()).then_some(())).await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
+/// fleet-protocol.md "Data API service": a `data` instance gets its certificate, runs locked
+/// down as a user that is not root, and its firewall rules are in place before its task first
+/// starts; they go with it. Without `egress_to` it is refused and nothing runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_instance_is_fenced_in_before_it_starts() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = oxarium_fakecp::start(Options {
+        agent_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        state_path: Some(tmp.path().join("cp.json")),
+        report_interval_seconds: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap_or_else(|e| panic!("fake control plane: {e}"));
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let id = "0193eeee-0000-7000-8000-000000000002";
+    let open = "0193eeee-0000-7000-8000-000000000003";
+    let mut data = instance(id, 1);
+    data["spec"]["identity"] = json!("data");
+    data["spec"]["egress_to"] =
+        json!([{ "address": "10.90.0.1", "port": 8443 }, { "address": "10.90.0.3", "port": 7433 }]);
+    let mut unfenced = instance(open, 1);
+    unfenced["spec"]["identity"] = json!("data");
+    cp.set_instances(&node, vec![data, unfenced]);
+    let report =
+        eventually("data running", WAIT, || reported_instance(&cp, &node, id).filter(|i| i["state"] == "running"))
+            .await;
+    let address: Ipv4Addr =
+        report["address"].as_str().and_then(|a| a.parse().ok()).unwrap_or_else(|| panic!("no address: {report}"));
+    let refused =
+        eventually("refused", WAIT, || reported_instance(&cp, &node, open).filter(|i| i["state"] == "failed")).await;
+    assert!(refused["message"].as_str().is_some_and(|m| m.contains("egress_to")), "{refused}");
+    assert!(runtime.container(open).is_none(), "nothing runs without its egress list");
+
+    let (_, c) = runtime.container(id).unwrap_or_else(|| panic!("no container"));
+    assert!(c.locked_down, "no capabilities, a read-only root");
+    assert_eq!(c.user, Some((65532, 65532)));
+    assert!(c.mounts.iter().any(|m| m.destination == "/run/oxarium/identity" && m.read_only));
+    let dir = config.run_dir.join("identity").join(id);
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let (_, cert) = oxarium_node::identity::parse_cert_pem(&read("cert.pem")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(cert.san_uris.contains(&format!("urn:oxarium:service:data:{id}")), "{:?}", cert.san_uris);
+
+    let covered = |r: &InstanceRules| {
+        r.restricted.iter().any(|x| x.address == address && x.egress_to.len() == 2 && x.data_ports == Some(vec![8080]))
+    };
+    let first = network.first_rules(covered).unwrap_or_else(|| panic!("never covered: {:?}", network.rules()));
+    let started = c.first_start.unwrap_or_else(|| panic!("never started"));
+    assert!(first < started, "rules at step {first}, first start at step {started}");
+
+    cp.set_instances(&node, vec![]);
+    eventually("its rules gone with it", WAIT, || {
+        (runtime.container(id).is_none() && network.rules().is_some_and(|r| r.restricted.is_empty())).then_some(())
+    })
+    .await;
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
