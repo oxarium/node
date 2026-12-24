@@ -1,0 +1,371 @@
+//! The agent's firewall on a real kernel, seen from inside an instance: a Data API instance
+//! (`identity: "data"`, `egress_to`) reaches the listed destinations and nothing else (no
+//! internet, no DNS, no other instance, no `control`, none of the agent's own ports), only the
+//! nodes reach it, and only it reaches the DB router's `data` listener (contract "Data API
+//! service").
+//!
+//! The node, its instances, another node and the internet are network namespaces wired as the
+//! agent wires them (bridge `oxarium-br0`, overlay interface `oxarium0`); the ruleset is the
+//! one the agent applies (`firewall::ruleset`), loaded with `nft -f -`. An instance's network
+//! namespace is all of its network a container has. Needs root, `ip`, `nft` and `python3`, so
+//! it is ignored by default; CI runs it as root (`.github/workflows/ci.yml`, "Firewall on a
+//! real kernel").
+
+use std::fmt::Display;
+use std::io::{BufRead, BufReader, Write as _};
+use std::net::Ipv4Addr;
+use std::process::{Child, Command, Stdio};
+
+use oxarium_node::network::firewall::{Policy, ruleset};
+use oxarium_node::network::{InstanceRules, RestrictedRules};
+use oxarium_node::validate::{EgressTarget, HostInterface, HostPort, Ipv4Net};
+
+const NODE: &str = "oxafw-node";
+const DATA: &str = "oxafw-data";
+const OTHER: &str = "oxafw-other";
+const PEER: &str = "oxafw-peer";
+const INET: &str = "oxafw-inet";
+
+fn ok<T, E: Display>(r: Result<T, E>, what: &str) -> T {
+    r.unwrap_or_else(|e| panic!("{what}: {e}"))
+}
+
+fn net(s: &str) -> Ipv4Net {
+    ok(s.parse(), s)
+}
+
+/// `ip netns exec <ns> <args…>` (or plain `<args…>` without a namespace), which must succeed.
+fn run(ns: Option<&str>, args: &[&str]) {
+    let mut cmd = match ns {
+        Some(ns) => {
+            let mut c = Command::new("ip");
+            c.args(["netns", "exec", ns]);
+            c.args(args);
+            c
+        }
+        None => {
+            let mut c = Command::new(args[0]);
+            c.args(&args[1..]);
+            c
+        }
+    };
+    let out = ok(cmd.output(), &args.join(" "));
+    assert!(out.status.success(), "{ns:?} {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+}
+
+fn ip(ns: &str, line: &str) {
+    let args: Vec<&str> = line.split_whitespace().collect();
+    run(Some(ns), &[&["ip"][..], args.as_slice()].concat());
+}
+
+/// The namespaces and the processes in them; all gone on drop.
+struct Lab {
+    listeners: Vec<Child>,
+}
+
+impl Lab {
+    fn remove() {
+        for ns in [NODE, DATA, OTHER, PEER, INET] {
+            let _ = Command::new("ip").args(["netns", "del", ns]).stderr(Stdio::null()).status();
+        }
+    }
+
+    fn build() -> Self {
+        Self::remove();
+        // Built first, so a step that fails still removes what was made.
+        let mut lab = Self { listeners: Vec::new() };
+        for ns in [NODE, DATA, OTHER, PEER, INET] {
+            run(None, &["ip", "netns", "add", ns]);
+            ip(ns, "link set lo up");
+        }
+        // The node: its bridge, its overlay interface, its way out.
+        ip(NODE, "link add oxarium-br0 type bridge");
+        ip(NODE, "addr add 10.96.7.1/24 dev oxarium-br0");
+        ip(NODE, "link set oxarium-br0 up");
+        for (ns, port, address) in [(DATA, "oxafw-d0", "10.96.7.20/24"), (OTHER, "oxafw-o0", "10.96.7.21/24")] {
+            run(None, &["ip", "-n", NODE, "link", "add", port, "type", "veth", "peer", "name", "eth0", "netns", ns]);
+            ip(NODE, &format!("link set {port} master oxarium-br0 up"));
+            ip(ns, &format!("addr add {address} dev eth0"));
+            ip(ns, "link set eth0 up");
+            ip(ns, "route add default via 10.96.7.1");
+        }
+        // Another node behind the overlay: its overlay address, the control plane's agent
+        // listener, an instance of its own.
+        run(None, &["ip", "-n", NODE, "link", "add", "oxarium0", "type", "veth", "peer", "name", "wg0", "netns", PEER]);
+        ip(NODE, "addr add 10.90.0.7/16 dev oxarium0");
+        ip(NODE, "link set oxarium0 up");
+        ip(NODE, "route add 10.96.8.0/24 via 10.90.0.3");
+        for address in ["10.90.0.3/16", "10.90.0.1/32", "10.96.8.5/32"] {
+            ip(PEER, &format!("addr add {address} dev wg0"));
+        }
+        ip(PEER, "link set wg0 up");
+        ip(PEER, "route add 10.96.7.0/24 via 10.90.0.7");
+        // The internet, with a DNS server.
+        run(None, &["ip", "-n", NODE, "link", "add", "eth-out", "type", "veth", "peer", "name", "eth0", "netns", INET]);
+        ip(NODE, "addr add 203.0.113.1/24 dev eth-out");
+        ip(NODE, "link set eth-out up");
+        ip(NODE, "route add default via 203.0.113.2");
+        ip(INET, "addr add 203.0.113.2/24 dev eth0");
+        ip(INET, "link set eth0 up");
+        ip(INET, "route add 10.90.0.0/16 via 203.0.113.1");
+        run(Some(NODE), &["sysctl", "-qw", "net.ipv4.ip_forward=1"]);
+
+        // Something listens behind every destination, so a closed one is the firewall's doing.
+        lab.listen(
+            NODE,
+            &[
+                "tcp:10.90.0.7:7433",   // the DB router's data listener
+                "tcp:10.90.0.7:5432",   // its pg listener
+                "tcp:203.0.113.1:7432", // its control listener
+                "tcp:10.90.0.7:8491",   // the wake API
+                "tcp:0.0.0.0:9480",     // a health listener on every address
+                "udp:10.96.7.1:53",     // DNS on the node
+                "tcp:10.96.7.1:53",
+            ],
+        );
+        lab.listen(DATA, &["tcp:10.96.7.20:8080"]);
+        lab.listen(OTHER, &["tcp:10.96.7.21:8080"]);
+        lab.listen(PEER, &["tcp:10.90.0.1:8443", "tcp:10.90.0.3:7433", "tcp:10.90.0.3:22", "tcp:10.96.8.5:8080"]);
+        lab.listen(INET, &["tcp:203.0.113.2:443", "udp:203.0.113.2:53"]);
+        lab
+    }
+
+    fn listen(&mut self, ns: &str, specs: &[&str]) {
+        let mut child = ok(
+            Command::new("ip")
+                .args(["netns", "exec", ns, "python3", "-I", "-c", LISTENER])
+                .args(specs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn(),
+            "listener",
+        );
+        let mut line = String::new();
+        if let Some(out) = child.stdout.take() {
+            let _ = BufReader::new(out).read_line(&mut line);
+        }
+        let ready = line.trim() == "ready";
+        self.listeners.push(child);
+        assert!(ready, "listener in {ns} did not start: {line:?}");
+    }
+
+    /// Tries every `(source, proto:address:port)` from `ns` at once: open, refused or timeout.
+    fn probe(&self, ns: &str, checks: &[(&str, &str)]) -> Vec<String> {
+        let args: Vec<String> = checks.iter().map(|(from, to)| format!("{from}>{to}")).collect();
+        let out = ok(
+            Command::new("ip").args(["netns", "exec", ns, "python3", "-I", "-c", PROBE]).args(&args).output(),
+            "probe",
+        );
+        assert!(out.status.success(), "probe in {ns}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        for c in &mut self.listeners {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        Self::remove();
+    }
+}
+
+/// Binds every `proto:address:port`, prints `ready`, then accepts (TCP) or echoes (UDP).
+const LISTENER: &str = r#"
+import socket, sys, threading
+def tcp(s):
+    while True:
+        c, _ = s.accept()
+        c.close()
+def udp(s):
+    while True:
+        data, peer = s.recvfrom(512)
+        s.sendto(data, peer)
+socks = []
+for spec in sys.argv[1:]:
+    proto, addr, port = spec.split(":")
+    if proto == "tcp":
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((addr, int(port)))
+        s.listen(64)
+        socks.append((tcp, s))
+    else:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind((addr, int(port)))
+        socks.append((udp, s))
+for f, s in socks:
+    threading.Thread(target=f, args=(s,), daemon=True).start()
+print("ready", flush=True)
+threading.Event().wait()
+"#;
+
+/// `source>proto:address:port` each, in parallel; one line per check, in order.
+const PROBE: &str = r#"
+import socket, sys, threading
+def check(i, arg, out):
+    src, dst = arg.split(">")
+    proto, addr, port = dst.split(":")
+    kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    s = socket.socket(socket.AF_INET, kind)
+    s.settimeout(1.5)
+    try:
+        s.bind((src, 0))
+        if proto == "tcp":
+            s.connect((addr, int(port)))
+        else:
+            s.sendto(b"oxa", (addr, int(port)))
+            s.recvfrom(512)
+        out[i] = "open"
+    except ConnectionRefusedError:
+        out[i] = "refused"
+    except (socket.timeout, TimeoutError):
+        out[i] = "timeout"
+    except OSError as e:
+        out[i] = "error " + str(e.errno)
+    finally:
+        s.close()
+args = sys.argv[1:]
+out = [None] * len(args)
+threads = [threading.Thread(target=check, args=(i, a, out)) for i, a in enumerate(args)]
+for t in threads: t.start()
+for t in threads: t.join()
+for r in out: print(r)
+"#;
+
+fn policy() -> Policy {
+    let fleet = vec![net("10.90.0.0/16"), net("10.96.0.0/12")];
+    let target = |a: [u8; 4], port| EgressTarget { address: Ipv4Addr::from(a), port };
+    Policy {
+        overlay_cidr: net("10.90.0.0/16"),
+        instance_cidr: net("10.96.0.0/12"),
+        instance_subnet: net("10.96.7.0/24"),
+        overlay_address: Ipv4Addr::new(10, 90, 0, 7),
+        rules: InstanceRules {
+            restricted: vec![RestrictedRules {
+                address: Ipv4Addr::new(10, 96, 7, 20),
+                egress_to: vec![
+                    target([10, 90, 0, 1], 8443),
+                    target([10, 90, 0, 3], 7433),
+                    target([10, 90, 0, 7], 7433),
+                ],
+                data_ports: Some(vec![8080]),
+            }],
+            // What the control plane gives the DB router: its listeners open to the fleet.
+            host_ports: vec![
+                HostPort { port: 5432, interface: HostInterface::Overlay, allow_from: fleet.clone() },
+                HostPort { port: 7433, interface: HostInterface::Overlay, allow_from: fleet },
+                HostPort { port: 7432, interface: HostInterface::Advertise, allow_from: vec![] },
+                HostPort { port: 9480, interface: HostInterface::Loopback, allow_from: vec![] },
+            ],
+            dns: vec![Ipv4Addr::new(10, 96, 7, 1)],
+            wake_port: Some(8491),
+            advertise_address: Some(Ipv4Addr::new(203, 0, 113, 1)),
+            ..Default::default()
+        },
+        local_storage_port: None,
+    }
+}
+
+fn expect(lab: &Lab, ns: &str, cases: &[(&str, &str, bool, &str)]) -> Vec<String> {
+    let checks: Vec<(&str, &str)> = cases.iter().map(|(from, to, _, _)| (*from, *to)).collect();
+    let got = lab.probe(ns, &checks);
+    let mut wrong = Vec::new();
+    for ((from, to, open, what), result) in cases.iter().zip(&got) {
+        // Closed means dropped: a refusal would mean the packet got through.
+        let want = if *open { "open" } else { "timeout" };
+        if result != want {
+            wrong.push(format!("{ns} {from} -> {to} ({what}): {result}, want {want}"));
+        }
+    }
+    assert_eq!(got.len(), cases.len(), "{got:?}");
+    wrong
+}
+
+#[test]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+fn a_data_instance_reaches_what_it_lists_and_nothing_else() {
+    let lab = Lab::build();
+    // Before the rules: the instance reaches everything (the lab is wired right).
+    let wrong = expect(
+        &lab,
+        DATA,
+        &[
+            ("10.96.7.20", "tcp:203.0.113.2:443", true, "internet without rules"),
+            ("10.96.7.20", "tcp:10.96.7.21:8080", true, "another instance without rules"),
+            ("10.96.7.20", "tcp:10.90.0.7:5432", true, "pg without rules"),
+            ("10.96.7.20", "tcp:10.96.8.5:8080", true, "another node's instance without rules"),
+        ],
+    );
+    assert!(wrong.is_empty(), "the lab itself is wired wrong:\n{}", wrong.join("\n"));
+
+    let mut nft = ok(
+        Command::new("ip")
+            .args(["netns", "exec", NODE, "nft", "-f", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+        "nft",
+    );
+    if let Some(mut stdin) = nft.stdin.take() {
+        ok(stdin.write_all(ruleset(&policy()).as_bytes()), "nft stdin");
+    }
+    let out = ok(nft.wait_with_output(), "nft");
+    assert!(out.status.success(), "nft: {}", String::from_utf8_lossy(&out.stderr));
+
+    let d = "10.96.7.20";
+    let mut wrong = expect(
+        &lab,
+        DATA,
+        &[
+            (d, "tcp:10.90.0.1:8443", true, "the control plane's agent listener"),
+            (d, "tcp:10.90.0.7:7433", true, "this node's DB router, data listener"),
+            (d, "tcp:10.90.0.3:7433", true, "another node's DB router, data listener"),
+            (d, "tcp:203.0.113.2:443", false, "the internet"),
+            (d, "udp:203.0.113.2:53", false, "DNS on the internet"),
+            (d, "udp:10.96.7.1:53", false, "DNS on the node"),
+            (d, "tcp:10.96.7.1:53", false, "DNS on the node over TCP"),
+            (d, "tcp:10.96.7.21:8080", false, "another instance on this node"),
+            (d, "tcp:10.96.8.5:8080", false, "an instance of another node"),
+            (d, "tcp:10.90.0.3:22", false, "another node, a port not listed"),
+            (d, "tcp:10.90.0.7:5432", false, "this node's DB router, pg listener"),
+            (d, "tcp:203.0.113.1:7432", false, "the DB router's control listener"),
+            (d, "tcp:10.90.0.7:8491", false, "the agent's wake API"),
+            (d, "tcp:10.96.7.1:9480", false, "a node port on every address"),
+        ],
+    );
+    // The default policy still holds for an instance without egress_to, and the data
+    // listener is not open to it.
+    let o = "10.96.7.21";
+    wrong.extend(expect(
+        &lab,
+        OTHER,
+        &[
+            (o, "tcp:10.90.0.7:5432", true, "pg, as before"),
+            (o, "tcp:203.0.113.2:443", true, "the internet, as before"),
+            (o, "tcp:10.90.0.7:7433", false, "the data listener"),
+            (o, "tcp:10.96.7.20:8080", false, "the Data API instance"),
+        ],
+    ));
+    // Another node: its HTTP router reaches the instance, its Data API instances reach the
+    // data listener (their own agent lets nothing else out to a node), the node itself does not.
+    wrong.extend(expect(
+        &lab,
+        PEER,
+        &[
+            ("10.90.0.3", "tcp:10.96.7.20:8080", true, "an HTTP router on another node"),
+            ("10.90.0.3", "tcp:10.96.7.21:8080", true, "an ordinary instance, as before"),
+            ("10.90.0.3", "tcp:10.90.0.7:7433", false, "the data listener from a node"),
+            ("10.96.8.5", "tcp:10.90.0.7:7433", true, "the data listener from another node's instance"),
+            ("10.96.8.5", "tcp:10.96.7.20:8080", false, "the Data API instance from another node's instance"),
+        ],
+    ));
+    wrong.extend(expect(
+        &lab,
+        INET,
+        &[("203.0.113.2", "tcp:10.90.0.7:7433", false, "the data listener from the internet")],
+    ));
+    assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy()));
+}
