@@ -1,6 +1,8 @@
 //! Small cgroup v2 helpers shared by the instance supervisors: the CPU
 //! weight and the start boost of a starting task (and of a restore's
-//! replay), a task's memory guarantee and limit, and the OOM-kill counter.
+//! replay), a task's memory guarantee and limit, the OOM-kill counter, the
+//! end of every process of a cgroup, what the kernel does at an OOM, and how
+//! much a task waits for memory.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -186,6 +188,96 @@ fn parse_oom_kills(events: &str) -> Option<u64> {
     events.lines().find_map(|l| l.strip_prefix("oom_kill ").and_then(|v| v.trim().parse().ok()))
 }
 
+/// Ends every process of the cgroup and of the cgroups below it at once
+/// (`cgroup.kill`, kernel 5.14): the kernel sends SIGKILL itself, also to
+/// stopped and frozen processes, and asks nothing inside the cgroup (a
+/// sandbox that crawls or does not answer cannot delay it). `Ok(false)` when
+/// the cgroup has no such file: it is gone, or the kernel is older.
+pub fn kill_all(cgroup_dir: &Path) -> std::io::Result<bool> {
+    match std::fs::write(cgroup_dir.join("cgroup.kill"), "1") {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The processes of the cgroup and of the cgroups below it.
+pub fn processes(cgroup_dir: &Path) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let mut dirs = vec![cgroup_dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("cgroup.procs")) {
+            pids.extend(text.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            dirs.extend(
+                entries.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()),
+            );
+        }
+    }
+    pids
+}
+
+/// `memory.oom.group`: whether the kernel ends the whole cgroup at an OOM
+/// rather than one process of it. `None` when the cgroup is gone.
+pub fn oom_group(cgroup_dir: &Path) -> Option<bool> {
+    std::fs::read_to_string(cgroup_dir.join("memory.oom.group")).ok().map(|v| v.trim() == "1")
+}
+
+pub fn set_oom_group(cgroup_dir: &Path) -> std::io::Result<()> {
+    std::fs::write(cgroup_dir.join("memory.oom.group"), "1")
+}
+
+/// How full a task's memory is and how long it waited for memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStall {
+    /// `memory.current`.
+    pub current: u64,
+    /// `memory.max`; `None` when unlimited.
+    pub max: Option<u64>,
+    /// `total` of the `full` line of `memory.pressure`: microseconds in which
+    /// every process of the cgroup waited for memory. `None` without PSI.
+    pub full_stall_us: Option<u64>,
+    /// `max` of `memory.events` (times the limit was hit) and
+    /// `workingset_refault_file` of `memory.stat` (file pages read again
+    /// right after the kernel took them): only read without PSI.
+    pub limit_hits: u64,
+    pub refaults: u64,
+}
+
+/// `memory.current` of a cgroup. `None` when it is gone.
+pub fn memory_current(cgroup_dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(cgroup_dir.join("memory.current")).ok()?.trim().parse().ok()
+}
+
+/// [`MemoryStall`] of a cgroup: three small files with PSI (`memory.current`,
+/// `memory.max`, `memory.pressure`), two more without. `None` when the
+/// cgroup is gone.
+pub fn memory_stall(cgroup_dir: &Path) -> Option<MemoryStall> {
+    let read = |name: &str| std::fs::read_to_string(cgroup_dir.join(name)).ok();
+    let current = read("memory.current")?.trim().parse().ok()?;
+    let max = read("memory.max").and_then(|v| v.trim().parse().ok());
+    let full_stall_us = read("memory.pressure").as_deref().and_then(parse_full_stall);
+    let (mut limit_hits, mut refaults) = (0, 0);
+    if full_stall_us.is_none() {
+        limit_hits = read("memory.events").as_deref().and_then(|t| field(t, "max")).unwrap_or(0);
+        refaults = read("memory.stat").as_deref().and_then(|t| field(t, "workingset_refault_file")).unwrap_or(0);
+    }
+    Some(MemoryStall { current, max, full_stall_us, limit_hits, refaults })
+}
+
+/// `total=` of the `full` line of a PSI file.
+fn parse_full_stall(pressure: &str) -> Option<u64> {
+    let line = pressure.lines().find(|l| l.starts_with("full "))?;
+    line.split_whitespace().find_map(|w| w.strip_prefix("total=")).and_then(|v| v.parse().ok())
+}
+
+/// The value of `name` in a flat keyed cgroup file ("name value" lines).
+fn field(text: &str, name: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name).and_then(|v| v.strip_prefix(' ')).and_then(|v| v.trim().parse().ok()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +388,64 @@ mod tests {
             drop(StartBoost::begin_up_to(Some(dir.path().to_path_buf()), max, 2000));
             assert_eq!(read(), "max 100000\n");
         });
+    }
+
+    #[test]
+    fn a_cgroup_is_killed_and_read() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let root = dir.path();
+        let write = |p: &Path, v: &str| std::fs::write(p, v).unwrap_or_else(|e| panic!("{e}"));
+        // `cgroup.kill` exists in every cgroup of a new kernel; here it is a plain file.
+        write(&root.join("cgroup.kill"), "");
+        assert!(kill_all(root).unwrap_or(false));
+        assert_eq!(std::fs::read_to_string(root.join("cgroup.kill")).unwrap_or_default(), "1");
+        assert!(!kill_all(&root.join("gone")).unwrap_or(true), "a cgroup that is gone: nothing to kill");
+        // The processes of the cgroup and of the ones below it.
+        write(&root.join("cgroup.procs"), "10\n11\n");
+        std::fs::create_dir(root.join("sub")).unwrap_or_else(|e| panic!("{e}"));
+        write(&root.join("sub/cgroup.procs"), "12\n");
+        let mut pids = processes(root);
+        pids.sort_unstable();
+        assert_eq!(pids, vec![10, 11, 12]);
+        assert!(processes(&root.join("gone")).is_empty());
+        assert_eq!(oom_group(root), None);
+        set_oom_group(root).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(oom_group(root), Some(true));
+        write(&root.join("memory.oom.group"), "0\n");
+        assert_eq!(oom_group(root), Some(false));
+    }
+
+    #[test]
+    fn how_long_a_task_waited_for_memory() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let root = dir.path();
+        let write = |name: &str, v: &str| std::fs::write(root.join(name), v).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(memory_stall(root), None, "no cgroup");
+        write("memory.current", "134000000\n");
+        write("memory.max", "max\n");
+        write("memory.events", "low 0\nhigh 0\nmax 41\noom 0\noom_kill 0\n");
+        write("memory.stat", "anon 1\nworkingset_refault_anon 5\nworkingset_refault_file 900\n");
+        // Without PSI: the limit's hits and the refaults instead.
+        assert_eq!(
+            memory_stall(root),
+            Some(MemoryStall { current: 134_000_000, max: None, full_stall_us: None, limit_hits: 41, refaults: 900 })
+        );
+        write("memory.max", "134217728\n");
+        write(
+            "memory.pressure",
+            "some avg10=80.00 avg60=20.00 avg300=5.00 total=9000000\nfull avg10=61.50 avg60=15.00 avg300=3.00 total=7000000\n",
+        );
+        assert_eq!(
+            memory_stall(root),
+            Some(MemoryStall {
+                current: 134_000_000,
+                max: Some(134_217_728),
+                full_stall_us: Some(7_000_000),
+                limit_hits: 0,
+                refaults: 0
+            })
+        );
+        assert_eq!(parse_full_stall("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n"), None);
     }
 
     #[test]

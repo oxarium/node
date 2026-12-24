@@ -17,6 +17,7 @@
 
 pub mod build;
 pub mod crash;
+pub mod crawl;
 pub mod cron;
 pub mod files;
 pub mod idle;
