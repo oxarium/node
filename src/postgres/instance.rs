@@ -1135,7 +1135,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         match d.spec.archives() {
             Some(b) => {
                 changed |= layout
-                    .write(&layout.secret("walg.json"), &files::walg_config(b, &b.storage.prefix), 0o600, pg)
+                    .write(
+                        &layout.secret("walg.json"),
+                        &files::bench_walg_config(files::walg_config(b, &b.storage.prefix), &d.spec.database_id),
+                        0o600,
+                        pg,
+                    )
                     .map_err(io)?;
             }
             None => {
