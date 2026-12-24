@@ -263,6 +263,26 @@ preflight() {
   return 0
 }
 
+# No LLMNR and no mDNS from systemd-resolved: they answer name queries from anyone on the network
+# segment, on every address, and a server has no use for them. Only where resolved runs; a file of
+# the operator's that sorts after ours wins. Names must still resolve at once: downloads come next.
+RESOLVED_CONF=/etc/systemd/resolved.conf.d/oxarium.conf
+quiet_resolver() {
+  systemctl is-active -q systemd-resolved 2>/dev/null || return 0
+  log "name resolution: no LLMNR or mDNS answers to the network"
+  install -d -m 0755 "$(dirname "$RESOLVED_CONF")"
+  printf '%s\n' "# Written by oxarium-install: a server answers no LLMNR or mDNS queries." "[Resolve]" \
+    "LLMNR=no" "MulticastDNS=no" > "$RESOLVED_CONF"
+  chmod 0644 "$RESOLVED_CONF"
+  systemctl reload-or-restart systemd-resolved
+  local i
+  for i in $(seq 1 20); do
+    getent ahosts deb.debian.org >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  die "names do not resolve after systemd-resolved was reloaded ($RESOLVED_CONF)"
+}
+
 install_packages() {
   log "packages"
   export DEBIAN_FRONTEND=noninteractive
@@ -834,6 +854,7 @@ cmd_install() {
   case "$analytics" in embedded | full | off) ;; *) die "--analytics is embedded, full or off" ;; esac
 
   preflight
+  quiet_resolver
   install_packages
   [ -n "$address" ] || address=$(default_address)
   [ -n "$address" ] || die "cannot tell this server's address; give --advertise-address"
@@ -883,6 +904,8 @@ cmd_install() {
     echo "AGENT_BIND_ADDR=$AGENT_ADDR"
     echo "AGENT_PUBLIC_URL=https://$AGENT_ADDR"
     echo "AGENT_PUBLIC_HOSTS=$address,127.0.0.1,localhost"
+    # The database routers' control listener on loopback too: the control plane is on this server.
+    echo "ROUTER_CONTROL_ADDR=127.0.0.1"
     echo "APPS_DOMAIN=apps.$domain"
     echo "APPS_TLS_CERT_FILE=$ETC/tls/cert.pem"
     echo "APPS_TLS_KEY_FILE=$ETC/tls/key.pem"
@@ -1291,6 +1314,10 @@ cmd_uninstall() {
   rm -f /usr/local/bin/oxarium-registry
   rm -f "$UNITS"/oxarium-backend.service "$UNITS"/oxarium-{api,agent,auth}.socket "$UNITS/oxarium-node.service"
   rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install
+  if [ -f "$RESOLVED_CONF" ]; then
+    rm -f "$RESOLVED_CONF"
+    ! systemctl is-active -q systemd-resolved 2>/dev/null || systemctl reload-or-restart systemd-resolved || true
+  fi
   # What an install or upgrade cut short by a power cut may have left (a normal exit removes them).
   local d
   for d in "$TMP_ROOT"/oxarium-install.* /run/oxarium-install.* /run/oxarium-setup.* "$TMP_ROOT"/oxarium-setup.*; do
