@@ -104,8 +104,37 @@ impl HostNetwork {
             applied.config.as_ref().ok_or_else(|| NetError("the node network is not configured yet".into()))?;
         let gateway =
             config.bridge_gateway().ok_or_else(|| NetError("instance subnet has no gateway address".into()))?;
-        Ok(cni::bridge_config(&config.instance_subnet, gateway, address))
+        Ok(cni::bridge_config(&config.instance_subnet, gateway, address, uplink_mtu()))
     }
+}
+
+/// The largest packet the server's way out takes, when that is less than Ethernet's 1500 bytes:
+/// providers that carry a server's packets inside their own leave 1450 or 1460. An instance that
+/// counted on 1500 would ask the other side for packets that never arrive, and its downloads hang.
+fn uplink_mtu() -> Option<u32> {
+    let routes = std::fs::read_to_string("/proc/net/route").ok()?;
+    let path = Path::new("/sys/class/net").join(default_interface(&routes)?).join("mtu");
+    smaller_than_ethernet(&std::fs::read_to_string(path).ok()?)
+}
+
+/// The interface of the default route with the lowest metric in `/proc/net/route`.
+fn default_interface(routes: &str) -> Option<&str> {
+    routes
+        .lines()
+        .filter_map(|route| {
+            // Iface Destination Gateway Flags RefCnt Use Metric Mask …
+            let mut fields = route.split_whitespace();
+            let (interface, destination) = (fields.next()?, fields.next()?);
+            let (metric, mask) = (fields.nth(4)?.parse::<u32>().ok()?, fields.next()?);
+            (destination == "00000000" && mask == "00000000").then_some((metric, interface))
+        })
+        .min()
+        .map(|(_, interface)| interface)
+}
+
+/// An interface's `mtu` file, when it says less than Ethernet's 1500 (and at least IPv4's 576).
+fn smaller_than_ethernet(mtu: &str) -> Option<u32> {
+    mtu.trim().parse().ok().filter(|mtu| (576..1500).contains(mtu))
 }
 
 fn enable_forwarding() -> Result<(), NetError> {
@@ -346,6 +375,22 @@ impl NetworkDriver for HostNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instances_take_the_packet_size_of_the_way_out_only_when_it_is_smaller() {
+        let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let table = format!(
+            "{head}wg0\t00005A0A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+             ens4\t00000000\t0102000A\t0003\t0\t0\t1024\t00000000\t0\t0\t0\n\
+             ens3\t00000000\t0102000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+        );
+        assert_eq!(default_interface(&table), Some("ens3"), "the lowest metric");
+        assert_eq!(default_interface(head), None, "no way out");
+        assert_eq!(smaller_than_ethernet("1450\n"), Some(1450));
+        for usual in ["1500\n", "9001\n", "68\n", ""] {
+            assert_eq!(smaller_than_ethernet(usual), None, "{usual:?}");
+        }
+    }
 
     #[test]
     fn the_conntrack_table_only_grows_and_closed_connections_leave_soon() {

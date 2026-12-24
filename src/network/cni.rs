@@ -38,9 +38,10 @@ impl Command {
     }
 }
 
-/// Bridge network configuration for one container address.
-pub fn bridge_config(subnet: &Ipv4Net, gateway: Ipv4Addr, address: Ipv4Addr) -> serde_json::Value {
-    json!({
+/// Bridge network configuration for one container address. `mtu`: the largest packet the way out
+/// of the server takes, when that is less than usual (`host::uplink_mtu`).
+pub fn bridge_config(subnet: &Ipv4Net, gateway: Ipv4Addr, address: Ipv4Addr, mtu: Option<u32>) -> serde_json::Value {
+    let mut config = json!({
         "cniVersion": "1.0.0",
         "name": NETWORK_NAME,
         "type": "bridge",
@@ -55,7 +56,11 @@ pub fn bridge_config(subnet: &Ipv4Net, gateway: Ipv4Addr, address: Ipv4Addr) -> 
             "addresses": [ { "address": format!("{address}/{}", subnet.prefix()), "gateway": gateway.to_string() } ],
             "routes": [ { "dst": "0.0.0.0/0", "gw": gateway.to_string() } ]
         }
-    })
+    });
+    if let (Some(mtu), Some(config)) = (mtu, config.as_object_mut()) {
+        config.insert("mtu".to_owned(), json!(mtu));
+    }
+    config
 }
 
 /// Configuration of the `loopback` plugin: it sets `lo` up and checks that
@@ -150,11 +155,14 @@ mod tests {
     #[test]
     fn bridge_config_uses_static_ipam_without_masquerade() {
         let subnet: Ipv4Net = "10.96.7.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
-        let cfg = bridge_config(&subnet, Ipv4Addr::new(10, 96, 7, 1), Ipv4Addr::new(10, 96, 7, 9));
+        let config = |mtu| bridge_config(&subnet, Ipv4Addr::new(10, 96, 7, 1), Ipv4Addr::new(10, 96, 7, 9), mtu);
+        let cfg = config(None);
         assert_eq!(cfg.pointer("/bridge"), Some(&json!("oxarium-br0")));
         assert_eq!(cfg.pointer("/ipMasq"), Some(&json!(false)));
         assert_eq!(cfg.pointer("/ipam/type"), Some(&json!("static")));
         assert_eq!(cfg.pointer("/ipam/addresses/0/address"), Some(&json!("10.96.7.9/24")));
+        assert_eq!(cfg.pointer("/mtu"), None, "the plugin's own (1500)");
+        assert_eq!(config(Some(1450)).pointer("/mtu"), Some(&json!(1450)));
     }
 
     /// The plugin is run with the interface name and configuration it is
