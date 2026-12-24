@@ -388,6 +388,86 @@ async fn system_workload_gets_a_service_identity_renewed_and_its_host_ports() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
+/// fleet-protocol.md "A refused spec stops nothing": a router whose new spec the agent refuses
+/// keeps its container, its firewall rules and its identity, is reported `failed` under the new
+/// generation, is restarted after a crash, also after the agent restarts; a stop is followed and
+/// a good spec replaces it as usual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_spec_never_stops_a_running_router() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let id = "0193eeee-0000-7000-8000-000000000002";
+    let router = |generation: u64| {
+        let mut router = instance(id, generation);
+        router["spec"]["identity"] = json!("db-router");
+        router["spec"]["network"] = json!("host");
+        router["spec"]["ports"] = json!([]);
+        router["spec"]["host_ports"] =
+            json!([{ "port": 5432, "interface": "overlay", "allow_from": ["10.90.0.0/16"] }]);
+        router
+    };
+    let refused = |generation: u64, run: &str| {
+        let mut r = router(generation);
+        r["spec"]["no_such_field"] = json!(1);
+        r["desired_state"] = json!(run);
+        r
+    };
+    cp.set_instances(&node, vec![router(1)]);
+    eventually("router running", WAIT, || reported_instance(&cp, &node, id).filter(|i| i["state"] == "running")).await;
+    let (cid, first) = runtime.container(id).unwrap_or_else(|| panic!("no container"));
+    let pid = first.task.as_ref().map(|t| t.pid);
+    let identity = config.run_dir.join("identity").join(id);
+    assert!(identity.join("cert.pem").exists());
+    let host_ports = || network.rules().map(|r| r.host_ports.len()).unwrap_or(0);
+    assert_eq!(host_ports(), 1);
+
+    // A spec it does not know: reported failed under generation 2, the router untouched.
+    cp.set_instances(&node, vec![refused(2, "running")]);
+    let r = eventually("refusal reported", WAIT, || {
+        reported_instance(&cp, &node, id).filter(|i| i["state"] == "failed" && i["generation"] == 2)
+    })
+    .await;
+    assert!(r["message"].as_str().is_some_and(|m| m.starts_with("invalid_spec")), "{r}");
+    let (same, now) = runtime.container(id).unwrap_or_else(|| panic!("the router was removed"));
+    assert_eq!((same.as_str(), now.task.as_ref().map(|t| t.pid), now.starts), (cid.as_str(), pid, 1));
+    assert_eq!(host_ports(), 1, "its firewall rules stay");
+    assert!(identity.join("cert.pem").exists(), "its identity stays");
+
+    // Still supervised after the agent restarts: a crash restarts it.
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+    let agent = start_agent(&config, &runtime, &network);
+    eventually("refusal reported again", WAIT, || {
+        reported_instance(&cp, &node, id).filter(|i| i["state"] == "failed" && i["generation"] == 2)
+    })
+    .await;
+    runtime.crash(&cid, 137);
+    eventually("restarted after a crash", WAIT, || {
+        runtime.running().into_iter().find(|c| c.key.instance_id == id && c.starts == 2).map(|_| ())
+    })
+    .await;
+    assert_eq!(host_ports(), 1);
+
+    // A stop is followed whatever the rest of the entry says.
+    cp.set_instances(&node, vec![refused(3, "stopped")]);
+    eventually("router stopped", WAIT, || (!runtime.running().iter().any(|c| c.key.instance_id == id)).then_some(()))
+        .await;
+
+    // A good spec: replaced as usual.
+    cp.set_instances(&node, vec![router(4)]);
+    eventually("router running again", WAIT, || {
+        reported_instance(&cp, &node, id).filter(|i| i["state"] == "running" && i["generation"] == 4)
+    })
+    .await;
+    assert!(runtime.running().iter().any(|c| c.key.instance_id == id));
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_secrets_stay_out_of_logs_reports_and_status() {
     const SERVER_KEY: &str = "bGVha3Rlc3Qtc2VydmVyLWtleS0zMi1ieXRlcy14eXo=";
