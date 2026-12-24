@@ -18,12 +18,12 @@ gvisor_sha512=$(pin GVISOR_SHA512)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 install -d -m 0755 "$dir/bin"
-curl -fsSL -o "$tmp/containerd.tgz" \
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/containerd.tgz" \
   "https://github.com/containerd/containerd/releases/download/v$containerd_version/containerd-static-$containerd_version-linux-amd64.tar.gz"
 echo "$containerd_sha256  $tmp/containerd.tgz" | sha256sum -c -
 tar -C "$tmp" -xzf "$tmp/containerd.tgz"
 install -m 0755 "$tmp"/bin/* "$dir/bin/"
-curl -fsSL -o "$tmp/gvisor.tar.zst" "https://storage.googleapis.com/gvisor/releases/release/$gvisor_release/x86_64/gvisor.tar.zstd"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/gvisor.tar.zst" "https://storage.googleapis.com/gvisor/releases/release/$gvisor_release/x86_64/gvisor.tar.zstd"
 echo "$gvisor_sha512  $tmp/gvisor.tar.zst" | sha512sum -c -
 mkdir -p "$tmp/gvisor" && tar -C "$tmp/gvisor" --zstd -xf "$tmp/gvisor.tar.zst"
 install -m 0755 "$tmp/gvisor/runsc" "$tmp/gvisor/containerd-shim-runsc-v1" "$dir/bin/"
