@@ -43,7 +43,8 @@
 # release workflow, containerd (node dist/containerd/build.sh), put over the upstream daemon.
 #
 # Development and tests only: --insecure-registry <host:port>, --insecure-upload-host <host:port>
-# and --instance-hosts <name=ip,...> are passed to the agent.
+# and --instance-hosts <name=ip,...> are passed to the agent; --acme-ca-file <pem> trusts the CA of
+# an --acme-directory of your own and lets the control plane call it on a private address.
 set -euo pipefail
 umask 077
 # A locale that every system has: ssh hands on the laptop's, which a new server often lacks. What
@@ -794,7 +795,8 @@ cmd_install() {
   local tls="" tls_cert="" tls_key="" from="" version="" base="$BASE_URL_DEFAULT" address="" sandbox=gvisor
   local direct_runc=systemd
   local smtp_url_file="" mail_from="" insecure_registries="" insecure_uploads="" instance_hosts="" public_port=443
-  local acme_email="" acme_directory=https://acme-v02.api.letsencrypt.org/directory
+  local acme_email="" acme_directory=https://acme-v02.api.letsencrypt.org/directory acme_ca_file="" started
+  started=$(date +%s)
   local admin_email="" admin_name="" admin_pw_file="" workspace_name=""
   local gh_id="" gh_secret_file="" google_id="" google_secret_file="" tg_token_file="" tg_username="" analytics=embedded
   local local_s3=false registry=on
@@ -825,6 +827,7 @@ cmd_install() {
       --public-port) public_port="$2" ;;
       --acme-email) acme_email="$2" ;;
       --acme-directory) acme_directory="$2" ;;
+      --acme-ca-file) acme_ca_file="$2" ;;
       --admin-email) admin_email="$2" ;;
       --admin-name) admin_name="$2" ;;
       --admin-password-file) admin_pw_file="$2" ;;
@@ -866,6 +869,7 @@ cmd_install() {
   [ -z "$acme_email" ] || [[ "$acme_email" =~ ^[^@[:space:],]+@[^@[:space:],]+\.[^@[:space:],]+$ ]] ||
     die "--acme-email must be an email address"
   [[ "$acme_directory" =~ ^https?://[^[:space:]]+$ ]] || die "--acme-directory must be an http(s) URL"
+  [ -z "$acme_ca_file" ] || [ -r "$acme_ca_file" ] || die "--acme-ca-file: cannot read $acme_ca_file"
   # Behind a port forward (443 taken on the public address): the console URL carries the port.
   [[ "$public_port" =~ ^[0-9]+$ ]] && [ "$public_port" -ge 1 ] && [ "$public_port" -le 65535 ] || die "--public-port is a port number"
   local console="https://console.$domain"
@@ -928,6 +932,7 @@ cmd_install() {
     install -m 0640 "$tls_cert" "$ETC/tls/cert.pem" && install -m 0640 "$tls_key" "$ETC/tls/key.pem"
   fi
   chgrp oxarium "$ETC/tls/cert.pem" "$ETC/tls/key.pem" && chmod 0640 "$ETC/tls/cert.pem" "$ETC/tls/key.pem"
+  [ -z "$acme_ca_file" ] || install -m 0644 "$acme_ca_file" "$ETC/tls/acme-ca.pem"
 
   local owner_pw app_pw setup_token
   owner_pw=$(openssl rand -hex 24) app_pw=$(openssl rand -hex 24) setup_token=$(openssl rand -hex 24)
@@ -1000,6 +1005,10 @@ cmd_install() {
       echo "ACME_CONTACT_EMAIL=$acme_email"
       # The self-signed certificate is only a fallback: the console, app and sign-in hosts get their own.
       [ "$tls" != self-signed ] || echo "ACME_HOSTS=true"
+      if [ -n "$acme_ca_file" ]; then
+        echo "ACME_CA_FILE=$ETC/tls/acme-ca.pem"
+        echo "OUTBOUND_ALLOW_HOSTS=$(cut -d/ -f3 <<<"$acme_directory")"
+      fi
     fi
     if [ -n "$smtp_url_file" ]; then
       echo "MAIL_SMTP_URL=$smtp_url"
