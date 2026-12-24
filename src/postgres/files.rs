@@ -367,17 +367,22 @@ pub fn walg_config(backup: &BackupSpec, prefix: &str) -> String {
     config.to_string()
 }
 
-/// WAL segment size, in MiB, of a new cluster: 1 for the free tier, the
-/// default 16 otherwise. Every WAL switch (each sleep, the five-minute
-/// `archive_timeout`, a base backup's start and stop) writes out the rest of
-/// the segment: with 16 MiB segments a small database writes 16-48 MiB per
-/// sleep or backup, nearly all of its disk writes (50 sleeping databases on one
-/// node wrote ~350 MB each). A cluster keeps its size for
-/// life, through restores, moves and tier changes ([`WAL_SEGMENT_STATE`]).
+/// WAL segment size, in MiB, of a new cluster: 4 for daily backups and the
+/// free tier, the default 16 with point-in-time recovery. Every WAL switch
+/// (each sleep, the five-minute `archive_timeout`, a base backup's start and
+/// stop) writes out the rest of the segment: with 16 MiB segments a small
+/// database writes 16-48 MiB per sleep or backup, nearly all of its disk
+/// writes (50 sleeping databases on one node wrote ~350 MB each). 1 MiB
+/// segments cost a busy database 4-7 % of its transactions and 2.5 times the
+/// archive's CPU, and fall behind a bucket 40 ms away; 4 MiB does neither.
+/// A cluster keeps its size for life, through restores, moves and tier
+/// changes ([`WAL_SEGMENT_STATE`]), so clusters made with 1 MiB stay at 1.
+/// `min_wal_size` and `max_wal_size` are at least twice the largest size made
+/// here ([`super::spec::WAL_SIZE_MIN_MB`]).
 pub fn new_wal_segment_mib(spec: &PostgresSpec) -> Option<u32> {
     match spec.backup.as_ref().map(|b| b.mode) {
         Some(BackupMode::Pitr) => None,
-        Some(BackupMode::Daily) | None => Some(1),
+        Some(BackupMode::Daily) | None => Some(4),
     }
 }
 
@@ -672,6 +677,27 @@ mod tests {
         assert!(!env.contains("SEGSIZE"), "a restore keeps its source's segment size");
         assert_eq!(bootstrap_env(&InitSpec::New, Some(1)), "OXARIUM_INIT_MODE='new'\nOXARIUM_WAL_SEGSIZE_MIB='1'\n");
         assert_eq!(bootstrap_env(&InitSpec::New, None), "OXARIUM_INIT_MODE='new'\n");
+    }
+
+    #[test]
+    fn new_clusters_get_4_mib_segments_and_pitr_the_default() {
+        let segment = |mode: Option<&str>| {
+            let mut v = sample();
+            match mode {
+                Some(m) => v["backup"]["mode"] = serde_json::json!(m),
+                None => {
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("backup");
+                    }
+                }
+            }
+            new_wal_segment_mib(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}")))
+        };
+        assert_eq!(segment(Some("pitr")), None, "PITR keeps Postgres' 16 MiB");
+        assert_eq!(segment(Some("daily")), Some(4));
+        assert_eq!(segment(None), Some(4), "the free tier, without backups");
+        let largest = segment(Some("daily")).unwrap_or(16).max(16);
+        assert!(u64::from(largest) * 2 <= crate::postgres::spec::WAL_SIZE_MIN_MB);
     }
 
     #[test]

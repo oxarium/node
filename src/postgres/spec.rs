@@ -644,6 +644,25 @@ const SETTINGS: &[(&str, SettingKind)] = &[
     ("jit", SettingKind::Bool),
 ];
 
+/// The least `min_wal_size` and `max_wal_size`, in MB: Postgres does not start
+/// when either is under twice the WAL segment, and the largest segment a
+/// cluster is made with is 16 MiB ([`super::files::new_wal_segment_mib`]).
+pub const WAL_SIZE_MIN_MB: u64 = 32;
+
+/// A size setting in MB, for the settings Postgres counts in MB (a number
+/// without a unit is MB); `None` when it does not parse.
+fn size_mb(text: &str) -> Option<u64> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let n: u64 = text[..digits].parse().ok()?;
+    match &text[digits..] {
+        "" | "MB" => Some(n),
+        "kB" => Some(n / 1024),
+        "GB" => n.checked_mul(1024),
+        "TB" => n.checked_mul(1024 * 1024),
+        _ => None,
+    }
+}
+
 fn number_with_unit(s: &str, units: &[&str]) -> bool {
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
     (1..=10).contains(&digits) && (s.len() == digits || units.contains(&&s[digits..]))
@@ -687,7 +706,12 @@ fn parse_settings(raw: BTreeMap<String, serde_json::Value>) -> Result<BTreeMap<S
                 name.chars().take(64).collect::<String>()
             )));
         };
-        out.insert((*canonical).to_owned(), setting_value(canonical, *kind, &value)?);
+        let text = setting_value(canonical, *kind, &value)?;
+        if matches!(*canonical, "min_wal_size" | "max_wal_size") && size_mb(&text).is_none_or(|mb| mb < WAL_SIZE_MIN_MB)
+        {
+            return Err(invalid(format!("settings.{canonical} is at least {WAL_SIZE_MIN_MB}MB")));
+        }
+        out.insert((*canonical).to_owned(), text);
     }
     Ok(out)
 }
@@ -1172,6 +1196,19 @@ pub mod tests {
         assert_eq!(spec.settings.get("autovacuum_max_workers").map(String::as_str), Some("3"));
         let bad = with(sample(), "/settings", json!({ "autovacuum_max_workers": 64 }));
         assert!(parse_postgres_spec(&bad).is_err());
+    }
+
+    #[test]
+    fn wal_sizes_leave_room_for_two_segments() {
+        let wal = |name: &str, value: serde_json::Value| {
+            parse_postgres_spec(&with(sample(), "/settings", json!({ name: value }))).is_ok()
+        };
+        for ok in [json!("32MB"), json!(32), json!("32768kB"), json!("1GB"), json!("2TB")] {
+            assert!(wal("min_wal_size", ok.clone()) && wal("max_wal_size", ok.clone()), "{ok}");
+        }
+        for bad in [json!("31MB"), json!(8), json!("32767kB"), json!("4MB"), json!("0GB")] {
+            assert!(!wal("min_wal_size", bad.clone()) && !wal("max_wal_size", bad.clone()), "{bad}");
+        }
     }
 
     #[test]
