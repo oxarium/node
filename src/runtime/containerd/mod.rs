@@ -963,7 +963,9 @@ impl RuntimeDriver for Containerd {
 
     async fn stop(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
         let Some(task) = self.task(container_id).await? else { return Ok(()) };
-        if matches!(task.status, TaskStatus::Running | TaskStatus::Paused | TaskStatus::Created) {
+        // Unknown is a task whose shim did not answer in time (a sandbox that
+        // does not answer holds `runsc state`): it may well live, so it is ended.
+        if !matches!(task.status, TaskStatus::Stopped { .. }) {
             // SIGTERM through the runtime, within the grace time as a whole: a
             // sandbox that is asked and does not answer gets no longer than that.
             let exited = !timeout.is_zero() && {
@@ -987,9 +989,7 @@ impl RuntimeDriver for Containerd {
 
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
         match self.task(container_id).await? {
-            Some(task) if matches!(task.status, TaskStatus::Running | TaskStatus::Paused | TaskStatus::Created) => {
-                self.kill_now(container_id).await
-            }
+            Some(task) if !matches!(task.status, TaskStatus::Stopped { .. }) => self.kill_now(container_id).await,
             _ => Ok(()),
         }
     }
