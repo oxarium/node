@@ -357,6 +357,10 @@ cmd_restore() {
   [ "${RESTORE_IMAGE_LOST:-0}" = 0 ] ||
     echo "  $RESTORE_IMAGE_LOST app(s) had their image in the old server's registry: deploy them again."
   echo "  Databases come back one at a time from the bucket (the console shows each)."
+  [ -z "${RESTORE_OLD_NODES:-}" ] ||
+    echo "  If $RESTORE_OLD_NODES still runs, stop it: its apps go on using its old databases, and within 10 minutes it stops its backups."
+  [ -z "${RESTORE_NO_BACKUP:-}" ] ||
+    echo "  Not in the bucket, so not coming back (never backed up): $RESTORE_NO_BACKUP"
 }
 
 # Inside cmd_install, after it wrote backend.env: the backup's settings, but this machine's
@@ -398,5 +402,7 @@ restore_database() {
   answer=$(with_backend_env "$PREFIX/current/oxarium-backend" recover --backup-time "$RESTORE_CREATED_AT") ||
     die "recover failed (journalctl; the database is restored but not fenced: do not start the backend)"
   RESTORE_IMAGE_LOST=$(jq -r '.image_lost // 0' <<<"$answer")
-  log "recovered: epoch $(jq -r .epoch <<<"$answer"), $(jq -r .databases_restoring <<<"$answer") database(s) to restore"
+  log "recovered: epoch $(jq -r .epoch <<<"$answer"), $(jq -r '.databases_restoring | length' <<<"$answer") database(s) to restore"
+  RESTORE_NO_BACKUP=$(jq -r '.no_backup | join(", ")' <<<"$answer")
+  RESTORE_OLD_NODES=$(jq -r '.nodes_removed | join(", ")' <<<"$answer")
 }
