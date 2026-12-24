@@ -348,6 +348,17 @@ setup_postgres() { # owner_pw app_pw
   ensure_pg_hba
 }
 
+# What everything depends on is protected first (fleet-protocol.md "A self-hosted database's
+# memory is a guarantee"): its Postgres 64 MiB and the agent 16 MiB here (the backend's 48 MiB are
+# in its unit), and system.slice their sum, without which theirs would not hold
+# (memory_recursiveprot). A database may use what nobody else needs; these are taken back first.
+protect_platform() {
+  install -d -m 0755 "$UNITS/postgresql@$PG_MAJOR-main.service.d" "$UNITS/oxarium-node.service.d" "$UNITS/system.slice.d"
+  printf '[Service]\nMemoryLow=64M\n' > "$UNITS/postgresql@$PG_MAJOR-main.service.d/oxarium-memory.conf"
+  printf '[Service]\nMemoryLow=16M\n' > "$UNITS/oxarium-node.service.d/memory.conf"
+  printf '[Slice]\nMemoryLow=128M\n' > "$UNITS/system.slice.d/oxarium.conf"
+}
+
 # The release's control-Postgres settings (self-host.md "upgrade"): the
 # installer owns conf.d/oxarium.conf; an operator's settings go in a later
 # file (e.g. zz-local.conf) and win. Reload; a setting that needs a restart
@@ -834,6 +845,7 @@ cmd_install() {
     install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"
   done
   install -m 0755 "$RELEASE_DIR/selfhost/oxarium-install" /usr/local/sbin/oxarium-install
+  protect_platform
   systemctl daemon-reload
   [ "$analytics" != full ] || install_analytics "$storage" "$s3_prefix"
   systemctl enable -q --now containerd oxarium-api.socket oxarium-agent.socket oxarium-auth.socket
@@ -963,6 +975,7 @@ cmd_upgrade() {
       die "release $new has no oxa-analytics, which this server runs (--analytics full)"
     install -m 0644 "$RELEASE_DIR/selfhost/oxarium-analytics.service" "$UNITS/oxarium-analytics.service"
   fi
+  protect_platform
   systemctl daemon-reload
   apply_containerd
   # Socket first (TCP still on), so the new backend starts on it before the new settings
@@ -1127,6 +1140,8 @@ cmd_uninstall() {
     rm -rf /usr/local/bin/gvisor-bin
   fi
   rm -rf "$UNITS/oxarium-node.service.d" "$UNITS/oxarium-backend.service.d"
+  rm -f "$UNITS/postgresql@$PG_MAJOR-main.service.d/oxarium-memory.conf" "$UNITS/system.slice.d/oxarium.conf"
+  rmdir "$UNITS/postgresql@$PG_MAJOR-main.service.d" "$UNITS/system.slice.d" 2>/dev/null || true
   rm -f "$UNITS/oxarium-analytics.service" "$UNITS/oxarium-garage.service" /usr/local/bin/oxarium-garage
   rm -f "$UNITS"/oxarium-backend.service "$UNITS"/oxarium-{api,agent,auth}.socket "$UNITS/oxarium-node.service"
   rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install

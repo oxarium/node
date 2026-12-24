@@ -18,6 +18,8 @@ RestartPreventExitStatus=3
 KillMode=mixed
 TimeoutStopSec=30
 OOMScoreAdjust=-500
+# Guaranteed before any workload (fleet-protocol.md).
+MemoryLow=16M
 MemoryMax=256M
 TasksMax=128
 LimitNOFILE=65536

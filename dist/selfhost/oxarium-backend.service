@@ -27,6 +27,8 @@ RestartSec=2
 TimeoutStopSec=40
 KillMode=mixed
 OOMScoreAdjust=-300
+# Guaranteed before any workload (fleet-protocol.md).
+MemoryLow=48M
 MemoryMax=256M
 TasksMax=256
 LimitNOFILE=65536
