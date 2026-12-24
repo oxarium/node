@@ -1,0 +1,51 @@
+# What the settings of the managed databases are worth, on demand: push to a `bench/` branch.
+name: bench
+on:
+  push:
+    branches: ["bench/**"]
+permissions:
+  contents: read
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  settings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: tests/postgres-bench.sh settings out
+      - if: always()
+        run: cat out/report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: settings
+          path: out
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cpus: "0", clients: "2-3", name: 1cpu }
+          - { cpus: "0-1", clients: "2-3", name: 2cpu }
+          - { cpus: "0-2", clients: "3", name: 3cpu }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: tests/postgres-bench.sh pool out
+        env:
+          CPUS: ${{ matrix.cpus }}
+          CLIENT_CPUS: ${{ matrix.clients }}
+      - if: always()
+        run: cat out/report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pool-${{ matrix.name }}
+          path: out
