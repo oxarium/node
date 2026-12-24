@@ -73,6 +73,8 @@ GARAGE_BUCKET=oxarium-backups
 REGISTRY_VERSION=3.1.5
 REGISTRY_SHA256=7f3a513972b879e16d3dda6f95699b71504c953f27516894c76c025472c1808b
 REGISTRY_PORT=5050
+# The agent's channel (self-host.md "What listens where"): loopback, nobody outside has business there.
+AGENT_ADDR=127.0.0.1:8443
 REGISTRY_ETC=/etc/oxarium-registry
 REGISTRY_HOSTS_DIR=/etc/oxarium/registry-hosts
 REGISTRY_UNITS="oxarium-registry.socket oxarium-registry-proxy.service oxarium-registry.service oxarium-registry-gc.service oxarium-registry-gc.timer"
@@ -868,8 +870,9 @@ cmd_install() {
     [ "$public_port" = 443 ] || echo "PUBLIC_EDGE_PORT=$public_port"
     echo "CONSOLE_UPSTREAMS=127.0.0.1:8080"
     echo "TRUSTED_PROXIES=127.0.0.1/32,$address/32"
-    echo "AGENT_BIND_ADDR=0.0.0.0:8443"
-    echo "AGENT_PUBLIC_URL=https://$address:8443"
+    # The agent's channel faces loopback only: the node on this server is the only one there is.
+    echo "AGENT_BIND_ADDR=$AGENT_ADDR"
+    echo "AGENT_PUBLIC_URL=https://$AGENT_ADDR"
     echo "AGENT_PUBLIC_HOSTS=$address,127.0.0.1,localhost"
     echo "APPS_DOMAIN=apps.$domain"
     echo "APPS_TLS_CERT_FILE=$ETC/tls/cert.pem"
@@ -1050,6 +1053,24 @@ cmd_install() {
 
 # --- upgrade, rollback --------------------------------------------------------
 
+# Servers installed when the agent's channel listened on every address: loopback now, also in the
+# node's own state (it joined over the public address). The backend is stopped for the moment the
+# socket moves (requests wait in the API socket's queue); switch_to starts both again.
+agent_loopback() {
+  local env="$ETC/backend.env" state=/var/lib/oxarium-node/node.json
+  ! grep -qx "AGENT_BIND_ADDR=$AGENT_ADDR" "$env" || return 0
+  log "the agent's channel moves to $AGENT_ADDR"
+  sed -i -e "s|^AGENT_BIND_ADDR=.*|AGENT_BIND_ADDR=$AGENT_ADDR|" \
+    -e "s|^AGENT_PUBLIC_URL=.*|AGENT_PUBLIC_URL=https://$AGENT_ADDR|" "$env"
+  if [ -f "$state" ] && [ "$(jq -r .server_url "$state")" != "https://$AGENT_ADDR" ]; then
+    systemctl stop oxarium-node
+    jq --arg url "https://$AGENT_ADDR" '.server_url = $url' "$state" > "$state.new"
+    chmod --reference="$state" "$state.new" && mv "$state.new" "$state"
+  fi
+  systemctl stop oxarium-backend
+  systemctl restart oxarium-agent.socket
+}
+
 # A server without the registry gets it (self-host.md), unless it was installed with --registry
 # off or its operator set a REGISTRY_HOST of their own. Writes the settings before the new release
 # starts; sets REGISTRY_ADDED (the host) when it did.
@@ -1124,6 +1145,7 @@ cmd_upgrade() {
   socket_database_urls
   pool_default
   upgrade_registry_settings
+  agent_loopback
   if ! switch_to "$new"; then
     log "release $new is not healthy: back to $old"
     switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"

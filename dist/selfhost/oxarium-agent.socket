@@ -1,8 +1,8 @@
 [Unit]
-Description=Oxarium agent listener (mTLS; other servers join here)
+Description=Oxarium agent listener (mTLS; loopback: a self-hosted server has no second node)
 
 [Socket]
-ListenStream=0.0.0.0:8443
+ListenStream=127.0.0.1:8443
 FileDescriptorName=agent
 Service=oxarium-backend.service
 NoDelay=yes
