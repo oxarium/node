@@ -1,6 +1,6 @@
 [Unit]
 Description=oxarium node agent (converges this server to the control plane's desired state)
-Documentation=https://github.com/oxarium/oxarium/blob/main/node/README.md
+Documentation=https://github.com/oxarium/node
 Wants=network-online.target containerd.service
 After=network-online.target containerd.service
 

@@ -84,8 +84,7 @@ PG_MAJOR=18
 # The backend reaches the control database over its Unix socket (no TCP listener).
 PG_SOCKET_DIR=/var/run/postgresql
 PG_HBA_LINE="local oxarium oxarium_app,oxarium_owner scram-sha-256   # oxarium-install"
-# Read after conf.d/oxarium.conf (the release's, which an older installer also copies) and
-# before an operator's zz-local.conf.
+# Read after conf.d/oxarium.conf (the release's) and before an operator's zz-local.conf.
 PG_SOCKET_CONF=oxarium.socket.conf
 # The backend's pool. 2 starved it on a 1 GiB box (requests waiting up to 15 s for a connection,
 # pool timeouts, 503s) while background sweeps and console use overlapped; 5 had no waits.
@@ -197,6 +196,7 @@ write_release_env() { # version
   local m="$PREFIX/releases/$1/manifest.json"
   cat > "$ETC/release.env.new" <<EOF
 # Written by oxarium-install for release $1.
+OXARIUM_RELEASE=$1
 DASHBOARD_DIR=$PREFIX/releases/$1/dashboard
 ROUTER_IMAGE=$(jq -er .images.router "$m")
 HTTP_ROUTER_IMAGE=$(jq -er .images.http_router "$m")
@@ -340,23 +340,8 @@ ensure_pg_hba() {
   systemctl reload "postgresql@$PG_MAJOR-main"
 }
 
-# Servers installed with the earlier pool of 2: the current default (only that exact line, so a
-# value the operator chose stays).
-pool_default() {
-  [ -f "$ETC/backend.env" ] || return 0
-  sed -i -E "s#^DB_MAX_CONNECTIONS=2\$#DB_MAX_CONNECTIONS=$DB_POOL#" "$ETC/backend.env"
-}
-
-# Servers installed when the backend still used TCP: the socket instead, once (our own URLs only).
-socket_database_urls() {
-  [ -f "$ETC/backend.env" ] || return 0
-  sed -i -E "s#^((MIGRATION_)?DATABASE_URL=postgres://oxarium_(app|owner):[^@]+)@127\.0\.0\.1:5432/oxarium\$#\1@localhost/oxarium?host=$PG_SOCKET_DIR#" \
-    "$ETC/backend.env"
-}
-
-# No TCP listener, once the backend's database URLs all use the socket: a fresh install
-# writes them so; an upgrade moves them first (socket_database_urls). Returns whether the
-# file changed. A URL the operator pointed elsewhere keeps TCP on.
+# No TCP listener while the backend's database URLs all use the socket (the install writes them
+# so). Returns whether the file changed. A URL the operator pointed elsewhere keeps TCP on.
 socket_only() {
   local file="/etc/postgresql/$PG_MAJOR/main/conf.d/$PG_SOCKET_CONF"
   local want="# oxarium-install: the backend uses the Unix socket only (self-host.md).
@@ -417,10 +402,6 @@ apply_containerd() {
   if $changed; then
     log "containerd: new daemon or settings"
     systemctl restart containerd
-  fi
-  # Servers installed before --direct-runc get its default once; a setting written stays.
-  if [ -f "$ETC/node.env" ] && ! grep -q '^OXARIUM_NODE_DIRECT_RUNC=' "$ETC/node.env"; then
-    echo "OXARIUM_NODE_DIRECT_RUNC=systemd" >> "$ETC/node.env"
   fi
 }
 
@@ -1081,48 +1062,9 @@ cmd_install() {
 
 # --- upgrade, rollback --------------------------------------------------------
 
-# Servers installed when the agent's channel listened on every address: loopback now, also in the
-# node's own state (it joined over the public address). The backend is stopped for the moment the
-# socket moves (requests wait in the API socket's queue); switch_to starts both again.
-agent_loopback() {
-  local env="$ETC/backend.env" state=/var/lib/oxarium-node/node.json
-  ! grep -qx "AGENT_BIND_ADDR=$AGENT_ADDR" "$env" || return 0
-  log "the agent's channel moves to $AGENT_ADDR"
-  sed -i -e "s|^AGENT_BIND_ADDR=.*|AGENT_BIND_ADDR=$AGENT_ADDR|" \
-    -e "s|^AGENT_PUBLIC_URL=.*|AGENT_PUBLIC_URL=https://$AGENT_ADDR|" "$env"
-  if [ -f "$state" ] && [ "$(jq -r .server_url "$state")" != "https://$AGENT_ADDR" ]; then
-    systemctl stop oxarium-node
-    jq --arg url "https://$AGENT_ADDR" '.server_url = $url' "$state" > "$state.new"
-    chmod --reference="$state" "$state.new" && mv "$state.new" "$state"
-  fi
-  systemctl stop oxarium-backend
-  systemctl restart oxarium-agent.socket
-}
-
-# A server without the registry gets it (self-host.md), unless it was installed with --registry
-# off or its operator set a REGISTRY_HOST of their own. Writes the settings before the new release
-# starts; sets REGISTRY_ADDED (the host) when it did.
-REGISTRY_ADDED=""
-upgrade_registry_settings() {
-  local env="$ETC/backend.env" console
-  [ ! -f "$UNITS/oxarium-registry.socket" ] || return 0
-  ! grep -q '^# REGISTRY=off' "$env" || return 0
-  ! grep -q '^REGISTRY_HOST=' "$env" || return 0
-  console=$(sed -n 's/^PUBLIC_DASHBOARD_URL=//p' "$env")
-  [[ "$console" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]] || die "cannot read PUBLIC_DASHBOARD_URL from $env"
-  REGISTRY_ADDED=${console#https://}
-  { echo "REGISTRY_HOST=$REGISTRY_ADDED"; echo "REGISTRY_INTERNAL_URL=http://127.0.0.1:$REGISTRY_PORT"; } >> "$env"
-  grep -q '^OXARIUM_NODE_REGISTRY_HOSTS_DIR=' "$ETC/node.env" ||
-    echo "OXARIUM_NODE_REGISTRY_HOSTS_DIR=$REGISTRY_HOSTS_DIR" >> "$ETC/node.env"
-}
-
-# After the new release runs: installs the registry it was given, or brings the one there to the
-# release's units and pinned build.
+# After the new release runs: brings the registry to the release's units and pinned build.
 upgrade_registry() {
-  if [ -n "$REGISTRY_ADDED" ]; then
-    install_registry "$REGISTRY_ADDED" "https://$REGISTRY_ADDED"
-    systemctl restart oxarium-node
-  elif [ -f "$UNITS/oxarium-registry.socket" ]; then
+  if [ -f "$UNITS/oxarium-registry.socket" ]; then
     local u
     for u in $REGISTRY_UNITS; do install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"; done
     local have
@@ -1170,13 +1112,7 @@ cmd_upgrade() {
   protect_platform
   systemctl daemon-reload
   apply_containerd
-  # Socket first (TCP still on), so the new backend starts on it before the new settings
-  # turn the TCP listener off.
   ensure_pg_hba
-  socket_database_urls
-  pool_default
-  upgrade_registry_settings
-  agent_loopback
   if ! switch_to "$new"; then
     log "release $new is not healthy: back to $old"
     switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"
@@ -1211,6 +1147,8 @@ cmd_status() {
   local cur prev u state
   cur=$(version_of current || echo "-") prev=$(version_of previous || echo "-")
   echo "release: $cur (previous: $prev)"
+  # What release.env says runs: the platform backup records it too.
+  [ ! -f "$ETC/release.env" ] || echo "release.env: $(sed -n 's/^OXARIUM_RELEASE=//p' "$ETC/release.env")"
   for u in postgresql@$PG_MAJOR-main containerd oxarium-backend oxarium-node $([ -f "$UNITS/oxarium-analytics.service" ] && echo oxarium-analytics); do
     state=$(systemctl is-active "$u" 2>/dev/null || true)
     # The node agent stops containerd while no container changes (containerd_idle_stop_seconds).
