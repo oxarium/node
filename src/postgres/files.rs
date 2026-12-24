@@ -388,9 +388,10 @@ pub fn new_wal_segment_mib(spec: &PostgresSpec) -> Option<u32> {
 }
 
 /// Bench builds only (branch `bench/wal-segments`, never `main`): per database, lines
-/// `<database_id> <segment MiB> <upload concurrency> <archive on|off>` in this file; a line
-/// `* <segment MiB>` is the segment size of a cluster that has no line of its own yet (it is read
-/// before the first start only, so a database created before its line exists still gets it).
+/// `<database_id> <segment MiB> <upload concurrency> <archive on|off> [guard on|off]` in this file
+/// (the guard: `WALG_PREVENT_WAL_OVERWRITE`, on unless named off); a line `* <segment MiB>` is the
+/// segment size of a cluster that has no line of its own yet (it is read before the first start
+/// only, so a database created before its line exists still gets it).
 pub const BENCH_WAL_FILE: &str = "/etc/oxarium/bench-wal";
 
 /// One database's bench settings ([`BENCH_WAL_FILE`]).
@@ -399,6 +400,7 @@ pub struct BenchWal {
     pub segment_mib: Option<u32>,
     pub concurrency: Option<u32>,
     pub archive: bool,
+    pub guard: bool,
 }
 
 pub fn bench_wal(database_id: &str) -> Option<BenchWal> {
@@ -411,15 +413,17 @@ fn parse_bench_wal(text: &str, database_id: &str) -> Option<BenchWal> {
     for line in text.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
-            [id, seg, conc, archive] if *id == database_id => {
+            [id, seg, conc, archive, rest @ ..] if *id == database_id && rest.len() <= 1 => {
                 return Some(BenchWal {
                     segment_mib: size(seg),
                     concurrency: conc.parse().ok().filter(|c| (1..=32).contains(c)),
                     archive: *archive != "off",
+                    guard: rest.first() != Some(&"off"),
                 });
             }
             ["*", seg] => {
-                fallback = size(seg).map(|m| BenchWal { segment_mib: Some(m), concurrency: None, archive: true })
+                fallback =
+                    size(seg).map(|m| BenchWal { segment_mib: Some(m), concurrency: None, archive: true, guard: true })
             }
             _ => {}
         }
@@ -427,15 +431,16 @@ fn parse_bench_wal(text: &str, database_id: &str) -> Option<BenchWal> {
     fallback
 }
 
-/// [`walg_config`] with a bench line's upload concurrency.
+/// [`walg_config`] with a bench line's upload concurrency and guard.
 pub fn bench_walg_config(config: String, database_id: &str) -> String {
-    let Some(concurrency) = bench_wal(database_id).and_then(|b| b.concurrency) else {
-        return config;
-    };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&config) else {
-        return config;
-    };
-    value["WALG_UPLOAD_CONCURRENCY"] = serde_json::Value::String(concurrency.to_string());
+    let Some(bench) = bench_wal(database_id) else { return config };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&config) else { return config };
+    if let Some(concurrency) = bench.concurrency {
+        value["WALG_UPLOAD_CONCURRENCY"] = serde_json::Value::String(concurrency.to_string());
+    }
+    if !bench.guard {
+        value["WALG_PREVENT_WAL_OVERWRITE"] = serde_json::Value::String("false".to_owned());
+    }
     value.to_string()
 }
 
@@ -737,13 +742,14 @@ mod tests {
         let text = "* 4\nabc 16 2 on\noff1 1 1 off\n";
         assert_eq!(
             parse_bench_wal(text, "abc"),
-            Some(BenchWal { segment_mib: Some(16), concurrency: Some(2), archive: true })
+            Some(BenchWal { segment_mib: Some(16), concurrency: Some(2), archive: true, guard: true })
         );
         assert_eq!(parse_bench_wal(text, "off1").map(|b| b.archive), Some(false));
         assert_eq!(parse_bench_wal(text, "other").and_then(|b| b.segment_mib), Some(4));
+        assert_eq!(parse_bench_wal("g 4 1 on off\n", "g").map(|b| b.guard), Some(false));
         assert_eq!(
             parse_bench_wal("x 3 99 on\n", "x"),
-            Some(BenchWal { segment_mib: None, concurrency: None, archive: true })
+            Some(BenchWal { segment_mib: None, concurrency: None, archive: true, guard: true })
         );
         assert_eq!(parse_bench_wal("", "x"), None);
     }
