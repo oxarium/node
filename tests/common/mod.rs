@@ -51,6 +51,11 @@ struct RuntimeState {
     /// Images that need this bearer token.
     private: HashMap<String, String>,
     stops: Vec<String>,
+    /// Containers ended at once ([`RuntimeDriver::end_now`]), in order.
+    ends: Vec<String>,
+    /// Stops still to refuse: the task goes on running, as a sandbox that
+    /// does not end.
+    refuse_stops: u32,
     exit_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -126,6 +131,34 @@ impl FakeRuntime {
     }
 
     /// Simulates the task's process exiting.
+    pub fn ends(&self) -> Vec<String> {
+        self.with(|s| s.ends.clone())
+    }
+
+    /// The next `n` stops fail and leave the task running.
+    pub fn refuse_stops(&self, n: u32) {
+        self.with(|s| s.refuse_stops = n);
+    }
+
+    /// The task of `container_id` runs (again), as one that a stop did not end.
+    pub fn revive(&self, container_id: &str) {
+        self.with(|s| {
+            s.next_pid += 1;
+            let pid = 100_000 + s.next_pid;
+            if let Some(c) = s.containers.get_mut(container_id) {
+                c.task = Some(TaskState { pid, status: TaskStatus::Running, exited_at: None });
+            }
+        });
+    }
+
+    pub fn task_running(&self, container_id: &str) -> bool {
+        self.with(|s| {
+            s.containers
+                .get(container_id)
+                .is_some_and(|c| matches!(c.task, Some(TaskState { status: TaskStatus::Running, .. })))
+        })
+    }
+
     pub fn crash(&self, container_id: &str, exit_code: u32) {
         let tx = self.with(|s| {
             if let Some(c) = s.containers.get_mut(container_id)
@@ -248,12 +281,27 @@ impl RuntimeDriver for FakeRuntime {
 
     async fn stop(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
         self.with(|s| {
+            if s.refuse_stops > 0
+                && s.containers
+                    .get(container_id)
+                    .is_some_and(|c| matches!(c.task, Some(TaskState { status: TaskStatus::Running, .. })))
+            {
+                s.refuse_stops -= 1;
+                return Err(RuntimeError::Other(format!("{container_id} did not exit after SIGKILL")));
+            }
             if let Some(c) = s.containers.get_mut(container_id)
                 && c.task.take().is_some()
             {
                 s.stops.push(container_id.to_owned());
             }
-        });
+            Ok(())
+        })
+    }
+
+    async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
+        self.with(|s| s.ends.push(container_id.to_owned()));
+        // As the kernel's SIGKILL: 128 + 9.
+        self.crash(container_id, 137);
         Ok(())
     }
 

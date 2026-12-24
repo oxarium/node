@@ -39,6 +39,7 @@ use tokio::time::Instant;
 
 use super::build::{self, BuildFailure, BuildReport, BuildSpec};
 use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
+use super::crawl::{self, Crawl};
 use super::cron::minute_of;
 use super::idle::IdleTracker;
 use super::pressure::Pressure;
@@ -271,6 +272,12 @@ struct Actor<R, N> {
     /// The network namespace was set up for the start that follows (see
     /// [`Self::start`]).
     netns_fresh: bool,
+    /// The crawl rule ([`crawl`]): its looks, when the next one is due (only
+    /// while the task is near its memory limit), and whether it ended the
+    /// task (its exit is then an OOM).
+    crawl: Crawl,
+    next_crawl_check: Option<Instant>,
+    crawl_oom: bool,
 }
 
 fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
@@ -367,12 +374,23 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         next_build_poll: now,
         next_disk_check: now,
         netns_fresh: false,
+        crawl: Crawl::default(),
+        next_crawl_check: None,
+        crawl_oom: false,
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, acks: acks_tx, task }
 }
 
 /// "exited with code 1", "out of memory (exit code 137)", ...
+/// A failure's message, and that the task could not be ended if so.
+fn and_ended(what: String, ended: Result<(), String>) -> String {
+    match ended {
+        Ok(()) => what,
+        Err(e) => format!("{what}; {e}"),
+    }
+}
+
 fn describe_exit(last: Option<LastExit>, code: Option<u32>) -> String {
     match (last, code) {
         (Some(LastExit::Oom), Some(code)) => format!("out of memory (exit code {code})"),
@@ -439,6 +457,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
             Phase::Running if self.kind == Some(Kind::Service) => {
                 at = at.min(self.next_sample).min(self.last_inspect + INSPECT_RUNNING);
+                if let Some(look) = self.next_crawl_check {
+                    at = at.min(look);
+                }
                 if let Some(h) = self.next_health {
                     at = at.min(h);
                 }
@@ -452,6 +473,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 at = at.min(self.last_inspect + INSPECT_RUN);
                 if let Some(deadline) = self.run_deadline {
                     at = at.min(deadline);
+                }
+                if self.cron().is_some() {
+                    at = at.min(self.next_sample);
+                    if let Some(look) = self.next_crawl_check {
+                        at = at.min(look);
+                    }
                 }
                 if self.is_build() {
                     at = at.min(self.next_build_poll).min(self.next_disk_check);
@@ -758,6 +785,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.build_permit = None;
         self.build_busy = None;
         self.run_deadline = None;
+        self.next_crawl_check = None;
+        self.crawl.reset();
         self.ctx.pressure.remove(&self.id);
     }
 
@@ -892,6 +921,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if wake {
             self.ctx.pressure.make_room(&self.id, self.memory_need(d)).await;
         }
+        // A task of this container that is still there (a stop that did not
+        // end it) is ended and deleted first, and only then is its network
+        // touched: never under a living sandbox. One that cannot be ended
+        // keeps its network; the start is tried again later.
+        if let Err(e) = self.end_previous(&c.id).await {
+            self.fail_setup(format!("the previous task cannot be ended: {e}"));
+            return false;
+        }
         // A gVisor sandbox takes the addresses and routes out of its network
         // namespace when it starts (its own network stack serves them). A
         // later sandbox of the same container would find the interface
@@ -967,6 +1004,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
+    /// Ends and deletes a task of the container that is still there.
+    async fn end_previous(&self, container_id: &str) -> Result<(), RuntimeError> {
+        match self.ctx.runtime.inspect(container_id).await? {
+            Some(w) if w.task.is_some() => self.ctx.runtime.stop(container_id, Duration::ZERO).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Whether the task should be looked at now (an exit event arrived, or
     /// nothing was heard for `interval`).
     fn inspect_due(&self, interval: Duration) -> bool {
@@ -999,9 +1044,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// counter of the cgroup is read before the task (and with it the
     /// cgroup) is deleted.
     async fn record_exit(&mut self, code: Option<u32>) -> Option<LastExit> {
-        let mut oom = false;
+        // Ended by the crawl rule, or killed by the kernel.
+        let mut oom = std::mem::take(&mut self.crawl_oom);
         if let Some(c) = &self.container {
-            oom = self
+            oom |= self
                 .ctx
                 .runtime
                 .cgroup_dir(&c.id)
@@ -1070,8 +1116,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let now = Instant::now();
         if now >= self.start_deadline {
             let timeout = self.start_deadline.saturating_duration_since(self.task_started).as_secs();
-            self.stop_task(app).await;
-            self.failure(format!("start_timeout: not ready within {timeout}s")).await;
+            let ended = self.stop_task(app).await;
+            self.failure(and_ended(format!("start_timeout: not ready within {timeout}s"), ended)).await;
             return;
         }
         if now < self.next_probe {
@@ -1130,6 +1176,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.service_exited(code).await;
             return;
         }
+        if self.crawling() {
+            self.end_crawling().await;
+            return;
+        }
         let now = Instant::now();
         if !self.stable && self.running_since.is_some_and(|since| now.duration_since(since) >= STABLE_RUN) {
             self.stable = true;
@@ -1155,8 +1205,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                             tracing::info!(instance = %self.id, failures = self.health_failures, error = %e, "health check failed");
                             if self.health_failures >= health.failure_threshold.max(1) {
                                 tracing::warn!(instance = %self.id, reason = %e, "restarting app instance after failed health checks");
-                                self.stop_task(app).await;
-                                self.failure(format!("unhealthy: {e}")).await;
+                                let ended = self.stop_task(app).await;
+                                self.failure(and_ended(format!("unhealthy: {e}"), ended)).await;
                                 return;
                             }
                         }
@@ -1217,6 +1267,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         {
             self.memory_bytes = usage.memory_bytes;
             self.persisted.memory_bytes = usage.memory_bytes;
+            if crawl::near(usage.memory_bytes, d.spec.resources.memory_bytes) {
+                self.next_crawl_check.get_or_insert(now);
+            }
             if let Some((at, before)) = self.last_cpu {
                 let wall = now.duration_since(at).as_micros().max(1) as u64;
                 let used = usage.cpu_usage_usec.saturating_sub(before);
@@ -1257,12 +1310,50 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
-    /// Stops the task (SIGTERM, SIGKILL after `stop_grace_s`).
-    async fn stop_task(&mut self, app: &AppSpec) {
-        if let Some(c) = &self.container
-            && let Err(e) = self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await
-        {
+    /// Stops the task (SIGTERM, SIGKILL after `stop_grace_s`). An error says
+    /// that the task could not be ended; the next start tries again
+    /// ([`Self::start`]).
+    async fn stop_task(&mut self, app: &AppSpec) -> Result<(), String> {
+        let Some(c) = &self.container else { return Ok(()) };
+        self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await.map_err(|e| {
             tracing::warn!(instance = %self.id, error = %e, "cannot stop the task");
+            format!("the task could not be ended: {e}")
+        })
+    }
+
+    /// The crawl rule ([`crawl`]), when a look is due: `true` when the task
+    /// is out of memory without the kernel's kill.
+    fn crawling(&mut self) -> bool {
+        let now = Instant::now();
+        if self.next_crawl_check.is_none_or(|at| at > now) {
+            return false;
+        }
+        let dir = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id));
+        let look = dir.as_deref().and_then(crate::cgroup::memory_stall);
+        // Below 90 % again: back to the usual samples.
+        self.next_crawl_check = look.as_ref().filter(|m| crawl::near_limit(m)).map(|_| now + crawl::CHECK_EVERY);
+        self.crawl.observe(now, look)
+    }
+
+    /// Out of memory by the crawl rule: every process ended at once, the
+    /// exit then recorded as an OOM and handled by the usual rules.
+    async fn end_crawling(&mut self) {
+        let Some(c) = self.container.clone() else { return };
+        tracing::warn!(
+            instance = %self.id,
+            "app instance is out of memory: at its limit for 10 s and waiting for memory at least half of that; ending it"
+        );
+        self.crawl.reset();
+        match self.ctx.runtime.end_now(&c.id).await {
+            Ok(()) => {
+                self.crawl_oom = true;
+                self.next_crawl_check = None;
+                self.check_task = true;
+            }
+            Err(e) => {
+                tracing::warn!(instance = %self.id, error = %e, "cannot end the instance that is out of memory");
+                self.next_crawl_check = Some(Instant::now() + crawl::CHECK_EVERY);
+            }
         }
     }
 
@@ -1450,8 +1541,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         tracing::warn!(instance = %self.id, reason = ?failure, detail = %detail, "ending the build");
         self.ctx.logs.system(&self.id, detail.clone());
         self.build_verdict = Some((failure, detail));
-        // PID 1 of the container: the kernel takes the rest with it.
-        if let Err(e) = self.ctx.runtime.signal(container_id, 9).await {
+        // Every process of it, without asking the runtime's sandbox.
+        if let Err(e) = self.ctx.runtime.end_now(container_id).await {
             tracing::warn!(instance = %self.id, error = %e, "cannot kill the build; stopping it");
             if let Err(e) = self.ctx.runtime.stop(container_id, Duration::from_secs(1)).await {
                 tracing::warn!(instance = %self.id, error = %e, "cannot stop the build");
@@ -1549,6 +1640,22 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 let elapsed = Duration::try_from(now - started.or(self.started_at).unwrap_or(now)).unwrap_or_default();
                 self.run_deadline = Some(Instant::now() + secs(cron.timeout_s).saturating_sub(elapsed));
             }
+            if self.next_crawl_check.is_none() && self.next_sample <= Instant::now() {
+                // A run's memory, as a service's sample: near its limit it is looked at closely.
+                self.next_sample = Instant::now() + self.ctx.sample_interval;
+                let dir = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id));
+                if dir
+                    .as_deref()
+                    .and_then(crate::cgroup::memory_current)
+                    .is_some_and(|current| crawl::near(current, d.spec.resources.memory_bytes))
+                {
+                    self.next_crawl_check = Some(Instant::now());
+                }
+            }
+            if self.crawling() {
+                self.end_crawling().await;
+                return;
+            }
             if self.inspect_due(INSPECT_RUN)
                 && let Some(code) = self.task_exit().await
             {
@@ -1561,12 +1668,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.save().await;
             } else if self.run_deadline.is_some_and(|at| at <= Instant::now()) {
                 tracing::warn!(instance = %self.id, timeout_s = cron.timeout_s, "cron run timed out; stopping it");
-                self.stop_task(app).await;
+                let ended = self.stop_task(app).await;
                 self.persisted.last_exit = Some(LastExit::Signal);
                 self.persisted.exit_code = None;
                 self.finish_run(RunOutcome::Timeout, None);
                 self.clear_running();
-                self.set(Phase::Armed, Some(format!("last run: timeout after {}s", cron.timeout_s)));
+                self.set(Phase::Armed, Some(and_ended(format!("last run: timeout after {}s", cron.timeout_s), ended)));
                 self.save().await;
             }
         } else {

@@ -856,6 +856,94 @@ async fn a_gvisor_instance_gets_a_new_network_namespace_for_every_later_start() 
     assert_eq!(detached().len(), 2, "a runc container keeps its namespace");
 }
 
+/// A task that a stop did not end is ended and deleted before its network is
+/// touched; while it cannot be ended its network stays and the start waits.
+#[tokio::test(start_paused = true)]
+async fn a_start_never_touches_the_network_of_a_task_that_still_lives() {
+    let mut runtime = FakeRuntime::default();
+    runtime.gvisor = true;
+    let w = World::with_runtime(Clock::system(), Duration::from_millis(50), 0, runtime);
+    let detached = || w.network.detached.lock().map(|d| d.clone()).unwrap_or_default();
+    let address = Ipv4Addr::new(10, 96, 7, 52);
+    let s = w.start(ID, address, 1, &spec(json!({ "sandbox": "gvisor" })));
+    let cid = container_id(&running(&s).await);
+    // The task fails, and comes back as one that no stop ends.
+    w.exit(&cid, 1);
+    until(&s, "restarting", |v| v.phase == Phase::Restarting).await;
+    w.runtime.revive(&cid);
+    w.runtime.refuse_stops(1);
+    let v = until(&s, "cannot end", |v| {
+        v.message.as_deref().is_some_and(|m| m.starts_with("the previous task cannot be ended: "))
+    })
+    .await;
+    assert!(w.runtime.task_running(&cid), "{v:?}");
+    assert!(detached().is_empty(), "no detach while the task lives");
+    assert_eq!(w.network.attached().get(&cid), Some(&address), "its network stays");
+    // The next try ends it, then the network is new, then it starts.
+    let v = until(&s, "restarted", |v| v.phase == Phase::Running && v.restarts == 1).await;
+    assert_eq!(w.runtime.stops(), vec![cid.clone()], "ended before its network was touched");
+    assert_eq!(detached(), vec![cid.clone()]);
+    assert_eq!(w.network.attached().get(&cid), Some(&address));
+    assert_eq!(v.state, InstanceState::Running);
+}
+
+/// Writes a cgroup's `memory.pressure` every 100 ms as if every process of it
+/// waited for memory `percent` of the time.
+fn stall(dir: std::path::PathBuf, percent: Arc<std::sync::atomic::AtomicU64>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut total = 0u64;
+        loop {
+            total += 1_000 * percent.load(std::sync::atomic::Ordering::SeqCst);
+            let line = |kind: &str| format!("{kind} avg10=0.00 avg60=0.00 avg300=0.00 total={total}\n");
+            let _ = std::fs::write(dir.join("memory.pressure"), line("some") + &line("full"));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+/// An app at its memory limit that only waits for memory is out of memory:
+/// ended at once after 10 s of it, reported as after the kernel's kill,
+/// restarted. One at its limit that still works is left alone.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_crawls_at_its_memory_limit_is_ended_as_out_of_memory() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const LIMIT: u64 = 32 << 20;
+    let w = World::plain();
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 26), 1, &spec(json!({})));
+    let cid = container_id(&running(&s).await);
+    let cgroup = w.cgroup(&cid);
+    let write =
+        |name: &str, value: u64| std::fs::write(cgroup.join(name), value.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    write("memory.max", LIMIT);
+    let percent = Arc::new(AtomicU64::new(20));
+    let writer = stall(cgroup.clone(), percent.clone());
+    // At its limit for half a minute, waiting a fifth of the time: it works.
+    write("memory.current", LIMIT - 4096);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(w.runtime.ends().is_empty(), "an app at its limit that works is left alone");
+    assert_eq!(view(&s).phase, Phase::Running);
+    // Back below its limit, then at it again, waiting 90 % of the time.
+    write("memory.current", LIMIT / 2);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    percent.store(90, Ordering::SeqCst);
+    write("memory.current", LIMIT - 4096);
+    let began = tokio::time::Instant::now();
+    let v = until(&s, "out of memory", |v| v.report.last_exit == Some(LastExit::Oom)).await;
+    let took = began.elapsed();
+    write("memory.current", 1 << 20);
+    assert!(took >= Duration::from_secs(10) && took < Duration::from_secs(12), "{took:?}");
+    assert_eq!(w.runtime.ends(), vec![cid.clone()], "every process ended at once");
+    assert_eq!(v.report.exit_code, Some(137));
+    assert!(v.message.unwrap_or_default().starts_with("out of memory (exit code 137)"));
+    let v = running(&s).await;
+    assert_eq!((v.restarts, v.report.last_exit), (1, Some(LastExit::Oom)), "restarted by the usual rules");
+    assert_eq!(w.system_lines()[..3], ["started", "oom_killed: out of memory (exit code 137)", "started"]);
+    // Well below the limit nothing more is looked at, and nothing ends.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(w.runtime.ends().len(), 1);
+    writer.abort();
+}
+
 // ---------------------------------------------------------------------------
 // Build instances
 
