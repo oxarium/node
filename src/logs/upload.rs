@@ -3,15 +3,18 @@
 //! valid for one object, and is never logged.
 //!
 //! Storage is reached over HTTPS (TLS 1.3, the public web PKI roots that
-//! are compiled in). Plain HTTP is accepted only for the hosts listed in
-//! `insecure_upload_hosts` (a development S3 on the same network).
+//! are compiled in). Plain HTTP stays inside the operator's own network: the
+//! object storage on this server, or one at a private address. Hosts in
+//! `insecure_upload_hosts` are exempt (tests).
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::uri::Authority;
 use http::{HeaderName, HeaderValue, Method, Request, Uri, header};
 use http_body_util::BodyExt;
 use hyper_rustls::HttpsConnector;
@@ -70,14 +73,34 @@ fn grant_headers(headers: &BTreeMap<String, String>) -> Result<Vec<(HeaderName, 
     Ok(out)
 }
 
+/// Loopback, private and link-local addresses, and the range of carrier and
+/// VPN networks (100.64.0.0/10).
+fn is_inside(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || (a == 100 && b & 0xc0 == 64)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// Whether every address of the host is [`is_inside`].
+async fn leads_inside(authority: &Authority) -> bool {
+    let host = authority.host().trim_start_matches('[').trim_end_matches(']');
+    let Ok(addresses) = tokio::net::lookup_host((host, authority.port_u16().unwrap_or(80))).await else { return false };
+    let mut addresses = addresses.peekable();
+    addresses.peek().is_some() && addresses.all(|a| is_inside(a.ip()))
+}
+
 impl Uploader {
     pub fn new(insecure_hosts: Vec<String>) -> Self {
         Self { insecure_hosts, client: OnceLock::new() }
     }
 
-    /// Accepts `https://host[:port]/…` and, for listed hosts only,
-    /// `http://`. No credentials in the authority.
-    fn check_url(&self, url: &str) -> Result<Uri, PutError> {
+    /// Accepts `https://host[:port]/…`, and `http://` for a host inside the
+    /// operator's own network. No credentials in the authority.
+    async fn check_url(&self, url: &str) -> Result<Uri, PutError> {
         if url.len() > 8192 {
             return Err(PutError::Grant("URL too long".to_owned()));
         }
@@ -86,15 +109,16 @@ impl Uploader {
         if authority.as_str().contains('@') {
             return Err(PutError::Grant("credentials in the URL".to_owned()));
         }
-        match uri.scheme_str() {
-            Some("https") => Ok(uri),
-            Some("http") if self.insecure_hosts.iter().any(|h| h == authority.as_str()) => Ok(uri),
-            Some("http") => Err(PutError::Grant(format!(
-                "plain HTTP to {} is not allowed (insecure_upload_hosts)",
-                authority.as_str()
-            ))),
-            _ => Err(PutError::Grant("unsupported scheme".to_owned())),
+        let plain = match uri.scheme_str() {
+            Some("https") => false,
+            Some("http") => true,
+            _ => return Err(PutError::Grant("unsupported scheme".to_owned())),
+        };
+        if plain && !self.insecure_hosts.iter().any(|h| h == authority.as_str()) && !leads_inside(authority).await {
+            let host = authority.as_str();
+            return Err(PutError::Grant(format!("plain HTTP only goes to a private address; {host} needs HTTPS")));
         }
+        Ok(uri)
     }
 
     /// Built at the first upload: a node that never has logs to ship does
@@ -134,7 +158,7 @@ impl Uploader {
         path: &Path,
         length: u64,
     ) -> Result<(), PutError> {
-        let uri = self.check_url(url)?;
+        let uri = self.check_url(url).await?;
         let extra = grant_headers(headers)?;
         let client = self.client()?;
         let mut file =
@@ -184,28 +208,44 @@ impl Uploader {
 mod tests {
     use super::*;
 
-    #[test]
-    fn urls() {
-        let uploader = Uploader::new(vec!["s3.dev:8333".to_owned()]);
-        assert!(uploader.check_url("https://bucket.r2.example.com/logs/x?X-Amz-Signature=abc").is_ok());
-        assert!(uploader.check_url("http://s3.dev:8333/logs/x").is_ok());
+    #[tokio::test]
+    async fn urls() {
+        let uploader = Uploader::new(vec!["203.0.113.8:8333".to_owned()]);
+        for good in [
+            "https://bucket.r2.example.com/logs/x?X-Amz-Signature=abc",
+            "http://203.0.113.8:8333/logs/x",
+            // The storage on this server, and one in the operator's network.
+            "http://10.96.0.1:3900/oxarium/logs/x?X-Amz-Signature=abc",
+            "http://192.168.1.10:9000/x",
+            "http://100.101.102.103:9000/x",
+            "http://127.0.0.1/x",
+            "http://localhost:9000/x",
+            "http://[fd12:3456::1]:9000/x",
+        ] {
+            assert!(uploader.check_url(good).await.is_ok(), "{good}");
+        }
         for bad in [
-            "http://other:8333/logs/x",
-            "http://s3.dev/logs/x",
-            "ftp://s3.dev:8333/x",
+            "http://203.0.113.7:8333/logs/x",
+            "http://203.0.113.8/logs/x",
+            "http://100.128.0.1:9000/x",
+            "http://[2001:db8::1]:9000/x",
+            "http://[::ffff:203.0.113.7]:9000/x",
+            "ftp://10.96.0.1:3900/x",
             "https://user:pw@host/x",
+            "http://user:pw@10.96.0.1:3900/x",
             "/relative",
             "not a url",
         ] {
-            assert!(matches!(uploader.check_url(bad), Err(PutError::Grant(_))), "{bad}");
+            assert!(matches!(uploader.check_url(bad).await, Err(PutError::Grant(_))), "{bad}");
         }
         // The refusal never repeats the URL (its query is a credential).
         let text = uploader
-            .check_url("http://other:8333/x?X-Amz-Signature=secret")
+            .check_url("http://203.0.113.7:8333/x?X-Amz-Signature=secret")
+            .await
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(text.contains("other:8333"), "{text}");
+        assert!(text.contains("203.0.113.7:8333"), "{text}");
         assert!(!text.contains("secret"), "{text}");
     }
 

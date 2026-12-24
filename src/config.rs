@@ -82,8 +82,8 @@ pub struct Config {
     /// (10 to 95, default 70; fleet-protocol.md "Image prefetch").
     pub prefetch_disk_percent: u8,
     pub log_chunk_seconds: u64,
-    /// Storage hosts (`host:port`) chunks may be uploaded to over plain
-    /// HTTP. Dev only.
+    /// Storage hosts (`host:port`) outside the operator's own network that
+    /// chunks may be uploaded to over plain HTTP. Tests only.
     pub insecure_upload_hosts: Vec<String>,
     /// Memory kept free when an instance wakes (`MemAvailable` below the
     /// instance's need plus this puts the longest-idle instance to sleep).

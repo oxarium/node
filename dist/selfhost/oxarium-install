@@ -986,6 +986,24 @@ is_private() { # ipv4
   [[ "$1" =~ ^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]]
 }
 
+# Backups are encrypted before they leave the server, what the apps print is not: http:// is only for a
+# bucket in the operator's own network.
+check_endpoint() { # url
+  local host ip
+  case "$1" in
+    https://?*) return 0 ;;
+    http://?*) ;;
+    *) die "--s3-endpoint is an https:// URL (http:// for a bucket in your own network)" ;;
+  esac
+  host=${1#http://}
+  host=${host%%/*}
+  case "$host" in "["*) host=${host#"["}; host=${host%%"]"*} ;; *) host=${host%%:*} ;; esac
+  while read -r ip; do
+    is_private "$ip" || [[ "$ip" =~ ^(::1$|[fF][cCdD]|[fF][eE][89abAB]) ]] ||
+      die "--s3-endpoint: $host is on the internet ($ip) and needs https:// (http:// is for a bucket in your own network)"
+  done < <(getent ahosts "$host" | awk '{print $1}' | sort -u)
+}
+
 check_names() { # domain console_host public_address
   # A name's last label begins with a letter; what looks otherwise has to be an address.
   local name='^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z]([a-z0-9-]*[a-z0-9])?$'
@@ -1076,6 +1094,7 @@ cmd_install() {
   if [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; then
     [ -n "$s3_endpoint" ] && [ -n "$s3_bucket" ] && [ -n "$s3_key_id" ] && [ -r "$s3_secret_file" ] ||
       die "object storage needs all of --s3-endpoint, --s3-bucket, --s3-access-key-id, --s3-secret-access-key-file"
+    check_endpoint "$s3_endpoint"
     storage=true
   fi
   case "$tls" in
@@ -2083,6 +2102,7 @@ cmd_restore() {
   if [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; then
     [ -n "$s3_endpoint" ] && [ -n "$s3_bucket" ] && [ -n "$s3_key_id" ] && [ -r "$s3_secret_file" ] ||
       die "the bucket needs all of --s3-endpoint, --s3-bucket, --s3-access-key-id, --s3-secret-access-key-file"
+    check_endpoint "$s3_endpoint"
     bucket=true
   fi
   $bucket || [ -n "$file" ] || die "give the bucket (--s3-*) or --file <object>"
