@@ -40,7 +40,8 @@
 //!   this node's or another node's. These rules come first in every chain, before anything
 //!   that accepts. A Data API instance (`identity: "data"`) also takes new connections only
 //!   from the nodes (where the HTTP routers run) on its ports, never from an instance;
-//! * the DB routers' `data` listener (TCP 7433) takes connections from this node's Data API
+//! * the DB routers' `data` listener (TCP 7433), and the control plane's `data` listener (TCP 8444,
+//!   self-hosted on this node) the same way, take connections from this node's Data API
 //!   instances (bridge) and from instances of other nodes (WireGuard; their own agent lets
 //!   only Data API instances out to a node), from nothing else: not from another instance
 //!   here, not from a node, not on any other interface, not over IPv6;
@@ -71,6 +72,9 @@ pub const TABLE: &str = "oxarium_node";
 pub const POSTGRES_PORT: u16 = 5432;
 /// The DB router's `data` listener (contract "Data API service": `<overlay_address>:7433`).
 pub const DATA_LISTENER_PORT: u16 = 7433;
+/// The control plane's `data` listener (`DATA_ADDR`, `:8444` on a self-hosted server): treated
+/// like 7433 (contract "Data API service").
+pub const CONTROL_DATA_PORT: u16 = 8444;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -107,31 +111,34 @@ fn storage_rules(p: &Policy) -> String {
 /// The DB routers' `data` listener (inet input, before anything accepts): only Data API
 /// instances. Present whether a router runs here or not.
 fn data_listener_rules(p: &Policy) -> String {
-    let (br, wg, port) = (BRIDGE_INTERFACE, WIREGUARD_INTERFACE, DATA_LISTENER_PORT);
+    let (br, wg) = (BRIDGE_INTERFACE, WIREGUARD_INTERFACE);
     let mut input = String::new();
-    let _ = writeln!(input, "\t\tmeta nfproto ipv6 tcp dport {port} counter drop comment \"data listener: IPv4 only\"");
     let data: Vec<Ipv4Addr> = p.rules.restricted.iter().filter(|r| r.data_ports.is_some()).map(|r| r.address).collect();
-    if data.is_empty() {
+    for port in [DATA_LISTENER_PORT, CONTROL_DATA_PORT] {
+        let _ =
+            writeln!(input, "\t\tmeta nfproto ipv6 tcp dport {port} counter drop comment \"data listener: IPv4 only\"");
+        if data.is_empty() {
+            let _ = writeln!(
+                input,
+                "\t\tiifname \"{br}\" tcp dport {port} counter drop comment \"data listener: only Data API instances\""
+            );
+        } else {
+            let _ = writeln!(
+                input,
+                "\t\tiifname \"{br}\" tcp dport {port} ip saddr != {} counter drop comment \"data listener: only Data API instances\"",
+                addresses(data.iter().copied())
+            );
+        }
         let _ = writeln!(
             input,
-            "\t\tiifname \"{br}\" tcp dport {port} counter drop comment \"data listener: only Data API instances\""
+            "\t\tiifname \"{wg}\" tcp dport {port} ip saddr != {} counter drop comment \"data listener: only instances of other nodes\"",
+            p.instance_cidr
         );
-    } else {
         let _ = writeln!(
             input,
-            "\t\tiifname \"{br}\" tcp dport {port} ip saddr != {} counter drop comment \"data listener: only Data API instances\"",
-            addresses(data)
+            "\t\tiifname != {{ \"{br}\", \"{wg}\" }} tcp dport {port} counter drop comment \"data listener: not on this interface\""
         );
     }
-    let _ = writeln!(
-        input,
-        "\t\tiifname \"{wg}\" tcp dport {port} ip saddr != {} counter drop comment \"data listener: only instances of other nodes\"",
-        p.instance_cidr
-    );
-    let _ = writeln!(
-        input,
-        "\t\tiifname != {{ \"{br}\", \"{wg}\" }} tcp dport {port} counter drop comment \"data listener: not on this interface\""
-    );
     input
 }
 
@@ -689,6 +696,12 @@ mod tests {
             "iifname \"oxarium-br0\" tcp dport 7433 counter drop comment \"data listener: only Data API instances\""
         ));
         assert!(text.contains("iifname \"oxarium0\" tcp dport 7433 ip saddr != 10.96.0.0/12 counter drop"));
+        // The control plane's `data` listener the same way.
+        assert!(text.contains(
+            "iifname \"oxarium-br0\" tcp dport 8444 counter drop comment \"data listener: only Data API instances\""
+        ));
+        assert!(text.contains("iifname \"oxarium0\" tcp dport 8444 ip saddr != 10.96.0.0/12 counter drop"));
+        assert!(text.contains("iifname != { \"oxarium-br0\", \"oxarium0\" } tcp dport 8444 counter drop"));
     }
 
     pub fn app_policy() -> Policy {
