@@ -962,15 +962,18 @@ impl RuntimeDriver for Containerd {
     }
 
     async fn stop(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        // The grace time counts from here: a shim that does not answer its
+        // state call has already taken a part of it.
+        let began = tokio::time::Instant::now();
         let Some(task) = self.task(container_id).await? else { return Ok(()) };
         // Unknown is a task whose shim did not answer in time (a sandbox that
         // does not answer holds `runsc state`): it may well live, so it is ended.
         if !matches!(task.status, TaskStatus::Stopped { .. }) {
             // SIGTERM through the runtime, within the grace time as a whole: a
             // sandbox that is asked and does not answer gets no longer than that.
-            let exited = !timeout.is_zero() && {
-                let began = tokio::time::Instant::now();
-                match tokio::time::timeout(timeout, self.kill(container_id, 15)).await {
+            let left = timeout.saturating_sub(began.elapsed());
+            let exited = !left.is_zero() && {
+                match tokio::time::timeout(left, self.kill(container_id, 15)).await {
                     Ok(Ok(())) => self.wait_exit(container_id, timeout.saturating_sub(began.elapsed())).await,
                     Ok(Err(e)) => {
                         tracing::info!(container = container_id, error = %e, "SIGTERM failed");
