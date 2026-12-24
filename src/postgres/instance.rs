@@ -676,22 +676,86 @@ async fn backup_finished(job: &mut Option<BackupJob>) -> Result<Pushed, String> 
     }
 }
 
-/// Runs a WAL-G command in the instance's container; failures carry the
-/// redacted end of its output.
+/// What a WAL-G failure begins with when the storage had no room.
+const NO_ROOM: &str = "the backup storage has no room: ";
+/// The full backups the agent keeps when the server's own disk has no room for one more.
+const FULLS_WITHOUT_ROOM: u32 = 2;
+/// When a scheduled backup that found no room is tried again: every try writes until it is refused.
+const NO_ROOM_RETRY: time::Duration = time::Duration::hours(6);
+
+/// A WAL-G command that failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WalgFailure {
+    /// Begins with [`NO_ROOM`] when that was it; carries the redacted end of the output.
+    said: String,
+    /// The base backup that found no room: its parts so far are still in the storage.
+    left: Option<String>,
+}
+
+impl WalgFailure {
+    fn no_room(&self) -> bool {
+        self.said.starts_with(NO_ROOM)
+    }
+}
+
+/// Runs a WAL-G command in the instance's container.
 async fn exec_walg<R: RuntimeDriver>(
     runtime: &R,
     container_id: &str,
     request: crate::runtime::ExecRequest,
     secrets: &[String],
-) -> Result<String, String> {
-    let out = runtime.exec(container_id, request).await.map_err(|e| e.to_string())?;
+) -> Result<String, WalgFailure> {
+    let failed = |said: String| WalgFailure { said, left: None };
+    let out = runtime.exec(container_id, request).await.map_err(|e| failed(e.to_string()))?;
+    let text = format!("{}\n{}", out.stdout, out.stderr);
     if out.exit_code == 0 {
-        Ok(format!("{}\n{}", out.stdout, out.stderr))
-    } else {
-        let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
-        let tail = walg::redact_tail(&format!("{}\n{}", out.stdout, out.stderr), &secrets, 400);
-        Err(format!("wal-g exited with {}: {tail}", out.exit_code))
+        return Ok(text);
     }
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let said = format!("wal-g exited with {}: {}", out.exit_code, walg::redact_tail(&text, &secrets, 400));
+    if walg::refused_for_room(&text) {
+        return Err(WalgFailure { said: format!("{NO_ROOM}{said}"), left: walg::started_backup(&text) });
+    }
+    Err(failed(said))
+}
+
+/// What [`push_making_room`] has WAL-G do.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Push,
+    /// Deletes what a base backup that was refused has stored.
+    Remove(String),
+    /// Deletes the full backups past the number to keep, and the WAL only they need.
+    Retain,
+}
+
+/// A base backup; when the storage has no room for it, what it stored goes (retention would leave
+/// it: it looks only at what is older than the backups it keeps), fewer full backups are kept, and
+/// it is tried once more. Never a third time.
+async fn push_making_room<F>(walg: impl Fn(Step) -> F) -> Result<String, WalgFailure>
+where
+    F: Future<Output = Result<String, WalgFailure>>,
+{
+    // An error here is no reason to stop: nothing to remove is one, too (the first part refused).
+    let removed = |result: Result<String, WalgFailure>| {
+        if let Err(e) = result {
+            tracing::warn!(error = %e.said, "the parts of a refused base backup were not removed");
+        }
+    };
+    let refused = match walg(Step::Push).await {
+        Err(refused) if refused.no_room() => refused,
+        pushed => return pushed,
+    };
+    tracing::warn!(error = %refused.said, "no room for a base backup: older ones go, then once more");
+    if let Some(name) = refused.left {
+        removed(walg(Step::Remove(name)).await);
+    }
+    walg(Step::Retain).await?;
+    let again = walg(Step::Push).await;
+    if let Err(WalgFailure { left: Some(name), .. }) = &again {
+        removed(walg(Step::Remove(name.clone())).await);
+    }
+    again
 }
 
 fn owned_secrets(spec: &PostgresSpec) -> Vec<String> {
@@ -2328,7 +2392,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     async fn exec(&self, request: crate::runtime::ExecRequest, secrets: &[String]) -> Result<String, String> {
         let Some(c) = &self.container else { return Err("no container".into()) };
-        exec_walg(&*self.ctx.runtime, &c.id, request, secrets).await
+        exec_walg(&*self.ctx.runtime, &c.id, request, secrets).await.map_err(|e| e.said)
     }
 
     async fn refresh_catalogue(&mut self, d: &PgDesired) {
@@ -2422,8 +2486,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let secrets = owned_secrets(&d.spec);
         self.wal_tail_sent = Some(at);
         self.wal_tail_inflight = flushed;
-        self.wal_tail_job =
-            Some(tokio::spawn(async move { exec_walg(&*runtime, &container_id, request, &secrets).await }));
+        self.wal_tail_job = Some(tokio::spawn(async move {
+            exec_walg(&*runtime, &container_id, request, &secrets).await.map_err(|e| e.said)
+        }));
     }
 
     /// Reports the pending mark once stored WAL covers it: every commit
@@ -2458,6 +2523,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let container_id = c.id.clone();
         let secrets = owned_secrets(&d.spec);
         let (retain, mode) = (b.retain_full, b.mode);
+        // The disk is the server's own: two full backups rather than none of today.
+        let fewer = if b.storage.on_this_server() { retain.min(FULLS_WITHOUT_ROOM) } else { retain };
         let id = self.id.clone();
         let segment =
             self.layout.as_ref().and_then(|l| std::fs::read_to_string(l.state(files::WAL_SEGMENT_STATE)).ok());
@@ -2477,10 +2544,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
             };
             tracing::info!(instance = %id, "base backup started");
-            let out = exec_walg(&*runtime, &container_id, walg(walg::backup_push(mode, limits)), &secrets).await?;
-            let retention = exec_walg(&*runtime, &container_id, walg(walg::delete_retain(mode, retain)), &secrets)
-                .await
-                .map(|_| ());
+            let run = |request| exec_walg(&*runtime, &container_id, walg(request), &secrets);
+            let out = push_making_room(|step| {
+                run(match step {
+                    Step::Push => walg::backup_push(mode, limits),
+                    Step::Remove(name) => walg::remove_backup(mode, &name),
+                    Step::Retain => walg::delete_retain(mode, fewer),
+                })
+            })
+            .await
+            .map_err(|e| e.said)?;
+            let retention = run(walg::delete_retain(mode, retain)).await.map(|_| ()).map_err(|e| e.said);
             if let Err(e) = &retention {
                 tracing::warn!(instance = %id, error = %e, "backup retention failed");
             }
@@ -2510,6 +2584,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let spec = self.spec();
         let (interval, spread) =
             spec.as_deref().and_then(backup_interval).unwrap_or((time::Duration::DAY, Duration::ZERO));
+        let no_room = matches!(&result, Err(e) if e.starts_with(NO_ROOM));
+        if no_room && let Some(d) = self.desired.clone() {
+            // Older backups went to make room: the earliest restore point is a later one now.
+            self.refresh_catalogue(&d).await;
+        }
         let outcome = match result {
             Ok(Pushed { out, retention }) => {
                 record_retention(&mut self.persisted.report, retention, now);
@@ -2540,6 +2619,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         match &outcome {
             Ok(name) => {
+                self.persisted.report.backup_no_room = false;
                 if let Ok(mut c) = self.connect(sql::ADMIN_DB).await {
                     if let Ok(rows) = c.query(sql::STATS, SQL_TIMEOUT).await {
                         self.persisted.xid_at_backup =
@@ -2554,8 +2634,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 tracing::info!(instance = %self.id, backup = %name, duration_ms = job.began.elapsed().as_millis() as u64, "base backup finished");
             }
             Err(e) => {
-                // Retry within the hour, not at the next interval.
-                self.persisted.next_backup_at = Some(now + time::Duration::minutes(15).min(interval));
+                // Retry within the hour, not at the next interval; later when the disk is full.
+                self.persisted.report.backup_no_room |= no_room;
+                let retry = if no_room { NO_ROOM_RETRY } else { time::Duration::minutes(15) };
+                self.persisted.next_backup_at = Some(now + retry.min(interval));
                 tracing::warn!(instance = %self.id, error = %e, "base backup failed");
             }
         }
@@ -2974,5 +3056,42 @@ mod tests {
         let mut fresh = WalTail::default();
         fresh.offer(mark(5, 1));
         assert_eq!(fresh.take_covered(), None);
+    }
+
+    #[tokio::test]
+    async fn a_base_backup_without_room_makes_some_and_is_tried_once_more() {
+        let attempt = |answers: Vec<Result<&'static str, WalgFailure>>| async move {
+            let (answers, steps) = (std::cell::RefCell::new(answers.into_iter()), std::cell::RefCell::new(Vec::new()));
+            let result = push_making_room(|step| {
+                let answer = match &step {
+                    Step::Push => answers.borrow_mut().next().unwrap_or(Ok("one too many")).map(str::to_owned),
+                    // As WAL-G ends when nothing of it was stored.
+                    Step::Remove(_) => Err(WalgFailure { said: "wal-g exited with 1: x".to_owned(), left: None }),
+                    Step::Retain => Ok(String::new()),
+                };
+                steps.borrow_mut().push(match step {
+                    Step::Push => "push".to_owned(),
+                    Step::Remove(name) => format!("remove {name}"),
+                    Step::Retain => "retain".to_owned(),
+                });
+                async { answer }
+            })
+            .await;
+            (result, steps.into_inner().join(", "))
+        };
+        let full = |left: Option<&str>| {
+            let said = format!("{NO_ROOM}wal-g exited with 1: x");
+            Err(WalgFailure { said, left: left.map(str::to_owned) })
+        };
+        let (result, steps) = attempt(vec![Ok("a")]).await;
+        assert!(result.is_ok() && steps == "push", "{steps}");
+        let (result, steps) = attempt(vec![full(Some("base_1")), Ok("b")]).await;
+        assert_eq!((result, steps.as_str()), (Ok("b".to_owned()), "push, remove base_1, retain, push"));
+        let (result, steps) = attempt(vec![full(None), full(Some("base_2"))]).await;
+        assert!(result.is_err_and(|e| e.no_room()), "what the storage said stays");
+        assert_eq!(steps, "push, retain, push, remove base_2", "never a third time, and nothing is left behind");
+        let other = Err(WalgFailure { said: "wal-g exited with 1: AccessDenied".to_owned(), left: None });
+        let (result, steps) = attempt(vec![other]).await;
+        assert!(result.is_err() && steps == "push", "nothing is deleted for another failure: {steps}");
     }
 }

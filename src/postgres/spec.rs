@@ -186,6 +186,14 @@ pub struct BackupStorage {
     pub force_path_style: bool,
 }
 
+impl BackupStorage {
+    /// The storage on this very server (`oxarium-backend storage`): there each database has a key of
+    /// its own, named after it.
+    pub fn on_this_server(&self) -> bool {
+        self.access_key_id.starts_with("db-")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupSpec {
     pub mode: BackupMode,

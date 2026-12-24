@@ -156,6 +156,23 @@ pub fn delete_retain(mode: BackupMode, retain_full: u32) -> ExecRequest {
     exec(mode, &["delete", "retain", "FULL", &n, "--confirm"], Duration::from_secs(600))
 }
 
+/// Deletes what is stored of one base backup (one that never ended: retention leaves its parts).
+pub fn remove_backup(mode: BackupMode, name: &str) -> ExecRequest {
+    exec(mode, &["st", "rm", &format!("basebackups_005/{name}/")], Duration::from_secs(600))
+}
+
+/// The base backup a `backup-push` began, from its output.
+pub fn started_backup(output: &str) -> Option<String> {
+    let name = output.split("Started backup with name ").nth(1)?.split_whitespace().next()?;
+    super::spec::valid_backup_name(name).then(|| name.to_owned())
+}
+
+/// Whether WAL-G failed because the storage has no room: S3's code for it, as the AWS SDK prints it
+/// (`StatusCode: 507, …, api error InsufficientStorage: …`).
+pub fn refused_for_room(output: &str) -> bool {
+    output.contains("api error InsufficientStorage")
+}
+
 #[derive(Deserialize)]
 struct RawBackup {
     backup_name: String,
@@ -307,6 +324,24 @@ mod tests {
         assert!(limited.env.contains(&"WALG_NETWORK_RATE_LIMIT=33554432".to_owned()));
         assert!(!delete_retain(BackupMode::Pitr, 7).env.iter().any(|v| v.contains("RATE_LIMIT")));
     }
+
+    #[test]
+    fn a_storage_without_room_is_told_apart() {
+        let refused = "ERROR: failed to upload 'base_x/tar_partitions/part_1.tar.lz4': operation error S3: PutObject, \
+                       https response error StatusCode: 507, RequestID: 1, HostID: , api error InsufficientStorage: no room";
+        assert!(refused_for_room(refused));
+        let name = "base_000000010000000000000004";
+        let began = format!("INFO: 2026/12/24 Started backup with name {name} at LSN 0/4000028\nINFO: Walking ...\n");
+        assert_eq!(started_backup(&began).as_deref(), Some(name));
+        assert_eq!(remove_backup(BackupMode::Daily, name).args[3..], ["st", "rm", &format!("basebackups_005/{name}/")]);
+        for none in ["", refused, "Started backup with name ", "Started backup with name ../wal_005 at LSN 0/1"] {
+            assert_eq!(started_backup(none), None, "{none}");
+        }
+        for other in ["", "StatusCode: 403, api error AccessDenied: no", "no space left on device"] {
+            assert!(!refused_for_room(other), "{other}");
+        }
+    }
+
     #[test]
     fn lsn_and_archived_segment_positions() {
         assert_eq!(parse_lsn("0/3001EF0"), Some(0x3001EF0));

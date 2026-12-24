@@ -292,6 +292,10 @@ pub struct PostgresReport {
     pub retention_failed_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub retention_error: Option<String>,
+    /// The last base backup found no room in the storage, not with fewer backups kept either;
+    /// until one ends well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backup_no_room: bool,
     /// More than [`CRASH_LOOP_EXITS`] unexpected exits in the last 10 min
     /// (fleet-protocol "Crash loops", YouTube P0 #39).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
