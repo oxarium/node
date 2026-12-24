@@ -28,9 +28,10 @@
 //! * an isolated app instance (contract "App instances", `isolation`)
 //!   accepts only its listed ports and only from its `ingress_from` (and
 //!   the node itself); it reaches its `egress_routers` on TCP 80 and 5432,
-//!   the configured DNS servers and the internet, and nothing else in the
-//!   overlay and instance ranges, on this node's bridge or on the node
-//!   itself. Instances of different isolation groups never exchange a
+//!   the configured DNS servers and the internet, to which this node's
+//!   advertise address belongs for the ports open to everybody (the edge's
+//!   80 and 443), and nothing else in the overlay and instance ranges, on
+//!   this node's bridge or on the node itself. Instances of different isolation groups never exchange a
 //!   frame, whatever their `ingress_from` says. IPv6 is not forwarded
 //!   between instances at all (they have no IPv6 addresses beyond
 //!   link-local ones);
@@ -163,9 +164,25 @@ fn app_rules(p: &Policy) -> (String, String, String) {
             p.overlay_address
         );
     }
+    // What this node offers the whole internet (the edge's 80 and 443), its own apps may use as well:
+    // on a single server their project's API, the sign-in hosts and the console are at that address.
+    let public: Vec<u16> = p
+        .rules
+        .host_ports
+        .iter()
+        .filter(|hp| hp.interface == HostInterface::Advertise && hp.allow_from.is_empty())
+        .map(|hp| hp.port)
+        .collect();
+    if let (Some(address), false) = (p.rules.advertise_address, public.is_empty()) {
+        let _ = writeln!(
+            input,
+            "\t\tiifname \"{br}\" ip saddr {all} ip daddr {address} tcp dport {} accept comment \"app: the node's public ports\"",
+            ports(&public)
+        );
+    }
     let _ = writeln!(
         input,
-        "\t\tiifname \"{br}\" ip saddr {all} counter drop comment \"app: only its routers on the node\""
+        "\t\tiifname \"{br}\" ip saddr {all} counter drop comment \"app: only its routers and public ports on the node\""
     );
 
     // Inbound: the listed ports from `ingress_from`.
@@ -483,7 +500,7 @@ mod tests {
         // Both before anything else of the input chain may accept or drop (host ports, apps).
         let input = at(&text, "chain input {");
         assert!(at(&text, accept) > input && at(&text, accept) < at(&text, "jump host_ports"));
-        assert!(at(&text, drop) < at(&text, "app: only its routers on the node"));
+        assert!(at(&text, drop) < at(&text, "app: only its routers and public ports on the node"));
         // App instances (10.96.7.5, .6, .9) are not let in: they still meet the bridge's drop.
         assert!(!text.lines().any(|l| l.contains("dport 3900") && l.contains("10.96.7.5")));
         assert!(text.contains(
@@ -587,6 +604,28 @@ mod tests {
         let b_from = at(bridge, &format!("ether type ip ip saddr {all} counter drop"));
         let b_pg = at(bridge, "ether type ip ip daddr 10.96.7.12 tcp dport 5432");
         assert!(b_group < b_in && b_in < b_to && b_to < b_from && b_from < b_pg);
+    }
+
+    /// On a single server the apps' own API, the sign-in hosts and the console are on the node's
+    /// public address: an app reaches there what everybody reaches, and no other port.
+    #[test]
+    fn apps_reach_the_public_ports_of_their_own_node() {
+        let mut p = app_policy();
+        let public = |port| HostPort { port, interface: HostInterface::Advertise, allow_from: vec![] };
+        p.rules.host_ports.extend([
+            public(80),
+            public(443),
+            HostPort { port: 7432, interface: HostInterface::Advertise, allow_from: vec![net("203.0.113.9/32")] },
+            HostPort { port: 9480, interface: HostInterface::Loopback, allow_from: vec![] },
+        ]);
+        let rule = "ip saddr { 10.96.7.5, 10.96.7.6, 10.96.7.9 } ip daddr 198.51.100.7 tcp dport { 80, 443 } accept";
+        assert!(!ruleset(&p).contains("the node's public ports"), "no advertise address: nothing is open");
+        p.rules.advertise_address = Some(Ipv4Addr::new(198, 51, 100, 7));
+        let text = ruleset(&p);
+        assert!(at(&text, rule) < at(&text, "app: only its routers and public ports on the node"));
+        // Without a port that is open to everybody there is no rule.
+        p.rules.host_ports.retain(|hp| hp.port != 443 && !(hp.port == 80 && hp.interface == HostInterface::Advertise));
+        assert!(!ruleset(&p).contains("the node's public ports"));
     }
 
     #[test]
