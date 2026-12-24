@@ -119,7 +119,8 @@ impl FakeRuntime {
             spec_hash: c.spec_hash.clone(),
             task: c.task.clone(),
             kind: c.kind,
-            user: None,
+            // What `create` answered, as the real driver keeps it in a label.
+            user: Some(process_user()),
             volume: None,
         }
     }
@@ -197,8 +198,7 @@ impl RuntimeDriver for FakeRuntime {
         });
         // The workload "runs" as the test process (identity files are
         // chowned to it).
-        use std::os::unix::fs::MetadataExt;
-        let me = std::fs::metadata("/proc/self").map(|m| (m.uid(), m.gid())).unwrap_or((0, 0));
+        let me = process_user();
         Ok(Created { uid: me.0, gid: me.1 })
     }
 
@@ -412,6 +412,12 @@ impl std::io::Write for Capture {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// The uid and gid a fake workload runs as: the test process's own.
+fn process_user() -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").map(|m| (m.uid(), m.gid())).unwrap_or((0, 0))
 }
 
 pub fn init_logs() {
