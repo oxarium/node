@@ -1328,17 +1328,17 @@ cmd_install() {
   fi
   ! $local_s3 || echo "  Backups go to Garage on this server: they are lost with its disk. Copy them off the server, or move to a bucket elsewhere."
   $storage || echo "  Object storage is not configured: databases have no backups, WAL archive or restore. Add a bucket with 'oxa settings storage' or BACKUP_S3_* in $ETC/backend.env."
+  # The accounts, mail and certificates came back with the backup; restore says the rest.
+  [ -z "$RESTORE_DIR" ] || return 0
   [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
   [ -n "$smtp_url_file" ] || echo "  Mail is not configured: sign-in codes and invitations are not sent; owner sign-in is by password."
-  if [ -n "$RESTORE_DIR" ]; then
-    :   # the accounts came back with the backup; restore says the rest
-  elif $admin; then
+  if $admin; then
     echo "  Sign in at $console as $admin_email (you'll set up a second factor)."
   else
     echo "  Create the owner account (the link works once):"
     echo "    $console/setup#token=$setup_token"
   fi
-  [ -n "$RESTORE_DIR" ] || platform_key_notice
+  platform_key_notice
 }
 
 # --- upgrade, rollback --------------------------------------------------------
@@ -1721,6 +1721,8 @@ platform_backup_install() { # storage(true/false)
     "$PREFIX/current/oxarium-backend" recovery-key --new "$PLATFORM_KEY" >/dev/null || die "could not make the recovery key"
   fi
   chown root:root "$PLATFORM_KEY" && chmod 0600 "$PLATFORM_KEY"
+  # The CA of a self-signed server goes into the backup, and the unit runs as oxarium.
+  [ ! -f "$ETC/tls/ca.pem" ] || chmod 0644 "$ETC/tls/ca.pem"
   local u
   for u in $PLATFORM_UNITS; do install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"; done
   systemctl daemon-reload
@@ -2105,7 +2107,7 @@ cmd_restore() {
   # 5. What has to point here, and what did not come back.
   echo
   echo "Restored from the backup of $made."
-  echo "  Point console.$domain, *.apps.$domain and *.auth.$domain at this server; custom domains of apps too."
+  echo "  Custom domains of apps have to point here too."
   [ "${RESTORE_IMAGE_LOST:-0}" = 0 ] ||
     echo "  $RESTORE_IMAGE_LOST app(s) had their image in the old server's registry: deploy them again."
   echo "  Databases come back one at a time from the bucket (the console shows each)."
@@ -2136,6 +2138,9 @@ restore_env() {
     done < "$env"
   } > "$out"
   chmod 0600 "$out" && mv -T "$out" "$env"
+  # The CA of the certificate that came with the backup: what trusted the old server trusts this one.
+  [ ! -f "$RESTORE_DIR/content/operator-ca.pem" ] || [ -e "$ETC/tls/ca.pem" ] ||
+    install -m 0644 "$RESTORE_DIR/content/operator-ca.pem" "$ETC/tls/ca.pem"
 }
 
 # Inside cmd_install, before the backend's first start: the dump, then `recover` (migrations of
