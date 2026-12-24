@@ -468,6 +468,64 @@ async fn a_refused_spec_never_stops_a_running_router() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
+/// While a router is replaced both serve for a moment. The new one is reported as soon as it runs,
+/// not when the old one has drained, and nothing else on the node waits for that. One that cannot
+/// stay up leaves the old one alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_router_ends_beside_the_new_one() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let id = "0193eeee-0000-7000-8000-000000000003";
+    let router = |generation: u64| {
+        let mut router = instance(id, generation);
+        router["spec"]["identity"] = json!("db-router");
+        router["spec"]["network"] = json!("host");
+        router["spec"]["ports"] = json!([]);
+        router["spec"]["host_ports"] =
+            json!([{ "port": 5432, "interface": "overlay", "allow_from": ["10.90.0.0/16"] }]);
+        router
+    };
+    let runs = |generation: u64| {
+        let running = runtime.running();
+        running.into_iter().find(|c| c.key.instance_id == id && c.key.generation == generation)
+    };
+    cp.set_instances(&node, vec![router(1)]);
+    eventually("router running", WAIT, || reported_instance(&cp, &node, id).filter(|i| i["state"] == "running")).await;
+
+    // It has to stay up for a moment before the old one goes. That one drains longer than a report
+    // takes, and than another instance needs to start.
+    runtime.crash_at_start(2);
+    runtime.drain_for(Duration::from_secs(12));
+    cp.set_instances(&node, vec![router(2)]);
+    eventually("the new one ended at once", WAIT, || {
+        reported_instance(&cp, &node, id).filter(|i| i["state"] == "failed" && i["generation"] == 2)
+    })
+    .await;
+    assert!(runs(1).is_some(), "the old one serves on");
+
+    eventually("reported while the old one drains", WAIT, || {
+        reported_instance(&cp, &node, id).filter(|i| i["state"] == "running" && i["generation"] == 2)
+    })
+    .await;
+    assert!(runs(1).is_some() && runs(2).is_some());
+    let other = "0193eeee-0000-7000-8000-000000000004";
+    cp.set_instances(&node, vec![router(2), instance(other, 1)]);
+    eventually("another instance running", WAIT, || {
+        reported_instance(&cp, &node, other).filter(|i| i["state"] == "running")
+    })
+    .await;
+    assert!(runs(1).is_some() && runs(2).is_some());
+    eventually("the old one gone", WAIT, || runs(1).is_none().then_some(())).await;
+    assert!(runs(2).is_some_and(|c| c.starts == 3));
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_secrets_stay_out_of_logs_reports_and_status() {
     const SERVER_KEY: &str = "bGVha3Rlc3Qtc2VydmVyLWtleS0zMi1ieXRlcy14eXo=";

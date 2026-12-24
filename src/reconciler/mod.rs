@@ -14,8 +14,9 @@
 //!   runtime driver filters); everything else on the host is invisible.
 //! * An agent restart adopts running containers: nothing is restarted.
 //! * A changed generation is replaced make-before-break: the new container
-//!   is started and the old one removed once the new one runs (or failed
-//!   permanently).
+//!   is started and the old one told to stop once the new one has run for a
+//!   second; it drains beside the passes. One that cannot run leaves the old
+//!   one running.
 //! * Instances not listed are stopped and removed with their network.
 //! * Crashes restart with exponential backoff (1 s → 5 min, reset after
 //!   a minute of stable running); failed health checks restart the task.
@@ -79,6 +80,10 @@ const PREFETCH_KEEP_DISK_MAX: f64 = 0.80;
 /// A prefetch that failed is tried again after this.
 const PREFETCH_RETRY: Duration = Duration::from_secs(600);
 const LOG_CAP_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a new generation has run when the previous one is told to stop. Until then both
+/// serve: the new one has to listen first, and the control plane hears of it while its
+/// connections through the old one still last.
+const HANDOVER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -224,6 +229,7 @@ enum Event {
     Prefetched { image: ImageRef, result: Result<(), RuntimeError> },
     Health { instance_id: String, generation: u64, epoch: u64, result: Result<(), String> },
     OperationDone { id: String, result: OpResult },
+    Retired { container_id: String },
 }
 
 struct PullState {
@@ -260,9 +266,9 @@ struct Tracker {
     started_at: Option<OffsetDateTime>,
     healthy: Option<bool>,
     address: Option<Ipv4Addr>,
-    /// The current generation reached `running` at least once.
-    ever_running: bool,
     running_since: Option<Instant>,
+    /// When the older generation that still runs is told to stop.
+    retire_at: Option<Instant>,
     /// Failed in a way that cannot change until the generation does.
     permanent: bool,
     backoff: Backoff,
@@ -283,8 +289,8 @@ impl Tracker {
             started_at: None,
             healthy: None,
             address: None,
-            ever_running: false,
             running_since: None,
+            retire_at: None,
             permanent: false,
             backoff: Backoff::new(CRASH_BACKOFF_MIN, CRASH_BACKOFF_MAX),
             retry_at: None,
@@ -344,6 +350,8 @@ pub struct Reconciler<R, N> {
     events_tx: mpsc::Sender<Event>,
     events_rx: mpsc::Receiver<Event>,
     trackers: BTreeMap<String, Tracker>,
+    /// Containers of older generations that are being removed.
+    retiring: HashSet<String>,
     persisted: BTreeMap<String, PersistedInstance>,
     pulls: HashMap<ImageRef, PullState>,
     applied_network: Option<NetworkConfig>,
@@ -459,6 +467,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             events_tx,
             events_rx,
             trackers: BTreeMap::new(),
+            retiring: HashSet::new(),
             persisted,
             pulls: HashMap::new(),
             applied_network: None,
@@ -565,7 +574,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
     fn next_wake(&self) -> Instant {
         let mut wake = Instant::now() + self.settings.resync_interval;
         for t in self.trackers.values() {
-            if let Some(at) = t.retry_at {
+            for at in [t.retry_at, t.retire_at].into_iter().flatten() {
                 wake = wake.min(at);
             }
             if let Some(at) = t.health.next_at
@@ -622,6 +631,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 if let Err(e) = self.ops.finish(&id, ok, message, result) {
                     tracing::error!(operation = %id, error = %e, "cannot record operation result");
                 }
+            }
+            Event::Retired { container_id } => {
+                self.retiring.remove(&container_id);
             }
             Event::Health { instance_id, generation, epoch, result } => {
                 let Some(t) = self.trackers.get_mut(&instance_id) else { return };
@@ -873,15 +885,32 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             None => self.converge_absent(d, used).await,
         }
 
-        // Make-before-break: retire older generations once the new one ran
-        // (or can never run).
-        let retire = self.trackers.get(&d.id).is_some_and(|t| t.ever_running || t.permanent);
-        if retire && !older.is_empty() {
-            for w in &older {
-                tracing::info!(instance = %d.id, generation = w.key.generation, "retiring previous generation");
+        // Make-before-break: older generations go once the new one has run for a moment.
+        let Some(t) = self.trackers.get_mut(&d.id) else { return };
+        t.retire_at = t.running_since.map(|since| since + HANDOVER).filter(|_| !older.is_empty());
+        if t.retire_at.is_some_and(|at| at <= Instant::now()) {
+            t.retire_at = None;
+            for w in older {
+                self.retire(w);
             }
-            self.remove_all(&older).await;
         }
+    }
+
+    /// Removes a container of an older generation beside the passes: it may drain for seconds, and
+    /// nothing else on the node waits for that.
+    fn retire(&mut self, w: ObservedWorkload) {
+        if !self.retiring.insert(w.container_id.clone()) {
+            return;
+        }
+        tracing::info!(instance = %w.key.instance_id, generation = w.key.generation, "retiring previous generation");
+        let (runtime, network) = (self.runtime.clone(), self.network.clone());
+        let (settings, events) = (self.settings.clone(), self.events_tx.clone());
+        tokio::spawn(async move {
+            while !remove_workload(runtime.as_ref(), network.as_ref(), &settings, &w).await {
+                tokio::time::sleep(settings.resync_interval).await;
+            }
+            let _ = events.send(Event::Retired { container_id: w.container_id }).await;
+        });
     }
 
     async fn converge_stopped(&mut self, d: &DesiredInstance, current: Option<ObservedWorkload>) {
@@ -939,7 +968,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             t.message = t.health.last_error.clone().map(|e| format!("health check failing: {e}"));
         }
         t.address = c.address;
-        t.ever_running = true;
         t.retry_at = None;
         if t.running_since.is_some_and(|s| s.elapsed() >= STABLE_RUN) {
             t.backoff.reset();
@@ -1200,7 +1228,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 t.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(OffsetDateTime::now_utc()));
                 t.set(InstanceState::Running, None);
                 t.address = address;
-                t.ever_running = true;
                 t.running_since = Some(Instant::now());
                 t.retry_at = None;
                 t.health = Health { epoch: t.health.epoch.wrapping_add(1), ..Health::default() };
@@ -2083,15 +2110,16 @@ pub fn spec_hash(d: &DesiredInstance) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())[..16])
 }
 
+/// Whether the container is gone.
 async fn remove_workload<R: RuntimeDriver, N: NetworkDriver>(
     runtime: &R,
     network: &N,
     settings: &Settings,
     w: &ObservedWorkload,
-) {
+) -> bool {
     if let Err(e) = runtime.remove(&w.container_id, settings.stop_timeout).await {
         tracing::warn!(container = %w.container_id, error = %e, "cannot remove container; will retry");
-        return;
+        return false;
     }
     if w.address.is_some()
         && let Err(e) = network.detach(&w.container_id, w.address).await
@@ -2100,6 +2128,7 @@ async fn remove_workload<R: RuntimeDriver, N: NetworkDriver>(
     }
     support::remove_etc_files(&support::etc_dir(&settings.run_dir, &w.container_id));
     tracing::info!(container = %w.container_id, "container removed");
+    true
 }
 
 /// Fencing: stops and removes every owned container and the node network.

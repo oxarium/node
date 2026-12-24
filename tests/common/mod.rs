@@ -56,6 +56,10 @@ struct RuntimeState {
     /// Stops still to refuse: the task goes on running, as a sandbox that
     /// does not end.
     refuse_stops: u32,
+    /// How long a container that is removed drains first.
+    drain: Duration,
+    /// Starts still to come whose task ends at once.
+    crash_at_start: u32,
     exit_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -133,6 +137,16 @@ impl FakeRuntime {
     /// Simulates the task's process exiting.
     pub fn ends(&self) -> Vec<String> {
         self.with(|s| s.ends.clone())
+    }
+
+    /// A container that is removed goes on for `time` first, as a router with open connections.
+    pub fn drain_for(&self, time: Duration) {
+        self.with(|s| s.drain = time);
+    }
+
+    /// The tasks of the next `n` starts end at once.
+    pub fn crash_at_start(&self, n: u32) {
+        self.with(|s| s.crash_at_start = n);
     }
 
     /// The next `n` stops fail and leave the task running.
@@ -266,17 +280,23 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn start(&self, container_id: &str) -> Result<u32, RuntimeError> {
-        self.with(|s| {
+        let (pid, crashes) = self.with(|s| -> Result<(u32, bool), RuntimeError> {
             s.next_pid += 1;
             let pid = 100_000 + s.next_pid;
             let c = s.containers.get_mut(container_id).ok_or_else(|| RuntimeError::NotFound(container_id.into()))?;
             if let Some(TaskState { status: TaskStatus::Running, pid, .. }) = c.task {
-                return Ok(pid);
+                return Ok((pid, false));
             }
             c.task = Some(TaskState { pid, status: TaskStatus::Running, exited_at: None });
             c.starts += 1;
-            Ok(pid)
-        })
+            let crashes = s.crash_at_start > 0;
+            s.crash_at_start = s.crash_at_start.saturating_sub(1);
+            Ok((pid, crashes))
+        })?;
+        if crashes {
+            self.crash(container_id, 1);
+        }
+        Ok(pid)
     }
 
     async fn stop(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
@@ -306,6 +326,7 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn remove(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
+        tokio::time::sleep(self.with(|s| s.drain)).await;
         self.with(|s| s.containers.remove(container_id));
         Ok(())
     }
