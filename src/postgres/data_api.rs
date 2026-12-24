@@ -1535,7 +1535,7 @@ mod tests {
             pg.on().await.unwrap();
             let f = "'auth.data_api_embed_too_large()'";
             let shape = format!(
-                "SELECT provolatile || '|' || proparallel || '|' || array_to_string(proconfig, ',') || '|' || \
+                "SELECT provolatile::text || '|' || proparallel::text || '|' || array_to_string(proconfig, ',') || '|' || \
                  pg_get_userbyid(proowner) FROM pg_proc WHERE oid = {f}::regprocedure"
             );
             assert_eq!(pg.ask(&shape).await, "s|s|search_path=pg_catalog, pg_temp|postgres");
