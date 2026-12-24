@@ -436,6 +436,11 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
         self.inner.stop(container_id, timeout).await
     }
 
+    async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.end_now(container_id).await
+    }
+
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
         let _busy = self.change().await?;
         self.inner.remove(container_id, timeout).await

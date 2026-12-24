@@ -75,6 +75,14 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// its caller and can leave the shim and bundle behind (the task is gone
 /// from `Get` but `Create` reports it as existing).
 const DELETE_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long the runtime may take to note a kill the kernel already did
+/// (`cgroup.kill`): its answer only keeps its books right.
+const KILL_NOTE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a task has to be gone after SIGKILL.
+const KILLED_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The pauses between the rounds over a started task's processes
+/// ([`hold_oom_rules`]): a gVisor sandbox starts its helpers right after it.
+const OOM_RULE_ROUNDS_MS: [u64; 5] = [0, 20, 100, 400, 1500];
 
 #[derive(Clone, Debug)]
 pub struct ContainerdConfig {
@@ -356,12 +364,13 @@ impl Containerd {
             .map(|suffix| self.config.log_dir.join(format!("{container_id}{suffix}")))
     }
 
-    /// The runtime (shim) name and the kind of a container, and its OCI
-    /// spec if the agent runs its task itself ([`direct`]).
+    /// The runtime (shim) name and the kind of a container, its OCI spec if
+    /// the agent runs its task itself ([`direct`]), and what its spec says
+    /// the kernel is to do at an OOM.
     async fn runtime_and_kind(
         &self,
         container_id: &str,
-    ) -> Result<(Option<String>, WorkloadKind, Option<Vec<u8>>), RuntimeError> {
+    ) -> Result<(Option<String>, WorkloadKind, Option<Vec<u8>>, OomRules), RuntimeError> {
         let container = with_timeout(
             CALL_TIMEOUT,
             self.containers().get(containers::GetContainerRequest { id: container_id.to_owned() }),
@@ -376,7 +385,60 @@ impl Containerd {
             .filter(|c| self.direct.is_some() && c.labels.get(LABEL_RUNNER).map(String::as_str) == Some("runc"))
             .and_then(|c| c.spec.as_ref())
             .map(|spec| spec.value.clone());
-        Ok((container.and_then(|c| c.runtime).map(|r| r.name), kind, direct_spec))
+        let rules =
+            container.as_ref().and_then(|c| c.spec.as_ref()).map(|s| OomRules::of(&s.value)).unwrap_or_default();
+        Ok((container.and_then(|c| c.runtime).map(|r| r.name), kind, direct_spec, rules))
+    }
+
+    /// The cgroup of a container's task, if it has one of its own below the
+    /// agent's: `<cgroup root>/oxarium/<id>`, as `create` names it. Never a
+    /// path outside it: the id is one path component, and the directory is
+    /// no link to elsewhere.
+    fn own_cgroup(&self, container_id: &str) -> Option<PathBuf> {
+        if container_id.is_empty() || container_id.contains('/') || container_id.starts_with('.') {
+            return None;
+        }
+        let dir = self.config.cgroup_root.join("oxarium").join(container_id);
+        std::fs::symlink_metadata(&dir).ok().filter(std::fs::Metadata::is_dir).map(|_| dir)
+    }
+
+    /// Ends the task at once: `cgroup.kill` of its own cgroup, then the
+    /// runtime's SIGKILL, then the wait. The kernel asks nothing inside the
+    /// cgroup; the runtime does (runsc asks the sandbox through its control
+    /// socket, and a sandbox that crawls at its memory limit or does not
+    /// answer would hold the kill), so its answer is waited for only briefly:
+    /// it just keeps the runtime's books right. A task without a cgroup of
+    /// its own is killed by the runtime alone, as before.
+    async fn kill_now(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let by_kernel = match self.own_cgroup(container_id) {
+            Some(dir) => crate::cgroup::kill_all(&dir).unwrap_or_else(|e| {
+                tracing::warn!(container = container_id, error = %e, "cannot kill the task's cgroup; asking the runtime");
+                false
+            }),
+            None => false,
+        };
+        if by_kernel {
+            match tokio::time::timeout(KILL_NOTE_TIMEOUT, self.kill(container_id, 9)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!(container = container_id, error = %e, "the runtime's kill after the cgroup's")
+                }
+                Err(_) => tracing::debug!(container = container_id, "the runtime did not answer its kill in time"),
+            }
+        } else {
+            self.kill(container_id, 9).await?;
+        }
+        if !self.wait_exit(container_id, KILLED_EXIT_TIMEOUT).await {
+            return Err(RuntimeError::Other(format!("{container_id} did not exit after SIGKILL")));
+        }
+        Ok(())
+    }
+
+    /// After a start: the OOM rules of the spec, read back ([`hold_oom_rules`]).
+    fn hold_to_spec(&self, container_id: &str, rules: OomRules) {
+        if let Some(dir) = self.own_cgroup(container_id) {
+            hold_oom_rules(container_id.to_owned(), dir, rules);
+        }
     }
 
     /// The direct runner, if it runs the task of this container.
@@ -827,12 +889,14 @@ impl RuntimeDriver for Containerd {
             self.remove_task(container_id).await?;
         }
         let mut mounts = self.rootfs_mounts(container_id).await?;
-        let (runtime, kind, direct_spec) = self.runtime_and_kind(container_id).await?;
+        let (runtime, kind, direct_spec, rules) = self.runtime_and_kind(container_id).await?;
         if let (Some(spec), Some(direct)) = (direct_spec, &self.direct) {
             let [stdout, stderr] = self.log_paths(container_id);
             create_log(&stdout)?;
             create_log(&stderr)?;
-            return direct.start(container_id, &spec, &mounts, &stdout, &stderr).await;
+            let pid = direct.start(container_id, &spec, &mounts, &stdout, &stderr).await?;
+            self.hold_to_spec(container_id, rules);
+            return Ok(pid);
         }
         let gvisor = runtime.as_deref() == Some(RUNSC_SHIM);
         // The writable layer of an app is not durable (see `make_volatile`).
@@ -889,26 +953,45 @@ impl RuntimeDriver for Containerd {
         )
         .await
         {
-            let _ = self.kill(container_id, 9).await;
+            let _ = self.kill_now(container_id).await;
             let _ = self.remove_task(container_id).await;
             return Err(e);
         }
+        self.hold_to_spec(container_id, rules);
         Ok(pid)
     }
 
     async fn stop(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
         let Some(task) = self.task(container_id).await? else { return Ok(()) };
         if matches!(task.status, TaskStatus::Running | TaskStatus::Paused | TaskStatus::Created) {
-            self.kill(container_id, 15).await?;
-            if !self.wait_exit(container_id, timeout).await {
-                tracing::info!(container = container_id, "graceful stop timed out; sending SIGKILL");
-                self.kill(container_id, 9).await?;
-                if !self.wait_exit(container_id, Duration::from_secs(10)).await {
-                    return Err(RuntimeError::Other(format!("{container_id} did not exit after SIGKILL")));
+            // SIGTERM through the runtime, within the grace time as a whole: a
+            // sandbox that is asked and does not answer gets no longer than that.
+            let exited = !timeout.is_zero() && {
+                let began = tokio::time::Instant::now();
+                match tokio::time::timeout(timeout, self.kill(container_id, 15)).await {
+                    Ok(Ok(())) => self.wait_exit(container_id, timeout.saturating_sub(began.elapsed())).await,
+                    Ok(Err(e)) => {
+                        tracing::info!(container = container_id, error = %e, "SIGTERM failed");
+                        false
+                    }
+                    Err(_) => false,
                 }
+            };
+            if !exited {
+                tracing::info!(container = container_id, "graceful stop timed out; sending SIGKILL");
+                self.kill_now(container_id).await?;
             }
         }
         self.remove_task(container_id).await
+    }
+
+    async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
+        match self.task(container_id).await? {
+            Some(task) if matches!(task.status, TaskStatus::Running | TaskStatus::Paused | TaskStatus::Created) => {
+                self.kill_now(container_id).await
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn inspect(&self, container_id: &str) -> Result<Option<ObservedWorkload>, RuntimeError> {
@@ -1177,6 +1260,104 @@ impl RuntimeDriver for Containerd {
     }
 }
 
+/// What a container's spec says the kernel is to do with its task at an OOM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OomRules {
+    /// `process.oomScoreAdj`.
+    score_adj: Option<i32>,
+    /// `linux.resources.unified["memory.oom.group"]` = "1".
+    group: bool,
+}
+
+impl OomRules {
+    fn of(spec: &[u8]) -> Self {
+        let Ok(spec) = serde_json::from_slice::<serde_json::Value>(spec) else { return Self::default() };
+        Self {
+            score_adj: spec
+                .pointer("/process/oomScoreAdj")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok()),
+            group: spec.pointer("/linux/resources/unified/memory.oom.group").and_then(serde_json::Value::as_str)
+                == Some("1"),
+        }
+    }
+}
+
+/// Makes the kernel's OOM rules of a started task what its spec says, and
+/// says where the runtime had not:
+/// - `memory.oom.group`: runc and runsc both apply the spec's `unified` map
+///   (runsc: `runsc/cgroup/cgroup_v2.go`); read back all the same.
+/// - `oom_score_adj` in every process of the cgroup. runc sets it on the
+///   init process, whose children inherit it. runsc sets the spec's value on
+///   the gofer only: `adjustSandboxOOMScoreAdj` (`runsc/container/container.go`,
+///   gVisor 20261207) leaves out every container annotated
+///   `io.kubernetes.cri.container-type: sandbox`, taking it for Kubernetes'
+///   pause container, and the spec of a gVisor instance carries exactly that
+///   annotation (the shim needs it for stdout and stderr, see `spec::build`).
+///   With no score found the sandbox keeps what it inherited from the shim,
+///   containerd's own -999: on a full server the kernel would take the
+///   databases and the platform before it.
+///
+/// The sandbox starts its helpers right after its start: the processes are
+/// gone over in rounds until one finds nothing new. The rounds may end then:
+/// a process that starts later inherits its parent's score, so it is right
+/// by itself once every parent is. Nothing of this delays the start: the
+/// rounds run in a task of their own.
+fn hold_oom_rules(container_id: String, dir: PathBuf, rules: OomRules) {
+    if rules.group && crate::cgroup::oom_group(&dir) == Some(false) {
+        match crate::cgroup::set_oom_group(&dir) {
+            Ok(()) => tracing::warn!(container = %container_id, "the runtime did not set memory.oom.group: set"),
+            Err(e) => tracing::warn!(container = %container_id, error = %e, "cannot set memory.oom.group"),
+        }
+    }
+    let Some(score) = rules.score_adj else { return };
+    let own = format!("/oxarium/{container_id}");
+    tokio::spawn(async move {
+        let mut seen = HashSet::new();
+        let mut set = 0usize;
+        for (round, pause_ms) in OOM_RULE_ROUNDS_MS.into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+            let mut new = 0usize;
+            for pid in crate::cgroup::processes(&dir) {
+                if seen.insert(pid) {
+                    new += 1;
+                    set += usize::from(set_oom_score_adj(pid, score, &own));
+                }
+            }
+            if round > 0 && new == 0 {
+                break;
+            }
+        }
+        if set > 0 {
+            tracing::info!(container = %container_id, processes = set, score, "oom_score_adj set as the spec says");
+        }
+    });
+}
+
+/// Sets `/proc/<pid>/oom_score_adj` to `score` if it differs, for a process
+/// still in the cgroup `own` (its id may have been taken again since the
+/// cgroup was read). `true` when it was set.
+fn set_oom_score_adj(pid: u32, score: i32, own: &str) -> bool {
+    let in_own = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .is_ok_and(|c| c.lines().any(|l| l.strip_prefix("0::").is_some_and(|p| p.contains(own))));
+    if !in_own {
+        return false;
+    }
+    let file = format!("/proc/{pid}/oom_score_adj");
+    match std::fs::read_to_string(&file) {
+        Ok(v) if v.trim().parse::<i32>().ok() == Some(score) => false,
+        Ok(_) => match std::fs::write(&file, score.to_string()) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(pid, score, error = %e, "cannot set oom_score_adj");
+                false
+            }
+        },
+        // Gone in between.
+        Err(_) => false,
+    }
+}
+
 fn create_log(path: &Path) -> Result<(), RuntimeError> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -1345,6 +1526,25 @@ mod tests {
         clear_volatile_marker(&mounts, "c");
         assert!(!stale_volatile_marker(&mounts));
         assert!(dir.path().join("work/incompat").is_dir());
+    }
+
+    #[test]
+    fn the_oom_rules_come_from_the_spec() {
+        let spec = |v: serde_json::Value| serde_json::to_vec(&v).unwrap_or_default();
+        let app = spec(serde_json::json!({
+            "process": { "oomScoreAdj": 500 },
+            "linux": { "resources": { "unified": { "memory.oom.group": "1" } } }
+        }));
+        assert_eq!(OomRules::of(&app), OomRules { score_adj: Some(500), group: true });
+        let database = spec(serde_json::json!({ "process": { "oomScoreAdj": 500 }, "linux": { "resources": {} } }));
+        assert_eq!(OomRules::of(&database), OomRules { score_adj: Some(500), group: false });
+        assert_eq!(OomRules::of(b"not json"), OomRules::default());
+    }
+
+    #[test]
+    fn a_process_outside_the_cgroup_keeps_its_score() {
+        // This test process is in no container's cgroup: nothing is written.
+        assert!(!set_oom_score_adj(std::process::id(), 1000, "/oxarium/i-none-g1"));
     }
 
     #[test]

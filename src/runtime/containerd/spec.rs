@@ -319,6 +319,13 @@ pub fn build(
         // An OOM ends the whole build, never one process of it.
         resources["unified"] =
             json!({ "memory.oom.group": "1", "cpu.weight": profile.cpu_weight.clamp(1, 10_000).to_string() });
+    } else if request.kind == crate::runtime::WorkloadKind::App {
+        // An app (a service, a cron or one-off run) ends as a whole at an OOM:
+        // a sandbox that lost one process (its gofer) is only half alive. A
+        // database or a router keeps the kernel's choice of one process:
+        // Postgres starts over by itself after a backend is gone, sooner than
+        // a container would.
+        resources["unified"] = json!({ "memory.oom.group": "1" });
     }
 
     let mut spec = json!({
@@ -574,6 +581,12 @@ mod tests {
         let plain = build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(plain.pointer("/linux/seccomp").is_some() && plain.pointer("/linux/resources/unified").is_none());
+        // An app ends as a whole at an OOM.
+        let mut app = request.clone();
+        app.kind = crate::runtime::WorkloadKind::App;
+        let app =
+            build(&app, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(app.pointer("/linux/resources/unified"), Some(&json!({ "memory.oom.group": "1" })));
 
         // Locked down (Postgres): no capabilities, read-only root, volume mount.
         let mut pg = request;

@@ -307,8 +307,18 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     /// Starts (or restarts) the container's task; returns its pid.
     fn start(&self, container_id: &str) -> impl Future<Output = Result<u32, RuntimeError>> + Send;
 
-    /// Stops the task: SIGTERM, then SIGKILL after `timeout`. Idempotent.
+    /// Stops the task: SIGTERM, then SIGKILL after `timeout`; the SIGKILL as
+    /// [`RuntimeDriver::end_now`]. Idempotent.
     fn stop(&self, container_id: &str, timeout: Duration) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// Ends the task at once, every process of it, without asking anything
+    /// inside it (a sandbox that crawls at its memory limit, or does not
+    /// answer, cannot delay it), and waits until it is gone. The task is left
+    /// to be deleted. Idempotent. The default asks the runtime (SIGKILL to
+    /// the task).
+    fn end_now(&self, container_id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        self.signal(container_id, 9)
+    }
 
     /// Stops and deletes the container and its writable layer. Idempotent.
     fn remove(&self, container_id: &str, timeout: Duration) -> impl Future<Output = Result<(), RuntimeError>> + Send;
