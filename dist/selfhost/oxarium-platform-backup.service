@@ -1,0 +1,52 @@
+[Unit]
+Description=Oxarium: the platform's own backup (control-plane database and settings) to the bucket
+Documentation=https://github.com/oxarium/oxarium/blob/main/docs/usage.md
+# self-host.md "The platform's own backup, and a lost server". The timer exists only with a bucket.
+After=postgresql.service oxarium-backend.service
+ConditionPathExists=/etc/oxarium/recovery.key
+
+[Service]
+Type=oneshot
+User=oxarium
+Group=oxarium
+EnvironmentFile=/etc/oxarium/backend.env
+EnvironmentFile=/etc/oxarium/release.env
+# Neither file is readable by the backend's user: only this unit gets them, for its run.
+LoadCredential=recovery.key:/etc/oxarium/recovery.key
+LoadCredential=backend.env:/etc/oxarium/backend.env
+ExecStart=/opt/oxarium/current/oxarium-backend platform-backup
+# The dump's private directory: on disk (a dump on tmpfs would be memory of this unit).
+CacheDirectory=oxarium-platform-backup
+CacheDirectoryMode=0700
+# It never costs an app its memory or its speed.
+MemoryMax=96M
+OOMScoreAdjust=500
+Nice=10
+CPUWeight=10
+IOSchedulingClass=idle
+IOWeight=10
+# A slow uplink may take hours for a large dump; an upload that stops moving ends in 60 s.
+TimeoutStartSec=6h
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

@@ -1,0 +1,12 @@
+[Unit]
+Description=Oxarium: the platform's own backup every 10 minutes (it ends at once when nothing changed)
+
+[Timer]
+OnBootSec=5min
+# Counted from the end of the last run: a long one never stacks up behind itself.
+OnUnitInactiveSec=10min
+RandomizedDelaySec=30s
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
