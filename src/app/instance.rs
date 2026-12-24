@@ -1170,14 +1170,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     /// `running`: exit detection, health checks, the idle rule.
     async fn supervise(&mut self, d: &AppDesired, app: &AppSpec) {
+        // Before the exit check: the end it may cause is taken up in this step
+        // (`check_task` does not outlive the step).
+        if self.crawling() {
+            self.end_crawling().await;
+        }
         if self.inspect_due(INSPECT_RUNNING)
             && let Some(code) = self.task_exit().await
         {
             self.service_exited(code).await;
-            return;
-        }
-        if self.crawling() {
-            self.end_crawling().await;
             return;
         }
         let now = Instant::now();
@@ -1652,9 +1653,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     self.next_crawl_check = Some(Instant::now());
                 }
             }
+            // Its end, if any, is taken up just below, in this step.
             if self.crawling() {
                 self.end_crawling().await;
-                return;
             }
             if self.inspect_due(INSPECT_RUN)
                 && let Some(code) = self.task_exit().await
