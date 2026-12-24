@@ -35,6 +35,8 @@
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>)
 #   oxarium-install rollback
 #   oxarium-install status
+#   oxarium-install certificates [--retry]
+#                                 (Let's Encrypt's, one per name; --retry asks again for the failed)
 #   oxarium-install uninstall [--purge]
 #
 # A release is a directory (or oxarium-<v>-linux-amd64.tar.gz) holding oxarium-backend,
@@ -508,6 +510,64 @@ apply_postgres_conf() {
     systemctl kill -s USR2 oxarium-backend.service
   fi
   if [ -n "$old" ]; then rm -f "$old"; fi
+}
+
+# The control plane's database, for what no API answers: one value or row a line, fields split by |.
+platform_db() { (cd / && runuser -u postgres -- psql -XqAt -v ON_ERROR_STOP=1 -F '|' -d oxarium -c "$1"); }
+
+# What came back from the CA about a name, from the control plane's log.
+ca_said() { # host since
+  journalctl -u oxarium-backend --since "$2" -o cat --no-pager 2>/dev/null |
+    jq -Rr --arg h "$1" 'fromjson? | select(.level? == "WARN" and .hostname? == $h) | .detail // .reason // empty' |
+    tail -n 1 || true
+}
+
+# With Let's Encrypt every name of the platform gets a certificate of its own (HTTP-01). Waiting for
+# the console's shows what nothing on this server can: a DNS record or a firewall in the way.
+# The outcome, for the end of the install, is in $CERTIFICATE.
+CERTIFICATE=""
+await_certificate() { # host address since
+  log "certificate for $1"
+  local deadline=$((SECONDS + 180)) said
+  while [ $SECONDS -lt $deadline ]; do
+    # The fallback is signed by the CA that this script made.
+    if openssl s_client -connect "$2:443" -servername "$1" </dev/null 2>/dev/null |
+      openssl x509 -noout -issuer 2>/dev/null | grep -v 'Oxarium local CA' >/dev/null; then
+      CERTIFICATE="  $1 has its certificate."
+      return 0
+    fi
+    [ "$(platform_db "SELECT status FROM platform_hosts WHERE hostname = '$1'")" != failed ] || break
+    sleep 3
+  done
+  said=$(ca_said "$1" "@$3")
+  CERTIFICATE="  Let's Encrypt: no certificate yet for $1: ${said:-no answer so far}
+  Browsers warn until it is there. When the name points at this server and port 80 is open from the
+  internet: oxarium-install certificates --retry (by itself the next try comes within 15 minutes)."
+}
+
+cmd_certificates() {
+  need_root
+  [ -e "$PREFIX/current" ] || die "not installed"
+  case "${1:-}" in
+    "") ;;
+    --retry)
+      platform_db "UPDATE platform_hosts SET next_check_at = now() WHERE status_message IS NOT NULL"
+      echo "The CA is asked again within a minute." ;;
+    *) die "certificates takes only --retry" ;;
+  esac
+  local host status until next trouble found=false
+  while IFS='|' read -r host status until next trouble; do
+    found=true
+    case "$status" in
+      active) echo "$host: valid until $until" ;;
+      issuing) echo "$host: on its way" ;;
+      *) echo "$host: none yet" ;;
+    esac
+    [ "$trouble" = f ] || echo "  $(ca_said "$host" -40days); next try $next UTC"
+  done < <(platform_db "SELECT hostname, status, to_char(not_after, 'YYYY-MM-DD'),
+      to_char(next_check_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), status_message IS NOT NULL
+    FROM platform_hosts ORDER BY hostname")
+  $found || echo "None: every name is served with the installation's own certificate."
 }
 
 make_self_signed() { # domain
@@ -1126,10 +1186,22 @@ cmd_install() {
     sleep 2
   done
 
+  if [ "$tls" = self-signed ] && [ -n "$acme_email" ]; then
+    await_certificate "console.$domain" "$address" "$started"
+  fi
+
+  # Behind a provider's NAT the server knows only its private address.
+  local at="$address"
+  [[ ! "$address" =~ ^(10|192\.168|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]] ||
+    at="this server's public address (here it is $address)"
   echo
   echo "Oxarium $v is running."
-  echo "  Point console.$domain, *.apps.$domain and *.auth.$domain at $address."
-  [ "$tls" = self-signed ] && echo "  Self-signed: browsers warn until they trust $ETC/tls/ca.pem (sha256 $(openssl x509 -in "$ETC/tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
+  echo "  Point console.$domain, *.apps.$domain and *.auth.$domain at $at."
+  if [ -n "$CERTIFICATE" ]; then
+    echo "$CERTIFICATE"
+  elif [ "$tls" = self-signed ]; then
+    echo "  Self-signed: browsers warn until they trust $ETC/tls/ca.pem (sha256 $(openssl x509 -in "$ETC/tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
+  fi
   ! $local_s3 || echo "  Backups go to Garage on this server: they are lost with its disk. Copy them off the server, or move to a bucket elsewhere."
   $storage || echo "  Object storage is not configured: databases have no backups, WAL archive or restore. Add a bucket with 'oxa settings storage' or BACKUP_S3_* in $ETC/backend.env."
   [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
@@ -1445,8 +1517,9 @@ case "${1:-}" in
   upgrade) shift; cmd_upgrade "$@" ;;
   rollback) shift; cmd_rollback ;;
   status) shift; cmd_status ;;
+  certificates) shift; cmd_certificates "$@" ;;
   garage-dry-run) shift; cmd_garage_dry_run "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
   -h | --help | "") sed -n '2,18p' "$0" ;;
-  *) die "unknown command: $1 (install, upgrade, rollback, status, uninstall)" ;;
+  *) die "unknown command: $1 (install, upgrade, rollback, status, certificates, uninstall)" ;;
 esac
