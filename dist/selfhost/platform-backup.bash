@@ -6,14 +6,16 @@
 # stage_release, tmpdir, tmp_room, version_of, cmd_install) and these call sites there:
 #
 #   cmd_install, after backend.env is written:   [ -z "$RESTORE_DIR" ] || restore_env
-#   cmd_install, before the backend's first start: [ -z "$RESTORE_DIR" ] || restore_database
+#   cmd_install, before containerd, the sockets and the backend are enabled (a socket would start
+#   the backend on the unfenced database after a reboot):   [ -z "$RESTORE_DIR" ] || restore_database
 #   cmd_install, at its end (both ways):          platform_backup_install "$storage"; platform_key_notice
 #   cmd_install, the admin account and setup link: skipped when $RESTORE_DIR is set
 #   cmd_upgrade, before the new release starts:   platform_backup_before_upgrade "$old" "$no_backup"
 #   cmd_upgrade, --no-backup:                     no_backup=true
 #   cleanup:                                      platform_cleanup
 #   cmd_status:                                   platform_backup_status
-#   cmd_uninstall:                                systemctl disable --now $PLATFORM_UNITS; rm the units
+#   cmd_uninstall:                                platform_backup_uninstall "$purge"
+#   cmd_uninstall --purge, before it asks:        platform_key_purge_warning
 #   case:  backup) shift; cmd_backup "$@" ;;  recovery-key) shift; cmd_recovery_key "$@" ;;
 #          restore) shift; cmd_restore "$@" ;;
 
@@ -66,7 +68,16 @@ platform_backup_to() { # key target
     return 1
   fi
   [ ! -e "$2" ] || { rm -f "$part"; die "$2 exists: a backup is never written over a file"; }
-  chown root:root "$part" && chmod 0600 "$part" && mv -T "$part" "$2"
+  # Out of the backend user's directory first (mv renames a link itself, never what it points
+  # at); then only a regular file with one name is taken, and chown/chmod act in root's directory.
+  local staged="$PLATFORM_BACKUP_DIR/.staged-$$.oxp"
+  rm -f "$staged"
+  mv -T "$part" "$staged" || die "the backup run left no file"
+  if [ ! -f "$staged" ] || [ -L "$staged" ] || [ "$(stat -c %h "$staged")" != 1 ]; then
+    rm -f "$staged"
+    die "the backup run left something that is not a plain file: refused"
+  fi
+  chown -h root:root "$staged" && chmod 0600 "$staged" && mv -T "$staged" "$2"
 }
 
 # At the end of install (and of restore): the key, the units, the timer when there is a bucket.
@@ -93,7 +104,7 @@ platform_key_notice() {
     echo
     echo "    $("$PREFIX/current/oxarium-backend" recovery-key --show "$PLATFORM_KEY")"
     echo
-    echo "  It is not shown again. 'sudo oxarium-install recovery-key' prints it."
+    echo "  Shown once here; 'sudo oxarium-install recovery-key' prints it again."
   else
     echo "  Recovery key: 'sudo oxarium-install recovery-key' prints it. Keep it away from this server."
   fi
@@ -182,19 +193,18 @@ cmd_recovery_key() {
       "$PREFIX/current/oxarium-backend" recovery-key --new "$new" >/dev/null || die "could not make a key"
       chown root:root "$new" && chmod 0600 "$new"
       if has_bucket; then
-        local resume=false
+        # platform_cleanup starts the timer again on every exit, Ctrl-C and die included.
         if systemctl is-active -q oxarium-platform-backup.timer; then
           systemctl stop oxarium-platform-backup.timer
-          resume=true
+          PLATFORM_TIMER_STOPPED=true
         fi
         platform_wait_idle
         if ! platform_run "$new" --now --drop-older; then
           rm -f "$new"
-          ! $resume || systemctl start oxarium-platform-backup.timer
           die "the backup with the new key failed: the old key stays"
         fi
         mv -T "$new" "$PLATFORM_KEY"
-        ! $resume || systemctl start oxarium-platform-backup.timer
+        platform_cleanup
         log "new recovery key; the bucket holds only a backup made with it"
       else
         mv -T "$new" "$PLATFORM_KEY"
@@ -224,6 +234,23 @@ platform_backup_status() {
   case "$last" in *": "?*) printf '  %-24s %s\n' "  last attempt failed" "${last}" ;; esac
 }
 
+# For cmd_uninstall: the units, and what a restore cut short leaves (the key and the dump in
+# plain text) whatever the mode; the upgrade's backup files with --purge.
+platform_backup_uninstall() { # purge(true/false)
+  systemctl disable -q --now $PLATFORM_UNITS 2>/dev/null || true
+  local u
+  for u in $PLATFORM_UNITS; do rm -f "$UNITS/$u"; done
+  rm -rf /var/lib/oxarium-restore.*
+  if $1; then rm -rf "$PLATFORM_BACKUP_DIR"; fi
+}
+
+# For cmd_uninstall --purge, before its question.
+platform_key_purge_warning() {
+  [ -f "$PLATFORM_KEY" ] || return 0
+  echo "  $PLATFORM_KEY goes too: without that key nobody can open the backups in the bucket."
+  echo "  Keep it first: sudo oxarium-install recovery-key"
+}
+
 # --- restore ------------------------------------------------------------------
 
 # `oxarium-install restore --recovery-key-file <file> (--s3-* | --file <object>) [--at <time>]
@@ -232,11 +259,24 @@ platform_backup_status() {
 cmd_restore() {
   need_root
   [ ! -e "$PREFIX/current" ] || die "Oxarium is installed here already: restore wants a fresh server"
+  # What an uninstall without --purge, or a restore that failed, leaves: the way out is named.
+  local leftover=""
+  [ ! -e "$ETC/backend.env" ] || leftover="$ETC/backend.env"
+  if [ -z "$leftover" ] && command -v psql >/dev/null &&
+    [ "$(runuser -u postgres -- psql -XAtqc "SELECT 1 FROM pg_database WHERE datname = 'oxarium'" 2>/dev/null)" = 1 ]; then
+    leftover="the database oxarium"
+  fi
+  [ -z "$leftover" ] ||
+    die "this server still has $leftover (an uninstall without --purge, or a restore that failed): oxarium-install uninstall --purge, then the same restore"
   local key_file="" file="" at="" from="" version="" base="$BASE_URL_DEFAULT" yes=false
   local s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
   local tls_given=false
   local -a pass=()
   while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes | --s3-path-style) ;;
+      *) [ $# -ge 2 ] || die "$1 needs a value" ;;
+    esac
     case "$1" in
       --recovery-key-file) key_file="$2" ;;
       --file) file="$2" ;;
@@ -256,9 +296,8 @@ cmd_restore() {
         die "$1 comes from the backup" ;;
       --tls | --tls-cert | --tls-key) tls_given=true; pass+=("$1" "$2") ;;
       --s3-*) die "unknown argument: $1" ;;
-      *) pass+=("$1" "${2-}") ;;
+      *) pass+=("$1" "$2") ;;
     esac
-    [ $# -ge 2 ] || die "$1 needs a value"
     shift 2
   done
   [ -r "$key_file" ] || die "give --recovery-key-file (the key as written down, or the key file)"
@@ -396,11 +435,11 @@ restore_database() {
   # The password through the environment, never the command line; one transaction: all or nothing.
   PGPASSWORD="$pw" "$PG_RESTORE" --exit-on-error --single-transaction --no-owner --no-acl \
     -h "$PG_SOCKET_DIR" -U oxarium_owner -d oxarium "$RESTORE_DIR/content/db.dump" ||
-    die "pg_restore failed (nothing restored; the server is not usable: install afresh)"
+    die "pg_restore failed (nothing restored; the backend was never started): oxarium-install uninstall --purge, then the same restore"
   rm -f "$RESTORE_DIR/content/db.dump"
   local answer
   answer=$(with_backend_env "$PREFIX/current/oxarium-backend" recover --backup-time "$RESTORE_CREATED_AT") ||
-    die "recover failed (journalctl; the database is restored but not fenced: do not start the backend)"
+    die "recover failed (the database is restored but not fenced, and nothing starts the backend): oxarium-install uninstall --purge, then the same restore"
   RESTORE_IMAGE_LOST=$(jq -r '.image_lost // 0' <<<"$answer")
   log "recovered: epoch $(jq -r .epoch <<<"$answer"), $(jq -r '.databases_restoring | length' <<<"$answer") database(s) to restore"
   RESTORE_NO_BACKUP=$(jq -r '.no_backup | join(", ")' <<<"$answer")
