@@ -1753,8 +1753,9 @@ mod tests {
         assert_eq!(run.postgres[0].desired, RunState::Running);
 
         // Nothing accepted before: refused, and the document is the one received.
-        let (kept, run) = carry_accepted(&after, None, None).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!((run.rejected.len(), run.carried.len(), kept), (2, 0, after.clone()));
+        let (received, run) = carry_accepted(&after, None, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((run.rejected.len(), run.carried.len()), (2, 0));
+        assert_eq!(received, after);
         let other = doc(json!([]), network(), json!([]));
         let (_, run) = carry_accepted(&after, Some(&other), None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((run.rejected.len(), run.carried.len()), (2, 0));
