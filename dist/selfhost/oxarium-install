@@ -120,6 +120,22 @@ tmp_room() {
   [ "${free:-0}" -ge "$TMP_NEED_MB" ] || die "$TMP_ROOT needs $TMP_NEED_MB MiB free for the install (${free:-0} MiB)"
 }
 
+# apt, as soon as no other one runs: a new server updates itself at its first start and holds the
+# locks for minutes. Its warnings are shown.
+apt_get() {
+  local out deadline=$((SECONDS + 1200)) told=false
+  until out=$(apt-get -qq "$@" 2>&1 >/dev/null); do
+    if [[ "$out" != *"Could not get lock"* ]] || [ $SECONDS -ge $deadline ]; then
+      printf '%s\n' "$out" >&2
+      die "apt-get $1 failed"
+    fi
+    $told || log "waiting for another apt to finish (a new server updates itself at its first start)"
+    told=true
+    sleep 3
+  done
+  [ -z "$out" ] || printf '%s\n' "$out" >&2
+}
+
 fetch() { # url dest; a failed connection is retried too (curl 7.71+), the checksum still decides
   curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 -o "$2" "$1" ||
     die "download failed: $1"
@@ -287,10 +303,14 @@ quiet_resolver() {
 install_packages() {
   log "packages"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get -qq update
-  apt-get -qq install -y --no-install-recommends ca-certificates curl gnupg jq openssl nftables \
-    wireguard-tools iproute2 kmod zstd >/dev/null
-  modprobe wireguard 2>/dev/null || [ -d /sys/module/wireguard ] || die "the wireguard kernel module is missing"
+  apt_get update
+  apt_get install -y --no-install-recommends ca-certificates curl gnupg jq openssl nftables \
+    wireguard-tools iproute2 kmod zstd
+  modprobe wireguard 2>/dev/null || [ -d /sys/module/wireguard ] || {
+    [ -d "/lib/modules/$(uname -r)" ] ||
+      die "an update replaced the kernel that is running: restart the server, then install again"
+    die "the wireguard kernel module is missing"
+  }
   if ! dpkg -s "postgresql-$PG_MAJOR" >/dev/null 2>&1; then
     local codename key
     codename=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
@@ -304,8 +324,11 @@ install_packages() {
     echo "deb [signed-by=/usr/share/keyrings/oxarium-pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $codename-pgdg main" \
       > /etc/apt/sources.list.d/oxarium-pgdg.list
     chmod 0644 /etc/apt/sources.list.d/oxarium-pgdg.list
-    apt-get -qq update
-    apt-get -qq install -y --no-install-recommends "postgresql-$PG_MAJOR" >/dev/null
+    apt_get update
+    apt_get install -y --no-install-recommends "postgresql-$PG_MAJOR"
+    # The package makes the cluster with the system's locale: none when that one was never generated.
+    [ -f "/etc/postgresql/$PG_MAJOR/main/postgresql.conf" ] ||
+      pg_createcluster "$PG_MAJOR" main --locale C.UTF-8 >/dev/null || die "could not make the Postgres cluster"
     # Ours: --purge stops it again (a Postgres that was there before is left running).
     install -d -m 0750 "$ETC" && touch "$ETC/.installed-postgres"
   fi
