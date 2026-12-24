@@ -1340,9 +1340,19 @@ fn hold_oom_rules(container_id: String, dir: PathBuf, rules: OomRules) {
 /// Sets `/proc/<pid>/oom_score_adj` to `score` if it differs, for a process
 /// still in the cgroup `own` (its id may have been taken again since the
 /// cgroup was read). `true` when it was set.
+/// Whether the cgroup path `path` is `own` or below it, by whole components:
+/// `/oxarium/i-x-g10` is not in `/oxarium/i-x-g1`. A prefix before `own` is the
+/// agent's own view of the hierarchy (a cgroup namespace).
+fn in_cgroup(path: &str, own: &str) -> bool {
+    path.match_indices(own).any(|(at, _)| {
+        let rest = &path[at + own.len()..];
+        rest.is_empty() || rest.starts_with('/')
+    })
+}
+
 fn set_oom_score_adj(pid: u32, score: i32, own: &str) -> bool {
     let in_own = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .is_ok_and(|c| c.lines().any(|l| l.strip_prefix("0::").is_some_and(|p| p.contains(own))));
+        .is_ok_and(|c| c.lines().any(|l| l.strip_prefix("0::").is_some_and(|p| in_cgroup(p, own))));
     if !in_own {
         return false;
     }
@@ -1548,6 +1558,16 @@ mod tests {
     fn a_process_outside_the_cgroup_keeps_its_score() {
         // This test process is in no container's cgroup: nothing is written.
         assert!(!set_oom_score_adj(std::process::id(), 1000, "/oxarium/i-none-g1"));
+    }
+
+    #[test]
+    fn a_cgroup_is_matched_by_whole_components() {
+        assert!(in_cgroup("/oxarium/i-x-g1", "/oxarium/i-x-g1"));
+        assert!(in_cgroup("/oxarium/i-x-g1/sub", "/oxarium/i-x-g1"));
+        assert!(in_cgroup("/node.slice/oxarium/i-x-g1", "/oxarium/i-x-g1"));
+        assert!(!in_cgroup("/oxarium/i-x-g10", "/oxarium/i-x-g1"));
+        assert!(!in_cgroup("/oxarium/i-x-g10/sub", "/oxarium/i-x-g1"));
+        assert!(!in_cgroup("/", "/oxarium/i-x-g1"));
     }
 
     #[test]

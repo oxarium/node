@@ -382,7 +382,6 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, acks: acks_tx, task }
 }
 
-/// "exited with code 1", "out of memory (exit code 137)", ...
 /// A failure's message, and that the task could not be ended if so.
 fn and_ended(what: String, ended: Result<(), String>) -> String {
     match ended {
@@ -391,6 +390,7 @@ fn and_ended(what: String, ended: Result<(), String>) -> String {
     }
 }
 
+/// "exited with code 1", "out of memory (exit code 137)", ...
 fn describe_exit(last: Option<LastExit>, code: Option<u32>) -> String {
     match (last, code) {
         (Some(LastExit::Oom), Some(code)) => format!("out of memory (exit code {code})"),
