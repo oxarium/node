@@ -53,7 +53,7 @@ use crate::app::pressure::Pressure;
 use crate::app::spec::{tcp_ports, udp_ports};
 use crate::app::{AppDesired, AppOp};
 use crate::backoff::Backoff;
-use crate::network::{AppRules, InstanceRules, NetworkDriver, PostgresIngress};
+use crate::network::{AppRules, InstanceRules, NetworkDriver, PostgresIngress, RestrictedRules};
 use crate::postgres::instance::{self as pg_instance, PgContext, Spawned};
 use crate::postgres::{OpResult, PgDesired, PgOp, WakeHandle};
 use crate::protocol::types::{
@@ -67,6 +67,7 @@ use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver, UsageMonitor};
 use crate::validate::{
     DesiredInstance, DesiredState, ImageRef, Ipv4Net, NetworkConfig, NetworkMode, OperationKind, RunState,
+    ServiceIdentity,
 };
 use crate::wake::{Registry, Target};
 
@@ -173,6 +174,19 @@ fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
         egress_routers: isolation.egress_routers.clone(),
     })
 }
+
+/// The rules of a plain instance with `egress_to` (contract "Data API service").
+fn restricted_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<RestrictedRules> {
+    if d.spec.is_app() {
+        return None;
+    }
+    let egress_to = d.spec.egress_to.clone()?;
+    let data_ports = (d.spec.identity == Some(ServiceIdentity::Data)).then(|| tcp_ports(&d.spec));
+    Some(RestrictedRules { address, egress_to, data_ports })
+}
+
+/// A Data API instance runs as this user, whatever its image says (contract: not root).
+const DATA_UID: u32 = 65532;
 
 type AckedRuns = Vec<(String, Vec<RunReport>)>;
 
@@ -357,6 +371,11 @@ pub struct Reconciler<R, N> {
     applied_network: Option<NetworkConfig>,
     network_error: Option<String>,
     runtime_error: Option<String>,
+    /// Instances with `egress_to`, by address: one that is no longer desired keeps its rules as
+    /// long as a container holds the address (its removal may fail and be retried).
+    restricted: BTreeMap<Ipv4Addr, RestrictedRules>,
+    /// The instance rules last handed to the network driver.
+    instance_rules: Option<InstanceRules>,
     last_network_apply: Option<Instant>,
     last_gc: Option<Instant>,
     /// The Postgres image this node last ran: kept by image GC (see [`keep_postgres_image`]).
@@ -473,6 +492,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             applied_network: None,
             network_error: None,
             runtime_error: None,
+            restricted: BTreeMap::new(),
+            instance_rules: None,
             last_network_apply: None,
             last_gc: None,
             last_postgres_image: None,
@@ -729,7 +750,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         // them before anything starts listening.
         let new_pg = self.allocate_postgres(&desired, &mut pg_by_instance, &mut used);
         let new_apps = self.allocate_apps(&desired, &mut app_by_instance, &mut used);
-        let rules_ok = self.apply_rules(&desired, &new_pg, &new_apps).await;
+        let rules_ok = self.apply_rules(&desired, &new_pg, &new_apps, &by_instance).await;
 
         // Listed instances.
         let mut listed: HashSet<&str> = HashSet::new();
@@ -1017,6 +1038,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             }
             return;
         }
+        if let Some(address) = c.address
+            && let Err(e) = self.cover(d, address).await
+        {
+            if let Some(t) = self.trackers.get_mut(&d.id) {
+                t.fail(format!("firewall rules: {e}"), false);
+            }
+            return;
+        }
         if self.start_workload(d, &c.container_id, c.address).await && crashed {
             self.count_restart(&d.id);
         }
@@ -1094,11 +1123,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     .await;
                 return;
             }
+            if let Err(e) = self.cover(d, address).await {
+                self.abandon(&d.id, &container_id, Some(address), format!("firewall rules: {e}"), false).await;
+                return;
+            }
             let netns_path = self.network.netns_path(&container_id);
             (WorkloadNetwork::Bridge { address, netns_path }, Some(address))
         };
         let mut spec = d.spec.clone();
         let mut mounts = Vec::new();
+        let data = d.spec.identity == Some(ServiceIdentity::Data);
         if d.spec.identity.is_some() {
             mounts.push(BindMount {
                 source: self.identities.dir(&d.id),
@@ -1117,8 +1151,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             pids_limit: self.settings.pids_limit,
             kind: WorkloadKind::Container,
             mounts,
-            user: None,
-            locked_down: false,
+            // A Data API instance takes traffic from strangers: no capabilities, a read-only
+            // root, not root (contract "Data API service").
+            user: data.then_some((DATA_UID, DATA_UID)),
+            locked_down: data,
             volume: None,
             builder: None,
         };
@@ -1213,15 +1249,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let Some(t) = self.trackers.get_mut(&d.id) else { return false };
         match result {
             Ok(pid) => {
-                // The built-in routers (a service identity) get the routers' weight.
+                // The built-in routers get the routers' weight.
+                let router = d.spec.identity.is_some_and(ServiceIdentity::is_router);
                 let cgroup = self.runtime.cgroup_dir(container_id);
-                crate::cgroup::set_cpu_weight(
-                    cgroup.as_deref(),
-                    d.spec.resources.cpu_millis,
-                    d.spec.identity.is_some(),
-                );
+                crate::cgroup::set_cpu_weight(cgroup.as_deref(), d.spec.resources.cpu_millis, router);
                 // And memory they are guaranteed before any tenant (fleet-protocol.md).
-                if d.spec.identity.is_some() {
+                if router {
                     crate::cgroup::set_memory(cgroup.as_deref(), crate::cgroup::ROUTER_MEMORY_LOW_BYTES, None);
                 }
                 t.last_pid = Some(pid);
@@ -1647,13 +1680,32 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         out
     }
 
+    /// Puts the rules of an instance with `egress_to` in place before it starts: on its first
+    /// start the address was allocated after this pass applied the rules. Nothing to do for
+    /// one without (the default policy).
+    async fn cover(&mut self, d: &DesiredInstance, address: Ipv4Addr) -> Result<(), String> {
+        let Some(rule) = restricted_rules(d, address) else {
+            self.restricted.remove(&address);
+            return Ok(());
+        };
+        self.restricted.insert(address, rule);
+        let Some(mut rules) = self.instance_rules.clone() else {
+            return Err("waiting for the firewall rules".to_owned());
+        };
+        rules.restricted = self.restricted.values().cloned().collect();
+        self.network.set_rules(&rules).await.map_err(|e| e.0)?;
+        self.instance_rules = Some(rules);
+        Ok(())
+    }
+
     /// Instance-dependent firewall rules: postgres ingress, host ports,
-    /// the wake API. `false` if they could not be applied.
+    /// the wake API, instances with `egress_to`. `false` if they could not be applied.
     async fn apply_rules(
         &mut self,
         desired: &DesiredState,
         new_pg: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
         new_apps: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
+        observed: &HashMap<String, Vec<ObservedWorkload>>,
     ) -> bool {
         let mut rules = InstanceRules {
             dns: self.settings.instance_dns.clone(),
@@ -1709,6 +1761,25 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 rules.host_ports.extend(d.spec.host_ports.iter().cloned());
             }
         }
+        // Plain instances with `egress_to`: the spec of this pass decides; one that is no longer
+        // desired keeps its last rules until its container is gone. A new one is added before
+        // it starts (`cover`).
+        let mut restricted = BTreeMap::new();
+        for (id, workloads) in observed {
+            let current = desired.instances.iter().find(|d| &d.id == id);
+            for address in workloads.iter().filter_map(|w| w.address) {
+                let rule = match current {
+                    Some(d) => restricted_rules(d, address),
+                    None => self.restricted.get(&address).cloned(),
+                };
+                if let Some(rule) = rule {
+                    restricted.insert(address, rule);
+                }
+            }
+        }
+        self.restricted = restricted;
+        rules.restricted = self.restricted.values().cloned().collect();
+        self.instance_rules = Some(rules.clone());
         if self.applied_network.is_none() {
             return false;
         }

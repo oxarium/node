@@ -35,6 +35,15 @@
 //!   frame, whatever their `ingress_from` says. IPv6 is not forwarded
 //!   between instances at all (they have no IPv6 addresses beyond
 //!   link-local ones);
+//! * an instance with `egress_to` (contract "Data API service") opens new connections to the
+//!   listed addresses and TCP ports only: no internet, no DNS, no other instance, nothing of
+//!   this node's or another node's. These rules come first in every chain, before anything
+//!   that accepts. A Data API instance (`identity: "data"`) also takes new connections only
+//!   from the nodes (where the HTTP routers run) on its ports, never from an instance;
+//! * the DB routers' `data` listener (TCP 7433) takes connections from this node's Data API
+//!   instances (bridge) and from instances of other nodes (WireGuard; their own agent lets
+//!   only Data API instances out to a node), from nothing else: not from another instance
+//!   here, not from a node, not on any other interface, not over IPv6;
 //! * with a local object storage (`local_storage_port`, self-host `--local-s3`), its port on
 //!   the bridge gateway is open to the node's postgres instances only (WAL-G of their backups
 //!   and WAL archive) and closed on every interface but `lo` and the bridge;
@@ -60,6 +69,8 @@ use crate::validate::{HostInterface, Ipv4Net};
 
 pub const TABLE: &str = "oxarium_node";
 pub const POSTGRES_PORT: u16 = 5432;
+/// The DB router's `data` listener (contract "Data API service": `<overlay_address>:7433`).
+pub const DATA_LISTENER_PORT: u16 = 7433;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -91,6 +102,81 @@ fn storage_rules(p: &Policy) -> String {
         "\t\tiifname != {{ \"lo\", \"{br}\" }} tcp dport {port} counter drop comment \"local storage: loopback and bridge only\""
     );
     input
+}
+
+/// The DB routers' `data` listener (inet input, before anything accepts): only Data API
+/// instances. Present whether a router runs here or not.
+fn data_listener_rules(p: &Policy) -> String {
+    let (br, wg, port) = (BRIDGE_INTERFACE, WIREGUARD_INTERFACE, DATA_LISTENER_PORT);
+    let mut input = String::new();
+    let _ = writeln!(input, "\t\tmeta nfproto ipv6 tcp dport {port} counter drop comment \"data listener: IPv4 only\"");
+    let data: Vec<Ipv4Addr> = p.rules.restricted.iter().filter(|r| r.data_ports.is_some()).map(|r| r.address).collect();
+    if data.is_empty() {
+        let _ = writeln!(
+            input,
+            "\t\tiifname \"{br}\" tcp dport {port} counter drop comment \"data listener: only Data API instances\""
+        );
+    } else {
+        let _ = writeln!(
+            input,
+            "\t\tiifname \"{br}\" tcp dport {port} ip saddr != {} counter drop comment \"data listener: only Data API instances\"",
+            addresses(data)
+        );
+    }
+    let _ = writeln!(
+        input,
+        "\t\tiifname \"{wg}\" tcp dport {port} ip saddr != {} counter drop comment \"data listener: only instances of other nodes\"",
+        p.instance_cidr
+    );
+    let _ = writeln!(
+        input,
+        "\t\tiifname != {{ \"{br}\", \"{wg}\" }} tcp dport {port} counter drop comment \"data listener: not on this interface\""
+    );
+    input
+}
+
+/// Instances with `egress_to`: `(inet forward, inet input, bridge forward)`, each placed before
+/// any rule that accepts (after the replies to connections already allowed).
+fn restricted_rules(p: &Policy) -> (String, String, String) {
+    let (mut forward, mut input, mut bridge) = (String::new(), String::new(), String::new());
+    let (br, wg) = (BRIDGE_INTERFACE, WIREGUARD_INTERFACE);
+    for r in &p.rules.restricted {
+        let a = r.address;
+        for e in &r.egress_to {
+            let (x, port) = (e.address, e.port);
+            let _ = writeln!(forward, "\t\tip saddr {a} ip daddr {x} tcp dport {port} accept");
+            let _ = writeln!(input, "\t\tiifname \"{br}\" ip saddr {a} ip daddr {x} tcp dport {port} accept");
+            let _ = writeln!(bridge, "\t\tether type ip ip saddr {a} ip daddr {x} tcp dport {port} accept");
+            // The bridge family is stateless: the answers of a listed instance come back.
+            let _ = writeln!(
+                bridge,
+                "\t\tether type ip ip saddr {x} tcp sport {port} ip daddr {a} tcp flags & (syn | ack) != syn accept"
+            );
+        }
+        let _ = writeln!(forward, "\t\tip saddr {a} counter drop comment \"egress_to: nothing else\"");
+        let _ = writeln!(
+            input,
+            "\t\tiifname \"{br}\" ip saddr {a} counter drop comment \"egress_to: nothing of the node's\""
+        );
+        let _ =
+            writeln!(bridge, "\t\tether type ip ip saddr {a} counter drop comment \"egress_to: no other instance\"");
+        if let Some(data_ports) = &r.data_ports {
+            if !data_ports.is_empty() {
+                let _ = writeln!(
+                    forward,
+                    "\t\tip daddr {a} iifname \"{wg}\" ip saddr {} tcp dport {} accept",
+                    p.overlay_cidr,
+                    ports(data_ports)
+                );
+            }
+            let _ = writeln!(forward, "\t\tip daddr {a} counter drop comment \"data: only the nodes connect to it\"");
+            let _ = writeln!(
+                bridge,
+                "\t\tether type ip ip daddr {a} counter drop comment \"data: no instance connects to it\""
+            );
+        }
+    }
+    (forward, input, bridge)
 }
 
 fn set(nets: &[Ipv4Net]) -> String {
@@ -250,6 +336,8 @@ pub fn ruleset(p: &Policy) -> String {
     }
 
     let (app_forward, app_input, app_bridge) = app_rules(p);
+    let (restricted_forward, restricted_input, restricted_bridge) = restricted_rules(p);
+    let data_input = data_listener_rules(p);
     let storage_input = storage_rules(p);
 
     // The node's own ports.
@@ -301,7 +389,7 @@ table inet {TABLE} {{
 	chain forward {{
 		type filter hook forward priority filter; policy accept;
 		ct state established,related accept
-		ip saddr {subnet} ip daddr 169.254.0.0/16 counter drop comment \"instances may not reach link-local / metadata\"
+{restricted_forward}		ip saddr {subnet} ip daddr 169.254.0.0/16 counter drop comment \"instances may not reach link-local / metadata\"
 {app_forward}		ip saddr {subnet} ip daddr {overlay} counter drop comment \"instances may not open connections to nodes\"
 {pg_forward}		ip daddr {subnet} iifname {{ \"{wg}\", \"{br}\" }} ip saddr {fleet} accept
 		ip daddr {subnet} counter drop comment \"default deny into instances\"
@@ -311,7 +399,7 @@ table inet {TABLE} {{
 	chain input {{
 		type filter hook input priority filter; policy accept;
 		ct state established,related accept
-{storage_input}{app_input}		jump host_ports
+{data_input}{restricted_input}{storage_input}{app_input}		jump host_ports
 {wake}		iifname \"{br}\" ip protocol icmp accept
 		iifname \"{br}\" counter drop comment \"instances may not open connections to the node\"
 		iifname \"{wg}\" ip protocol icmp accept
@@ -330,7 +418,7 @@ table bridge {TABLE} {{
 	chain forward {{
 		type filter hook forward priority filter; policy accept;
 		ether type ip6 counter drop comment \"no IPv6 between instances\"
-{app_bridge}{pg_bridge}	}}
+{restricted_bridge}{app_bridge}{pg_bridge}	}}
 }}
 "
     )
@@ -389,8 +477,8 @@ impl Firewall {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::{AppRules, PostgresIngress};
-    use crate::validate::HostPort;
+    use crate::network::{AppRules, PostgresIngress, RestrictedRules};
+    use crate::validate::{EgressTarget, HostPort};
 
     fn net(s: &str) -> Ipv4Net {
         s.parse().unwrap_or_else(|e| panic!("{e}"))
@@ -438,6 +526,7 @@ mod tests {
                 HostPort { port: 7432, interface: HostInterface::Advertise, allow_from: vec![net("172.18.0.0/16")] },
                 HostPort { port: 9432, interface: HostInterface::Loopback, allow_from: vec![] },
             ],
+            restricted: vec![],
             wake_port: Some(8491),
             advertise_address: Some(Ipv4Addr::new(172, 18, 0, 5)),
             ..Default::default()
@@ -515,6 +604,93 @@ mod tests {
         assert!(text.contains(drop));
     }
 
+    pub fn data_policy() -> Policy {
+        let mut p = app_policy();
+        p.rules.restricted = vec![
+            RestrictedRules {
+                address: Ipv4Addr::new(10, 96, 7, 20),
+                egress_to: vec![
+                    EgressTarget { address: Ipv4Addr::new(10, 90, 0, 1), port: 8443 },
+                    EgressTarget { address: Ipv4Addr::new(10, 90, 0, 7), port: 7433 },
+                ],
+                data_ports: Some(vec![8080]),
+            },
+            // egress_to without the data identity: nothing listed at all.
+            RestrictedRules { address: Ipv4Addr::new(10, 96, 7, 21), egress_to: vec![], data_ports: None },
+        ];
+        p
+    }
+
+    #[test]
+    fn egress_to_and_the_data_listener() {
+        let text = ruleset(&data_policy());
+        let (inet, bridge) = text.split_at(at(&text, "table bridge oxarium_node {"));
+        let forward = at(inet, "chain forward {");
+        let input = at(inet, "chain input {");
+        // Where the first rule after the replies that accepts anything begins.
+        let first_accept = |from: usize, chain: &str| {
+            let replies = "ct state established,related accept";
+            let after = from + at(&chain[from..], replies) + replies.len();
+            let accept = after + at(&chain[after..], " accept");
+            let line = chain[..accept].rfind('\n').map_or(0, |n| n + 1);
+            line + chain[line..].len() - chain[line..].trim_start_matches('\t').len()
+        };
+
+        // Forward: the listed destinations, then nothing, before any other rule (metadata,
+        // the apps, the fleet accept).
+        let listed = at(inet, "ip saddr 10.96.7.20 ip daddr 10.90.0.1 tcp dport 8443 accept");
+        at(inet, "ip saddr 10.96.7.20 ip daddr 10.90.0.7 tcp dport 7433 accept");
+        let nothing = at(inet, "ip saddr 10.96.7.20 counter drop comment \"egress_to: nothing else\"");
+        let nothing_21 = at(inet, "ip saddr 10.96.7.21 counter drop comment \"egress_to: nothing else\"");
+        assert!(forward < listed && listed < nothing && nothing < input);
+        assert_eq!(first_accept(forward, inet), listed, "nothing accepts before the egress rules");
+        assert!(nothing_21 < at(inet, "ip daddr 169.254.0.0/16 counter drop"));
+        assert!(!inet.contains("ip saddr 10.96.7.21 ip daddr"), "an empty list accepts nothing");
+        // Inbound: only the nodes (the HTTP routers) on its ports, never an instance.
+        let from_nodes =
+            at(inet, "ip daddr 10.96.7.20 iifname \"oxarium0\" ip saddr 10.90.0.0/16 tcp dport { 8080 } accept");
+        let only_nodes = at(inet, "ip daddr 10.96.7.20 counter drop comment \"data: only the nodes connect to it\"");
+        assert!(from_nodes < only_nodes && only_nodes < at(inet, "ip daddr 10.96.7.0/24 iifname"));
+        assert!(!inet.contains("ip daddr 10.96.7.21 counter drop"), "not a Data API instance");
+
+        // Input: the data listener first, then the egress rules, before host ports, DNS, storage.
+        let ipv6 = at(inet, "meta nfproto ipv6 tcp dport 7433 counter drop");
+        let only_data = at(inet, "iifname \"oxarium-br0\" tcp dport 7433 ip saddr != { 10.96.7.20 } counter drop");
+        let only_instances = at(inet, "iifname \"oxarium0\" tcp dport 7433 ip saddr != 10.96.0.0/12 counter drop");
+        let elsewhere = at(inet, "iifname != { \"oxarium-br0\", \"oxarium0\" } tcp dport 7433 counter drop");
+        let to_router =
+            at(inet, "iifname \"oxarium-br0\" ip saddr 10.96.7.20 ip daddr 10.90.0.7 tcp dport 7433 accept");
+        let node_closed = at(inet, "iifname \"oxarium-br0\" ip saddr 10.96.7.20 counter drop");
+        at(inet, "iifname \"oxarium-br0\" ip saddr 10.96.7.21 counter drop");
+        assert!(input < ipv6 && ipv6 < only_data && only_data < only_instances && only_instances < elsewhere);
+        assert!(elsewhere < to_router && to_router < node_closed);
+        let to_control_plane =
+            at(inet, "iifname \"oxarium-br0\" ip saddr 10.96.7.20 ip daddr 10.90.0.1 tcp dport 8443 accept");
+        assert!(elsewhere < to_control_plane && to_control_plane < to_router);
+        assert_eq!(
+            first_accept(input, inet),
+            to_control_plane,
+            "nothing accepts before the data listener and egress rules"
+        );
+        assert!(node_closed < at(inet, "jump host_ports"));
+
+        // Bridge: nothing to another instance, nothing from one.
+        let b = |rule: &str| at(bridge, rule);
+        let b_drop = b("ether type ip ip saddr 10.96.7.20 counter drop comment \"egress_to: no other instance\"");
+        let b_in = b("ether type ip ip daddr 10.96.7.20 counter drop comment \"data: no instance connects to it\"");
+        b("ether type ip ip saddr 10.96.7.21 counter drop");
+        let b_accept = b("ether type ip ip saddr 10.96.7.20 ip daddr 10.90.0.1 tcp dport 8443 accept");
+        b("ether type ip ip saddr 10.90.0.1 tcp sport 8443 ip daddr 10.96.7.20 tcp flags & (syn | ack) != syn accept");
+        assert!(b_accept < b_drop && b_drop < b_in && b_in < b("app: another group"));
+
+        // No Data API instance here: nobody on the bridge reaches the data listener.
+        let text = ruleset(&app_policy());
+        assert!(text.contains(
+            "iifname \"oxarium-br0\" tcp dport 7433 counter drop comment \"data listener: only Data API instances\""
+        ));
+        assert!(text.contains("iifname \"oxarium0\" tcp dport 7433 ip saddr != 10.96.0.0/12 counter drop"));
+    }
+
     pub fn app_policy() -> Policy {
         policy(InstanceRules {
             apps: vec![
@@ -532,6 +708,7 @@ mod tests {
                 allow_from: vec![net("10.96.0.0/12")],
             }],
             dns: vec![Ipv4Addr::new(10, 90, 0, 53)],
+            restricted: vec![],
             wake_port: Some(8491),
             advertise_address: None,
         })

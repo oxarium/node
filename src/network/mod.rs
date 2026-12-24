@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use self::conntrack::Connections;
-use crate::validate::{HostPort, Ipv4Net, NetworkConfig};
+use crate::validate::{EgressTarget, HostPort, Ipv4Net, NetworkConfig};
 
 pub const WIREGUARD_INTERFACE: &str = "oxarium0";
 pub const BRIDGE_INTERFACE: &str = "oxarium-br0";
@@ -72,6 +72,18 @@ pub struct AppRules {
     pub egress_routers: Vec<Ipv4Addr>,
 }
 
+/// An instance with `egress_to` (contract "Data API service").
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RestrictedRules {
+    pub address: Ipv4Addr,
+    /// The only destinations it may open connections to (TCP).
+    pub egress_to: Vec<EgressTarget>,
+    /// `Some` for a Data API instance (`identity: "data"`): only the nodes (where the HTTP
+    /// routers run) open connections to it, on these TCP ports, and only such instances reach
+    /// the DB routers' `data` listener.
+    pub data_ports: Option<Vec<u16>>,
+}
+
 /// Firewall rules that depend on the instances (in addition to the node
 /// policy derived from [`NetworkConfig`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,6 +95,8 @@ pub struct InstanceRules {
     pub dns: Vec<Ipv4Addr>,
     /// Ports of host-network workloads.
     pub host_ports: Vec<HostPort>,
+    /// Instances with `egress_to`.
+    pub restricted: Vec<RestrictedRules>,
     /// The wake API's port on the overlay address.
     pub wake_port: Option<u16>,
     pub advertise_address: Option<Ipv4Addr>,

@@ -339,6 +339,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
         identity: None,
         network: NetworkMode::Bridge,
         host_ports: Vec::new(),
+        egress_to: None,
         app: Some(AppSpec {
             restart: Restart::Never,
             stop_grace_s: STOP_GRACE_S,
