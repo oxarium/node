@@ -133,6 +133,55 @@ fn enable_request_migration() {
     }
 }
 
+/// The connection tracking table's size: our rules track the edge's connections, and at a few
+/// thousand new TLS connections a second the kernel's default (from the memory, often 16 384 or
+/// less on a small server) fills, after which new connections are dropped.
+const CONNTRACK_MAX: u64 = 65_536;
+/// Seconds a closed connection stays in the table (the kernel's default is 120): at the edge's
+/// rate of new connections these are most of the table.
+const CONNTRACK_TIME_WAIT_S: u64 = 10;
+
+/// A value raised to `floor` when it is lower; what an operator set higher stays.
+fn at_least(current: u64, floor: u64) -> Option<u64> {
+    (current < floor).then_some(floor)
+}
+
+/// A value lowered to `ceiling` when it is higher.
+fn at_most(current: u64, ceiling: u64) -> Option<u64> {
+    (current > ceiling).then_some(ceiling)
+}
+
+/// Writes `path` when `target` says so. `Ok(None)`: nothing to do.
+fn adjust_sysctl(path: &Path, target: impl Fn(u64) -> Option<u64>) -> Result<Option<u64>, String> {
+    let current = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let current = current.trim().parse::<u64>().map_err(|e| format!("{current:?}: {e}"))?;
+    let Some(value) = target(current) else { return Ok(None) };
+    std::fs::write(path, value.to_string()).map_err(|e| e.to_string())?;
+    Ok(Some(value))
+}
+
+/// The firewall's table of connections fits the edge's load: `nf_conntrack_max` at least
+/// [`CONNTRACK_MAX`] (never lowered) and closed connections out after [`CONNTRACK_TIME_WAIT_S`].
+/// The files exist once the conntrack module is loaded, which the firewall's rules do, so this
+/// runs after them. No `notrack`: an operator's own `ct state new` rules keep matching. Best
+/// effort like [`enable_request_migration`]: a warning, never a failed start.
+fn tune_conntrack() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let settings: [(&str, fn(u64) -> Option<u64>); 2] = [
+        ("/proc/sys/net/netfilter/nf_conntrack_max", |v| at_least(v, CONNTRACK_MAX)),
+        ("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait", |v| at_most(v, CONNTRACK_TIME_WAIT_S)),
+    ];
+    for (path, target) in settings {
+        match adjust_sysctl(Path::new(path), target) {
+            Ok(Some(value)) => tracing::info!(path, value, "connection tracking tuned for the edge"),
+            Ok(None) => {}
+            Err(error) => WARNED.call_once(|| {
+                tracing::warn!(path, %error, "cannot tune connection tracking; under many new connections the table may fill");
+            }),
+        }
+    }
+}
+
 impl NetworkDriver for HostNetwork {
     async fn apply(&self, config: &NetworkConfig) -> Result<(), NetError> {
         // Firewall first: no instance is attached before the default-deny
@@ -148,6 +197,7 @@ impl NetworkDriver for HostNetwork {
         }
         enable_forwarding()?;
         enable_request_migration();
+        tune_conntrack();
         if self.local_storage_port.is_some() {
             // The local object storage binds the bridge gateway, so the bridge exists from the
             // start instead of from the first instance (the CNI plugin then uses it as it is).
@@ -287,5 +337,36 @@ impl NetworkDriver for HostNetwork {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_conntrack_table_only_grows_and_closed_connections_leave_soon() {
+        // A small server's default is raised; an operator's larger table stays.
+        assert_eq!(at_least(16_384, CONNTRACK_MAX), Some(65_536));
+        assert_eq!(at_least(65_536, CONNTRACK_MAX), None);
+        assert_eq!(at_least(262_144, CONNTRACK_MAX), None);
+        // The kernel's 120 s goes to 10; an operator's shorter time stays.
+        assert_eq!(at_most(120, CONNTRACK_TIME_WAIT_S), Some(10));
+        assert_eq!(at_most(10, CONNTRACK_TIME_WAIT_S), None);
+        assert_eq!(at_most(5, CONNTRACK_TIME_WAIT_S), None);
+    }
+
+    #[test]
+    fn a_sysctl_is_written_only_when_its_target_says_so() {
+        let dir = std::env::temp_dir().join(format!("oxarium-sysctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        let file = dir.join("nf_conntrack_max");
+        std::fs::write(&file, "16384\n").ok();
+        assert_eq!(adjust_sysctl(&file, |v| at_least(v, CONNTRACK_MAX)), Ok(Some(65_536)));
+        assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), Some("65536"));
+        assert_eq!(adjust_sysctl(&file, |v| at_least(v, CONNTRACK_MAX)), Ok(None));
+        // Not loaded (no file): an error, which the caller only warns about.
+        assert!(adjust_sysctl(&dir.join("missing"), |v| at_least(v, 1)).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
