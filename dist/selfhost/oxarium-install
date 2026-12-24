@@ -31,6 +31,8 @@
 #   oxarium-install garage-dry-run --address <bridge gateway ip> --dir <dir>
 #                                 (downloads and checks Garage, writes its configuration and unit
 #                                 into <dir> and prints the setup steps; starts nothing)
+#   oxarium-install preflight     (only the checks of the server that an install begins with:
+#                                 install.sh makes them before its first question)
 #   Secrets are only read from files (never from arguments), written 0600 and never printed.
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>)
 #   oxarium-install rollback
@@ -271,10 +273,9 @@ preflight() {
   [ "$mem_kb" -ge $((900 * 1024)) ] || die "at least 900 MiB of memory is required ($((mem_kb / 1024)) MiB here)"
   MEM_MB=$((mem_kb / 1024))
   tmp_room
-  # grep reads all of its input (no -q in a pipe: pipefail would turn an early exit into "free").
-  if command -v ss >/dev/null && [ -n "$(ss -Htln | awk '{print $4}' | grep -E '(^|:)(80|443|5050|8080|8081|8443)$')" ]; then
-    die "one of the ports 80, 443, 5050, 8080, 8081, 8443 is in use"
-  fi
+  local taken
+  taken=$(ports_taken)
+  [ -z "$taken" ] || die "taken already: ${taken//$'\n'/, }. Oxarium answers there itself: stop that program (a service with systemctl disable --now <name>), then install again"
   [ -e "$PREFIX/current" ] && die "already installed (use: oxarium-install upgrade)"
   other_firewall
   private_ranges
@@ -288,6 +289,18 @@ preflight() {
     done
   fi
   return 0
+}
+
+# The ports Oxarium needs that somebody has: "port 80 (nginx)", one a line. Some images bring a web
+# server along.
+ports_taken() {
+  command -v ss >/dev/null || return 0
+  ss -Hltnp | awk '{
+    n = split($4, address, ":"); who = $0
+    if (address[n] !~ /^(80|443|5050|8080|8081|8443)$/) next
+    if (sub(/.*users:\(\("/, "", who)) sub(/".*/, "", who); else who = "another program"
+    print "port " address[n] " (" who ")"
+  }' | sort -u -k 2,2n
 }
 
 # The private ranges of the platform on this server: the overlay (the routers) and the instances
@@ -329,20 +342,63 @@ overlap() { # a b
 ipv4_number() { local IFS=.; set -- $1; echo $((($1 << 24) + ($2 << 16) + ($3 << 8) + $4)); }
 
 # A firewall of the server's own drops what the apps and databases send through it, and closes 80
-# and 443. Its rules are its owner's to change: say which ones are missing, before anything changes.
+# and 443; an accept in the node agent's own tables does not undo that. Its rules are its owner's to
+# change: say which ones are missing, before anything changes.
 other_firewall() {
   ! systemctl is-active -q firewalld 2>/dev/null ||
     die "firewalld is active and would cut the apps off from the network: turn it off (systemctl disable --now firewalld) and install again. Oxarium itself answers the internet on ports 80 and 443 only"
-  command -v ufw >/dev/null || return 0
-  # grep reads all of its input (pipefail, as below).
-  ufw status 2>/dev/null | grep -x 'Status: active' >/dev/null || return 0
-  [ "$(ufw show added 2>/dev/null | grep -c -- "$BRIDGE")" -lt 2 ] || return 0
-  local as=""
+  # grep reads all of its input (no -q in a pipe: pipefail would turn an early exit into "no").
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -x 'Status: active' >/dev/null; then
+    [ "$(ufw show added 2>/dev/null | grep -c -- "$BRIDGE")" -lt 2 ] || return 0
+    let_through "ufw is active" "ufw allow 80/tcp" "ufw allow 443/tcp" "ufw allow in on $BRIDGE" "ufw route allow in on $BRIDGE"
+  fi
+  # The same with plain iptables or nftables: "refuse the rest" as the policy or the last word, as in
+  # the images of some providers. Let through once the rules name the bridge as often as asked for.
+  local rules hook chain family table named=0 missing=()
+  if command -v iptables-save >/dev/null && rules=$(iptables-save -t filter 2>/dev/null); then
+    if grep -qE '^(:INPUT DROP|-A INPUT -j (DROP|REJECT))' <<< "$rules"; then
+      missing+=("iptables -I INPUT -p tcp -m multiport --dports 80,443 -j ACCEPT" "iptables -I INPUT -i $BRIDGE -j ACCEPT")
+      named=$((named + 1))
+    fi
+    if grep -qE '^(:FORWARD DROP|-A FORWARD -j (DROP|REJECT))' <<< "$rules"; then
+      missing+=("iptables -I FORWARD -i $BRIDGE -j ACCEPT"
+        "iptables -I FORWARD -o $BRIDGE -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT")
+      named=$((named + 2))
+    fi
+    if [ $named -gt 0 ]; then
+      [ "$(grep -c -- "$BRIDGE" <<< "$rules")" -lt $named ] || return 0
+      ! command -v netfilter-persistent >/dev/null || missing+=("netfilter-persistent save")
+      let_through "iptables refuses what its rules do not name" "${missing[@]}"
+    fi
+  fi
+  if command -v nft >/dev/null && rules=$(nft list ruleset 2>/dev/null); then
+    while read -r hook family table chain; do
+      chain="$family $table $chain"
+      missing+=("nft 'insert rule $chain iifname \"$BRIDGE\" accept'")
+      named=$((named + 1))
+      if [ "$hook" = input ]; then
+        missing+=("nft 'insert rule $chain tcp dport { 80, 443 } accept'")
+      else
+        missing+=("nft 'insert rule $chain oifname \"$BRIDGE\" ct state established,related accept'")
+        named=$((named + 1))
+      fi
+    done < <(awk '$1 == "table" {family = $2; table = $3} $1 == "chain" {chain = $2}
+      $1 == "type" && $3 == "hook" && ($4 == "input" || $4 == "forward") && /policy drop;/ &&
+      (family == "ip" || family == "inet") {print $4, family, table, chain}' <<< "$rules")
+    [ $named = 0 ] || [ "$(grep -c -- "$BRIDGE" <<< "$rules")" -ge $named ] ||
+      let_through "nftables drops what its rules do not name" "${missing[@]}"
+  fi
+}
+
+let_through() { # what commands...
+  local as="" what=$1
+  shift
   [ -z "${SUDO_USER:-}" ] || as="sudo "
   {
-    echo "oxarium-install: ufw is active and would cut the apps off from the network. Let Oxarium through, then install again:"
-    printf "  $as%s\n" "ufw allow 80/tcp" "ufw allow 443/tcp" "ufw allow in on $BRIDGE" "ufw route allow in on $BRIDGE"
+    echo "oxarium-install: $what and would cut the apps off from the network. Let Oxarium through, then install again:"
+    printf "  $as%s\n" "$@"
     echo
+    case "$1" in nft*) echo "Put the same rules into /etc/nftables.conf: they have to be there after a restart too." ;; esac
   } >&2
   exit 1
 }
@@ -1559,6 +1615,7 @@ case "${1:-}" in
   rollback) shift; cmd_rollback ;;
   status) shift; cmd_status ;;
   certificates) shift; cmd_certificates "$@" ;;
+  preflight) preflight ;;
   garage-dry-run) shift; cmd_garage_dry_run "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
   -h | --help | "") sed -n '2,18p' "$0" ;;
