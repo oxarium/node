@@ -277,6 +277,7 @@ preflight() {
   fi
   [ -e "$PREFIX/current" ] && die "already installed (use: oxarium-install upgrade)"
   other_firewall
+  private_ranges
   # The runtime below replaces the machine's containerd (daemon, unit, settings). One that is not
   # ours (the marker) runs somebody else's containers: Docker's, Kubernetes'.
   if [ ! -f "$ETC/.installed-containerd" ]; then
@@ -288,6 +289,44 @@ preflight() {
   fi
   return 0
 }
+
+# The private ranges of the platform on this server: the overlay (the routers) and the instances
+# (apps and databases). The first pair that touches none of the server's own networks: an address of
+# the provider's network in one of them would lose the server its way there, or its name servers.
+RANGES=("10.90.0.0/16 10.96.0.0/12" "10.190.0.0/16 10.208.0.0/12" "172.24.0.0/16 172.16.0.0/13")
+OVERLAY_CIDR="" INSTANCE_CIDR=""
+private_ranges() {
+  local own pair net
+  own=$(own_networks)
+  for pair in "${RANGES[@]}"; do
+    read -r OVERLAY_CIDR INSTANCE_CIDR <<< "$pair"
+    for net in $own; do
+      if overlap "$net" "$OVERLAY_CIDR" || overlap "$net" "$INSTANCE_CIDR"; then continue 2; fi
+    done
+    return 0
+  done
+  die "this server's own networks ($(echo $own)) touch every private range Oxarium can use: ${RANGES[*]}"
+}
+
+# The IPv4 networks this server is on or has a route to, and its name servers (the second file is
+# there only with systemd-resolved).
+own_networks() {
+  {
+    ip -4 -o addr show | awk '{print $4}'
+    ip -4 route show | awk '$1 ~ /^[0-9]/ {print $1}'
+    cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null | awk '$1 == "nameserver" {print $2}' || true
+  } | awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/' | sort -u
+}
+
+# Whether two IPv4 networks (address or address/prefix) have an address in common.
+overlap() { # a b
+  local a=${1%/*} b=${2%/*} pa=32 pb=32 shift
+  [ "$a" = "$1" ] || pa=${1#*/}
+  [ "$b" = "$2" ] || pb=${2#*/}
+  shift=$((32 - (pa < pb ? pa : pb)))
+  [ $(($(ipv4_number "$a") >> shift)) = $(($(ipv4_number "$b") >> shift)) ]
+}
+ipv4_number() { local IFS=.; set -- $1; echo $((($1 << 24) + ($2 << 16) + ($3 << 8) + $4)); }
 
 # A firewall of the server's own drops what the apps and databases send through it, and closes 80
 # and 443. Its rules are its owner's to change: say which ones are missing, before anything changes.
@@ -1016,6 +1055,8 @@ cmd_install() {
     [ "$public_port" = 443 ] || echo "PUBLIC_EDGE_PORT=$public_port"
     echo "CONSOLE_UPSTREAMS=127.0.0.1:8080"
     echo "TRUSTED_PROXIES=127.0.0.1/32,$address/32"
+    echo "FLEET_OVERLAY_CIDR=$OVERLAY_CIDR"
+    echo "FLEET_INSTANCE_CIDR=$INSTANCE_CIDR"
     # The agent's channel faces loopback only: the node on this server is the only one there is.
     echo "AGENT_BIND_ADDR=$AGENT_ADDR"
     echo "AGENT_PUBLIC_URL=https://$AGENT_ADDR"
