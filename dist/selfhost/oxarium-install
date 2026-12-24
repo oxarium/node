@@ -1501,7 +1501,8 @@ cmd_domain() {
     "")
       if grep -q '^ACME_HOSTS=true' "$env"; then
         tls=letsencrypt
-      elif [ ! -f "$d/ca.pem" ]; then
+      elif ! openssl verify -no_check_time -CAfile "$d/ca.pem" "$d/cert.pem" >/dev/null 2>&1; then
+        # Not from the installer's own CA (which may still lie there from before).
         covers "$d/cert.pem" "$domain" "$console" ||
           die "this server uses a certificate of your own, which is not for $console, *.apps.$domain and *.auth.$domain: give --tls-cert and --tls-key, or --tls letsencrypt"
         tls=kept
