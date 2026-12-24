@@ -59,7 +59,8 @@ platform_wait_idle() {
 platform_backup_to() { # key target
   install -d -m 0711 "$PLATFORM_BACKUP_DIR"
   install -d -m 0700 -o oxarium -g oxarium "$PLATFORM_BACKUP_DIR/.incoming"
-  local part="$PLATFORM_BACKUP_DIR/.incoming/$(date -u +%Y%m%dT%H%M%SZ)-$$.oxp"
+  local part
+  part="$PLATFORM_BACKUP_DIR/.incoming/$(date -u +%Y%m%dT%H%M%SZ)-$$.oxp"
   if ! platform_run "$1" --to "$part"; then
     rm -f "$part"
     return 1
@@ -393,9 +394,9 @@ restore_database() {
     -h "$PG_SOCKET_DIR" -U oxarium_owner -d oxarium "$RESTORE_DIR/content/db.dump" ||
     die "pg_restore failed (nothing restored; the server is not usable: install afresh)"
   rm -f "$RESTORE_DIR/content/db.dump"
-  local done
-  done=$(with_backend_env "$PREFIX/current/oxarium-backend" recover --backup-time "$RESTORE_CREATED_AT") ||
+  local answer
+  answer=$(with_backend_env "$PREFIX/current/oxarium-backend" recover --backup-time "$RESTORE_CREATED_AT") ||
     die "recover failed (journalctl; the database is restored but not fenced: do not start the backend)"
-  RESTORE_IMAGE_LOST=$(jq -r '.image_lost // 0' <<<"$done")
-  log "recovered: epoch $(jq -r .epoch <<<"$done"), $(jq -r .databases_restoring <<<"$done") database(s) to restore"
+  RESTORE_IMAGE_LOST=$(jq -r '.image_lost // 0' <<<"$answer")
+  log "recovered: epoch $(jq -r .epoch <<<"$answer"), $(jq -r .databases_restoring <<<"$answer") database(s) to restore"
 }
