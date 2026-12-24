@@ -35,6 +35,10 @@ struct Applied {
     config: Option<NetworkConfig>,
     policy: Option<Policy>,
     rules: InstanceRules,
+    /// The instances' rules were handed over since this process started. Until then a ruleset
+    /// the agent left in the kernel before (a restart) stays as it is: the node's policy alone
+    /// would open, for the moment until the instances' rules follow, what those rules close.
+    rules_known: bool,
 }
 
 impl Applied {
@@ -45,6 +49,10 @@ impl Applied {
         local_storage_port: Option<u16>,
     ) -> Result<(), NetError> {
         let Some(config) = self.config.as_ref() else { return Ok(()) };
+        if !self.rules_known && self.policy.is_none() && firewall.exists().await? {
+            tracing::info!("keeping the firewall of the previous start until the instances' rules are known");
+            return Ok(());
+        }
         let policy = Policy {
             overlay_cidr: config.overlay_cidr,
             instance_cidr: config.instance_cidr,
@@ -314,11 +322,13 @@ impl NetworkDriver for HostNetwork {
             return Ok(());
         }
         let previous = std::mem::replace(&mut applied.rules, rules.clone());
+        let known = std::mem::replace(&mut applied.rules_known, true);
         if applied.config.is_none() {
             return Err(NetError("the node network is not configured yet".into()));
         }
         if let Err(e) = applied.converge_firewall(&self.firewall, self.local_storage_port).await {
             applied.rules = previous;
+            applied.rules_known = known;
             return Err(e);
         }
         Ok(())

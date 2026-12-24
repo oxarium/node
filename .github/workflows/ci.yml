@@ -94,6 +94,15 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test --locked --test memory -- --ignored --exact a_full_page_cache_gives_way_and_nobody_is_killed
+      # The firewall on a real kernel: a restarted agent leaves its rules in place until the
+      # instances' rules are known (network namespaces wired as the agent wires them, the agent's
+      # own network driver; only this test binary runs under sudo).
+      - name: Firewall on a real kernel
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: |
+          command -v nft >/dev/null || sudo apt-get install -y -qq --no-install-recommends nftables
+          cargo test --locked --test firewall_start -- --ignored --exact a_restarted_agent_never_opens_the_firewall
 
   # What the agent asks of a gVisor sandbox holds, read from the kernel: memory.oom.group and
   # oom_score_adj after a start, a stop of a sandbox that does not answer, the end of one that
