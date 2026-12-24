@@ -221,6 +221,16 @@ pub struct ProcessIdentity {
     pub gid: u32,
 }
 
+/// Whom the kernel ends first when the server runs out of memory (fleet-protocol.md "Fit on a
+/// `system` node"): an app before a database, both before the platform (the control plane runs at
+/// -300 outside containerd). A database keeps its guarantee longer.
+pub const OOM_SCORE_ADJ: i32 = 500;
+pub const OOM_SCORE_ADJ_DATABASE: i32 = 300;
+
+pub fn oom_score_adj(kind: crate::runtime::WorkloadKind) -> i32 {
+    if kind == crate::runtime::WorkloadKind::Postgres { OOM_SCORE_ADJ_DATABASE } else { OOM_SCORE_ADJ }
+}
+
 pub fn build(
     request: &CreateRequest,
     image: &ProcessConfig,
@@ -346,7 +356,7 @@ pub fn build(
             },
             "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
             "noNewPrivileges": request.builder.is_none(),
-            "oomScoreAdj": 500
+            "oomScoreAdj": oom_score_adj(request.kind)
         },
         "root": { "path": "rootfs", "readonly": request.locked_down },
         "hostname": request.hostname,
@@ -587,6 +597,8 @@ mod tests {
         let app =
             build(&app, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(app.pointer("/linux/resources/unified"), Some(&json!({ "memory.oom.group": "1" })));
+        assert_eq!(app.pointer("/process/oomScoreAdj"), Some(&json!(500)));
+        assert_eq!(plain.pointer("/process/oomScoreAdj"), Some(&json!(500)));
 
         // Locked down (Postgres): no capabilities, read-only root, volume mount.
         let mut pg = request;
@@ -596,9 +608,13 @@ mod tests {
             destination: "/var/lib/postgresql".into(),
             read_only: false,
         });
+        pg.kind = crate::runtime::WorkloadKind::Postgres;
         let spec = build(&pg, &image(), &ProcessIdentity { uid: 999, gid: 999 }, "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.pointer("/process/capabilities/effective"), Some(&json!([])));
+        // A database goes after an app when the kernel has to end something.
+        assert_eq!(spec.pointer("/process/oomScoreAdj"), Some(&json!(300)));
+        assert!(spec.pointer("/linux/resources/unified").is_none());
         assert_eq!(spec.pointer("/root/readonly"), Some(&json!(true)));
         let mounts = spec.pointer("/mounts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         assert!(mounts.iter().any(|m| m["destination"] == "/var/lib/postgresql"

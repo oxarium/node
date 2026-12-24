@@ -1595,8 +1595,8 @@ mod tests {
             "linux": { "resources": { "unified": { "memory.oom.group": "1" } } }
         }));
         assert_eq!(OomRules::of(&app), OomRules { score_adj: Some(500), group: true });
-        let database = spec(serde_json::json!({ "process": { "oomScoreAdj": 500 }, "linux": { "resources": {} } }));
-        assert_eq!(OomRules::of(&database), OomRules { score_adj: Some(500), group: false });
+        let database = spec(serde_json::json!({ "process": { "oomScoreAdj": 300 }, "linux": { "resources": {} } }));
+        assert_eq!(OomRules::of(&database), OomRules { score_adj: Some(300), group: false });
         assert_eq!(OomRules::of(b"not json"), OomRules::default());
     }
 

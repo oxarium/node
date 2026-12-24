@@ -1161,10 +1161,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let began = Instant::now();
         let stalls_before = Stalls::now();
         let was_sleeping = self.phase == Phase::Sleeping;
-        if was_sleeping {
-            // Short of memory: the instance idle longest sleeps first.
-            self.ctx.pressure.make_room(&self.id, d.spec.resources.memory_bytes / 2).await;
-        }
+        // Short of memory: the instance idle longest sleeps first; at every
+        // start, not only a wake (fleet-protocol.md "Fit on a `system` node").
+        self.ctx.pressure.make_room(&self.id, d.spec.resources.memory_bytes / 2).await;
         // A limit still lifted for the previous task is written back first.
         self.boost = None;
         self.last_cpu = None;
@@ -1878,7 +1877,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         } else if self.idle_since.is_none() {
             self.idle_since = Some(Instant::now());
         }
-        let candidate = self.idle_since.filter(|_| d.spec.sleep_after_s.is_some() && self.backup_job.is_none());
+        // Not while a base backup runs, nor while its WAL archive fails: it would
+        // stay awake when asked (go_to_sleep), and the start that asked would
+        // wait for nothing.
+        let candidate = self.idle_since.filter(|_| {
+            d.spec.sleep_after_s.is_some() && self.backup_job.is_none() && !self.persisted.report.archive_failing
+        });
         self.ctx.pressure.set_idle(&self.id, candidate, &self.sleep_now);
         if self.backup_job.is_none() {
             if self.backup_due_at().is_some_and(|at| at <= Instant::now()) {

@@ -915,12 +915,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
-    /// Starts the task of the current container. `true` when it runs.
-    async fn start(&mut self, d: &AppDesired, app: &AppSpec, wake: bool) -> bool {
+    /// Starts the task of the current container. `true` when it runs. Every
+    /// start asks for room first: a first start, a new version and a restart
+    /// need it as much as a wake (fleet-protocol.md "Fit on a `system` node").
+    async fn start(&mut self, d: &AppDesired, app: &AppSpec) -> bool {
         let Some(c) = self.container.clone() else { return false };
-        if wake {
-            self.ctx.pressure.make_room(&self.id, self.memory_need(d)).await;
-        }
+        self.ctx.pressure.make_room(&self.id, self.memory_need(d)).await;
         // A task of this container that is still there (a stop that did not
         // end it) is ended and deleted first, and only then is its network
         // touched: never under a living sandbox. One that cannot be ended
@@ -1086,7 +1086,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     self.set(Phase::Pending, None);
                 } else if self.wake_requested {
                     self.wake_requested = false;
-                    self.start(d, app, true).await;
+                    self.start(d, app).await;
                 }
             }
             Phase::Dozing | Phase::Stopping | Phase::Retiring | Phase::Gone | Phase::Armed => {
@@ -1098,7 +1098,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 self.retry_at = None;
                 if self.container.is_some() || self.create(d, app).await {
-                    self.start(d, app, false).await;
+                    self.start(d, app).await;
                 }
             }
         }
@@ -1459,7 +1459,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // Recorded before the start: a crash in between never runs it twice.
         self.persisted.oneoff_started = Some(d.generation);
         self.save().await;
-        if self.start(d, app, false).await {
+        if self.start(d, app).await {
             self.build_busy = permit.as_ref().map(|_| self.ctx.budget.busy());
             self.build_permit = permit;
             self.set(Phase::Running, None);
@@ -1743,7 +1743,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return Err(e);
         }
         tracing::info!(instance = %self.id, scheduled_for = %scheduled_for, "starting cron run");
-        let started = self.create(d, app).await && self.start(d, app, false).await;
+        let started = self.create(d, app).await && self.start(d, app).await;
         let now = self.ctx.clock.now();
         if started {
             self.push_run(RunReport {
@@ -1804,7 +1804,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.persisted.failures.clear();
                 self.persisted.restarts = self.persisted.restarts.saturating_add(1);
                 self.restart_pending = false;
-                let started = self.start(&d, &app, false).await;
+                let started = self.start(&d, &app).await;
                 self.save().await;
                 if started {
                     let started_at =
