@@ -1,6 +1,6 @@
 [Unit]
 Description=Oxarium control plane (API, dashboard, agent listener, sign-in runtime)
-Documentation=https://github.com/oxarium/contract/blob/main/self-host.md
+Documentation=https://github.com/oxarium/oxarium/blob/main/docs/usage.md
 After=network-online.target postgresql.service
 Wants=network-online.target postgresql.service
 # The three listening sockets belong to systemd (LISTEN_FDNAMES api:agent:auth):

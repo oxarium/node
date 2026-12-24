@@ -1,6 +1,6 @@
 [Unit]
 Description=Oxarium analytics (full mode: raw events, explorer, funnels)
-Documentation=https://github.com/oxarium/contract/blob/main/insights.md
+Documentation=https://github.com/oxarium/oxarium/blob/main/docs/usage.md
 # Installed only with oxarium-install --analytics full. The backend reaches it over
 # /run/oxarium/analytics.sock (0660, group oxarium-analytics, which only the backend joins).
 After=network-online.target
