@@ -31,23 +31,29 @@ const IMAGE: &str =
     "docker.io/library/python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e";
 const MIB: u64 = 1 << 20;
 const SLEEP: &str = "import time\ntime.sleep(3600)\n";
-/// Takes memory a mebibyte at a time until SIGUSR1, then reads its own files
-/// for ever: at its limit, that is the crawl.
+/// Takes memory a mebibyte at a time, 64 KiB at a time after SIGUSR2, until
+/// SIGUSR1, then reads its own files for ever. What it holds leaves too little
+/// for the code and the files that the sandbox and it read all the time: that
+/// is the crawl.
 const CRAWL: &str = r#"
 import os, signal, sys, time
-stop = False
+stop, step = False, 1 << 20
 def enough(*_):
     global stop
     stop = True
+def slower(*_):
+    global step
+    step = 64 << 10
 signal.signal(signal.SIGUSR1, enough)
+signal.signal(signal.SIGUSR2, slower)
 held = []
 while not stop:
-    b = bytearray(1 << 20)
+    b = bytearray(step)
     for i in range(0, len(b), 4096):
         b[i] = 1
     held.append(b)
     time.sleep(0.05)
-print("holding", len(held), "MiB", flush=True)
+print("holding", sum(map(len, held)) >> 20, "MiB", flush=True)
 files = [os.path.join(r, f) for p in sys.path if os.path.isdir(p) for r, _, fs in os.walk(p) for f in fs]
 while True:
     for f in files:
@@ -246,7 +252,7 @@ async fn a_sandbox_that_crawls_at_its_limit_is_ended_at_once() {
     let sandbox = Sandbox::start("crawl", CRAWL, 128 * MIB).await;
     let dir = sandbox.cgroup();
     let mut crawl = Crawl::default();
-    let (mut told, mut at_limit) = (false, None::<Instant>);
+    let (mut slowed, mut told, mut at_limit, mut stalled) = (false, false, None::<Instant>, None::<u64>);
     let deadline = Instant::now() + Duration::from_secs(180);
     // Looked at every 100 ms (it takes 20 MiB/s), the rule fed once a second as the agent does.
     let mut tick = 0u32;
@@ -256,17 +262,23 @@ async fn a_sandbox_that_crawls_at_its_limit_is_ended_at_once() {
         if let Some(m) = look
             && let Some(max) = m.max
         {
-            // Enough taken: from now on it only reads its files, whose cache fills the rest.
-            if !told && m.current * 100 >= max * 88 {
+            // Near the limit: slower, and enough once the kernel makes it wait for memory.
+            if !slowed && m.current * 100 >= max * 85 {
+                ok(sandbox.runtime.signal(&sandbox.id, 12).await, "SIGUSR2");
+                slowed = true;
+            }
+            let waits = m.full_stall_us.zip(stalled).is_some_and(|(now, before)| now > before);
+            stalled = m.full_stall_us;
+            if slowed && !told && waits {
                 ok(sandbox.runtime.signal(&sandbox.id, 10).await, "SIGUSR1");
-                println!("crawl: told to stop taking at {} MiB of {}", m.current / MIB, max / MIB);
+                println!("crawl: waits for memory at {} KiB of {}: told to stop taking", m.current >> 10, max >> 10);
                 told = true;
             }
             if m.current * 100 >= max * 95 {
                 at_limit.get_or_insert_with(Instant::now);
             }
         }
-        if tick % 10 == 0 && crawl.observe(tokio::time::Instant::now(), look) {
+        if tick.is_multiple_of(10) && crawl.observe(tokio::time::Instant::now(), look) {
             break "the crawl rule";
         }
         if !sandbox.running().await {

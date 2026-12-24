@@ -928,10 +928,15 @@ async fn an_app_that_crawls_at_its_memory_limit_is_ended_as_out_of_memory() {
     percent.store(90, Ordering::SeqCst);
     write("memory.current", LIMIT - 4096);
     let began = tokio::time::Instant::now();
+    eventually("the end", Duration::from_secs(30), || Some(()).filter(|()| !w.runtime.ends().is_empty())).await;
+    let ended = began.elapsed();
     let v = within(&s, "out of memory", Duration::from_secs(30), |v| v.report.last_exit == Some(LastExit::Oom)).await;
     let took = began.elapsed();
     write("memory.current", 1 << 20);
-    assert!(took >= Duration::from_secs(10) && took < Duration::from_secs(12), "{took:?}");
+    assert!(
+        took >= Duration::from_secs(10) && took < Duration::from_secs(12),
+        "ended after {ended:?}, out of memory after {took:?}"
+    );
     assert_eq!(w.runtime.ends(), vec![cid.clone()], "every process ended at once");
     assert_eq!(v.report.exit_code, Some(137));
     assert!(v.message.unwrap_or_default().starts_with("out of memory (exit code 137)"));
