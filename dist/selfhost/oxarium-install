@@ -97,10 +97,28 @@ die() { echo "oxarium-install: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
 need_root() { [ "$(id -u)" = 0 ] || die "run as root"; }
 
+# Two working directories, both removed on every exit (a failed step and Ctrl-C too). Downloads and
+# unpacked files go to the disk: /tmp is in memory on many servers (Debian), and a 1 GB server has
+# no 200 MB to spare there. What must not touch the disk (a session cookie, an answer of the API)
+# goes to /run.
 TMP=""
-cleanup() { if [ -n "$TMP" ]; then rm -rf "$TMP"; fi; }
+SECRETS=""
+cleanup() {
+  if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
+  if [ -n "$SECRETS" ]; then rm -rf "$SECRETS"; fi
+}
 trap cleanup EXIT
-tmpdir() { [ -n "$TMP" ] || TMP=$(mktemp -d); }
+trap 'exit 130' INT TERM HUP
+TMP_ROOT=/var/tmp
+TMP_NEED_MB=600   # the release (package and content) and the runtime's downloads, with room to spare
+tmpdir() { [ -n "$TMP" ] || TMP=$(mktemp -d "$TMP_ROOT/oxarium-install.XXXXXX") || die "cannot make a directory in $TMP_ROOT"; }
+secretdir() { [ -n "$SECRETS" ] || SECRETS=$(mktemp -d /run/oxarium-install.XXXXXX) || die "cannot make a directory in /run"; }
+# Fails when the disk of $TMP_ROOT has less than $TMP_NEED_MB MiB free.
+tmp_room() {
+  local free
+  free=$(df -Pm "$TMP_ROOT" | awk 'NR == 2 {print $4}')
+  [ "${free:-0}" -ge "$TMP_NEED_MB" ] || die "$TMP_ROOT needs $TMP_NEED_MB MiB free for the install (${free:-0} MiB)"
+}
 
 fetch() { # url dest; a failed connection is retried too (curl 7.71+), the checksum still decides
   curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 -o "$2" "$1" ||
@@ -141,6 +159,7 @@ stage_release() { # from version base_url
     fetch "$base/v$version/$name" "$TMP/$name"
     (cd "$TMP" && grep " $name\$" SHA256SUMS | sha256sum -c --quiet -) || die "checksum mismatch for $name"
     mkdir -p "$TMP/release" && tar -C "$TMP/release" --no-same-owner -xzf "$TMP/$name" --strip-components=1
+    rm -f "$TMP/$name"
     src="$TMP/release"
   fi
   for f in oxarium-backend oxarium-node manifest.json db-roles.sql dashboard/index.html selfhost/oxarium-install; do
@@ -226,6 +245,7 @@ preflight() {
   [ "$limit" != max ] && [ $((limit / 1024)) -lt "$mem_kb" ] && mem_kb=$((limit / 1024))
   [ "$mem_kb" -ge $((900 * 1024)) ] || die "at least 900 MiB of memory is required ($((mem_kb / 1024)) MiB here)"
   MEM_MB=$((mem_kb / 1024))
+  tmp_room
   # grep reads all of its input (no -q in a pipe: pipefail would turn an early exit into "free").
   if command -v ss >/dev/null && [ -n "$(ss -Htln | awk '{print $4}' | grep -E '(^|:)(80|443|5050|8080|8081|8443)$')" ]; then
     die "one of the ports 80, 443, 5050, 8080, 8081, 8443 is in use"
@@ -276,6 +296,7 @@ install_runtime() { # sandbox
   fetch "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-amd64.tar.gz" "$TMP/containerd.tgz"
   check_sum sha256 "$CONTAINERD_SHA256" "$TMP/containerd.tgz"
   tar -C /usr/local -xzf "$TMP/containerd.tgz"
+  rm -f "$TMP/containerd.tgz"
   # The release's daemon: the same version without the plugins the agent never uses
   # (node dist/containerd/build.sh), ~6 MiB less resident. ctr and the shim stay upstream's.
   if [ -f "$RELEASE_DIR/containerd" ]; then
@@ -285,10 +306,12 @@ install_runtime() { # sandbox
   fetch "https://github.com/opencontainers/runc/releases/download/v$RUNC_VERSION/runc.amd64" "$TMP/runc"
   check_sum sha256 "$RUNC_SHA256" "$TMP/runc"
   install -m 0755 "$TMP/runc" /usr/local/sbin/runc
+  rm -f "$TMP/runc"
   fetch "https://github.com/containernetworking/plugins/releases/download/v$CNI_VERSION/cni-plugins-linux-amd64-v$CNI_VERSION.tgz" "$TMP/cni.tgz"
   check_sum sha256 "$CNI_SHA256" "$TMP/cni.tgz"
   install -d -m 0755 /opt/cni/bin
   tar -C /opt/cni/bin -xzf "$TMP/cni.tgz" ./bridge ./static ./loopback
+  rm -f "$TMP/cni.tgz"
   if [ "$1" = gvisor ]; then
     fetch "https://storage.googleapis.com/gvisor/releases/release/$GVISOR_RELEASE/x86_64/gvisor.tar.zstd" "$TMP/gvisor.tar.zst"
     check_sum sha512 "$GVISOR_SHA512" "$TMP/gvisor.tar.zst"
@@ -298,6 +321,7 @@ install_runtime() { # sandbox
     rm -rf /usr/local/bin/gvisor-bin
     cp -a "$TMP/gvisor/gvisor-bin" /usr/local/bin/gvisor-bin
     chown -R root:root /usr/local/bin/gvisor-bin
+    rm -rf "$TMP/gvisor" "$TMP/gvisor.tar.zst"
   fi
   install -d -m 0755 /etc/containerd
   install -m 0644 "$RELEASE_DIR/selfhost/containerd.toml" /etc/containerd/config.toml
@@ -471,21 +495,21 @@ with_backend_env() {
 # and stdin, never the command line. The session the API returns is signed out again.
 create_admin() { # email name password_file workspace setup_token console
   local out code jar
-  tmpdir
-  jar="$TMP/admin.jar"
+  secretdir
+  jar="$SECRETS/admin.jar"
   out=$(SETUP_TOKEN_VALUE="$5" ADMIN_EMAIL="$1" ADMIN_NAME="$2" WORKSPACE_NAME="$4" \
     jq -n --rawfile p "$3" '{setup_token: env.SETUP_TOKEN_VALUE, email: env.ADMIN_EMAIL, name: env.ADMIN_NAME,
       password: ($p | split("\n")[0] | rtrimstr("\r")), workspace_name: env.WORKSPACE_NAME}' |
-    curl -sS -m 30 -o "$TMP/admin.out" -w '%{http_code}' -c "$jar" -H 'Content-Type: application/json' \
+    curl -sS -m 30 -o "$SECRETS/admin.out" -w '%{http_code}' -c "$jar" -H 'Content-Type: application/json' \
       -H "Origin: $6" --data-binary @- http://127.0.0.1:8080/v1/auth/setup) || out=000
   code=$out
   if [ "$code" != 201 ]; then
-    echo "oxarium-install: the admin account was not created (HTTP $code: $(jq -r '.error.message // empty' "$TMP/admin.out" 2>/dev/null))" >&2
-    rm -f "$jar" "$TMP/admin.out"
+    echo "oxarium-install: the admin account was not created (HTTP $code: $(jq -r '.error.message // empty' "$SECRETS/admin.out" 2>/dev/null))" >&2
+    rm -f "$jar" "$SECRETS/admin.out"
     return 1
   fi
   curl -sS -m 10 -o /dev/null -b "$jar" -H "Origin: $6" -X POST http://127.0.0.1:8080/v1/auth/logout || true
-  rm -f "$jar" "$TMP/admin.out"
+  rm -f "$jar" "$SECRETS/admin.out"
 }
 
 # Full analytics (insights.md "Self-host modes"): oxa-analytics on a Unix socket only the
@@ -573,6 +597,7 @@ install_garage() { # address
   tmpdir
   garage_fetch "$TMP/garage"
   install -m 0755 "$TMP/garage" /usr/local/bin/oxarium-garage
+  rm -f "$TMP/garage"
   getent group oxarium-garage >/dev/null || groupadd --system oxarium-garage
   getent passwd oxarium-garage >/dev/null ||
     useradd --system --gid oxarium-garage --home-dir /nonexistent --shell /usr/sbin/nologin oxarium-garage
@@ -663,7 +688,7 @@ install_registry() { # registry_host console_url
   tmpdir
   registry_fetch "$TMP"
   install -m 0755 "$TMP/registry" /usr/local/bin/oxarium-registry
-  rm -f "$TMP/registry"   # the temporary directory is often in memory (Debian's /tmp)
+  rm -f "$TMP/registry"
   getent group oxarium-registry >/dev/null || groupadd --system oxarium-registry
   getent passwd oxarium-registry >/dev/null ||
     useradd --system --gid oxarium-registry --home-dir /nonexistent --shell /usr/sbin/nologin oxarium-registry
@@ -838,6 +863,7 @@ cmd_install() {
   chgrp oxarium "$ETC" "$ETC/tls"
 
   local v
+  tmpdir   # here, not in the command substitution: its directory must be the one cleanup removes
   v=$(stage_release "$from" "$version" "$base")
   RELEASE_DIR="$PREFIX/releases/$v"
   log "release $v"
@@ -1105,7 +1131,7 @@ upgrade_registry() {
       tmpdir
       registry_fetch "$TMP"
       install -m 0755 "$TMP/registry" /usr/local/bin/oxarium-registry
-      rm -f "$TMP/registry"   # the temporary directory is often in memory (Debian's /tmp)
+      rm -f "$TMP/registry"
     fi
     systemctl daemon-reload
   fi
@@ -1126,6 +1152,8 @@ cmd_upgrade() {
   done
   local old new
   old=$(version_of current) || die "not installed"
+  tmp_room
+  tmpdir   # here, not in the command substitution: its directory must be the one cleanup removes
   new=$(stage_release "$from" "$version" "$base")
   [ "$new" != "$old" ] || die "release $new is already running"
   RELEASE_DIR="$PREFIX/releases/$new"
@@ -1325,6 +1353,11 @@ cmd_uninstall() {
   rm -f /usr/local/bin/oxarium-registry
   rm -f "$UNITS"/oxarium-backend.service "$UNITS"/oxarium-{api,agent,auth}.socket "$UNITS/oxarium-node.service"
   rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install
+  # What an install or upgrade cut short by a power cut may have left (a normal exit removes them).
+  local d
+  for d in "$TMP_ROOT"/oxarium-install.* /run/oxarium-install.* /run/oxarium-setup.* "$TMP_ROOT"/oxarium-setup.*; do
+    if [ -e "$d" ] && [ "$d" != "$TMP" ] && [ "$d" != "$SECRETS" ]; then rm -rf "$d"; fi
+  done
   systemctl daemon-reload
   rm -rf "$PREFIX"
   if $purge; then
