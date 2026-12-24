@@ -31,8 +31,9 @@
 #   oxarium-install garage-dry-run --address <bridge gateway ip> --dir <dir>
 #                                 (downloads and checks Garage, writes its configuration and unit
 #                                 into <dir> and prints the setup steps; starts nothing)
-#   oxarium-install preflight     (only the checks of the server that an install begins with:
-#                                 install.sh makes them before its first question)
+#   oxarium-install preflight [restore]
+#                                 (only the checks of the server that an install, or a restore,
+#                                 begins with: install.sh makes them before its first question)
 #   Secrets are only read from files (never from arguments), written 0600 and never printed.
 #   oxarium-install install ... [--yes]  (the recovery key is not printed: 'recovery-key' shows it)
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>) [--no-backup] [--yes]
@@ -1955,10 +1956,9 @@ platform_key_purge_warning() {
 
 # --- restore ------------------------------------------------------------------
 
-# `oxarium-install restore --recovery-key-file <file> (--s3-* | --file <object>) [--at <time>]
-#   --version <v> | --from <dir> [install's machine options: --advertise-address, --tls*, --sandbox,
-#   --public-port, ...] [--yes]`
-cmd_restore() {
+# What a restore wants of the server, before anything is asked or read: nothing of Oxarium here, and
+# what every install wants.
+restore_preflight() {
   need_root
   [ ! -e "$PREFIX/current" ] || die "Oxarium is installed here already: restore wants a fresh server"
   # What an uninstall without --purge, or a restore that failed, leaves: the way out is named.
@@ -1970,6 +1970,14 @@ cmd_restore() {
   fi
   [ -z "$leftover" ] ||
     die "this server still has $leftover (an uninstall without --purge, or a restore that failed): oxarium-install uninstall --purge, then the same restore"
+  preflight
+}
+
+# `oxarium-install restore --recovery-key-file <file> (--s3-* | --file <object>) [--at <time>]
+#   --version <v> | --from <dir> [install's machine options: --advertise-address, --tls*, --sandbox,
+#   --public-port, ...] [--yes]`
+cmd_restore() {
+  restore_preflight
   local key_file="" file="" at="" from="" version="" base="$BASE_URL_DEFAULT" yes=false
   local s3_endpoint="" s3_region=auto s3_bucket="" s3_key_id="" s3_secret_file="" s3_path_style=false s3_prefix=""
   local tls_given=false
@@ -2014,7 +2022,6 @@ cmd_restore() {
   $bucket || [ -n "$file" ] || die "give the bucket (--s3-*) or --file <object>"
   for v in s3_endpoint s3_region s3_bucket s3_key_id s3_prefix at; do one_line "--${v//_/-}" "${!v}" >/dev/null; done
 
-  tmp_room
   tmpdir
   # The release is read with jq, which a fresh server may lack: the one thing added before the
   # backup is open.
@@ -2109,11 +2116,12 @@ cmd_restore() {
 }
 
 # Inside cmd_install, after it wrote backend.env: the backup's settings, but this machine's
-# database passwords, addresses, sizes and bucket.
+# database passwords, addresses, private ranges (chosen beside this server's own networks), sizes and
+# bucket.
 restore_env() {
   local env="$ETC/backend.env" old="$RESTORE_DIR/content/backend.env" out="$ETC/backend.env.restore"
   # What this install wrote for this machine wins; everything else comes from the backup.
-  local machine='^(DATABASE_URL|MIGRATION_DATABASE_URL|DB_MAX_CONNECTIONS|TRUSTED_PROXIES|AGENT_[A-Z_]*|ROUTER_CONTROL_ADDR|COMPUTE_SANDBOX|BACKUP_S3_[A-Z_]*|DB_FREE_MEMORY_MB|DB_PAID_MEMORY_MB|APP_FREE_MEMORY_MB|APP_PAID_MEMORY_MB|ROUTER_MEMORY_MB|HTTP_ROUTER_MEMORY_MB|DASHBOARD_DIR|[A-Z_]*_TLS_(CERT|KEY)_FILE)='
+  local machine='^(DATABASE_URL|MIGRATION_DATABASE_URL|DB_MAX_CONNECTIONS|TRUSTED_PROXIES|FLEET_(OVERLAY|INSTANCE)_CIDR|AGENT_[A-Z_]*|ROUTER_CONTROL_ADDR|COMPUTE_SANDBOX|BACKUP_S3_[A-Z_]*|DB_FREE_MEMORY_MB|DB_PAID_MEMORY_MB|APP_FREE_MEMORY_MB|APP_PAID_MEMORY_MB|ROUTER_MEMORY_MB|HTTP_ROUTER_MEMORY_MB|DASHBOARD_DIR|[A-Z_]*_TLS_(CERT|KEY)_FILE)='
   {
     echo "# Written by oxarium-install restore from the backup of $RESTORE_CREATED_AT. Secrets: keep this file 0600."
     grep -E "$machine" "$env"
@@ -2158,7 +2166,7 @@ case "${1:-}" in
   rollback) shift; cmd_rollback ;;
   status) shift; cmd_status ;;
   certificates) shift; cmd_certificates "$@" ;;
-  preflight) preflight ;;
+  preflight) if [ "${2:-}" = restore ]; then restore_preflight; else preflight; fi ;;
   garage-dry-run) shift; cmd_garage_dry_run "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
   backup) shift; cmd_backup "$@" ;;
