@@ -1187,6 +1187,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     d.spec.resources.cpu_millis,
                     d.spec.identity.is_some(),
                 );
+                // And memory they are guaranteed before any tenant (fleet-protocol.md).
+                if d.spec.identity.is_some() {
+                    crate::cgroup::set_memory(cgroup.as_deref(), crate::cgroup::ROUTER_MEMORY_LOW_BYTES, None);
+                }
                 t.last_pid = Some(pid);
                 t.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(OffsetDateTime::now_utc()));
                 t.set(InstanceState::Running, None);
