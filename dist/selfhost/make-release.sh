@@ -59,6 +59,7 @@ install -m 0755 "$here/oxarium-install" "$out/selfhost/oxarium-install"
 install -m 0755 "$here/oxarium-garage-wait" "$out/selfhost/oxarium-garage-wait"
 for f in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket \
   containerd.service containerd.toml postgresql.conf oxarium-analytics.service oxarium-garage.service \
+  oxarium-storage.socket oxarium-storage.service \
   oxarium-registry.socket oxarium-registry-proxy.service oxarium-registry.service oxarium-registry-gc.service \
   oxarium-registry-gc.timer oxarium-platform-backup.service oxarium-platform-backup.timer; do
   install -m 0644 "$here/$f" "$out/selfhost/$f"

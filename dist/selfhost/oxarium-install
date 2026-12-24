@@ -27,6 +27,8 @@
 #       [--telegram-bot-token-file <f> --telegram-bot-username <name>] \
 #       [--analytics embedded|full|off]  (default embedded: inside the backend; full runs
 #                                 oxa-analytics as oxarium-analytics.service, ~50 MiB more) \
+#       [--own-storage]           (instead of --s3-*: backups and logs on this server's disk, kept by
+#                                 the control plane's own program, on the instance bridge only) \
 #       [--local-s3]              (instead of --s3-*: Garage on this server as the backup storage,
 #                                 on the instance bridge only; backups then stay on this server) \
 #       [--registry on|off]       (default on: an image registry under the console's host, path
@@ -99,6 +101,9 @@ GARAGE_ETC=/etc/oxarium-garage
 GARAGE_WAIT=/usr/local/libexec/oxarium-garage-wait   # the unit's ExecStartPre
 GARAGE_S3_PORT=3900
 GARAGE_BUCKET=oxarium-backups
+
+# The server's own storage (--own-storage): `oxarium-backend storage` behind its socket.
+STORAGE_PORT=3900
 # The image registry on the server (self-host.md "The registry on the server"): CNCF Distribution,
 # the static build of its GitHub release, checked against the SHA-256 the release publishes.
 REGISTRY_VERSION=3.1.5
@@ -287,6 +292,8 @@ switch_to() { # version
   systemctl restart oxarium-backend
   healthy "$1" 120 || return 1
   systemctl restart oxarium-node
+  # The storage too, if it runs; its socket keeps new connections meanwhile, and WAL-G asks again.
+  systemctl try-restart oxarium-storage.service 2>/dev/null || true
 }
 
 # --- install ------------------------------------------------------------------
@@ -964,6 +971,57 @@ registry_host_of() { # console_host public_port
   if [ "$2" = 443 ]; then echo "$1"; else echo "$1:$2"; fi
 }
 
+# --- the server's own object storage --------------------------------------------
+
+# The address of the instance bridge, which the agent brings up when OXARIUM_NODE_LOCAL_STORAGE_PORT
+# is set.
+bridge_gateway() {
+  local gateway="" i
+  for i in $(seq 1 60); do
+    # Not there yet is not an error (set -e, pipefail).
+    gateway=$(ip -4 -o addr show dev oxarium-br0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1) || gateway=""
+    [ -z "$gateway" ] || break
+    sleep 2
+  done
+  [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the node agent did not bring up oxarium-br0 (journalctl -u oxarium-node)"
+  echo "$gateway"
+}
+
+# The one line of backend.env that the storage needs, in a file of its own: systemd hands it that
+# (LoadCredential), and nothing else of the control plane. Install, upgrade and restore write it
+# again from the line; nothing reads it back.
+storage_root() {
+  local line
+  line=$(sed -n 's/^STORAGE_ROOT_SECRET=//p' "$ETC/backend.env" | tail -1)
+  [[ "$line" =~ ^[0-9a-f]{64}$ ]] || die "no STORAGE_ROOT_SECRET of 64 hex digits in $ETC/backend.env (the storage's keys come from it)"
+  rm -f "$ETC/storage.root.new"
+  (umask 077; printf '%s\n' "$line" > "$ETC/storage.root.new")
+  chown root:root "$ETC/storage.root.new" && chmod 0600 "$ETC/storage.root.new"
+  mv -T "$ETC/storage.root.new" "$ETC/storage.root"
+}
+
+# The units as the release has them, and what is this server's: the address, and who may connect.
+install_storage() { # address
+  local cidr
+  cidr=$(sed -n 's/^FLEET_INSTANCE_CIDR=//p' "$ETC/backend.env" | tail -1)
+  [ -n "$cidr" ] || die "no FLEET_INSTANCE_CIDR in $ETC/backend.env"
+  log "object storage on this server: $1:$STORAGE_PORT"
+  getent group oxarium-storage >/dev/null || groupadd --system oxarium-storage
+  getent passwd oxarium-storage >/dev/null ||
+    useradd --system --gid oxarium-storage --home-dir /nonexistent --shell /usr/sbin/nologin oxarium-storage
+  install -d -m 0755 "$UNITS/oxarium-storage.socket.d" "$UNITS/oxarium-storage.service.d"
+  storage_root
+  storage_units
+  printf '[Socket]\nListenStream=%s:%s\nIPAddressAllow=%s\n' "$1" "$STORAGE_PORT" "$cidr" > "$UNITS/oxarium-storage.socket.d/address.conf"
+  printf '[Service]\nIPAddressAllow=%s\n' "$cidr" > "$UNITS/oxarium-storage.service.d/address.conf"
+  systemctl daemon-reload
+  systemctl enable -q --now oxarium-storage.socket || die "the storage's socket does not listen (systemctl status oxarium-storage.socket)"
+}
+storage_units() {
+  install -m 0644 "$RELEASE_DIR/selfhost/oxarium-storage.socket" "$UNITS/oxarium-storage.socket"
+  install -m 0644 "$RELEASE_DIR/selfhost/oxarium-storage.service" "$UNITS/oxarium-storage.service"
+}
+
 cmd_garage_dry_run() {
   local address="" dir=""
   while [ $# -gt 0 ]; do
@@ -1052,7 +1110,7 @@ cmd_install() {
   started=$(date +%s)
   local admin_email="" admin_name="" admin_pw_file="" workspace_name=""
   local gh_id="" gh_secret_file="" google_id="" google_secret_file="" tg_token_file="" tg_username="" analytics=embedded
-  local local_s3=false registry=on
+  local local_s3=false own_storage=false registry=on
   while [ $# -gt 0 ]; do
     case "$1" in
       --domain) domain="$2" ;;
@@ -1095,6 +1153,7 @@ cmd_install() {
       --telegram-bot-username) tg_username="$2" ;;
       --analytics) analytics="$2" ;;
       --local-s3) local_s3=true; shift; continue ;;
+      --own-storage) own_storage=true; shift; continue ;;
       --registry) registry="$2" ;;
       --yes) YES=true; shift; continue ;;
       *) die "unknown argument: $1" ;;
@@ -1110,6 +1169,9 @@ cmd_install() {
   local storage=false
   if $local_s3 && [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; then
     die "--local-s3 or --s3-*, not both"
+  fi
+  if $own_storage && { $local_s3 || [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; }; then
+    die "--own-storage, --local-s3 or --s3-*: only one of them"
   fi
   if [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; then
     [ -n "$s3_endpoint" ] && [ -n "$s3_bucket" ] && [ -n "$s3_key_id" ] && [ -r "$s3_secret_file" ] ||
@@ -1255,6 +1317,8 @@ cmd_install() {
       # Several installations (or a demo next to development) can share one bucket.
       [ -z "$s3_prefix" ] || echo "BACKUP_S3_PREFIX=$s3_prefix"
     fi
+    # Every key of the server's own storage is derived from it; a restore brings the backup's.
+    ! $own_storage || echo "STORAGE_ROOT_SECRET=$(openssl rand -hex 32)"
     if [ "$MEM_MB" -lt 2048 ]; then
       # A small server: tiers that let a database, the Workspace DB and an app share it.
       echo "DB_FREE_MEMORY_MB=128"
@@ -1350,6 +1414,7 @@ cmd_install() {
     [ "$registry" = off ] || echo "OXARIUM_NODE_REGISTRY_HOSTS_DIR=$REGISTRY_HOSTS_DIR"
     # Database instances may reach the local object storage on this port (and nothing else may).
     ! $local_s3 || echo "OXARIUM_NODE_LOCAL_STORAGE_PORT=$GARAGE_S3_PORT"
+    ! $own_storage || echo "OXARIUM_NODE_LOCAL_STORAGE_PORT=$STORAGE_PORT"
   } > "$ETC/node.env"
   printf '[Service]\nEnvironmentFile=%s/node.env\n' "$ETC" > "$UNITS/oxarium-node.service.d/oxarium.conf"
   if [ ! -f /var/lib/oxarium-node/node.json ]; then
@@ -1366,14 +1431,8 @@ cmd_install() {
   if $local_s3; then
     # Garage listens on the instance bridge's gateway only (the agent brings the bridge up when
     # OXARIUM_NODE_LOCAL_STORAGE_PORT is set): never on the public address.
-    local gateway="" i
-    for i in $(seq 1 60); do
-      # Not there yet is not an error (set -e, pipefail).
-      gateway=$(ip -4 -o addr show dev oxarium-br0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1) || gateway=""
-      [ -z "$gateway" ] || break
-      sleep 2
-    done
-    [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the node agent did not bring up oxarium-br0 (journalctl -u oxarium-node)"
+    local gateway
+    gateway=$(bridge_gateway)
     install_garage "$gateway"
     {
       echo "BACKUP_S3_ENDPOINT=http://$gateway:$GARAGE_S3_PORT"
@@ -1388,6 +1447,16 @@ cmd_install() {
     # The sockets stay open: requests wait for the restart instead of failing.
     systemctl restart oxarium-backend
     healthy "$v" 180 || die "the backend did not become healthy with the local storage (journalctl -u oxarium-backend)"
+  fi
+  if $own_storage; then
+    local own_address
+    own_address=$(bridge_gateway)
+    install_storage "$own_address"
+    # Not BACKUP_S3_*: a bucket set later (oxa settings storage) takes over from it.
+    echo "STORAGE_LOCAL_ENDPOINT=http://$own_address:$STORAGE_PORT" >> "$ETC/backend.env"
+    storage=true
+    systemctl restart oxarium-backend
+    healthy "$v" 180 || die "the backend did not become healthy with its own storage (journalctl -u oxarium-backend)"
   fi
 
   log "waiting for the edge (the agent pulls and starts the HTTP router)"
@@ -1421,6 +1490,7 @@ cmd_install() {
     echo "  Self-signed: browsers warn until they trust $ETC/tls/ca.pem (sha256 $(openssl x509 -in "$ETC/tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2))."
   fi
   ! $local_s3 || echo "  Backups go to Garage on this server: they are lost with its disk. Copy them off the server, or move to a bucket elsewhere."
+  ! $own_storage || echo "  Backups stay on this server for 3 days. A bucket elsewhere survives the loss of this server: oxa settings storage."
   $storage || echo "  No bucket yet: databases run without backups, and the console shows no app logs. Set one any time with 'oxa settings storage'; the console then asks about the recovery key."
   # The accounts, mail and certificates came back with the backup; restore says the rest.
   [ -z "$RESTORE_DIR" ] || return 0
@@ -1736,6 +1806,7 @@ cmd_upgrade() {
     install -D -m 0755 "$RELEASE_DIR/selfhost/oxarium-garage-wait" "$GARAGE_WAIT"
     install -m 0644 "$RELEASE_DIR/selfhost/oxarium-garage.service" "$UNITS/oxarium-garage.service"
   fi
+  if [ -f "$UNITS/oxarium-storage.socket" ]; then storage_root; storage_units; fi
   protect_platform
   systemctl daemon-reload
   apply_containerd
@@ -1830,6 +1901,7 @@ status_memory() {
   echo "memory (PSS, MiB):"
   for u in "oxarium-backend:control plane" "postgresql@$PG_MAJOR-main:its Postgres" "containerd:containerd (with the shims)" \
     "oxarium-node:node agent" "oxarium-analytics:analytics" "oxarium-garage:object storage" \
+    "oxarium-storage:object storage" \
     "oxarium-registry-proxy:image registry: its proxy" "oxarium-registry:image registry"; do
     label=${u#*:} u=${u%%:*}
     [ -d "$sys/$u.service" ] || continue
@@ -1889,6 +1961,8 @@ cmd_uninstall() {
   systemctl disable -q --now oxarium-api.socket oxarium-agent.socket oxarium-auth.socket oxarium-backend 2>/dev/null || true
   systemctl disable -q --now oxarium-analytics 2>/dev/null || true
   systemctl disable -q --now oxarium-garage 2>/dev/null || true
+  systemctl disable -q --now oxarium-storage.socket 2>/dev/null || true
+  systemctl stop oxarium-storage 2>/dev/null || true
   # The socket and the timer first: a connection would start the registry again.
   systemctl disable -q --now oxarium-registry.socket oxarium-registry-gc.timer 2>/dev/null || true
   systemctl stop oxarium-registry-proxy oxarium-registry oxarium-registry-gc 2>/dev/null || true
@@ -1932,6 +2006,8 @@ cmd_uninstall() {
   rm -f "$UNITS/postgresql@$PG_MAJOR-main.service.d/oxarium-memory.conf" "$UNITS/system.slice.d/oxarium.conf"
   rmdir "$UNITS/postgresql@$PG_MAJOR-main.service.d" "$UNITS/system.slice.d" 2>/dev/null || true
   rm -f "$UNITS/oxarium-analytics.service" "$UNITS/oxarium-garage.service" /usr/local/bin/oxarium-garage "$GARAGE_WAIT"
+  rm -rf "$UNITS/oxarium-storage.socket.d" "$UNITS/oxarium-storage.service.d"
+  rm -f "$UNITS/oxarium-storage.socket" "$UNITS/oxarium-storage.service"
   local r
   for r in $REGISTRY_UNITS; do rm -f "$UNITS/$r"; done
   rm -f /usr/local/bin/oxarium-registry
@@ -1975,14 +2051,14 @@ cmd_uninstall() {
     remove_dir /var/lib/oxarium
     rm -rf "$ETC" "$GARAGE_ETC" "$REGISTRY_ETC" /var/log/oxarium-node /etc/oxarium-node
     local u
-    for u in oxarium oxarium-analytics oxarium-garage oxarium-registry; do
+    for u in oxarium oxarium-analytics oxarium-garage oxarium-storage oxarium-registry; do
       userdel "$u" 2>/dev/null || true
       groupdel "$u" 2>/dev/null || true
     done
     echo "Removed. Packages (Postgres, nftables, wireguard-tools) stay installed$pg_note; object storage was not touched."
   else
     rm -f "$ETC/.installed-containerd"
-    echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC, $GARAGE_ETC, $REGISTRY_ETC, /var/lib/oxarium-node and /var/lib/oxarium (backups of --local-s3 and the registry's images included; uninstall --purge removes them)."
+    echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC, $GARAGE_ETC, $REGISTRY_ETC, /var/lib/oxarium-node and /var/lib/oxarium (backups of --own-storage or --local-s3 and the registry's images included; uninstall --purge removes them)."
   fi
 }
 
@@ -1997,9 +2073,10 @@ PG_DUMP=/usr/lib/postgresql/$PG_MAJOR/bin/pg_dump
 
 NO_KEY="no recovery key ($PLATFORM_KEY): an installer from before the platform backup upgraded this server; 'oxarium-install recovery-key --new' makes one and the first backup"
 
-# In backend.env, or set later (`oxa settings storage`: in the control plane's database).
+# In backend.env (the server's own storage too), or set later (`oxa settings storage`: in the control
+# plane's database).
 has_bucket() {
-  grep -q '^BACKUP_S3_BUCKET=.' "$ETC/backend.env" 2>/dev/null ||
+  grep -qE '^(BACKUP_S3_BUCKET|STORAGE_LOCAL_ENDPOINT)=.' "$ETC/backend.env" 2>/dev/null ||
     [ "$(platform_db "SELECT 1 FROM instance_settings WHERE settings_group = 'storage' AND vals ->> 'bucket' <> ''" 2>/dev/null)" = 1 ]
 }
 
@@ -2346,7 +2423,7 @@ cmd_restore() {
       --s3-secret-access-key-file) s3_secret_file="$2" ;;
       --s3-path-style) s3_path_style=true; shift; continue ;;
       --s3-prefix) s3_prefix="$2" ;;
-      --registry | --analytics | --local-s3 | --admin-* | --workspace-name | --setup-*)
+      --registry | --analytics | --local-s3 | --own-storage | --admin-* | --workspace-name | --setup-*)
         die "$1 comes from the backup" ;;
       --domain) domain="$2" ;;
       --console-host) console_host="$2" ;;
@@ -2446,6 +2523,8 @@ cmd_restore() {
       --s3-access-key-id "$s3_key_id" --s3-secret-access-key-file "$s3_secret_file")
     ! $s3_path_style || args+=(--s3-path-style)
     [ -z "$s3_prefix" ] || args+=(--s3-prefix "$s3_prefix")
+  elif grep -q '^STORAGE_LOCAL_ENDPOINT=.' "$env"; then
+    args+=(--own-storage)
   fi
   install -d -m 0750 "$ETC"
   install -m 0600 -o root -g root "$key" "$PLATFORM_KEY"
@@ -2520,7 +2599,7 @@ moved_host() { # host was now
 restore_env() {
   local env="$ETC/backend.env" old="$RESTORE_DIR/content/backend.env" out="$ETC/backend.env.restore"
   # What this install wrote for this machine wins; everything else comes from the backup.
-  local machine='^(DATABASE_URL|MIGRATION_DATABASE_URL|DB_MAX_CONNECTIONS|TRUSTED_PROXIES|FLEET_(OVERLAY|INSTANCE)_CIDR|AGENT_[A-Z_]*|ROUTER_CONTROL_ADDR|COMPUTE_SANDBOX|BACKUP_S3_[A-Z_]*|DB_FREE_MEMORY_MB|DB_PAID_MEMORY_MB|APP_FREE_MEMORY_MB|APP_PAID_MEMORY_MB|ROUTER_MEMORY_MB|HTTP_ROUTER_MEMORY_MB|DASHBOARD_DIR|[A-Z_]*_TLS_(CERT|KEY)_FILE)='
+  local machine='^(DATABASE_URL|MIGRATION_DATABASE_URL|DB_MAX_CONNECTIONS|TRUSTED_PROXIES|FLEET_(OVERLAY|INSTANCE)_CIDR|AGENT_[A-Z_]*|ROUTER_CONTROL_ADDR|COMPUTE_SANDBOX|BACKUP_S3_[A-Z_]*|STORAGE_LOCAL_ENDPOINT|DB_FREE_MEMORY_MB|DB_PAID_MEMORY_MB|APP_FREE_MEMORY_MB|APP_PAID_MEMORY_MB|ROUTER_MEMORY_MB|HTTP_ROUTER_MEMORY_MB|DASHBOARD_DIR|[A-Z_]*_TLS_(CERT|KEY)_FILE)='
   {
     echo "# Written by oxarium-install restore from the backup of $RESTORE_CREATED_AT. Secrets: keep this file 0600."
     grep -E "$machine" "$env"

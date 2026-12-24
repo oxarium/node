@@ -47,7 +47,11 @@ jobs:
           git diff --exit-code -- THIRD-PARTY-NOTICES.md ||
             { echo "::error::THIRD-PARTY-NOTICES.md is out of date: regenerate it (scripts/third_party.py)"; exit 1; }
       - name: Shell scripts
-        run: shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh dev/ci-gvisor-runtime.sh
+        run: >-
+          shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh
+          dist/selfhost/test-storage-root.sh dev/ci-gvisor-runtime.sh
+      - name: The storage's root secret follows backend.env
+        run: sudo dist/selfhost/test-storage-root.sh
 
   deny:
     runs-on: ubuntu-24.04

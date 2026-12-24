@@ -1,0 +1,60 @@
+[Unit]
+Description=Oxarium object storage on this server (backups, WAL archive, logs)
+Documentation=https://github.com/oxarium/oxarium/blob/main/docs/install.md
+# Started by a connection to oxarium-storage.socket; exits 60 s after the last one.
+Requires=oxarium-storage.socket
+After=oxarium-storage.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=oxarium-storage
+Group=oxarium-storage
+# One line, from which every key's secret is derived: all it gets of the control plane's settings
+# (oxarium-install writes the file from backend.env). No file, no start: systemd says so; an empty
+# or a wrong one: the storage does.
+LoadCredential=storage.root:/etc/oxarium/storage.root
+ExecStart=/opt/oxarium/current/oxarium-backend storage
+StateDirectory=oxarium/storage
+StateDirectoryMode=0700
+# After a crash the socket waits these seconds instead of starting it in a loop, and longer each
+# time (systemd 254).
+Restart=on-failure
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
+# It ends the requests it has, for 20 s at most.
+TimeoutStopSec=30
+# It shares the server with the databases it serves.
+CPUWeight=50
+IOWeight=50
+MemoryMax=128M
+TasksMax=32
+LimitNOFILE=8192
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# The socket comes from systemd: it opens no connection of its own, anywhere.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

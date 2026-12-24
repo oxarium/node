@@ -1,0 +1,18 @@
+[Unit]
+Description=Oxarium object storage on this server (listens; the storage runs only while it is used)
+Documentation=https://github.com/oxarium/oxarium/blob/main/docs/install.md
+# Installed only with oxarium-install --own-storage, which writes the address and the ranges that
+# may connect into oxarium-storage.socket.d/address.conf: the instance bridge's gateway, port 3900,
+# never the public address. The node agent lets only database instances reach it from the bridge.
+# At boot the agent brings the bridge up later than this socket.
+
+[Socket]
+FreeBind=yes
+NoDelay=yes
+Backlog=256
+Service=oxarium-storage.service
+# Accepted connections keep the socket's address rules.
+IPAddressDeny=any
+
+[Install]
+WantedBy=sockets.target
