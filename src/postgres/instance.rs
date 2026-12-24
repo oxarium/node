@@ -1797,6 +1797,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     async fn converge_running(&mut self, d: &PgDesired) {
+        // Bench builds only: a changed line in the bench file is a change of the files.
+        if files::bench_changed(&d.spec.database_id) {
+            self.files_dirty = true;
+        }
         if self.files_dirty {
             // The limit and the guarantee are written to the running task: a change restarts nothing.
             if let Some(c) = &self.container {

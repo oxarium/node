@@ -431,6 +431,20 @@ fn parse_bench_wal(text: &str, database_id: &str) -> Option<BenchWal> {
     fallback
 }
 
+/// Whether this database's bench line differs from the last time it was asked: then its files are
+/// written again (and Postgres reloads), as after a change of its spec.
+pub fn bench_changed(database_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<String, Option<BenchWal>>>> = OnceLock::new();
+    let now = bench_wal(database_id);
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    match seen.insert(database_id.to_owned(), now.clone()) {
+        Some(before) => before != now,
+        None => false,
+    }
+}
+
 /// [`walg_config`] with a bench line's upload concurrency and guard.
 pub fn bench_walg_config(config: String, database_id: &str) -> String {
     let Some(bench) = bench_wal(database_id) else { return config };
