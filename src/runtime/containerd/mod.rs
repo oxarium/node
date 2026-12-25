@@ -75,8 +75,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// its caller and can leave the shim and bundle behind (the task is gone
 /// from `Get` but `Create` reports it as existing).
 const DELETE_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long the runtime may take to note a kill the kernel already did
-/// (`cgroup.kill`): its answer only keeps its books right.
+/// How long the runtime may take to note an end that came from the kernel
+/// (`cgroup.kill`, an OOM): its answer only keeps its books right.
 const KILL_NOTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a task has to be gone after SIGKILL.
 const KILLED_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -591,24 +591,32 @@ impl Containerd {
         if let Some(direct) = self.direct_task(container_id) {
             return direct.delete(container_id).await;
         }
-        match with_timeout(
-            DELETE_TIMEOUT,
-            self.tasks().delete(tasks::DeleteTaskRequest { container_id: container_id.to_owned() }),
-        )
-        .await
-        {
-            Ok(_) => {
-                // The shim unmounted the root filesystem. The kernel leaves
-                // its mark of a volatile mount behind also then; only a
-                // mount that nobody ended may keep it (see `start`).
-                if let Ok(mounts) = self.rootfs_mounts(container_id).await {
-                    clear_volatile_marker(&mounts, container_id);
+        let mut again = true;
+        loop {
+            match with_timeout(
+                DELETE_TIMEOUT,
+                self.tasks().delete(tasks::DeleteTaskRequest { container_id: container_id.to_owned() }),
+            )
+            .await
+            {
+                Ok(_) => break,
+                Err(RuntimeError::NotFound(_)) => return Ok(()),
+                // A sandbox is "stopped" for runsc as soon as it is gone; its shim
+                // notes the end some milliseconds later and deletes nothing before.
+                Err(RuntimeError::Other(m)) if again && m.contains("cannot delete a running") => {
+                    again = false;
+                    self.wait_exit(container_id, KILL_NOTE_TIMEOUT).await;
                 }
-                Ok(())
+                Err(e) => return Err(e),
             }
-            Err(RuntimeError::NotFound(_)) => Ok(()),
-            Err(e) => Err(e),
         }
+        // The shim unmounted the root filesystem. The kernel leaves its mark of
+        // a volatile mount behind also then; only a mount that nobody ended may
+        // keep it (see `start`).
+        if let Ok(mounts) = self.rootfs_mounts(container_id).await {
+            clear_volatile_marker(&mounts, container_id);
+        }
+        Ok(())
     }
 
     fn resolver_for(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Option<RegistryResolver> {
