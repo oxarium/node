@@ -466,13 +466,17 @@ pub const RELOAD: &str = "SELECT pg_reload_conf()";
 pub const PENDING_RESTART: &str =
     "SELECT coalesce(string_agg(name, ',' ORDER BY name), '') FROM pg_settings WHERE pending_restart";
 
-/// Closes every tenant session (used before a move and when the quota is
-/// exceeded, so sessions pick up the new defaults).
+/// Closes every tenant session (used before a move, and when the database becomes read-only or
+/// writable again, so sessions pick up the new defaults).
 pub const TERMINATE_TENANTS: &str = "SELECT count(pg_terminate_backend(pid))::text FROM pg_stat_activity \
     WHERE backend_type = 'client backend' AND usename IS DISTINCT FROM 'postgres' AND pid <> pg_backend_pid()";
 
 pub const QUOTA_ON: &str = "ALTER DATABASE main SET default_transaction_read_only = on";
 pub const QUOTA_OFF: &str = "ALTER DATABASE main RESET default_transaction_read_only";
+/// Whether [`QUOTA_ON`] is in force. It is part of the database: a backup brings it back.
+pub const QUOTA_STATE: &str = "SELECT EXISTS (SELECT 1 FROM pg_db_role_setting s \
+    JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = 'main' AND s.setrole = 0 \
+    AND 'default_transaction_read_only=on' = ANY (s.setconfig))::text";
 
 /// `postgres.system_migration`: one transaction, recorded by name.
 /// Returns (check, apply) — the check runs first on the same session.

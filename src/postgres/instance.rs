@@ -386,6 +386,9 @@ struct Persisted {
     sql_hash: Option<String>,
     /// What [`Actor::converge_data_api`] last applied (a hash of the `data_api` field).
     data_api_hash: Option<String>,
+    /// Whether the report's `over_quota` is in the database. Not so at first: a restored one is as
+    /// read-only as its source was.
+    quota_told: bool,
     restore_done: bool,
     #[serde(with = "time::serde::rfc3339::option")]
     last_backup_at: Option<OffsetDateTime>,
@@ -756,6 +759,24 @@ where
         removed(walg(Step::Remove(name.clone())).await);
     }
     again
+}
+
+/// Makes `main` read-only (`over`) or writable, unless it is so already; `before` is what the
+/// instance reported until now. Returns whether anything changed.
+///
+/// A session keeps the default it began with, and a router keeps sessions for as long as somebody
+/// uses them. So the tenant's end both ways: otherwise a busy app could not write after the
+/// database could.
+pub(super) async fn tell_quota(c: &mut PgConn, over: bool, before: bool) -> Result<bool, PgError> {
+    let is = c.query_one(sql::QUOTA_STATE, SQL_TIMEOUT).await?.as_deref() == Some("true");
+    if is != over {
+        c.query(if over { sql::QUOTA_ON } else { sql::QUOTA_OFF }, SQL_TIMEOUT).await?;
+    }
+    let changed = is != over || before != over;
+    if changed {
+        c.query(sql::TERMINATE_TENANTS, SQL_TIMEOUT).await?;
+    }
+    Ok(changed)
 }
 
 fn owned_secrets(spec: &PostgresSpec) -> Vec<String> {
@@ -2665,27 +2686,22 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.save().await;
         }
         let over = used >= limit || disk_full;
-        if over == self.persisted.report.over_quota {
+        let before = self.persisted.report.over_quota;
+        if over == before && self.persisted.quota_told {
             return;
         }
         let Ok(mut c) = self.connect(sql::ADMIN_DB).await else { return };
-        let result = if over {
-            match c.query(sql::QUOTA_ON, SQL_TIMEOUT).await {
-                Ok(_) => c.query(sql::TERMINATE_TENANTS, SQL_TIMEOUT).await.map(drop),
-                Err(e) => Err(e),
-            }
-        } else {
-            c.query(sql::QUOTA_OFF, SQL_TIMEOUT).await.map(drop)
-        };
+        let result = tell_quota(&mut c, over, before).await;
         c.close().await;
         match result {
-            Ok(()) => {
-                if over {
+            Ok(changed) => {
+                if changed && over {
                     tracing::warn!(instance = %self.id, used, limit, "volume over its write limit: database is read-only");
-                } else {
+                } else if changed {
                     tracing::info!(instance = %self.id, used, limit, "volume back under its write limit: database is writable");
                 }
                 self.persisted.report.over_quota = over;
+                self.persisted.quota_told = true;
                 self.save().await;
             }
             Err(e) => tracing::warn!(instance = %self.id, error = %e, "cannot apply the quota state"),

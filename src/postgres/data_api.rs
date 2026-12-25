@@ -1192,7 +1192,7 @@ mod tests {
 
         use super::super::*;
         use super::{spec, spec_with};
-        use crate::postgres::instance::parse_activity;
+        use crate::postgres::instance::{parse_activity, tell_quota};
         use crate::postgres::spec::PostgresSpec;
         use crate::postgres::sql;
         use crate::postgres::wire::{PgConn, PgError};
@@ -2387,6 +2387,7 @@ mod tests {
                 sql::TERMINATE_TENANTS,
                 sql::QUOTA_ON,
                 sql::QUOTA_OFF,
+                sql::QUOTA_STATE,
                 sql::VERIFY_STATEMENT_TIMEOUT,
                 sql::VERIFY_TABLES,
                 sql::VERIFY_LARGEST,
@@ -2410,6 +2411,33 @@ mod tests {
             busy.abort();
             assert_eq!(running.len(), 1, "{running:?}");
             assert_eq!((running[0].usename.as_str(), running[0].queryid.is_some()), ("migration", true));
+        }
+
+        /// Without room `main` takes no writes, and with room again it does so for everybody, also
+        /// where a restored instance finds what its source said.
+        #[tokio::test]
+        async fn a_database_is_read_only_while_it_has_no_room() {
+            let Some(pg) = Server::start().await else { return };
+            let mut agent = pg.su_db(sql::ADMIN_DB).await;
+            let mut before = pg.tenant().await;
+            ok(&mut before, "CREATE TABLE room (x int)").await;
+            // A new instance asks once: there is nothing to change, and nobody is disturbed.
+            assert!(!tell_quota(&mut agent, false, false).await.unwrap());
+            ok(&mut before, "INSERT INTO room VALUES (1)").await;
+
+            assert!(tell_quota(&mut agent, true, false).await.unwrap());
+            assert!(before.query("SELECT 1", T).await.is_err(), "it could still write");
+            let mut during = pg.tenant().await;
+            let refused = during.query("INSERT INTO room VALUES (2)", T).await.unwrap_err();
+            assert_eq!(refused.code(), Some("25006"), "{refused}");
+            assert!(!tell_quota(&mut agent, true, true).await.unwrap());
+            ok(&mut during, "SELECT x FROM room").await;
+
+            // Restored from this moment on a server with room: the new instance reported nothing.
+            assert!(tell_quota(&mut agent, false, false).await.unwrap());
+            assert!(during.query("SELECT 1", T).await.is_err(), "it would stay read-only");
+            ok(&mut pg.tenant().await, "INSERT INTO room VALUES (3)").await;
+            assert!(!tell_quota(&mut agent, false, false).await.unwrap());
         }
 
         /// H11: what a migration with many GRANTs costs in a large database. Run after changes to
