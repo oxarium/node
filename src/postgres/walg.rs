@@ -14,14 +14,15 @@ use crate::runtime::ExecRequest;
 
 const MAX_OUTPUT: usize = 256 * 1024;
 
+/// The environment of a program started in the container: it gets none of the image's, not even
+/// `PATH`.
+pub const EXEC_ENV: [&str; 3] =
+    ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin", "HOME=/tmp", "TMPDIR=/tmp"];
+
 fn exec(mode: BackupMode, args: &[&str], timeout: Duration) -> ExecRequest {
     let mut argv = vec![WALG.to_owned(), "--config".to_owned(), WALG_CONFIG.to_owned()];
     argv.extend(args.iter().map(|a| (*a).to_owned()));
-    let mut env = vec![
-        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin".to_owned(),
-        "HOME=/tmp".to_owned(),
-        "TMPDIR=/tmp".to_owned(),
-    ];
+    let mut env = EXEC_ENV.map(str::to_owned).to_vec();
     env.extend(walg_env(mode).iter().map(|v| (*v).to_owned()));
     ExecRequest { args: argv, env, uid: PG_UID, gid: PG_GID, cwd: "/tmp".to_owned(), timeout, max_output: MAX_OUTPUT }
 }

@@ -1611,31 +1611,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let Some(layout) = &self.layout else { return Err("no volume".into()) };
         let Some(c) = &self.container else { return Err("no container".into()) };
         let host = layout.state(FILE);
-        let request = crate::runtime::ExecRequest {
-            args: [
-                "pg_dump",
-                "-h",
-                files::SOCKET_DIR,
-                "-U",
-                "postgres",
-                "-Fc",
-                "--no-owner",
-                "--no-privileges",
-                "-d",
-                "main",
-                "-f",
-                &format!("{}/state/{FILE}", files::MOUNT),
-            ]
-            .iter()
-            .map(|a| (*a).to_owned())
-            .collect(),
-            env: Vec::new(),
-            uid: files::PG_UID,
-            gid: files::PG_GID,
-            cwd: "/tmp".into(),
-            timeout: Duration::from_secs(6 * 3600),
-            max_output: 4096,
-        };
+        let request = pg_dump(&format!("{}/state/{FILE}", files::MOUNT));
         let out = self.ctx.runtime.exec(&c.id, request).await.map_err(|e| format!("pg_dump: {e}"))?;
         let result = async {
             if out.exit_code != 0 {
@@ -2796,6 +2772,33 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 }
 
+/// `pg_dump` of `main` into the file `to` of the container.
+fn pg_dump(to: &str) -> crate::runtime::ExecRequest {
+    let args = [
+        "/usr/lib/postgresql/18/bin/pg_dump",
+        "-h",
+        files::SOCKET_DIR,
+        "-U",
+        "postgres",
+        "-Fc",
+        "--no-owner",
+        "--no-privileges",
+        "-d",
+        "main",
+        "-f",
+        to,
+    ];
+    crate::runtime::ExecRequest {
+        args: args.map(str::to_owned).to_vec(),
+        env: walg::EXEC_ENV.map(str::to_owned).to_vec(),
+        uid: files::PG_UID,
+        gid: files::PG_GID,
+        cwd: "/tmp".into(),
+        timeout: Duration::from_secs(6 * 3600),
+        max_output: 4096,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2813,6 +2816,15 @@ mod tests {
     }
 
     use super::*;
+
+    /// An exec gets nothing of the image's environment: without a `PATH` of its own, a program
+    /// without its folder is not found.
+    #[test]
+    fn a_dump_says_where_its_program_is() {
+        let request = pg_dump("/var/lib/postgresql/state/backup.dump");
+        assert!(request.args[0].starts_with('/'), "{:?}", request.args);
+        assert!(request.env.iter().any(|v| v.starts_with("PATH=/")), "{:?}", request.env);
+    }
 
     #[test]
     fn a_failed_data_api_change_is_tried_again_once_a_minute() {
