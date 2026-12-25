@@ -2254,12 +2254,20 @@ platform_run() { # key args...
     "$PREFIX/current/oxarium-backend" platform-backup "$@"
 }
 
-# Waits for a run of the timer that is under way (a dump never runs beside a migration).
+# Whether a run is under way, the timer's or one by hand. The timer's unit is a oneshot: while it runs it is
+# "activating", and never "active".
+platform_backup_runs() {
+  [ -n "$(systemctl list-units --plain --no-legend --state=activating,active,deactivating \
+    'oxarium-platform-backup*.service' 2>/dev/null)" ]
+}
+# Waits for a run that is under way (a dump never runs beside a migration).
 platform_wait_idle() {
+  platform_backup_runs || return 0
+  log "waiting for a platform backup that is under way"
   local deadline=$((SECONDS + 3600))
-  while systemctl is-active -q oxarium-platform-backup.service 2>/dev/null; do
-    [ $SECONDS -lt $deadline ] || die "a platform backup has run for an hour (journalctl -u oxarium-platform-backup)"
-    sleep 2
+  while platform_backup_runs; do
+    [ $SECONDS -lt $deadline ] || die "a platform backup has run for an hour (journalctl -u 'oxarium-platform-backup*')"
+    sleep 1
   done
 }
 
