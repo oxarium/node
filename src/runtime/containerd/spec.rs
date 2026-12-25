@@ -530,6 +530,17 @@ mod tests {
             built.pointer("/process/rlimits"),
             Some(&json!([{ "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 }]))
         );
+        // So has the Data API's service, locked down as it is, and nothing else of a router's.
+        let mut data = request.clone();
+        data.locked_down = true;
+        data.spec.identity = Some(ServiceIdentity::Data);
+        let built = build(&data, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let room = (64u64 << 20) + socket_memory_bytes();
+        assert_eq!(built.pointer("/linux/resources/memory"), Some(&json!({ "limit": room, "swap": room })));
+        assert_eq!(built.pointer("/process/capabilities/bounding"), Some(&json!([])));
+        assert_eq!(built.pointer("/process/capabilities/ambient"), Some(&json!([])));
+        assert_eq!(built.pointer("/root/readonly"), Some(&json!(true)));
         for (identity, kind) in [
             (Some(ServiceIdentity::DbRouter), crate::runtime::WorkloadKind::Container),
             (Some(ServiceIdentity::HttpRouter), crate::runtime::WorkloadKind::App),
@@ -613,6 +624,8 @@ mod tests {
         let spec = build(&pg, &image(), &ProcessIdentity { uid: 999, gid: 999 }, "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.pointer("/process/capabilities/effective"), Some(&json!([])));
+        // Its limit is its own: only what has an identity gets room beside it.
+        assert_eq!(spec.pointer("/linux/resources/memory/limit"), Some(&json!(64u64 << 20)));
         // A database goes after an app when the kernel has to end something.
         assert_eq!(spec.pointer("/process/oomScoreAdj"), Some(&json!(300)));
         assert!(spec.pointer("/linux/resources/unified").is_none());
