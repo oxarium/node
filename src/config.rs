@@ -56,9 +56,9 @@ pub struct Config {
     pub instance_hosts: Vec<(String, Ipv4Addr)>,
     /// Port of the wake API on the overlay address (0 disables it).
     pub wake_port: u16,
-    /// `local_storage_port`: a local object storage (self-host, without a bucket elsewhere) listens
-    /// on the bridge gateway on this port; the agent keeps the bridge up from the start and lets
-    /// only postgres instances and builds reach it. Unset: no such port is opened.
+    /// `local_storage_port`: a local object storage (self-host `--local-s3`) listens on the
+    /// bridge gateway on this port; the agent keeps the bridge up from the start and lets only
+    /// postgres instances reach it. Unset: no such port is opened.
     pub local_storage_port: Option<u16>,
     /// Filesystem whose usage is reported (containerd's root).
     pub disk_path: PathBuf,

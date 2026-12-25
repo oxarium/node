@@ -35,10 +35,9 @@
 //!   frame, whatever their `ingress_from` says. IPv6 is not forwarded
 //!   between instances at all (they have no IPv6 addresses beyond
 //!   link-local ones);
-//! * with a local object storage (`local_storage_port`, a self-hosted server without a bucket
-//!   elsewhere), its port on the bridge gateway is open to the node's postgres instances (WAL-G of
-//!   their backups and WAL archive) and its builds (presigned URLs: their source and their result)
-//!   only, and closed on every interface but `lo` and the bridge;
+//! * with a local object storage (`local_storage_port`, self-host `--local-s3`), its port on
+//!   the bridge gateway is open to the node's postgres instances only (WAL-G of their backups
+//!   and WAL archive) and closed on every interface but `lo` and the bridge;
 //! * connections opened from sockets carrying the agent's probe mark get
 //!   that mark as their conntrack mark, so the idle rule can tell the
 //!   agent's own health probes from clients ([`super::conntrack`]).
@@ -73,21 +72,18 @@ pub struct Policy {
     pub local_storage_port: Option<u16>,
 }
 
-/// The local object storage's rules (inet input): the postgres instances and the builds of this
-/// node reach it on the bridge gateway, nothing reaches it from another interface. Other instances
-/// fall to the bridge's default drop.
+/// The local object storage's rules (inet input): the postgres instances of this node reach it
+/// on the bridge gateway, nothing reaches it from another interface. Other instances fall to the
+/// bridge's default drop.
 fn storage_rules(p: &Policy) -> String {
     let mut input = String::new();
     let (Some(port), Some(gateway)) = (p.local_storage_port, p.instance_subnet.nth(1)) else { return input };
     let br = BRIDGE_INTERFACE;
-    let databases = p.rules.postgres.iter().map(|pg| pg.address);
-    let builds = p.rules.apps.iter().filter(|app| app.local_storage).map(|app| app.address);
-    let clients: Vec<Ipv4Addr> = databases.chain(builds).collect();
-    if !clients.is_empty() {
-        let clients = addresses(clients);
+    if !p.rules.postgres.is_empty() {
+        let databases = addresses(p.rules.postgres.iter().map(|pg| pg.address));
         let _ = writeln!(
             input,
-            "\t\tiifname \"{br}\" ip saddr {clients} ip daddr {gateway} tcp dport {port} accept comment \"local storage: databases and builds\""
+            "\t\tiifname \"{br}\" ip saddr {databases} ip daddr {gateway} tcp dport {port} accept comment \"local storage: database instances\""
         );
     }
     let _ = writeln!(
@@ -483,7 +479,6 @@ mod tests {
             group: group.to_owned(),
             ingress_from: ingress.iter().map(|c| net(c)).collect(),
             egress_routers: routers.iter().map(|r| Ipv4Addr::from(*r)).collect(),
-            local_storage: false,
         }
     }
 
@@ -493,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn local_storage_only_from_databases_and_builds_on_the_bridge() {
+    fn local_storage_only_from_postgres_instances_on_the_bridge() {
         let off = ruleset(&app_policy());
         assert!(!off.contains("local storage"), "no rule without the setting");
 
@@ -511,13 +506,6 @@ mod tests {
         assert!(text.contains(
             "iifname \"oxarium-br0\" counter drop comment \"instances may not open connections to the node\""
         ));
-
-        // A build is, before the drop that keeps it from everything else on the node.
-        p.rules.apps.push(AppRules { local_storage: true, tcp_ports: vec![], ..app(31, "build", &[], &[]) });
-        let text = ruleset(&p);
-        let accept =
-            "iifname \"oxarium-br0\" ip saddr { 10.96.7.12, 10.96.7.31 } ip daddr 10.96.7.1 tcp dport 3900 accept";
-        assert!(at(&text, accept) < at(&text, "app: only its routers and public ports on the node"));
 
         // No postgres instance: nothing is accepted, the port stays closed elsewhere.
         let mut none = policy(InstanceRules::default());

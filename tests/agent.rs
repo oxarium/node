@@ -22,7 +22,6 @@ use oxarium_node::agent::daemon::{Exit, run_with};
 use oxarium_node::agent::join::{JoinArgs, join};
 use oxarium_node::config::Config;
 use oxarium_node::identity::WireguardKey;
-use oxarium_node::network::AppRules;
 use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -775,9 +774,11 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
     assert_eq!((b["app"]["exit_code"].as_u64(), b["build"]["phase"].as_str()), (Some(0), Some("done")));
     assert!(b["build"]["failure"].is_null(), "{b}");
     let rules = network.rules().unwrap_or_else(|| panic!("no rules"));
-    let alone = |a: &AppRules| a.group == "build" && a.egress_routers.is_empty() && a.ingress_from.is_empty();
-    assert!(rules.apps.iter().any(alone), "{:?}", rules.apps);
-    assert!(rules.apps.iter().all(|a| a.local_storage == (a.group == "build")), "only the build: {:?}", rules.apps);
+    assert!(
+        rules.apps.iter().any(|a| a.group == "build" && a.egress_routers.is_empty() && a.ingress_from.is_empty()),
+        "{:?}",
+        rules.apps
+    );
     let i = reported_instance(&cp, &node, bad).unwrap_or_default();
     assert!(i["message"].as_str().is_some_and(|m| m.starts_with("invalid_spec")), "{i}");
 

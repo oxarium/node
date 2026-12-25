@@ -70,8 +70,6 @@ pub struct AppRules {
     pub group: String,
     pub ingress_from: Vec<Ipv4Net>,
     pub egress_routers: Vec<Ipv4Addr>,
-    /// Reaches the node's local object storage: a build, for its source and its result.
-    pub local_storage: bool,
 }
 
 /// Firewall rules that depend on the instances (in addition to the node
