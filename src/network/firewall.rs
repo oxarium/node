@@ -36,7 +36,9 @@
 //!   frame, whatever their `ingress_from` says. IPv6 is not forwarded
 //!   between instances at all (they have no IPv6 addresses beyond
 //!   link-local ones). One that an earlier agent process left, and that is
-//!   removed, is an isolated app without `ingress_from` and routers;
+//!   removed, is an isolated app without `ingress_from` and routers. One
+//!   that it left and whose entry is refused runs on with the nodes in place
+//!   of both lists: the edges and the DB routers are there;
 //! * an instance with `egress_to` (contract "Data API service") opens new connections to the
 //!   listed addresses and TCP ports only: no internet, no DNS, no other instance, nothing of
 //!   this node's or another node's. These rules come first in every chain, before anything
@@ -238,6 +240,13 @@ fn app_rules(p: &Policy) -> (String, String, String) {
         let routers = addresses(app.egress_routers.iter().copied());
         let _ = writeln!(forward, "\t\tip saddr {} ip daddr {routers} tcp dport {{ 80, 5432 }} accept", app.address);
     }
+    for app in apps.iter().filter(|a| a.every_node) {
+        let _ = writeln!(
+            forward,
+            "\t\tip saddr {} ip daddr {} tcp dport {{ 80, 5432 }} accept",
+            app.address, p.overlay_cidr
+        );
+    }
     if let Some(dns) = &dns {
         let rule = format!("ip saddr {all} ip daddr {dns} meta l4proto {{ tcp, udp }} th dport 53 accept");
         let _ = writeln!(forward, "\t\t{rule}");
@@ -249,8 +258,11 @@ fn app_rules(p: &Policy) -> (String, String, String) {
     );
 
     // The node itself: only when it is one of the instance's routers.
-    let here: Vec<Ipv4Addr> =
-        apps.iter().filter(|a| a.egress_routers.contains(&p.overlay_address)).map(|a| a.address).collect();
+    let here: Vec<Ipv4Addr> = apps
+        .iter()
+        .filter(|a| a.every_node || a.egress_routers.contains(&p.overlay_address))
+        .map(|a| a.address)
+        .collect();
     if !here.is_empty() {
         let here = addresses(here);
         let _ = writeln!(
@@ -283,6 +295,9 @@ fn app_rules(p: &Policy) -> (String, String, String) {
     // Inbound: the listed ports from `ingress_from`.
     for app in apps {
         let a = app.address;
+        if app.every_node {
+            let _ = writeln!(forward, "\t\tip daddr {a} iifname \"{wg}\" ip saddr {} accept", p.overlay_cidr);
+        }
         if app.ingress_from.is_empty() {
             continue;
         }
@@ -577,6 +592,7 @@ mod tests {
             group: group.to_owned(),
             ingress_from: ingress.iter().map(|c| net(c)).collect(),
             egress_routers: routers.iter().map(|r| Ipv4Addr::from(*r)).collect(),
+            every_node: false,
         }
     }
 
@@ -800,6 +816,21 @@ mod tests {
         let b_from = at(bridge, &format!("ether type ip ip saddr {all} counter drop"));
         let b_pg = at(bridge, "ether type ip ip daddr 10.96.7.12 tcp dport 5432");
         assert!(b_group < b_in && b_in < b_to && b_to < b_from && b_from < b_pg);
+    }
+
+    #[test]
+    fn an_app_whose_lists_nobody_knows_speaks_with_the_nodes() {
+        let mut policy = app_policy();
+        policy.rules.apps.push(AppRules { every_node: true, ..app(10, "left", &[], &[]) });
+        let text = ruleset(&policy);
+        let (inet, bridge) = text.split_at(at(&text, "table bridge oxarium_node {"));
+        let all = "{ 10.96.7.5, 10.96.7.6, 10.96.7.9, 10.96.7.10 }";
+        let from = at(inet, "ip daddr 10.96.7.10 iifname \"oxarium0\" ip saddr 10.90.0.0/16 accept");
+        assert!(from < at(inet, &format!("ip daddr {all} counter drop comment \"app: only ingress_from")));
+        let to = at(inet, "ip saddr 10.96.7.10 ip daddr 10.90.0.0/16 tcp dport { 80, 5432 } accept");
+        assert!(to < at(inet, &format!("ip saddr {all} ip daddr {{ 10.90.0.0/16, 10.96.0.0/12 }} counter drop")));
+        at(inet, "ip saddr { 10.96.7.6, 10.96.7.10 } ip daddr 10.90.0.7 tcp dport { 80, 5432 } jump host_ports");
+        assert!(!bridge.contains("ip daddr 10.96.7.10"), "nothing on the bridge is accepted for it");
     }
 
     /// On a single server the apps' own API, the sign-in hosts and the console are on the node's

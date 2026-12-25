@@ -109,8 +109,8 @@ jobs:
       # The firewall on a real kernel: a restarted agent leaves its rules in place until the
       # instances' rules are known, rules that another program deletes are back at once, what a Data
       # API instance reaches, seen from inside it, and that apps an earlier agent left are closed
-      # while they go (network namespaces wired as the agent wires them; only these test binaries
-      # run under sudo).
+      # while they go, or speak with the nodes only when their entry is refused (network namespaces
+      # wired as the agent wires them; only these test binaries run under sudo).
       - name: Firewall on a real kernel
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
@@ -120,7 +120,8 @@ jobs:
             a_restarted_agent_never_opens_the_firewall a_firewall_deleted_by_another_program_is_back_at_once
           cargo test --locked --test firewall -- --ignored --exact --test-threads=1 \
             a_data_instance_reaches_what_it_lists_and_nothing_else \
-            what_an_earlier_agent_left_is_closed_while_it_goes
+            what_an_earlier_agent_left_is_closed_while_it_goes \
+            a_refused_app_that_an_earlier_agent_left_speaks_with_the_nodes_only
 
   # What the agent asks of a gVisor sandbox holds, read from the kernel: memory.oom.group and
   # oom_score_adj after a start, a stop of a sandbox that does not answer, the end of one that

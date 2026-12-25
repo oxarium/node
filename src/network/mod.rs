@@ -70,6 +70,8 @@ pub struct AppRules {
     pub group: String,
     pub ingress_from: Vec<Ipv4Net>,
     pub egress_routers: Vec<Ipv4Addr>,
+    /// Nobody knows its lists: every node stands for them, in on all ports and out to 80 and 5432.
+    pub every_node: bool,
 }
 
 /// An instance with `egress_to` (contract "Data API service").

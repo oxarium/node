@@ -3,7 +3,8 @@
 //! internet, no DNS, no other instance, no `control`, none of the agent's own ports), only the
 //! nodes reach it, and only it reaches the DB router's `data` listener (contract "Data API
 //! service"). And an app that an earlier agent process left, and that is not wanted any more, is
-//! closed while it goes, beside one that stays and answers.
+//! closed while it goes, beside one that stays and answers; one whose entry is refused runs on and
+//! speaks with the nodes only.
 //!
 //! The node, its instances, another node and the internet are network namespaces wired as the
 //! agent wires them (bridge `oxarium-br0`, overlay interface `oxarium0`); the ruleset is the
@@ -27,7 +28,7 @@ use oxarium_node::network::firewall::{Policy, ruleset};
 use oxarium_node::network::{InstanceRules, RestrictedRules};
 use oxarium_node::runtime::WorkloadKind;
 use oxarium_node::validate::{EgressTarget, HostInterface, HostPort, Ipv4Net};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const NODE: &str = "oxafw-node";
 const DATA: &str = "oxafw-data";
@@ -143,7 +144,16 @@ impl Lab {
         lab.listen(DATA, &["tcp:10.96.7.20:8080"]);
         lab.listen(OTHER, &["tcp:10.96.7.21:8080"]);
         lab.listen(APP, &["tcp:10.96.7.22:8080"]);
-        lab.listen(PEER, &["tcp:10.90.0.1:8443", "tcp:10.90.0.3:7433", "tcp:10.90.0.3:22", "tcp:10.96.8.5:8080"]);
+        lab.listen(
+            PEER,
+            &[
+                "tcp:10.90.0.1:8443",
+                "tcp:10.90.0.3:7433",
+                "tcp:10.90.0.3:5432",
+                "tcp:10.90.0.3:22",
+                "tcp:10.96.8.5:8080",
+            ],
+        );
         lab.listen(INET, &["tcp:203.0.113.2:443", "udp:203.0.113.2:53"]);
         lab
     }
@@ -392,29 +402,46 @@ fn a_data_instance_reaches_what_it_lists_and_nothing_else() {
     assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy()));
 }
 
-/// An agent starts where an earlier one left two containers of this kind that nobody wants, and an
-/// app that is wanted. Every set of rules it applies until the first of the two is gone; they take
-/// two seconds to stop.
-async fn rules_while_two_go(kind: WorkloadKind) -> Vec<InstanceRules> {
+fn id(n: u8) -> String {
+    format!("0193eeee-0000-7000-8000-0000000000{n}")
+}
+
+/// An app that is wanted, with its port 8080 open to 10.90.0.3.
+fn serving(n: u8) -> Value {
+    let port = json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]);
+    app_instance(&id(n), 1, json!({ "ports": port }))
+}
+
+/// An agent starts where an earlier one left containers of these kinds, at 10.96.7.20 and on, and is
+/// told what to run; what is to go takes two seconds to stop. Every set of rules it applies until
+/// the step that `seen` names.
+async fn rules_where_one_left(
+    kinds: [WorkloadKind; 3],
+    wanted: Vec<Value>,
+    seen: impl Fn(&FakeRuntime, &FakeNetwork) -> Option<u64>,
+) -> Vec<InstanceRules> {
     let tmp = ok(tempfile::tempdir(), "tempdir");
     let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
     let config = node_config(&tmp.path().join("n"));
     let node = join_node(&cp, &config).await;
     let (runtime, network) = (Arc::new(FakeRuntime::default()), Arc::new(FakeNetwork::default()));
-    let id = |n: u8| format!("0193eeee-0000-7000-8000-0000000000{n}");
-    for (n, kind) in [(20, kind), (21, kind), (22, WorkloadKind::App)] {
+    for (n, kind) in (20..).zip(kinds) {
         runtime.left(kind, &id(n), Ipv4Addr::new(10, 96, 7, n));
     }
     runtime.drain_for(Duration::from_secs(2));
-    let port = json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]);
-    cp.set_instances(&node, vec![app_instance(&id(22), 1, json!({ "ports": port }))]);
+    cp.set_instances(&node, wanted);
     let agent = start_agent(&config, &runtime, &network);
-    let gone = eventually("the two are gone", Duration::from_secs(20), || {
+    let step = eventually("the agent's rules", Duration::from_secs(20), || seen(&runtime, &network)).await;
+    stop_agent(agent).await;
+    network.rules_until(step)
+}
+
+/// Until the first of two containers of this kind that nobody wants is gone, beside a wanted app.
+async fn rules_while_two_go(kind: WorkloadKind) -> Vec<InstanceRules> {
+    rules_where_one_left([kind, kind, WorkloadKind::App], vec![serving(22)], |runtime, _| {
         Some(runtime.removed_at(&id(20))?.min(runtime.removed_at(&id(21))?))
     })
-    .await;
-    stop_agent(agent).await;
-    network.rules_until(gone)
+    .await
 }
 
 /// Apps and plain containers (the Data API's) that an earlier agent process left, and that are not
@@ -465,5 +492,55 @@ async fn what_an_earlier_agent_left_is_closed_while_it_goes() {
         ));
         let InstanceRules { apps, restricted, .. } = policy.rules;
         assert!(wrong.is_empty(), "under {apps:?} and {restricted:?}:\n{}", wrong.join("\n"));
+    }
+}
+
+/// An app that an earlier agent process left and whose entry is refused now runs on. Nobody knows its
+/// ports and its routers: the nodes reach it, it reaches the DB routers on them, and there is
+/// nothing between it and any other instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+async fn a_refused_app_that_an_earlier_agent_left_speaks_with_the_nodes_only() {
+    let refused = app_instance(&id(20), 1, json!({ "isolation": 7 }));
+    let wanted = vec![refused, serving(21), serving(22)];
+    let mut given = rules_where_one_left([WorkloadKind::App; 3], wanted, |runtime, network| {
+        assert!(runtime.removed_at(&id(20)).is_none(), "it runs on");
+        (network.rules_until(u64::MAX).len() > 2).then_some(u64::MAX)
+    })
+    .await;
+    given.dedup();
+
+    let lab = Lab::build();
+    let (app, to_app) = ("10.96.7.20", "tcp:10.96.7.20:8080");
+    for rules in given {
+        let mut policy = policy();
+        policy.rules.apps = rules.apps;
+        policy.rules.restricted = rules.restricted;
+        Lab::load(&policy);
+        let mut wrong = expect(
+            &lab,
+            DATA,
+            &[
+                (app, "tcp:10.90.0.7:5432", true, "this node's DB router"),
+                (app, "tcp:10.90.0.3:5432", true, "another node's DB router"),
+                (app, "udp:10.96.7.1:53", true, "DNS"),
+                (app, "tcp:203.0.113.2:443", true, "the internet"),
+                (app, "tcp:10.90.0.7:7433", false, "another port of this node"),
+                (app, "tcp:10.90.0.3:22", false, "another port of another node"),
+                (app, "tcp:10.96.7.22:8080", false, "another app here"),
+                (app, "tcp:10.96.8.5:8080", false, "another node's instance"),
+            ],
+        );
+        wrong.extend(expect(&lab, NODE, &[("10.96.7.1", to_app, true, "from the edge on this node")]));
+        wrong.extend(expect(&lab, APP, &[("10.96.7.22", to_app, false, "from another app here")]));
+        wrong.extend(expect(
+            &lab,
+            PEER,
+            &[
+                ("10.90.0.3", to_app, true, "from the edge on another node"),
+                ("10.96.8.5", to_app, false, "from another node's instance"),
+            ],
+        ));
+        assert!(wrong.is_empty(), "under {:?}:\n{}", policy.rules.apps, wrong.join("\n"));
     }
 }

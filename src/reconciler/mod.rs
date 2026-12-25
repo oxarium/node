@@ -182,12 +182,12 @@ fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
         group: isolation.group.clone(),
         ingress_from: isolation.ingress_from.clone(),
         egress_routers: isolation.egress_routers.clone(),
+        every_node: false,
     })
 }
 
-/// The rules of an app that goes and whose own nobody knows, because an earlier agent process
-/// started it: in a group of its own, no instance and no other node connects to it, and it connects
-/// to none.
+/// The rules of an app whose own nobody knows, because an earlier agent process started it: in a
+/// group of its own, no instance and no other node connects to it, and it connects to none.
 fn closed_rules(id: &str, address: Ipv4Addr) -> AppRules {
     AppRules {
         address,
@@ -196,6 +196,7 @@ fn closed_rules(id: &str, address: Ipv4Addr) -> AppRules {
         group: format!("left/{id}"),
         ingress_from: Vec::new(),
         egress_routers: Vec::new(),
+        every_node: false,
     }
 }
 
@@ -1790,12 +1791,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         for (id, address, _) in new_apps {
             rules.apps.extend(desired.instances.iter().find(|d| &d.id == id).and_then(|d| app_rules(d, *address)));
         }
-        // One that an earlier agent process left and that goes from this pass on (`converge_apps`)
-        // is closed before that begins.
+        // One that an earlier agent process left is closed before its removal begins, in this pass
+        // (`converge_apps`). One that is left alone serves on: with the nodes, not with instances.
         let alone = left_alone(desired);
-        let left = left_apps.iter().filter(|(id, _)| !alone.contains(id.as_str()) && !self.apps.contains_key(*id));
-        for (id, workloads) in left {
-            rules.apps.extend(workloads.iter().filter_map(|w| w.address).map(|address| closed_rules(id, address)));
+        for (id, workloads) in left_apps.iter().filter(|(id, _)| !self.apps.contains_key(*id)) {
+            let every_node = alone.contains(id.as_str());
+            let addresses = workloads.iter().filter_map(|w| w.address);
+            rules.apps.extend(addresses.map(|address| AppRules { every_node, ..closed_rules(id, address) }));
         }
         rules.apps.retain(|r| !r.address.is_unspecified());
         rules.apps.sort();
