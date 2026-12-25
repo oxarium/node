@@ -35,7 +35,8 @@
 //!   this node's bridge or on the node itself. Instances of different isolation groups never exchange a
 //!   frame, whatever their `ingress_from` says. IPv6 is not forwarded
 //!   between instances at all (they have no IPv6 addresses beyond
-//!   link-local ones);
+//!   link-local ones). One that an earlier agent process left, and that is
+//!   removed, is an isolated app without `ingress_from` and routers;
 //! * an instance with `egress_to` (contract "Data API service") opens new connections to the
 //!   listed addresses and TCP ports only: no internet, no DNS, no other instance, nothing of
 //!   this node's or another node's. These rules come first in every chain, before anything

@@ -162,11 +162,14 @@ impl Drop for AppEntry {
     }
 }
 
-/// The databases that stay: the desired ones, and those whose entry is refused without asking to
-/// stop (what runs is left alone).
+/// Refused without an accepted spec, and not asked to stop: what runs under these ids is left alone.
+fn left_alone(desired: &DesiredState) -> HashSet<&str> {
+    desired.rejected.iter().filter(|r| !r.stopped).map(|r| r.id.as_str()).collect()
+}
+
+/// The databases that stay: the desired ones, and those that are left alone.
 fn kept_postgres(desired: &DesiredState) -> HashSet<&str> {
-    let refused = desired.rejected.iter().filter(|r| !r.stopped).map(|r| r.id.as_str());
-    desired.postgres.iter().map(|p| p.id.as_str()).chain(refused).collect()
+    desired.postgres.iter().map(|p| p.id.as_str()).chain(left_alone(desired)).collect()
 }
 
 /// The firewall rules of an isolated app instance.
@@ -180,6 +183,20 @@ fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
         ingress_from: isolation.ingress_from.clone(),
         egress_routers: isolation.egress_routers.clone(),
     })
+}
+
+/// The rules of an app that goes and whose own nobody knows, because an earlier agent process
+/// started it: in a group of its own, no instance and no other node connects to it, and it connects
+/// to none.
+fn closed_rules(id: &str, address: Ipv4Addr) -> AppRules {
+    AppRules {
+        address,
+        tcp_ports: Vec::new(),
+        udp_ports: Vec::new(),
+        group: format!("left/{id}"),
+        ingress_from: Vec::new(),
+        egress_routers: Vec::new(),
+    }
 }
 
 /// The rules of a plain instance with `egress_to` (contract "Data API service").
@@ -757,7 +774,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         // them before anything starts listening.
         let new_pg = self.allocate_postgres(&desired, &mut pg_by_instance, &mut used);
         let new_apps = self.allocate_apps(&desired, &mut app_by_instance, &mut used);
-        let rules_ok = self.apply_rules(&desired, &new_pg, &pg_by_instance, &new_apps, &by_instance).await;
+        let rules_ok =
+            self.apply_rules(&desired, &new_pg, &pg_by_instance, &new_apps, &app_by_instance, &by_instance).await;
 
         // Listed instances.
         let mut listed: HashSet<&str> = HashSet::new();
@@ -1561,7 +1579,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         observed: Vec<ObservedWorkload>,
     ) {
         let retiring = desired.is_none();
-        let rules = desired.and_then(|d| app_rules(d, address));
+        let rules = match desired {
+            Some(d) => app_rules(d, address),
+            None => Some(closed_rules(&id, address)),
+        };
         let handoff =
             desired.map(|d| AppDesired { generation: d.generation, run: d.desired, spec: Arc::new(d.spec.clone()) });
         let spawned = app_instance::spawn(self.app_ctx.clone(), id.clone(), address, handoff, observed);
@@ -1581,8 +1602,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         app_by_instance: HashMap<String, Vec<ObservedWorkload>>,
         rules_ok: bool,
     ) {
-        // Refused without an accepted spec, and not asked to stop: what runs is left alone.
-        let rejected: HashSet<&str> = desired.rejected.iter().filter(|r| !r.stopped).map(|r| r.id.as_str()).collect();
+        let alone = left_alone(desired);
         for (id, entry) in &mut self.apps {
             match desired.instances.iter().find(|d| &d.id == id && d.spec.is_app()) {
                 Some(d) if !entry.retiring => {
@@ -1604,7 +1624,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 Some(_) => {}
                 // An invalid new spec never touches a running instance: it
                 // keeps its last valid spec (the instance reports failed).
-                None if rejected.contains(id.as_str()) => {}
+                None if alone.contains(id.as_str()) => {}
                 None => {
                     if !entry.retiring {
                         entry.retiring = true;
@@ -1622,8 +1642,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             }
             self.spawn_app(id, address, Some(d), observed);
         }
+        // Whether their rules could be applied or not: one that runs on without rules is worse.
         for (id, observed) in app_by_instance {
-            if rejected.contains(id.as_str()) || self.apps.contains_key(&id) || observed.is_empty() {
+            if alone.contains(id.as_str()) || self.apps.contains_key(&id) || observed.is_empty() {
                 continue;
             }
             let address = observed.iter().find_map(|w| w.address).unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -1713,6 +1734,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         new_pg: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
         left_pg: &HashMap<String, Vec<ObservedWorkload>>,
         new_apps: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
+        left_apps: &HashMap<String, Vec<ObservedWorkload>>,
         observed: &HashMap<String, Vec<ObservedWorkload>>,
     ) -> bool {
         let mut rules = InstanceRules {
@@ -1768,7 +1790,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         for (id, address, _) in new_apps {
             rules.apps.extend(desired.instances.iter().find(|d| &d.id == id).and_then(|d| app_rules(d, *address)));
         }
+        // One that an earlier agent process left and that goes from this pass on (`converge_apps`)
+        // is closed before that begins.
+        let alone = left_alone(desired);
+        let left = left_apps.iter().filter(|(id, _)| !alone.contains(id.as_str()) && !self.apps.contains_key(*id));
+        for (id, workloads) in left {
+            rules.apps.extend(workloads.iter().filter_map(|w| w.address).map(|address| closed_rules(id, address)));
+        }
+        rules.apps.retain(|r| !r.address.is_unspecified());
         rules.apps.sort();
+        rules.apps.dedup();
         for d in &desired.instances {
             if d.spec.network == NetworkMode::Host && d.desired == RunState::Running {
                 rules.host_ports.extend(d.spec.host_ports.iter().cloned());

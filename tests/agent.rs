@@ -25,6 +25,7 @@ use oxarium_node::agent::AgentError;
 use oxarium_node::agent::daemon::Exit;
 use oxarium_node::agent::join::{JoinArgs, join};
 use oxarium_node::network::{InstanceRules, PostgresIngress};
+use oxarium_node::runtime::WorkloadKind;
 use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
 
@@ -577,8 +578,8 @@ async fn a_database_stays_in_the_rules_until_it_is_gone() {
 
     let (id, address) = ("0193eeee-0000-7000-8000-000000000011", Ipv4Addr::new(10, 96, 1, 11));
     let (left, left_address) = ("0193eeee-0000-7000-8000-000000000012", Ipv4Addr::new(10, 96, 1, 12));
-    runtime.left_postgres(id, address);
-    runtime.left_postgres(left, left_address);
+    runtime.left(WorkloadKind::Postgres, id, address);
+    runtime.left(WorkloadKind::Postgres, left, left_address);
     // No volume can be prepared in a file, whoever runs the test: the agent keeps to the
     // containers it finds.
     std::fs::write(&config.storage_dir, "").unwrap_or_else(|e| panic!("{e}"));

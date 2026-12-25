@@ -164,20 +164,24 @@ impl FakeRuntime {
         self.with(|s| s.removed.get(instance_id).copied())
     }
 
-    /// The container of a database that an earlier agent process started and left running.
-    pub fn left_postgres(&self, instance_id: &str, address: Ipv4Addr) {
+    /// A container that an earlier agent process started and left running.
+    pub fn left(&self, kind: WorkloadKind, instance_id: &str, address: Ipv4Addr) {
         let key = WorkloadKey::new(instance_id, 1);
+        let image = match kind {
+            WorkloadKind::Postgres => "oxarium-registry:5000/oxarium/postgres:18.7-1",
+            WorkloadKind::App | WorkloadKind::Container => "registry.example.com/left:1",
+        };
         self.with(|s| {
             s.next_pid += 1;
             let container = FakeContainer {
                 key: key.clone(),
-                image: "oxarium-registry:5000/oxarium/postgres:18.7-1".into(),
+                image: image.into(),
                 sandbox: Sandbox::Runc,
                 address: Some(address),
                 spec_hash: String::new(),
                 task: Some(TaskState { pid: 100_000 + s.next_pid, status: TaskStatus::Running, exited_at: None }),
                 starts: 1,
-                kind: WorkloadKind::Postgres,
+                kind,
                 env: BTreeMap::new(),
                 secret_env: BTreeMap::new(),
                 mounts: Vec::new(),
@@ -454,6 +458,12 @@ impl FakeNetwork {
     /// The step of the first rules handed over that `holds` says yes to.
     pub fn first_rules(&self, holds: impl Fn(&InstanceRules) -> bool) -> Option<u64> {
         self.rules_history.lock().ok()?.iter().find(|(_, r)| holds(r)).map(|(at, _)| *at)
+    }
+
+    /// Every set of rules handed over before `step`, in order.
+    pub fn rules_until(&self, step: u64) -> Vec<InstanceRules> {
+        let given = self.rules_history.lock().unwrap_or_else(PoisonError::into_inner);
+        given.iter().filter(|(at, _)| *at < step).map(|(_, rules)| rules.clone()).collect()
     }
 
     /// The rules of the databases as they were handed over, without repeats.
