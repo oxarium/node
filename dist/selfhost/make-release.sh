@@ -5,7 +5,9 @@
 #
 #   make-release.sh --version 0.1.0 --out DIR --backend BIN --node BIN --dashboard DIR \
 #       --router-image REF@sha256:… --http-router-image REF@sha256:… --postgres-image REF@sha256:… \
-#       [--containerd BIN] [--analytics BIN] [--tar]
+#       [--data-image REF@sha256:…] [--containerd BIN] [--analytics BIN] [--tar]
+#   --data-image: oxa-data (backend release workflow, job data), the service behind the projects'
+#   /rest/v1. Without it a server of this release has no Data API to switch on.
 #   --containerd: the daemon from dist/containerd/build.sh (the release workflow's containerd
 #   artifact; containerd.LICENSE and containerd.NOTICE next to it). oxarium-install puts it over
 #   the upstream one.
@@ -14,7 +16,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" containerd="" analytics="" tar=false
+version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" data="" containerd="" analytics="" tar=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="$2" ;;
@@ -25,6 +27,7 @@ while [ $# -gt 0 ]; do
     --router-image) router="$2" ;;
     --http-router-image) http_router="$2" ;;
     --postgres-image) postgres="$2" ;;
+    --data-image) data="$2" ;;
     --containerd) containerd="$2" ;;
     --analytics) analytics="$2" ;;
     --tar) tar=true; shift; continue ;;
@@ -35,7 +38,7 @@ done
 for v in version out backend node dashboard router http_router postgres; do
   [ -n "${!v}" ] || { echo "make-release.sh: --${v//_/-} is required" >&2; exit 2; }
 done
-for ref in "$router" "$http_router" "$postgres"; do
+for ref in "$router" "$http_router" "$postgres" ${data:+"$data"}; do
   [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "make-release.sh: images are pinned by digest: $ref" >&2; exit 2; }
 done
 [ -f "$dashboard/index.html" ] || { echo "make-release.sh: $dashboard has no index.html" >&2; exit 2; }
@@ -64,8 +67,8 @@ for f in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium
   install -m 0644 "$here/$f" "$out/selfhost/$f"
 done
 install -m 0644 "$here/../oxarium-node.service" "$out/selfhost/oxarium-node.service"
-jq -n --arg v "$version" --arg r "$router" --arg h "$http_router" --arg p "$postgres" \
-  '{version: $v, images: {router: $r, http_router: $h, postgres: $p}}' > "$out/manifest.json"
+jq -n --arg v "$version" --arg r "$router" --arg h "$http_router" --arg p "$postgres" --arg d "$data" \
+  '{version: $v, images: ({router: $r, http_router: $h, postgres: $p} + (if $d == "" then {} else {data: $d} end))}' > "$out/manifest.json"
 if $tar; then
   name="oxarium-$version-linux-amd64"
   # Owned by root in the archive: a root that unpacks it keeps no build user as owner.
