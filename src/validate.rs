@@ -441,7 +441,8 @@ pub enum ServiceIdentity {
     DbRouter,
     HttpRouter,
     /// The Data API service (`oxa-data`, contract "Data API service"): it takes traffic from
-    /// strangers, so it runs locked down, behind `egress_to`, and gets nothing of a router's.
+    /// strangers, so it runs locked down, behind `egress_to`, and gets nothing of a router's but the
+    /// room for the kernel's socket buffers beside its limit.
     Data,
 }
 
@@ -454,7 +455,7 @@ impl ServiceIdentity {
         }
     }
 
-    /// The two routers: their CPU weight, their guaranteed memory and their socket memory.
+    /// The two routers: their CPU weight and their guaranteed memory.
     pub fn is_router(self) -> bool {
         matches!(self, Self::DbRouter | Self::HttpRouter)
     }

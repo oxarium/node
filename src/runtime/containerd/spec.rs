@@ -180,8 +180,8 @@ fn ambient_capabilities(request: &CreateRequest) -> &'static [&'static str] {
 }
 
 /// What the kernel may keep in socket buffers on this machine: the top of `net.ipv4.tcp_mem`
-/// (pages, for all sockets together). A router's socket buffers are charged to its container,
-/// where no budget of the router's sees them. The router bounds what it holds itself by
+/// (pages, for all sockets together). The socket buffers of a service that strangers connect to are
+/// charged to its container, where no budget of its own sees them. It bounds what it holds itself by
 /// `resources.memory_bytes` (its memory variable); its container's limit is that plus this, so
 /// that what the kernel holds for it cannot kill it. The scheduler counts `memory_bytes` only.
 fn socket_memory_bytes() -> u64 {
@@ -211,9 +211,10 @@ fn page_size() -> u64 {
         .map_or(4096, |(_, value)| value)
 }
 
-/// A router: a system workload with a service identity (crate::validate::ServiceIdentity).
-fn is_router(request: &CreateRequest) -> bool {
-    request.kind == crate::runtime::WorkloadKind::Container && !request.locked_down && request.spec.identity.is_some()
+/// Whether strangers connect to it: a system workload with a service identity (crate::validate::ServiceIdentity), that
+/// is one of the two routers or the Data API's service.
+fn faces_strangers(request: &CreateRequest) -> bool {
+    request.kind == crate::runtime::WorkloadKind::Container && request.spec.identity.is_some()
 }
 
 pub struct ProcessIdentity {
@@ -246,7 +247,7 @@ pub fn build(
         image.working_dir.clone().filter(|w| w.starts_with('/') && !w.contains('\0')).unwrap_or_else(|| "/".into());
     // A database's limit may be above its guarantee (`memory_max_bytes`); the guarantee
     // (`memory.low`) is written by the agent after the start (crate::cgroup::set_memory).
-    let memory = spec.resources.memory_limit() + if is_router(request) { socket_memory_bytes() } else { 0 };
+    let memory = spec.resources.memory_limit() + if faces_strangers(request) { socket_memory_bytes() } else { 0 };
     // No cap: -1, which runc (cgroupfs and systemd drivers) and runsc write as `max`.
     let quota: i64 = match spec.resources.cap_millis() {
         Some(millis) => i64::try_from(u64::from(millis) * CPU_PERIOD_US / 1000).unwrap_or(i64::MAX),
@@ -530,6 +531,17 @@ mod tests {
             built.pointer("/process/rlimits"),
             Some(&json!([{ "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 }]))
         );
+        // So has the Data API's service, locked down as it is, and nothing else of a router's.
+        let mut data = request.clone();
+        data.locked_down = true;
+        data.spec.identity = Some(ServiceIdentity::Data);
+        let built = build(&data, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let room = (64u64 << 20) + socket_memory_bytes();
+        assert_eq!(built.pointer("/linux/resources/memory"), Some(&json!({ "limit": room, "swap": room })));
+        assert_eq!(built.pointer("/process/capabilities/bounding"), Some(&json!([])));
+        assert_eq!(built.pointer("/process/capabilities/ambient"), Some(&json!([])));
+        assert_eq!(built.pointer("/root/readonly"), Some(&json!(true)));
         for (identity, kind) in [
             (Some(ServiceIdentity::DbRouter), crate::runtime::WorkloadKind::Container),
             (Some(ServiceIdentity::HttpRouter), crate::runtime::WorkloadKind::App),
@@ -613,6 +625,8 @@ mod tests {
         let spec = build(&pg, &image(), &ProcessIdentity { uid: 999, gid: 999 }, "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.pointer("/process/capabilities/effective"), Some(&json!([])));
+        // Its limit is its own: only what has an identity gets room beside it.
+        assert_eq!(spec.pointer("/linux/resources/memory/limit"), Some(&json!(64u64 << 20)));
         // A database goes after an app when the kernel has to end something.
         assert_eq!(spec.pointer("/process/oomScoreAdj"), Some(&json!(300)));
         assert!(spec.pointer("/linux/resources/unified").is_none());
