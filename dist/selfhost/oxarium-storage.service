@@ -49,6 +49,8 @@ ProtectHostname=yes
 ProtectProc=invisible
 # The socket comes from systemd: it opens no connection of its own, anywhere.
 RestrictAddressFamilies=AF_UNIX
+# Nor does it see the socket file of the control plane's Postgres.
+InaccessiblePaths=-/run/postgresql
 IPAddressDeny=any
 RestrictNamespaces=yes
 RestrictRealtime=yes
