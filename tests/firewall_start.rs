@@ -1,12 +1,14 @@
 //! The agent's firewall on a real kernel. A restarted agent never opens it: while a client tries a
 //! database port it may not reach, in a loop, the agent starts again (the node's network first,
 //! the instances' rules a moment later, as a pass does) and no attempt gets through. And when
-//! another program deletes the agent's tables, they are back at once.
+//! another program deletes the agent's tables, they are back at once. A storage on the node is
+//! reached by its databases and its builds, and by nobody else.
 //!
-//! The node and two instances are network namespaces wired as the agent wires them (bridge
-//! `oxarium-br0`); the agent's own network driver runs in the node's namespace (this test binary,
-//! started again there). Needs root, `ip`, `nft`, `python3` and WireGuard, so it is ignored by
-//! default; CI runs it as root (`.github/workflows/ci.yml`, "Firewall on a real kernel").
+//! The node and its instances are network namespaces wired as the agent wires them (bridge
+//! `oxarium-br0`), and somebody outside is one more; the agent's own network driver runs in the
+//! node's namespace (this test binary, started again there). Needs root, `ip`, `nft`, `python3` and
+//! WireGuard, so it is ignored by default; CI runs it as root (`.github/workflows/ci.yml`,
+//! "Firewall on a real kernel").
 
 use std::fmt::Display;
 use std::net::Ipv4Addr;
@@ -16,13 +18,19 @@ use std::time::{Duration, Instant};
 
 use oxarium_node::identity::WireguardKey;
 use oxarium_node::network::host::HostNetwork;
-use oxarium_node::network::{InstanceRules, NetworkDriver, PostgresIngress};
+use oxarium_node::network::{AppRules, InstanceRules, NetworkDriver, PostgresIngress};
 use oxarium_node::validate::{Ipv4Net, NetworkConfig};
 
 const NODE: &str = "oxafs-node";
 const CLIENT: &str = "oxafs-client";
 const DATABASE: &str = "oxafs-db";
-/// Set in the copy of this binary that plays the agent: `first`, `restart` or `stay`.
+const BUILD: &str = "oxafs-build";
+const OUTSIDE: &str = "oxafs-out";
+/// The node on the instances' bridge, and what listens there: its storage, and something else.
+const GATEWAY: &str = "10.96.7.1";
+const STORAGE_PORT: u16 = 3900;
+const OTHER_PORT: u16 = 3901;
+/// Set in the copy of this binary that plays the agent: `first`, `restart`, `stay` or `storage`.
 const CHILD: &str = "OXA_TEST_FIREWALL_START";
 
 fn ok<T, E: Display>(r: Result<T, E>, what: &str) -> T {
@@ -76,20 +84,20 @@ impl Drop for Background {
 }
 
 struct Lab {
-    listener: Option<Background>,
+    listeners: Vec<Background>,
 }
 
 impl Lab {
     fn remove() {
-        for ns in [NODE, CLIENT, DATABASE] {
+        for ns in [NODE, CLIENT, DATABASE, BUILD, OUTSIDE] {
             let _ = Command::new("ip").args(["netns", "del", ns]).stderr(Stdio::null()).status();
         }
     }
 
     fn build() -> Self {
         Self::remove();
-        let mut lab = Self { listener: None };
-        for ns in [NODE, CLIENT, DATABASE] {
+        let mut lab = Self { listeners: Vec::new() };
+        for ns in [NODE, CLIENT, DATABASE, BUILD, OUTSIDE] {
             run(&["ip", "netns", "add", ns]);
             ip(ns, "link set lo up");
         }
@@ -101,23 +109,42 @@ impl Lab {
         ip(NODE, "link add oxarium-br0 type bridge");
         ip(NODE, "addr add 10.96.7.1/24 dev oxarium-br0");
         ip(NODE, "link set oxarium-br0 up");
-        for (ns, port, address) in [(CLIENT, "oxafs-c0", "10.96.7.21/24"), (DATABASE, "oxafs-d0", "10.96.7.12/24")] {
+        for (ns, port, address) in [
+            (CLIENT, "oxafs-c0", "10.96.7.21/24"),
+            (DATABASE, "oxafs-d0", "10.96.7.12/24"),
+            (BUILD, "oxafs-b0", "10.96.7.31/24"),
+        ] {
             run(&["ip", "-n", NODE, "link", "add", port, "type", "veth", "peer", "name", "eth0", "netns", ns]);
             ip(NODE, &format!("link set {port} master oxarium-br0 up"));
             ip(ns, &format!("addr add {address} dev eth0"));
             ip(ns, "link set eth0 up");
             ip(ns, "route add default via 10.96.7.1");
         }
-        let listener = ok(
-            Command::new("ip")
-                .args(["netns", "exec", DATABASE, "python3", "-I", "-c", LISTENER])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .spawn(),
-            "listener",
-        );
-        lab.listener = Some(Background(listener));
+        // The node's public side.
+        run(&["ip", "-n", NODE, "link", "add", "oxafs-o0", "type", "veth", "peer", "name", "eth0", "netns", OUTSIDE]);
+        ip(NODE, "addr add 198.51.100.7/24 dev oxafs-o0");
+        ip(NODE, "link set oxafs-o0 up");
+        ip(OUTSIDE, "addr add 198.51.100.9/24 dev eth0");
+        ip(OUTSIDE, "link set eth0 up");
+        ip(OUTSIDE, "route add default via 198.51.100.7");
+        lab.listen(DATABASE, "10.96.7.12", &[5432]);
+        lab.listen(NODE, GATEWAY, &[STORAGE_PORT, OTHER_PORT]);
         lab
+    }
+
+    /// Accepts connections on these ports for as long as the lab stands.
+    fn listen(&mut self, ns: &str, address: &str, ports: &[u16]) {
+        let mut command = Command::new("ip");
+        command.args(["netns", "exec", ns, "python3", "-I", "-c", LISTENER, address]);
+        command.args(ports.iter().map(u16::to_string)).stdin(Stdio::null()).stdout(Stdio::null());
+        self.listeners.push(Background(ok(command.spawn(), "listener")));
+    }
+
+    /// Whether a connection from `ns` is taken within a second.
+    fn reaches(ns: &str, address: &str, port: u16) -> bool {
+        let mut command = Command::new("ip");
+        command.args(["netns", "exec", ns, "python3", "-I", "-c", CONNECT, address, &port.to_string()]);
+        ok(command.status(), "connect").success()
     }
 
     /// Tries `10.96.7.12:5432` from the client every few milliseconds for `seconds`:
@@ -163,20 +190,34 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        drop(self.listener.take());
+        self.listeners.clear();
         Self::remove();
     }
 }
 
 const LISTENER: &str = r#"
-import socket
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("10.96.7.12", 5432))
-s.listen(128)
+import selectors, socket, sys
+ready = selectors.DefaultSelector()
+for port in sys.argv[2:]:
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((sys.argv[1], int(port)))
+    s.listen(128)
+    ready.register(s, selectors.EVENT_READ)
 while True:
-    c, _ = s.accept()
-    c.close()
+    for key, _ in ready.select():
+        c, _ = key.fileobj.accept()
+        c.close()
+"#;
+
+const CONNECT: &str = r#"
+import socket, sys
+s = socket.socket()
+s.settimeout(1)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+except OSError:
+    sys.exit(1)
 "#;
 
 const PROBE: &str = r#"
@@ -246,6 +287,33 @@ fn a_firewall_deleted_by_another_program_is_back_at_once() {
     assert!(told.trim().is_empty(), "the firewall keeps changing:\n{told}");
 }
 
+#[test]
+#[ignore = "needs root, ip, nft, python3 and WireGuard; CI runs it as root"]
+fn only_databases_and_builds_reach_the_storage() {
+    let _lab = Lab::build();
+    std::thread::sleep(Duration::from_millis(300));
+    for ns in [DATABASE, BUILD, CLIENT, OUTSIDE] {
+        for port in [STORAGE_PORT, OTHER_PORT] {
+            assert!(Lab::reaches(ns, GATEWAY, port), "the lab is wired wrong: {ns} to port {port}");
+        }
+    }
+    assert!(Lab::reaches(BUILD, "10.96.7.12", 5432), "the lab is wired wrong: a build to the database");
+
+    Lab::agent("storage");
+    for (ns, address, port, may) in [
+        (DATABASE, GATEWAY, STORAGE_PORT, true),
+        (BUILD, GATEWAY, STORAGE_PORT, true),
+        // An app, and somebody whose packets for the gateway's address come in from outside.
+        (CLIENT, GATEWAY, STORAGE_PORT, false),
+        (OUTSIDE, GATEWAY, STORAGE_PORT, false),
+        // A build runs anybody's code: nothing else of the node, and no database.
+        (BUILD, GATEWAY, OTHER_PORT, false),
+        (BUILD, "10.96.7.12", 5432, false),
+    ] {
+        assert_eq!(Lab::reaches(ns, address, port), may, "{ns} to {address}:{port}");
+    }
+}
+
 /// The agent's side, run by [`Lab::agent_command`] in the node's namespace: the network driver of a
 /// fresh process, the node's network first, the instances' rules after a pause (a pass lists the
 /// containers between the two).
@@ -265,7 +333,8 @@ async fn agent_start_in_the_lab() {
     }
     let nft = ok(which("nft"), "nft");
     let key = ok(WireguardKey::generate(), "key");
-    let network = Arc::new(ok(HostNetwork::new(dir.path(), &cni, &nft, key, None), "network"));
+    let storage = (phase == "storage").then_some(STORAGE_PORT);
+    let network = Arc::new(ok(HostNetwork::new(dir.path(), &cni, &nft, key, storage), "network"));
     if phase == "stay" {
         tokio::spawn(network.clone().guard_firewall());
     }
@@ -277,11 +346,21 @@ async fn agent_start_in_the_lab() {
         listen_port: 51820,
         peers: vec![],
     };
+    let app = |last, group: &str| AppRules {
+        address: Ipv4Addr::new(10, 96, 7, last),
+        tcp_ports: vec![],
+        udp_ports: vec![],
+        group: group.to_owned(),
+        ingress_from: vec![],
+        egress_routers: vec![],
+        local_storage: group == "build",
+    };
     let rules = InstanceRules {
         postgres: vec![PostgresIngress {
             address: Ipv4Addr::new(10, 96, 7, 12),
             allow_from: vec![net("10.90.0.3/32")],
         }],
+        apps: if storage.is_some() { vec![app(21, "app"), app(31, "build")] } else { vec![] },
         ..Default::default()
     };
     ok(network.apply(&config).await, "apply");

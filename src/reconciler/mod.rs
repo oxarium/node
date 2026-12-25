@@ -163,7 +163,8 @@ impl Drop for AppEntry {
 
 /// The firewall rules of an isolated app instance.
 fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
-    let isolation = d.spec.app.as_ref()?.isolation.as_ref()?;
+    let app = d.spec.app.as_ref()?;
+    let isolation = app.isolation.as_ref()?;
     Some(AppRules {
         address,
         tcp_ports: tcp_ports(&d.spec),
@@ -171,6 +172,7 @@ fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
         group: isolation.group.clone(),
         ingress_from: isolation.ingress_from.clone(),
         egress_routers: isolation.egress_routers.clone(),
+        local_storage: app.build.is_some(),
     })
 }
 

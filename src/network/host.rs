@@ -24,7 +24,7 @@ pub struct HostNetwork {
     firewall: Firewall,
     netns_dir: PathBuf,
     key: WireguardKey,
-    /// Port of the node's local object storage on the bridge gateway (self-host `--local-s3`).
+    /// Port of the node's local object storage on the bridge gateway (self-host).
     local_storage_port: Option<u16>,
     applied: Mutex<Applied>,
     /// The last connection count (shared by every instance's idle check).
