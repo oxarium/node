@@ -1559,6 +1559,33 @@ mod tests {
 
         /// H2: closing remembers, column by column, and opening gives exactly that back.
         #[tokio::test]
+        async fn the_api_roles_do_not_read_what_is_prepared() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let read = ["SELECT count(*) FROM pg_prepared_statements", "SELECT count(*) FROM pg_prepared_statement()"];
+            for (login, roles) in [
+                ("authenticator", &["authenticator", "anon", "authenticated"][..]),
+                ("oxa_service", &["oxa_service", "service_role"]),
+            ] {
+                let mut c = pg.login(login).await.unwrap();
+                for role in roles {
+                    ok(&mut c, &format!("SET ROLE {role}")).await;
+                    for sql in read {
+                        assert_eq!(refused(&mut c, sql).await, "42501", "{role}: {sql}");
+                    }
+                }
+            }
+            // The project's own roles see what they prepared.
+            for login in ["app", "migration", "readonly"] {
+                let mut c = pg.login(login).await.unwrap();
+                ok(&mut c, "PREPARE mine AS SELECT 1").await;
+                for sql in read {
+                    assert_eq!(c.query_one(sql, T).await.unwrap().as_deref(), Some("1"), "{login}: {sql}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn a_hidden_column_stays_hidden_after_rls_goes_off_and_on() {
             let Some(pg) = Server::start().await else { return };
             pg.on().await.unwrap();
