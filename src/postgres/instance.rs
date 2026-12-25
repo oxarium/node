@@ -1288,6 +1288,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 identity: None,
                 network: NetworkMode::Bridge,
                 host_ports: vec![],
+                egress_to: None,
                 app: None,
             },
             spec_hash: hash.clone(),

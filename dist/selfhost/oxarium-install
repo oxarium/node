@@ -69,7 +69,7 @@
 #
 # A release is a directory (or oxarium-<v>-linux-amd64.tar.gz) holding oxarium-backend,
 # oxarium-node, dashboard/, db-roles.sql, selfhost/ (units, configs, this script) and
-# manifest.json ({"version", "images": {"router", "http_router", "postgres"}}); and, from the
+# manifest.json ({"version", "images": {"router", "http_router", "postgres", "data"}}); and, from the
 # release workflow, containerd (node dist/containerd/build.sh), put over the upstream daemon.
 #
 # Development and tests only: --insecure-registry <host:port>, --insecure-upload-host <host:port>
@@ -114,6 +114,10 @@ REGISTRY_SHA256=7f3a513972b879e16d3dda6f95699b71504c953f27516894c76c025472c1808b
 REGISTRY_PORT=5050
 # The agent's channel (self-host.md "What listens where"): loopback, nobody outside has business there.
 AGENT_ADDR=127.0.0.1:8443
+# Where the Data API's service (oxa-data, a workload on the instance bridge) reaches the control
+# plane: this port on the overlay address of the server's own node, which the agent brings up (a
+# restored server is another node than the lost one); its firewall lets nobody else in.
+DATA_ADDR=:8444
 REGISTRY_ETC=/etc/oxarium-registry
 REGISTRY_HOSTS_DIR=/etc/oxarium/registry-hosts
 REGISTRY_UNITS="oxarium-registry.socket oxarium-registry-proxy.service oxarium-registry.service oxarium-registry-gc.service oxarium-registry-gc.timer"
@@ -276,6 +280,10 @@ ROUTER_IMAGE=$(jq -er .images.router "$m")
 HTTP_ROUTER_IMAGE=$(jq -er .images.http_router "$m")
 POSTGRES_IMAGE=$(jq -er .images.postgres "$m")
 EOF
+  # The Data API's service. A release from before it has no such image.
+  local data
+  data=$(jq -r '.images.data // empty' "$m")
+  [ -z "$data" ] || echo "DATA_IMAGE=$data" >> "$ETC/release.env.new"
   chmod 0600 "$ETC/release.env.new" && mv -T "$ETC/release.env.new" "$ETC/release.env"
 }
 
@@ -346,7 +354,7 @@ ports_taken() {
   command -v ss >/dev/null || return 0
   ss -Hltnp | awk '{
     n = split($4, address, ":"); who = $0
-    if (address[n] !~ /^(80|443|5050|8080|8081|8443)$/) next
+    if (address[n] !~ /^(80|443|5050|8080|8081|8443|8444)$/) next
     if (sub(/.*users:\(\("/, "", who)) sub(/".*/, "", who); else who = "another program"
     print "port " address[n] " (" who ")"
   }' | sort -u -k 2,2n
@@ -1391,6 +1399,8 @@ cmd_install() {
     echo "AGENT_PUBLIC_HOSTS=$address,127.0.0.1,localhost"
     # The database routers' control listener on loopback too: the control plane is on this server.
     echo "ROUTER_CONTROL_ADDR=127.0.0.1"
+    # The Data API: its service runs only while a project has it switched on.
+    echo "DATA_ADDR=$DATA_ADDR"
     echo "APPS_DOMAIN=apps.$domain"
     echo "APPS_TLS_CERT_FILE=$ETC/tls/cert.pem"
     echo "APPS_TLS_KEY_FILE=$ETC/tls/key.pem"
@@ -1856,6 +1866,16 @@ upgrade_registry() {
   fi
 }
 
+# A server installed before the Data API gets its listener's address, before the release that names
+# the service's image starts: the backend refuses the image without it. An older release ignores it.
+upgrade_data_addr() {
+  local env="$ETC/backend.env"
+  ! grep -q '^DATA_ADDR=.' "$env" || return 0
+  cp -p "$env" "$env.new"
+  printf '\n# The Data API: its service runs only while a project has it switched on.\nDATA_ADDR=%s\n' "$DATA_ADDR" >> "$env.new"
+  mv -T "$env.new" "$env"
+}
+
 cmd_upgrade() {
   need_root
   local from="" version="" base="$BASE_URL_DEFAULT" no_backup=false
@@ -1904,6 +1924,7 @@ cmd_upgrade() {
   apply_containerd
   ensure_pg_hba
   huge_pages
+  upgrade_data_addr
   if ! switch_to "$new"; then
     log "release $new is not healthy: back to $old"
     switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"
@@ -2746,7 +2767,7 @@ moved_host() { # host was now
 restore_env() {
   local env="$ETC/backend.env" old="$RESTORE_DIR/content/backend.env" out="$ETC/backend.env.restore"
   # What this install wrote for this machine wins; everything else comes from the backup.
-  local machine='^(DATABASE_URL|MIGRATION_DATABASE_URL|DB_MAX_CONNECTIONS|TRUSTED_PROXIES|FLEET_(OVERLAY|INSTANCE)_CIDR|AGENT_[A-Z_]*|ROUTER_CONTROL_ADDR|COMPUTE_SANDBOX|BACKUP_S3_[A-Z_]*|STORAGE_LOCAL_ENDPOINT|DB_FREE_MEMORY_MB|DB_PAID_MEMORY_MB|APP_FREE_MEMORY_MB|APP_PAID_MEMORY_MB|ROUTER_MEMORY_MB|HTTP_ROUTER_MEMORY_MB|DASHBOARD_DIR|[A-Z_]*_TLS_(CERT|KEY)_FILE)='
+  local machine='^(DATABASE_URL|MIGRATION_DATABASE_URL|DB_MAX_CONNECTIONS|TRUSTED_PROXIES|FLEET_(OVERLAY|INSTANCE)_CIDR|AGENT_[A-Z_]*|ROUTER_CONTROL_ADDR|DATA_ADDR|COMPUTE_SANDBOX|BACKUP_S3_[A-Z_]*|STORAGE_LOCAL_ENDPOINT|DB_FREE_MEMORY_MB|DB_PAID_MEMORY_MB|APP_FREE_MEMORY_MB|APP_PAID_MEMORY_MB|ROUTER_MEMORY_MB|HTTP_ROUTER_MEMORY_MB|DASHBOARD_DIR|[A-Z_]*_TLS_(CERT|KEY)_FILE)='
   {
     echo "# Written by oxarium-install restore from the backup of $RESTORE_CREATED_AT. Secrets: keep this file 0600."
     grep -E "$machine" "$env"

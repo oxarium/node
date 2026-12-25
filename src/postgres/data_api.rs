@@ -203,6 +203,18 @@ ALTER FUNCTION auth.role() OWNER TO postgres;
 ALTER FUNCTION auth.email() OWNER TO postgres;
 REVOKE ALL ON FUNCTION auth.jwt(), auth.uid(), auth.role(), auth.email() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION auth.jwt(), auth.uid(), auth.role(), auth.email() TO PUBLIC;
+-- What oxa-data's reads call when an embedded level passes its size cap. It raises, so it is not
+-- SQL and cannot be inlined: PL/pgSQL with the fixed path. STABLE PARALLEL SAFE, not the defaults:
+-- a parallel-unsafe function anywhere in a statement forbids parallel plans, and a volatile one
+-- keeps the subquery from being pulled up. Not IMMUTABLE: the planner would call it and raise.
+CREATE OR REPLACE FUNCTION auth.data_api_embed_too_large() RETURNS pg_catalog.json
+    LANGUAGE plpgsql STABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp AS $f$ BEGIN
+    RAISE EXCEPTION USING ERRCODE = '54000',
+        MESSAGE = 'embedded result too large: select fewer rows or columns, or give the database more memory';
+END $f$;
+ALTER FUNCTION auth.data_api_embed_too_large() OWNER TO postgres;
+REVOKE ALL ON FUNCTION auth.data_api_embed_too_large() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated, service_role;
 "#;
 
 /// The platform's state and functions in `_platform` (owned by `postgres`, nothing granted).
@@ -1159,6 +1171,9 @@ mod tests {
             if f.starts_with("_platform.") {
                 seen += 1;
                 assert!(head.contains("SET search_path = pg_catalog, pg_temp"), "{head}");
+            } else if f.starts_with("auth.data_api_embed_too_large()") {
+                // It raises, so it is PL/pgSQL (never inlined anyway), with the fixed path.
+                assert!(head.contains("STABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp"), "{head}");
             } else {
                 // The helpers: a SQL-standard body, no SET (it would keep them from being inlined).
                 assert!(f.starts_with("auth.") && !head.contains("SET ") && f.contains("RETURN "), "{head}");
@@ -1510,6 +1525,31 @@ mod tests {
                 !pg.yes("SELECT pg_has_role('migration', 'anon', 'USAGE') OR pg_has_role('migration', 'anon', 'SET')")
                     .await
             );
+        }
+
+        /// `auth.data_api_embed_too_large()`: `STABLE PARALLEL SAFE` with the fixed path, owned by
+        /// `postgres`, run by the API's three roles only, and it raises `54000`.
+        #[tokio::test]
+        async fn the_embed_function_is_for_the_api_roles_and_raises() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let f = "'auth.data_api_embed_too_large()'";
+            let shape = format!(
+                "SELECT provolatile::text || '|' || proparallel::text || '|' || array_to_string(proconfig, ',') || '|' || \
+                 pg_get_userbyid(proowner) FROM pg_proc WHERE oid = {f}::regprocedure"
+            );
+            assert_eq!(pg.ask(&shape).await, "s|s|search_path=pg_catalog, pg_temp|postgres");
+            for role in ["anon", "authenticated", "service_role"] {
+                assert!(pg.yes(&format!("SELECT has_function_privilege('{role}', {f}, 'EXECUTE')")).await, "{role}");
+            }
+            for role in ["public", "authenticator", "oxa_service", "migration", "app"] {
+                assert!(!pg.yes(&format!("SELECT has_function_privilege('{role}', {f}, 'EXECUTE')")).await, "{role}");
+            }
+            let mut c = pg.visitor("anon", "00000000-0000-0000-0000-000000000001").await;
+            assert_eq!(refused(&mut c, "SELECT auth.data_api_embed_too_large()").await, "54000");
+            // Converging again (every start) keeps it as it is.
+            pg.on().await.unwrap();
+            assert_eq!(pg.ask(&shape).await, "s|s|search_path=pg_catalog, pg_temp|postgres");
         }
 
         /// H2: closing remembers, column by column, and opening gives exactly that back.

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -36,8 +37,18 @@ pub struct FakeContainer {
     pub secret_env: BTreeMap<String, String>,
     pub mounts: Vec<BindMount>,
     pub user: Option<(u32, u32)>,
+    pub locked_down: bool,
     pub pids_limit: u32,
     pub builder: Option<oxarium_node::runtime::BuilderProfile>,
+    /// When its task first started ([`step`]).
+    pub first_start: Option<u64>,
+}
+
+/// One clock for the fakes, so a test can tell what the network was given before a start.
+static STEP: AtomicU64 = AtomicU64::new(1);
+
+pub fn step() -> u64 {
+    STEP.fetch_add(1, Ordering::SeqCst)
 }
 
 #[derive(Default)]
@@ -239,8 +250,10 @@ impl RuntimeDriver for FakeRuntime {
                     .collect(),
                 mounts: r.mounts.clone(),
                 user: r.user,
+                locked_down: r.locked_down,
                 pids_limit: r.pids_limit,
                 builder: r.builder,
+                first_start: None,
             });
         });
         // The workload "runs" as the test process (identity files are
@@ -289,6 +302,7 @@ impl RuntimeDriver for FakeRuntime {
             }
             c.task = Some(TaskState { pid, status: TaskStatus::Running, exited_at: None });
             c.starts += 1;
+            c.first_start.get_or_insert_with(step);
             let crashes = s.crash_at_start > 0;
             s.crash_at_start = s.crash_at_start.saturating_sub(1);
             Ok((pid, crashes))
@@ -372,6 +386,8 @@ pub struct FakeNetwork {
     pub attached: Mutex<HashMap<String, Ipv4Addr>>,
     pub torn_down: Mutex<bool>,
     pub rules: Mutex<Option<InstanceRules>>,
+    /// Every set of rules handed over, with its [`step`].
+    pub rules_history: Mutex<Vec<(u64, InstanceRules)>>,
     /// Containers whose network was detached, in order.
     pub detached: Mutex<Vec<String>>,
     /// Open connections by (address, port); `None` = cannot be counted.
@@ -393,6 +409,11 @@ impl FakeNetwork {
 
     pub fn rules(&self) -> Option<InstanceRules> {
         self.rules.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// The step of the first rules handed over that `holds` says yes to.
+    pub fn first_rules(&self, holds: impl Fn(&InstanceRules) -> bool) -> Option<u64> {
+        self.rules_history.lock().ok()?.iter().find(|(_, r)| holds(r)).map(|(at, _)| *at)
     }
 
     /// Sets the number of open connections to `address:port`.
@@ -435,6 +456,9 @@ impl NetworkDriver for FakeNetwork {
     async fn set_rules(&self, rules: &InstanceRules) -> Result<(), NetError> {
         if let Ok(mut g) = self.rules.lock() {
             *g = Some(rules.clone());
+        }
+        if let Ok(mut g) = self.rules_history.lock() {
+            g.push((step(), rules.clone()));
         }
         Ok(())
     }

@@ -440,6 +440,9 @@ pub fn cpu_max_millis(raw: Option<u64>) -> Result<Option<u32>, String> {
 pub enum ServiceIdentity {
     DbRouter,
     HttpRouter,
+    /// The Data API service (`oxa-data`, contract "Data API service"): it takes traffic from
+    /// strangers, so it runs locked down, behind `egress_to`, and gets nothing of a router's.
+    Data,
 }
 
 impl ServiceIdentity {
@@ -447,13 +450,20 @@ impl ServiceIdentity {
         match self {
             Self::DbRouter => "db-router",
             Self::HttpRouter => "http-router",
+            Self::Data => "data",
         }
+    }
+
+    /// The two routers: their CPU weight, their guaranteed memory and their socket memory.
+    pub fn is_router(self) -> bool {
+        matches!(self, Self::DbRouter | Self::HttpRouter)
     }
 
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "db-router" => Some(Self::DbRouter),
             "http-router" => Some(Self::HttpRouter),
+            "data" => Some(Self::Data),
             _ => None,
         }
     }
@@ -489,6 +499,14 @@ pub struct HostPort {
 
 const MAX_HOST_PORTS: usize = 8;
 const MAX_ALLOW_FROM: usize = 16;
+const MAX_EGRESS_TO: usize = 16;
+
+/// A destination an instance with `egress_to` may open TCP connections to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EgressTarget {
+    pub address: Ipv4Addr,
+    pub port: u16,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerSpec {
@@ -503,6 +521,9 @@ pub struct ContainerSpec {
     pub identity: Option<ServiceIdentity>,
     pub network: NetworkMode,
     pub host_ports: Vec<HostPort>,
+    /// `Some`: the instance opens no connection but to these (no internet, no DNS, no other
+    /// instance, nothing of the node's); `None`: the default policy.
+    pub egress_to: Option<Vec<EgressTarget>>,
     /// The iteration-4 fields; `Some` makes this an app instance
     /// (supervised by [`crate::app`]).
     pub app: Option<AppSpec>,
@@ -537,6 +558,8 @@ struct RawContainerSpec {
     network: Option<String>,
     #[serde(default)]
     host_ports: Option<Vec<RawHostPort>>,
+    #[serde(default)]
+    egress_to: Option<Vec<RawEgressTarget>>,
     // Iteration 4 (app instances). The two secret-bearing fields stay
     // untyped here: a typed parse error could quote their values.
     #[serde(default)]
@@ -557,6 +580,42 @@ struct RawContainerSpec {
     hosts: Option<BTreeMap<String, String>>,
     #[serde(default)]
     schedule: Option<RawSchedule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEgressTarget {
+    address: String,
+    port: u64,
+}
+
+/// `egress_to`: unicast addresses another machine can have (no loopback, no link-local such as
+/// a metadata service, no multicast, broadcast or unspecified address), no duplicates.
+fn parse_egress_to(raw: Vec<RawEgressTarget>) -> Result<Vec<EgressTarget>, ValidationError> {
+    if raw.len() > MAX_EGRESS_TO {
+        return Err(invalid(format!("egress_to has more than {MAX_EGRESS_TO} entries")));
+    }
+    let mut out: Vec<EgressTarget> = Vec::with_capacity(raw.len());
+    for (i, e) in raw.into_iter().enumerate() {
+        let address: Ipv4Addr =
+            e.address.parse().map_err(|_| invalid(format!("egress_to[{i}].address must be an IPv4 address")))?;
+        if address.is_unspecified()
+            || address.is_loopback()
+            || address.is_link_local()
+            || address.is_multicast()
+            || address.is_broadcast()
+        {
+            return Err(invalid(format!("egress_to[{i}].address must be a unicast address of another machine")));
+        }
+        let port = port_number(&format!("egress_to[{i}].port"), e.port)?;
+        let target = EgressTarget { address, port };
+        if out.contains(&target) {
+            return Err(invalid(format!("egress_to[{i}] duplicates another entry")));
+        }
+        out.push(target);
+    }
+    out.sort();
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -801,7 +860,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         None => None,
         Some(name) => Some(
             ServiceIdentity::parse(name)
-                .ok_or_else(|| invalid("identity must be null, \"db-router\" or \"http-router\""))?,
+                .ok_or_else(|| invalid("identity must be null, \"db-router\", \"http-router\" or \"data\""))?,
         ),
     };
     let network = match raw.network.as_deref() {
@@ -812,6 +871,15 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
     let host_ports = parse_host_ports(raw.host_ports.unwrap_or_default())?;
     if network == NetworkMode::Bridge && !host_ports.is_empty() {
         return Err(invalid("host_ports needs network: host"));
+    }
+    let egress_to = raw.egress_to.map(parse_egress_to).transpose()?;
+    // The agent filters an instance by its address: on the host network it has none.
+    if network == NetworkMode::Host && egress_to.is_some() {
+        return Err(invalid("egress_to needs network: bridge"));
+    }
+    // A Data API instance never runs without its egress list (contract "Data API service").
+    if identity == Some(ServiceIdentity::Data) && egress_to.is_none() {
+        return Err(invalid("identity \"data\" needs network: bridge and egress_to"));
     }
     let sandbox = raw.sandbox.unwrap_or(Sandbox::Runc);
     if network == NetworkMode::Host && sandbox == Sandbox::Gvisor {
@@ -830,10 +898,11 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         schedule: raw.schedule,
     };
     let app = if app_fields.any() || health_is_app {
-        if network == NetworkMode::Host || identity.is_some() {
+        if network == NetworkMode::Host || identity.is_some() || egress_to.is_some() {
             return Err(invalid(
                 "app instance fields (image_pull, secret_env, restart, stop_grace_s, sleep_after_s, service, \
-                 isolation, hosts, schedule, health.start_timeout_s) need network: bridge and no identity",
+                 isolation, hosts, schedule, health.start_timeout_s) need network: bridge, no identity and no \
+                 egress_to",
             ));
         }
         let app = parse_app_fields(app_fields, &env, image.registry())?;
@@ -857,6 +926,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         identity,
         network,
         host_ports,
+        egress_to,
         app,
     })
 }
@@ -1853,6 +1923,56 @@ mod tests {
         let mut bad_identity = s;
         bad_identity["identity"] = json!("root");
         assert!(parse_container_spec(&bad_identity).is_err());
+    }
+
+    #[test]
+    fn the_data_identity_and_egress_to() {
+        let mut s = spec();
+        s["identity"] = json!("data");
+        // Without its egress list it does not run at all.
+        assert!(parse_container_spec(&s).is_err());
+        s["egress_to"] = json!([
+            { "address": "10.90.0.3", "port": 7433 },
+            { "address": "10.90.0.1", "port": 8443 },
+            { "address": "203.0.113.9", "port": 443 }
+        ]);
+        let parsed = parse_container_spec(&s).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parsed.identity, Some(ServiceIdentity::Data));
+        assert!(!ServiceIdentity::Data.is_router());
+        assert!(ServiceIdentity::DbRouter.is_router() && ServiceIdentity::HttpRouter.is_router());
+        let egress = parsed.egress_to.unwrap_or_default();
+        assert_eq!(egress.len(), 3);
+        assert_eq!(egress[0], EgressTarget { address: Ipv4Addr::new(10, 90, 0, 1), port: 8443 }, "sorted");
+
+        // An empty list: nothing at all.
+        let mut none = spec();
+        none["egress_to"] = json!([]);
+        assert_eq!(parse_container_spec(&none).map(|p| p.egress_to).ok(), Some(Some(vec![])));
+
+        let refused = |egress: serde_json::Value, extra: &[(&str, serde_json::Value)]| {
+            let mut v = spec();
+            v["egress_to"] = egress;
+            for (k, x) in extra {
+                v[*k] = x.clone();
+            }
+            parse_container_spec(&v).is_err()
+        };
+        for address in ["169.254.169.254", "127.0.0.1", "0.0.0.0", "255.255.255.255", "224.0.0.1", "db", "::1", ""] {
+            assert!(refused(json!([{ "address": address, "port": 443 }]), &[]), "{address}");
+        }
+        assert!(refused(json!([{ "address": "10.0.0.1", "port": 0 }]), &[]));
+        assert!(refused(json!([{ "address": "10.0.0.1", "port": 70000 }]), &[]));
+        assert!(refused(json!([{ "address": "10.0.0.1", "port": 1, "proto": "udp" }]), &[]), "unknown field");
+        assert!(refused(json!([{ "address": "10.0.0.1", "port": 1 }, { "address": "10.0.0.1", "port": 1 }]), &[]));
+        let many: Vec<serde_json::Value> = (1..=17).map(|p| json!({ "address": "10.0.0.1", "port": p })).collect();
+        assert!(refused(json!(many), &[]));
+        // No address of its own to filter on the host network, and an app has its own rules.
+        assert!(refused(json!([]), &[("network", json!("host"))]));
+        assert!(refused(json!([]), &[("restart", json!("always"))]));
+        let mut data_host = spec();
+        data_host["identity"] = json!("data");
+        data_host["network"] = json!("host");
+        assert!(parse_container_spec(&data_host).is_err());
     }
 
     #[test]

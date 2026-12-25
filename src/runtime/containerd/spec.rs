@@ -457,6 +457,7 @@ mod tests {
                 identity: None,
                 network: NetworkMode::Bridge,
                 host_ports: vec![],
+                egress_to: None,
                 app: None,
             },
             spec_hash: String::new(),
