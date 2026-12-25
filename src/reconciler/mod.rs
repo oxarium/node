@@ -1806,15 +1806,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             }
         }
         // Plain instances with `egress_to`: the spec of this pass decides; one that is no longer
-        // desired keeps its last rules until its container is gone. A new one is added before
-        // it starts (`cover`).
+        // desired keeps its last rules until its container is gone, and one that an earlier agent
+        // process left, whose rules nobody knows, connects to nothing meanwhile. A new one is added
+        // before it starts (`cover`).
         let mut restricted = BTreeMap::new();
         for (id, workloads) in observed {
             let current = desired.instances.iter().find(|d| &d.id == id);
             for address in workloads.iter().filter_map(|w| w.address) {
                 let rule = match current {
                     Some(d) => restricted_rules(d, address),
-                    None => self.restricted.get(&address).cloned(),
+                    None => self.restricted.get(&address).cloned().or_else(|| {
+                        let closed = RestrictedRules { address, egress_to: Vec::new(), data_ports: Some(Vec::new()) };
+                        (!alone.contains(id.as_str())).then_some(closed)
+                    }),
                 };
                 if let Some(rule) = rule {
                     restricted.insert(address, rule);

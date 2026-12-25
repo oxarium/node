@@ -392,17 +392,18 @@ fn a_data_instance_reaches_what_it_lists_and_nothing_else() {
     assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy()));
 }
 
-/// An agent starts where an earlier one left three apps, of which only the last is wanted. Every set
-/// of rules it applies until the first of the other two is gone; they take two seconds to stop.
-async fn rules_while_two_go() -> Vec<InstanceRules> {
+/// An agent starts where an earlier one left two containers of this kind that nobody wants, and an
+/// app that is wanted. Every set of rules it applies until the first of the two is gone; they take
+/// two seconds to stop.
+async fn rules_while_two_go(kind: WorkloadKind) -> Vec<InstanceRules> {
     let tmp = ok(tempfile::tempdir(), "tempdir");
     let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
     let config = node_config(&tmp.path().join("n"));
     let node = join_node(&cp, &config).await;
     let (runtime, network) = (Arc::new(FakeRuntime::default()), Arc::new(FakeNetwork::default()));
     let id = |n: u8| format!("0193eeee-0000-7000-8000-0000000000{n}");
-    for n in 20..=22 {
-        runtime.left(WorkloadKind::App, &id(n), Ipv4Addr::new(10, 96, 7, n));
+    for (n, kind) in [(20, kind), (21, kind), (22, WorkloadKind::App)] {
+        runtime.left(kind, &id(n), Ipv4Addr::new(10, 96, 7, n));
     }
     runtime.drain_for(Duration::from_secs(2));
     let port = json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]);
@@ -416,14 +417,18 @@ async fn rules_while_two_go() -> Vec<InstanceRules> {
     network.rules_until(gone)
 }
 
-/// Apps that an earlier agent process left, and that are not wanted any more, reach nobody and
-/// nobody reaches them, from the first rules of the new process on until they are gone. The app
-/// that is wanted answers all the time.
+/// Apps and plain containers (the Data API's) that an earlier agent process left, and that are not
+/// wanted any more, reach nobody and nobody reaches them, from the first rules of the new process
+/// on until they are gone. The app that is wanted answers all the time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root, ip, nft and python3; CI runs it as root"]
 async fn what_an_earlier_agent_left_is_closed_while_it_goes() {
-    let mut given = rules_while_two_go().await;
-    assert!(given.len() > 2, "the pass that begins it and later ones: {given:?}");
+    let apps = rules_while_two_go(WorkloadKind::App).await;
+    assert!(apps.len() > 2, "the pass that begins it and later ones: {apps:?}");
+    let plain = rules_while_two_go(WorkloadKind::Container).await;
+    assert!(!plain.is_empty(), "no rules before the plain ones were removed");
+    let mut given: Vec<_> = apps.into_iter().map(|rules| (rules, true)).collect();
+    given.extend(plain.into_iter().map(|rules| (rules, false)));
     given.dedup();
 
     let lab = Lab::build();
@@ -431,7 +436,7 @@ async fn what_an_earlier_agent_left_is_closed_while_it_goes() {
     let (to_one, to_two, to_app) = ("tcp:10.96.7.20:8080", "tcp:10.96.7.21:8080", "tcp:10.96.7.22:8080");
     let wrong = expect(&lab, DATA, &[(one, to_two, true, "without rules"), (one, to_app, true, "without rules")]);
     assert!(wrong.is_empty(), "the lab itself is wired wrong:\n{}", wrong.join("\n"));
-    for rules in given {
+    for (rules, internet) in given {
         let mut policy = policy();
         policy.rules.apps = rules.apps;
         policy.rules.restricted = rules.restricted;
@@ -444,7 +449,7 @@ async fn what_an_earlier_agent_left_is_closed_while_it_goes() {
                 (one, to_app, false, "the app that stays"),
                 (one, "tcp:10.96.8.5:8080", false, "another node's instance"),
                 (one, "tcp:10.90.0.7:5432", false, "this node's DB router"),
-                (one, "tcp:203.0.113.2:443", true, "the internet, as for every app"),
+                (one, "tcp:203.0.113.2:443", internet, "the internet: open to every app, not to a plain one"),
             ],
         );
         wrong.extend(expect(&lab, OTHER, &[(two, to_one, false, "the other one that goes")]));
@@ -458,6 +463,7 @@ async fn what_an_earlier_agent_left_is_closed_while_it_goes() {
                 (router, to_app, true, "the app that stays, from the node that asks it"),
             ],
         ));
-        assert!(wrong.is_empty(), "under {:?}:\n{}", policy.rules.apps, wrong.join("\n"));
+        let InstanceRules { apps, restricted, .. } = policy.rules;
+        assert!(wrong.is_empty(), "under {apps:?} and {restricted:?}:\n{}", wrong.join("\n"));
     }
 }
