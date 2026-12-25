@@ -233,6 +233,27 @@ END $f$;
 ALTER FUNCTION auth.data_api_embed_too_large() OWNER TO postgres;
 REVOKE ALL ON FUNCTION auth.data_api_embed_too_large() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated, service_role;
+-- The caller's own verified second steps, from the claims: a policy can ask for `aal2` only from those who have
+-- one. For everybody, like the helpers: a policy without TO reads it as anon and as the app's server too. The
+-- types have GoTrue's names and labels, because Postgres writes them into the text of such a policy. A label that
+-- is not known here is null, and its row stays. Made once: replacing a view waits for everybody who reads it.
+DO $do$ BEGIN
+    IF pg_catalog.to_regclass('auth.mfa_factors') IS NULL THEN
+        CREATE TYPE auth.factor_type AS ENUM ('totp', 'webauthn', 'phone', 'recovery_code');
+        CREATE TYPE auth.factor_status AS ENUM ('unverified', 'verified');
+        CREATE VIEW auth.mfa_factors WITH (security_invoker = true) AS
+            SELECT (f.v OPERATOR(pg_catalog.->>) 'id')::pg_catalog.uuid AS id,
+                   auth.uid() AS user_id,
+                   CASE WHEN pg_catalog.pg_input_is_valid(f.v OPERATOR(pg_catalog.->>) 'factor_type', 'auth.factor_type')
+                        THEN (f.v OPERATOR(pg_catalog.->>) 'factor_type')::auth.factor_type END AS factor_type,
+                   'verified'::auth.factor_status AS status
+              FROM pg_catalog.jsonb_array_elements(auth.jwt() OPERATOR(pg_catalog.->) 'factors') AS f(v);
+        ALTER TYPE auth.factor_type OWNER TO postgres;
+        ALTER TYPE auth.factor_status OWNER TO postgres;
+        ALTER VIEW auth.mfa_factors OWNER TO postgres;
+        GRANT SELECT ON auth.mfa_factors TO PUBLIC;
+    END IF;
+END $do$;
 "#;
 
 /// The platform's state and functions in `_platform` (owned by `postgres`, nothing granted).
@@ -1714,6 +1735,85 @@ mod tests {
             assert!(pg.yes("SELECT has_function_privilege('public', 'private.is_member(uuid)', 'EXECUTE')").await);
         }
 
+        /// A policy that asks for the second step only from those who have one, as it is written for GoTrue, and once
+        /// more from the text that Postgres makes of it.
+        #[tokio::test]
+        async fn a_policy_asks_for_the_second_step_from_those_who_have_one() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let mut m = pg.tenant().await;
+            ok(
+                &mut m,
+                "CREATE TABLE notes (v text); INSERT INTO notes VALUES ('x'); CREATE POLICY everyone ON notes USING (true); \
+                 CREATE POLICY second_step ON notes AS RESTRICTIVE USING (array[(select auth.jwt()->>'aal')] <@ ( \
+                     select case when count(id) > 0 then array['aal2'] else array['aal1', 'aal2'] end as aal \
+                     from auth.mfa_factors where ((select auth.uid()) = user_id) and status = 'verified'));",
+            )
+            .await;
+            let phone = r#", "factors": [{"id": "33333333-3333-3333-3333-333333333333", "factor_type": "totp"}]"#;
+            let unknown =
+                r#", "factors": [{"id": "44444444-4444-4444-4444-444444444444", "factor_type": "a new kind"}]"#;
+            let claims = |aal: &str, factors: &str| {
+                format!(
+                    r#"SELECT set_config('request.jwt.claims', '{{"sub": "{ALICE}", "aal": "{aal}"{factors}}}', false)"#
+                )
+            };
+            let mut alice = pg.visitor("authenticated", ALICE).await;
+            let mut anon = pg.visitor("anon", "").await;
+            ok(&mut anon, "SELECT set_config('request.jwt.claims', '{\"role\": \"anon\"}', false)").await;
+            let read = "SELECT count(*) FROM public.notes";
+            for text in ["as it was written", "as Postgres writes it"] {
+                for (aal, factors, rows) in [
+                    ("aal1", "", "1"),
+                    ("aal2", "", "1"),
+                    ("aal1", phone, "0"),
+                    ("aal2", phone, "1"),
+                    ("aal1", unknown, "0"),
+                    ("aal2", unknown, "1"),
+                ] {
+                    ok(&mut alice, &claims(aal, factors)).await;
+                    let got = alice.query_one(read, T).await.unwrap();
+                    assert_eq!(got.as_deref(), Some(rows), "{text}: {aal}{factors}");
+                }
+                assert_eq!(anon.query_one(read, T).await.unwrap().as_deref(), Some("0"), "{text}: no rows, no error");
+                let made =
+                    pg.ask("SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname = 'second_step'").await;
+                assert!(made.contains("'verified'::auth.factor_status"), "{made}");
+                ok(
+                    &mut m,
+                    &format!(
+                        "DROP POLICY second_step ON notes; CREATE POLICY second_step ON notes AS RESTRICTIVE USING ({made});"
+                    ),
+                )
+                .await;
+            }
+
+            // What it shows: the claims of the caller, nothing else, and not of anybody without them.
+            let both = format!("{}, {}", phone.trim_end_matches(']'), unknown.split_once('[').unwrap().1);
+            ok(&mut alice, &claims("aal1", &both)).await;
+            let shown = "SELECT string_agg(concat_ws(' ', left(id::text, 4), user_id, coalesce(factor_type::text, 'null'), status), \
+                                              ', ' ORDER BY id) FROM auth.mfa_factors";
+            assert_eq!(
+                alice.query_one(shown, T).await.unwrap(),
+                Some(format!("3333 {ALICE} totp verified, 4444 {ALICE} null verified"))
+            );
+            for role in ["app", "migration", "readonly"] {
+                let mut c = pg.login(role).await.unwrap();
+                assert_eq!(
+                    c.query_one("SELECT count(*) FROM auth.mfa_factors", T).await.unwrap().as_deref(),
+                    Some("0")
+                );
+            }
+
+            // The next start does not wait for a request that reads it.
+            ok(&mut alice, &format!("BEGIN; {read}")).await;
+            let oid = "SELECT 'auth.mfa_factors'::regclass::oid::text";
+            let before = pg.ask(oid).await;
+            pg.on().await.unwrap();
+            assert_eq!(pg.ask(oid).await, before);
+            assert!(pg.yes(&table("authenticated", "auth.mfa_factors", "SELECT")).await);
+        }
+
         /// H5: an extension's functions keep EXECUTE for PUBLIC; none is switched on for rpc.
         #[tokio::test]
         async fn citext_still_compares_for_app() {
@@ -1835,6 +1935,9 @@ mod tests {
                 "DROP FUNCTION auth.uid()",
                 "CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid'",
                 "CREATE FUNCTION auth.mine() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "DROP VIEW auth.mfa_factors",
+                "CREATE OR REPLACE VIEW auth.mfa_factors AS SELECT NULL::uuid AS id",
+                "ALTER TYPE auth.factor_status RENAME VALUE 'verified' TO 'other'",
                 "ALTER SCHEMA auth RENAME TO auth_old",
                 "SET ROLE authenticator",
                 "SET ROLE oxa_service",
