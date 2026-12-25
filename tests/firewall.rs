@@ -2,7 +2,8 @@
 //! (`identity: "data"`, `egress_to`) reaches the listed destinations and nothing else (no
 //! internet, no DNS, no other instance, no `control`, none of the agent's own ports), only the
 //! nodes reach it, and only it reaches the DB router's `data` listener (contract "Data API
-//! service").
+//! service"). And an app that an earlier agent process left, and that is not wanted any more, is
+//! closed while it goes, beside one that stays and answers.
 //!
 //! The node, its instances, another node and the internet are network namespaces wired as the
 //! agent wires them (bridge `oxarium-br0`, overlay interface `oxarium0`); the ruleset is the
@@ -11,18 +12,27 @@
 //! it is ignored by default; CI runs it as root (`.github/workflows/ci.yml`, "Firewall on a
 //! real kernel").
 
+mod common;
+
 use std::fmt::Display;
 use std::io::{BufRead, BufReader, Write as _};
 use std::net::Ipv4Addr;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
+use common::agent::{app_instance, control_plane, join_node, node_config, start_agent, stop_agent};
+use common::{FakeNetwork, FakeRuntime, eventually};
 use oxarium_node::network::firewall::{Policy, ruleset};
 use oxarium_node::network::{InstanceRules, RestrictedRules};
+use oxarium_node::runtime::WorkloadKind;
 use oxarium_node::validate::{EgressTarget, HostInterface, HostPort, Ipv4Net};
+use serde_json::json;
 
 const NODE: &str = "oxafw-node";
 const DATA: &str = "oxafw-data";
 const OTHER: &str = "oxafw-other";
+const APP: &str = "oxafw-app";
 const PEER: &str = "oxafw-peer";
 const INET: &str = "oxafw-inet";
 
@@ -65,7 +75,7 @@ struct Lab {
 
 impl Lab {
     fn remove() {
-        for ns in [NODE, DATA, OTHER, PEER, INET] {
+        for ns in [NODE, DATA, OTHER, APP, PEER, INET] {
             let _ = Command::new("ip").args(["netns", "del", ns]).stderr(Stdio::null()).status();
         }
     }
@@ -74,7 +84,7 @@ impl Lab {
         Self::remove();
         // Built first, so a step that fails still removes what was made.
         let mut lab = Self { listeners: Vec::new() };
-        for ns in [NODE, DATA, OTHER, PEER, INET] {
+        for ns in [NODE, DATA, OTHER, APP, PEER, INET] {
             run(None, &["ip", "netns", "add", ns]);
             ip(ns, "link set lo up");
         }
@@ -82,7 +92,11 @@ impl Lab {
         ip(NODE, "link add oxarium-br0 type bridge");
         ip(NODE, "addr add 10.96.7.1/24 dev oxarium-br0");
         ip(NODE, "link set oxarium-br0 up");
-        for (ns, port, address) in [(DATA, "oxafw-d0", "10.96.7.20/24"), (OTHER, "oxafw-o0", "10.96.7.21/24")] {
+        for (ns, port, address) in [
+            (DATA, "oxafw-d0", "10.96.7.20/24"),
+            (OTHER, "oxafw-o0", "10.96.7.21/24"),
+            (APP, "oxafw-a0", "10.96.7.22/24"),
+        ] {
             run(None, &["ip", "-n", NODE, "link", "add", port, "type", "veth", "peer", "name", "eth0", "netns", ns]);
             ip(NODE, &format!("link set {port} master oxarium-br0 up"));
             ip(ns, &format!("addr add {address} dev eth0"));
@@ -128,6 +142,7 @@ impl Lab {
         );
         lab.listen(DATA, &["tcp:10.96.7.20:8080"]);
         lab.listen(OTHER, &["tcp:10.96.7.21:8080"]);
+        lab.listen(APP, &["tcp:10.96.7.22:8080"]);
         lab.listen(PEER, &["tcp:10.90.0.1:8443", "tcp:10.90.0.3:7433", "tcp:10.90.0.3:22", "tcp:10.96.8.5:8080"]);
         lab.listen(INET, &["tcp:203.0.113.2:443", "udp:203.0.113.2:53"]);
         lab
@@ -151,6 +166,23 @@ impl Lab {
         let ready = line.trim() == "ready";
         self.listeners.push(child);
         assert!(ready, "listener in {ns} did not start: {line:?}");
+    }
+
+    /// Loads the ruleset the agent would, into the node's kernel.
+    fn load(policy: &Policy) {
+        let mut nft = ok(
+            Command::new("ip")
+                .args(["netns", "exec", NODE, "nft", "-f", "-"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn(),
+            "nft",
+        );
+        if let Some(mut stdin) = nft.stdin.take() {
+            ok(stdin.write_all(ruleset(policy).as_bytes()), "nft stdin");
+        }
+        let out = ok(nft.wait_with_output(), "nft");
+        assert!(out.status.success(), "nft: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     /// Tries every `(source, proto:address:port)` from `ns` at once: open, refused or timeout.
@@ -304,20 +336,7 @@ fn a_data_instance_reaches_what_it_lists_and_nothing_else() {
     );
     assert!(wrong.is_empty(), "the lab itself is wired wrong:\n{}", wrong.join("\n"));
 
-    let mut nft = ok(
-        Command::new("ip")
-            .args(["netns", "exec", NODE, "nft", "-f", "-"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn(),
-        "nft",
-    );
-    if let Some(mut stdin) = nft.stdin.take() {
-        ok(stdin.write_all(ruleset(&policy()).as_bytes()), "nft stdin");
-    }
-    let out = ok(nft.wait_with_output(), "nft");
-    assert!(out.status.success(), "nft: {}", String::from_utf8_lossy(&out.stderr));
-
+    Lab::load(&policy());
     let d = "10.96.7.20";
     let mut wrong = expect(
         &lab,
@@ -371,4 +390,74 @@ fn a_data_instance_reaches_what_it_lists_and_nothing_else() {
         &[("203.0.113.2", "tcp:10.90.0.7:7433", false, "the data listener from the internet")],
     ));
     assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy()));
+}
+
+/// An agent starts where an earlier one left three apps, of which only the last is wanted. Every set
+/// of rules it applies until the first of the other two is gone; they take two seconds to stop.
+async fn rules_while_two_go() -> Vec<InstanceRules> {
+    let tmp = ok(tempfile::tempdir(), "tempdir");
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let (runtime, network) = (Arc::new(FakeRuntime::default()), Arc::new(FakeNetwork::default()));
+    let id = |n: u8| format!("0193eeee-0000-7000-8000-0000000000{n}");
+    for n in 20..=22 {
+        runtime.left(WorkloadKind::App, &id(n), Ipv4Addr::new(10, 96, 7, n));
+    }
+    runtime.drain_for(Duration::from_secs(2));
+    let port = json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]);
+    cp.set_instances(&node, vec![app_instance(&id(22), 1, json!({ "ports": port }))]);
+    let agent = start_agent(&config, &runtime, &network);
+    let gone = eventually("the two are gone", Duration::from_secs(20), || {
+        Some(runtime.removed_at(&id(20))?.min(runtime.removed_at(&id(21))?))
+    })
+    .await;
+    stop_agent(agent).await;
+    network.rules_until(gone)
+}
+
+/// Apps that an earlier agent process left, and that are not wanted any more, reach nobody and
+/// nobody reaches them, from the first rules of the new process on until they are gone. The app
+/// that is wanted answers all the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+async fn what_an_earlier_agent_left_is_closed_while_it_goes() {
+    let mut given = rules_while_two_go().await;
+    assert!(given.len() > 2, "the pass that begins it and later ones: {given:?}");
+    given.dedup();
+
+    let lab = Lab::build();
+    let (one, two, router, elsewhere) = ("10.96.7.20", "10.96.7.21", "10.90.0.3", "10.96.8.5");
+    let (to_one, to_two, to_app) = ("tcp:10.96.7.20:8080", "tcp:10.96.7.21:8080", "tcp:10.96.7.22:8080");
+    let wrong = expect(&lab, DATA, &[(one, to_two, true, "without rules"), (one, to_app, true, "without rules")]);
+    assert!(wrong.is_empty(), "the lab itself is wired wrong:\n{}", wrong.join("\n"));
+    for rules in given {
+        let mut policy = policy();
+        policy.rules.apps = rules.apps;
+        policy.rules.restricted = rules.restricted;
+        Lab::load(&policy);
+        let mut wrong = expect(
+            &lab,
+            DATA,
+            &[
+                (one, to_two, false, "the other one that goes"),
+                (one, to_app, false, "the app that stays"),
+                (one, "tcp:10.96.8.5:8080", false, "another node's instance"),
+                (one, "tcp:10.90.0.7:5432", false, "this node's DB router"),
+                (one, "tcp:203.0.113.2:443", true, "the internet, as for every app"),
+            ],
+        );
+        wrong.extend(expect(&lab, OTHER, &[(two, to_one, false, "the other one that goes")]));
+        wrong.extend(expect(&lab, APP, &[("10.96.7.22", to_one, false, "one that goes, from the app that stays")]));
+        wrong.extend(expect(
+            &lab,
+            PEER,
+            &[
+                (router, to_one, false, "one that goes, from another node"),
+                (elsewhere, to_two, false, "one that goes, from another node's instance"),
+                (router, to_app, true, "the app that stays, from the node that asks it"),
+            ],
+        ));
+        assert!(wrong.is_empty(), "under {:?}:\n{}", policy.rules.apps, wrong.join("\n"));
+    }
 }
