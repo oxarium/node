@@ -1443,7 +1443,6 @@ cmd_install() {
       echo "BACKUP_S3_FORCE_PATH_STYLE=true"
     } >> "$ETC/backend.env"
     GARAGE_SECRET=""
-    storage=true
     # The sockets stay open: requests wait for the restart instead of failing.
     systemctl restart oxarium-backend
     healthy "$v" 180 || die "the backend did not become healthy with the local storage (journalctl -u oxarium-backend)"
@@ -1454,7 +1453,6 @@ cmd_install() {
     install_storage "$own_address"
     # Not BACKUP_S3_*: a bucket set later (oxa settings storage) takes over from it.
     echo "STORAGE_LOCAL_ENDPOINT=http://$own_address:$STORAGE_PORT" >> "$ETC/backend.env"
-    storage=true
     systemctl restart oxarium-backend
     healthy "$v" 180 || die "the backend did not become healthy with its own storage (journalctl -u oxarium-backend)"
   fi
@@ -1491,7 +1489,7 @@ cmd_install() {
   fi
   ! $local_s3 || echo "  Backups go to Garage on this server: they are lost with its disk. Copy them off the server, or move to a bucket elsewhere."
   ! $own_storage || echo "  Backups stay on this server for 3 days. A bucket elsewhere survives the loss of this server: oxa settings storage."
-  $storage || echo "  No bucket yet: databases run without backups, and the console shows no app logs. Set one any time with 'oxa settings storage'; the console then asks about the recovery key."
+  $storage || $local_s3 || $own_storage || echo "  No bucket yet: databases run without backups, and the console shows no app logs. Set one any time with 'oxa settings storage'; the console then asks about the recovery key."
   # The accounts, mail and certificates came back with the backup; restore says the rest.
   [ -z "$RESTORE_DIR" ] || return 0
   [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
@@ -1502,8 +1500,7 @@ cmd_install() {
     echo "  Create the owner account (the link works once):"
     echo "    $console/setup#token=$setup_token"
   fi
-  # Without a bucket there is nothing yet that the key could open.
-  ! $storage || platform_key_notice
+  platform_key_notice
 }
 
 # --- other names for an installed server ----------------------------------------
@@ -2056,7 +2053,7 @@ cmd_uninstall() {
       userdel "$u" 2>/dev/null || true
       groupdel "$u" 2>/dev/null || true
     done
-    echo "Removed. Packages (Postgres, nftables, wireguard-tools) stay installed$pg_note; object storage was not touched."
+    echo "Removed. Packages (Postgres, nftables, wireguard-tools) stay installed$pg_note; a bucket elsewhere was not touched."
   else
     rm -f "$ETC/.installed-containerd"
     echo "Removed the platform. Kept: the control-plane database 'oxarium', $ETC, $GARAGE_ETC, $REGISTRY_ETC, /var/lib/oxarium-node and /var/lib/oxarium (backups of --own-storage or --local-s3 and the registry's images included; uninstall --purge removes them)."
@@ -2066,7 +2063,7 @@ cmd_uninstall() {
 # --- the platform's own backup ------------------------------------------------
 
 PLATFORM_KEY=$ETC/recovery.key
-# Without a bucket, the upgrade's backups (the last two stay).
+# Without a bucket elsewhere, the upgrade's backups (the last two stay).
 PLATFORM_BACKUP_DIR=/var/lib/oxarium/platform-backups
 PLATFORM_UNITS="oxarium-platform-backup.service oxarium-platform-backup.timer"
 PG_RESTORE=/usr/lib/postgresql/$PG_MAJOR/bin/pg_restore
@@ -2081,6 +2078,14 @@ has_bucket() {
 }
 stored_bucket() { # from the console or 'oxa settings storage'
   [ "$(platform_db "SELECT 1 FROM instance_settings WHERE settings_group = 'storage' AND vals ->> 'bucket' <> ''" 2>/dev/null)" = 1 ]
+}
+# One that is still there when this server is not: neither its own storage nor the Garage of --local-s3.
+bucket_elsewhere() {
+  stored_bucket || { grep -q '^BACKUP_S3_BUCKET=.' "$ETC/backend.env" 2>/dev/null && ! garage_here; }
+}
+garage_here() {
+  [ -f "$UNITS/oxarium-garage.service" ] &&
+    grep -qx "BACKUP_S3_REGION=garage" "$ETC/backend.env" && grep -qx "BACKUP_S3_BUCKET=$GARAGE_BUCKET" "$ETC/backend.env"
 }
 
 # One run of `oxarium-backend platform-backup <args>` as the timer's unit runs it (user oxarium,
@@ -2148,8 +2153,10 @@ platform_backup_install() {
   PLATFORM_TIMER_STOPPED=false
 }
 
-# The notice at the end of install: the key once on a terminal, never in a log.
+# The notice at the end of install: the key once on a terminal, never in a log. While the backups lie on
+# this server's disk the key does, too: there is nothing to keep elsewhere before there is a bucket.
 platform_key_notice() {
+  bucket_elsewhere || return 0
   echo
   if [ -t 1 ] && [ "$YES" != true ]; then
     echo "  Recovery key (the bucket and this key bring the whole platform back; keep it away from this server):"
@@ -2178,14 +2185,14 @@ platform_backup_before_upgrade() { # old_version no_backup(true/false)
     PLATFORM_TIMER_STOPPED=true
   fi
   platform_wait_idle
-  if has_bucket; then
+  if bucket_elsewhere; then
     log "platform backup before the upgrade (to the bucket)"
     platform_run "$PLATFORM_KEY" --now ||
       die "the platform backup failed: no upgrade (journalctl; --no-backup upgrades without one)"
   else
     local target
     target="$PLATFORM_BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$1.oxp"
-    log "platform backup before the upgrade (no bucket: $target)"
+    log "platform backup before the upgrade ($target)"
     platform_backup_to "$PLATFORM_KEY" "$target" ||
       die "the platform backup failed: no upgrade (--no-backup upgrades without one)"
     # The last two stay.
@@ -2224,13 +2231,13 @@ platform_dump_before_upgrade() { # old_version
 platform_first_backup() {
   platform_wait_idle
   local ok=false
-  if has_bucket; then
+  if bucket_elsewhere; then
     log "the first platform backup (to the bucket)"
     if platform_run "$PLATFORM_KEY" --now; then ok=true; fi
   else
     local target
     target="$PLATFORM_BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$(version_of current).oxp"
-    log "the first platform backup (no bucket: $target)"
+    log "the first platform backup ($target)"
     if platform_backup_to "$PLATFORM_KEY" "$target"; then ok=true; fi
   fi
   if $ok; then
@@ -2331,8 +2338,7 @@ cmd_recovery_key() {
   esac
 }
 
-# For cmd_status: the timer and the last attempts.
-# The backups on this server: does their storage listen, and what do they take of the disk.
+# For cmd_status: the backups on this server: does their storage listen, and what do they take of the disk.
 storage_status() {
   local unit dir state held
   if [ -f "$UNITS/oxarium-storage.socket" ]; then
@@ -2352,6 +2358,8 @@ storage_status() {
   fi
   printf '  %-24s %s\n' "${unit%.*}" "$state"
 }
+
+# For cmd_status: the timer and the last attempts.
 platform_backup_status() {
   local state last good
   if [ ! -f "$PLATFORM_KEY" ]; then
@@ -2388,6 +2396,7 @@ platform_backup_uninstall() { # purge(true/false)
 
 # For cmd_uninstall --purge, before its question.
 platform_key_purge_warning() {
+  [ ! -d /var/lib/oxarium/storage ] && [ ! -d /var/lib/oxarium/garage ] || echo "  The backups that lie on this server go too (/var/lib/oxarium)."
   [ -f "$PLATFORM_KEY" ] || return 0
   echo "  $PLATFORM_KEY goes too: without that key nobody can open the backups in the bucket."
   echo "  Keep it first: sudo oxarium-install recovery-key"
@@ -2408,7 +2417,7 @@ restore_preflight() {
     leftover="the database oxarium"
   fi
   [ -z "$leftover" ] ||
-    die "this server still has $leftover (an uninstall without --purge, or a restore that failed): oxarium-install uninstall --purge, then the same restore"
+    die "this server still has $leftover (an uninstall without --purge, or a restore that failed): oxarium-install uninstall --purge, then the same restore. That removes /var/lib/oxarium: a backup that lies there has to be copied elsewhere first"
   preflight
 }
 
