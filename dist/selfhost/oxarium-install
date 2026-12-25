@@ -107,7 +107,8 @@ REGISTRY_PORT=5050
 # The agent's channel (self-host.md "What listens where"): loopback, nobody outside has business there.
 AGENT_ADDR=127.0.0.1:8443
 # Where the Data API's service (oxa-data, a workload on the instance bridge) reaches the control
-# plane: the first address of the overlay, which the agent brings up; its firewall lets nobody else in.
+# plane: this port on the overlay address of the server's own node, which the agent brings up (a
+# restored server is another node than the lost one); its firewall lets nobody else in.
 DATA_ADDR=:8444
 REGISTRY_ETC=/etc/oxarium-registry
 REGISTRY_HOSTS_DIR=/etc/oxarium/registry-hosts
