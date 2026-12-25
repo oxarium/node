@@ -45,7 +45,7 @@
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>) [--no-backup] [--yes]
 #                                 (a platform backup first; without one no upgrade, unless --no-backup)
 #   oxarium-install rollback
-#   oxarium-install status
+#   oxarium-install status        (what runs, whether end users can sign in, storage, backup, memory)
 #   oxarium-install certificates [--retry]
 #                                 (Let's Encrypt's, one per name; --retry asks again for the failed)
 #   oxarium-install domain <domain or address> [--console-host <host>] [--public-address <address>] \
@@ -2010,7 +2010,9 @@ cmd_status() {
   fi
   storage_status
   platform_backup_status
-  printf '  %-24s %s\n' health "$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null || echo unreachable)"
+  state=$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null || echo unreachable)
+  printf '  %-24s %s\n' health "$state"
+  sign_in_status "$state"
   status_memory
 }
 
@@ -2020,6 +2022,95 @@ former_names() {
       left(f->>'until', 10))
     FROM platform_installation, jsonb_array_elements(former_names) f
     WHERE (f->>'until')::timestamptz > now()" 2>/dev/null || true
+}
+
+# Whether end users can sign in to the apps of each workspace, as the control plane saw it last
+# (contract/auth.md "Readiness"). A line for each workspace with sign-in, the worst first: works,
+# soon (its database is made, restored or moved, or waits for that), unknown, or why not (lost: no
+# backup of it when its server was restored); since when not, in UTC; its name, without what steers
+# a terminal.
+sign_in_rows() {
+  platform_db "
+    SELECT x.so, to_char(r.since AT TIME ZONE 'UTC', CASE WHEN (r.since AT TIME ZONE 'UTC')::date =
+             (now() AT TIME ZONE 'UTC')::date THEN 'HH24:MI' ELSE 'YYYY-MM-DD HH24:MI' END),
+           regexp_replace(w.name, '[\u0001-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]', '', 'g')
+      FROM workspace_auth a
+      JOIN workspaces w ON w.id = a.workspace_id
+      LEFT JOIN databases d ON d.workspace_id = w.id AND d.kind = 'workspace'
+      LEFT JOIN instances i ON i.id = d.instance_id
+      LEFT JOIN database_reach r ON r.database_id = d.id
+     CROSS JOIN LATERAL (SELECT CASE
+             WHEN d.id IS NULL OR d.op IS NOT NULL OR d.status IN ('provisioning', 'restoring', 'moving')
+                  OR d.maintenance->>'reason' = 'node_lost' THEN 'soon'
+             WHEN d.status_message = 'no_backup' THEN 'lost'
+             WHEN d.status = 'failed' THEN 'database'
+             WHEN r.answers IS FALSE THEN r.reason
+             WHEN r.answers OR d.status = 'archived' OR i.state = 'sleeping' THEN 'works'
+             ELSE 'unknown' END) x (so)
+     WHERE a.enabled AND d.status IS DISTINCT FROM 'deleting'
+     ORDER BY array_position(ARRAY['router', 'refused', 'database', 'lost', 'unknown', 'soon', 'works'], x.so),
+              r.since, w.name"
+}
+
+# The rows (stdin) as sentences: who cannot sign in, and what to do about it. Nothing when all can.
+sign_in_said() {
+  local so since name what n=0 router=false refused=false database=false
+  while IFS='|' read -r so since name; do
+    [ "$so" != works ] || continue
+    n=$((n + 1))
+    [ $n -le 5 ] || continue
+    what="End users of $name cannot sign in${since:+ since $since UTC}"
+    case "$so" in
+      soon) echo "End users of $name can sign in once its database is ready." ;;
+      unknown) echo "Whether end users of $name can sign in is not known yet." ;;
+      router) router=true && echo "$what: the part of Oxarium that leads to the databases is not running." ;;
+      refused) refused=true && echo "$what: its database refuses the connection." ;;
+      lost) echo "$what: its database was never backed up, so it did not come back." ;;
+      *) database=true && echo "$what: its database does not answer." ;;
+    esac
+  done
+  [ $n -le 5 ] || echo "Not named here: $((n - 5)) more."
+  ! $router || echo "Start it with: sudo systemctl restart oxarium-node"
+  ! $refused || echo "More about it: sudo journalctl -u oxarium-backend"
+  ! $database || echo "More about it: sudo journalctl -u oxarium-node"
+}
+
+# For 'status'. Nothing where no workspace has sign-in, or where this cannot be asked.
+sign_in_status() { # what the control plane says of its health
+  local rows said line label=sign-in
+  rows=$(sign_in_rows 2>/dev/null) || return 0
+  [ -n "$rows" ] || return 0
+  if [ "$1" = unreachable ]; then
+    # It serves the sign-in pages, and what it wrote down is from before.
+    said=$(echo "End users cannot sign in: the main part of Oxarium does not answer."
+      echo "Start it again with: sudo systemctl restart oxarium-backend")
+  else
+    said=$(sign_in_said <<<"$rows")
+  fi
+  while IFS= read -r line; do
+    printf '  %-24s %s\n' "$label" "$line"
+    label=""
+  done <<<"${said:-works}"
+}
+
+# For the end of 'restore': waits for whatever may still come, a minute at most, and says how it is
+# then.
+sign_in_restored() {
+  local rows now said line end=$((SECONDS + 60))
+  rows=$(sign_in_rows 2>/dev/null) || return 0
+  [ -n "$rows" ] || return 0
+  if grep -qvE '^(works|lost)' <<<"$rows"; then echo "  Waiting until end users can sign in, a minute at most ..."; fi
+  while grep -qvE '^(works|lost)' <<<"$rows" && [ $SECONDS -lt $end ]; do
+    sleep 2
+    if now=$(sign_in_rows 2>/dev/null) && [ -n "$now" ]; then rows=$now; fi
+  done
+  said=$(sign_in_said <<<"$rows")
+  if [ -z "$said" ]; then
+    echo "  End users can sign in."
+    return 0
+  fi
+  while IFS= read -r line; do echo "  $line"; done <<<"$said"
+  echo "  How it is later: sudo oxarium-install status"
 }
 
 # PSS of the processes in a cgroup and below (KiB): shared pages are counted once, split among
@@ -2744,6 +2835,7 @@ cmd_restore() {
       echo "  No bucket to bring them back from: $RESTORE_NO_BACKUP.$on_its_disk"
     fi
   fi
+  sign_in_restored
 }
 
 domain_of() { # backend.env

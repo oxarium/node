@@ -50,7 +50,7 @@ jobs:
         run: >-
           shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh
           dist/selfhost/test-storage-root.sh dist/selfhost/test-own-storage.sh dist/selfhost/test-upgrade.sh
-          dist/selfhost/test-platform-backup.sh
+          dist/selfhost/test-platform-backup.sh dist/selfhost/test-sign-in.sh
           dev/ci-gvisor-runtime.sh
       - name: The storage's root secret follows backend.env
         run: sudo dist/selfhost/test-storage-root.sh
@@ -60,6 +60,10 @@ jobs:
         run: sudo dist/selfhost/test-upgrade.sh
       - name: The installer waits for a platform backup that is under way
         run: sudo dist/selfhost/test-platform-backup.sh
+      - name: What it says about the sign-in of end users
+        run: |
+          sudo systemctl start postgresql   # the runner's own: the query on tables like the control plane's
+          sudo dist/selfhost/test-sign-in.sh
 
   deny:
     runs-on: ubuntu-24.04
