@@ -186,6 +186,19 @@ GRANT anon, authenticated TO authenticator WITH INHERIT FALSE, SET TRUE;
 GRANT service_role TO oxa_service WITH INHERIT FALSE, SET TRUE;
 GRANT CONNECT ON DATABASE main TO authenticator, oxa_service;
 REVOKE TEMPORARY, CREATE ON DATABASE main FROM PUBLIC, anon, authenticated, service_role, authenticator, oxa_service;
+-- What oxa-data prepares on its connections has names that no SQL of the project finds: only the superuser lists
+-- them. These are the initial privileges from here on, because pg_dump writes out all others of a system object,
+-- and nobody but a superuser could load them.
+REVOKE ALL ON pg_catalog.pg_prepared_statements FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_catalog.pg_prepared_statement() FROM PUBLIC;
+DELETE FROM pg_catalog.pg_init_privs WHERE (classoid, objoid) IN (
+    ('pg_catalog.pg_class'::pg_catalog.regclass, 'pg_catalog.pg_prepared_statements'::pg_catalog.regclass),
+    ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_prepared_statement()'::pg_catalog.regprocedure));
+INSERT INTO pg_catalog.pg_init_privs (classoid, objoid, objsubid, privtype, initprivs)
+    SELECT 'pg_catalog.pg_class'::pg_catalog.regclass, oid, 0, 'i', relacl FROM pg_catalog.pg_class
+        WHERE oid = 'pg_catalog.pg_prepared_statements'::pg_catalog.regclass
+    UNION ALL SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass, oid, 0, 'i', proacl FROM pg_catalog.pg_proc
+        WHERE oid = 'pg_catalog.pg_prepared_statement()'::pg_catalog.regprocedure;
 CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION postgres;
 REVOKE ALL ON SCHEMA auth FROM PUBLIC;
 GRANT USAGE ON SCHEMA auth TO PUBLIC;
@@ -1558,6 +1571,65 @@ mod tests {
         }
 
         /// H2: closing remembers, column by column, and opening gives exactly that back.
+        #[tokio::test]
+        async fn only_the_superuser_lists_what_is_prepared() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let lists = ["SELECT count(*) FROM pg_prepared_statements", "SELECT count(*) FROM pg_prepared_statement()"];
+            for (login, roles) in [
+                ("authenticator", &["authenticator", "anon", "authenticated"][..]),
+                ("oxa_service", &["oxa_service", "service_role"]),
+                ("app", &["app"]),
+                ("migration", &["migration"]),
+                ("readonly", &["readonly"]),
+            ] {
+                let mut c = pg.login(login).await.unwrap();
+                for role in roles {
+                    ok(&mut c, &format!("SET ROLE {role}")).await;
+                    for sql in lists {
+                        assert_eq!(refused(&mut c, sql).await, "42501", "{role}: {sql}");
+                    }
+                }
+            }
+            // Nor does a function that runs with the rights of the project's own roles.
+            let mut su = pg.su().await;
+            for owner in ["app", "migration"] {
+                for (i, sql) in lists.iter().enumerate() {
+                    let f = format!("public.lists_{owner}_{i}()");
+                    let create = format!("CREATE FUNCTION {f} RETURNS bigint LANGUAGE sql SECURITY DEFINER AS '{sql}'");
+                    ok(&mut su, &format!("{create}; ALTER FUNCTION {f} OWNER TO {owner}")).await;
+                    ok(&mut su, &format!("GRANT EXECUTE ON FUNCTION {f} TO anon")).await;
+                    assert!(pg.yes(&format!("SELECT has_function_privilege('anon', '{f}', 'EXECUTE')")).await);
+                    let mut visitor = pg.visitor("anon", "").await;
+                    assert_eq!(refused(&mut visitor, &format!("SELECT {f}")).await, "42501", "{f}");
+                }
+            }
+        }
+
+        /// Only a superuser could load them. (Twice: every start runs the same again.)
+        #[tokio::test]
+        async fn a_dump_does_not_name_the_rights_on_system_objects() {
+            let Some(pg) = Server::start().await else { return };
+            for _ in 0..2 {
+                pg.on().await.unwrap();
+                ok(&mut pg.tenant().await, "CREATE TABLE IF NOT EXISTS taken (id int)").await;
+                let bin = PathBuf::from(std::env::var_os("OXA_TEST_PG_BIN").unwrap());
+                for user in ["migration", "readonly"] {
+                    let out = Command::new(bin.join("pg_dump"))
+                        .arg("-h")
+                        .arg(pg.socket.parent().unwrap())
+                        .args(["-U", user, "-d", "main", "--schema-only", "-N", "_platform"])
+                        .output()
+                        .unwrap();
+                    let dump = String::from_utf8(out.stdout).unwrap();
+                    assert!(dump.contains("CREATE TABLE public.taken"), "{}", String::from_utf8_lossy(&out.stderr));
+                    let system: Vec<_> =
+                        dump.lines().filter(|l| l.contains("pg_catalog.") && l.contains(" ON ")).collect();
+                    assert!(system.is_empty(), "{user}: {system:#?}");
+                }
+            }
+        }
+
         #[tokio::test]
         async fn a_hidden_column_stays_hidden_after_rls_goes_off_and_on() {
             let Some(pg) = Server::start().await else { return };
