@@ -101,6 +101,11 @@ END $do$;\n"
         "ALTER ROLE oxa_service LOGIN {ROLE_ATTRIBUTES} NOBYPASSRLS PASSWORD {};",
         literal(api.service.expose())
     );
+    for role in LOGINS {
+        // The service writes its SQL itself, up to half a megabyte for a few kilobytes of a visitor's
+        // request. Of one that fails the database's log gets the error, not the statement.
+        let _ = writeln!(out, "ALTER ROLE {role} SET log_min_error_statement = 'panic';");
+    }
     out.push_str(ROLES_AND_PRIVILEGES);
     out.push_str(PLATFORM);
     let schemas: Vec<String> = api.schemas.iter().map(|s| literal(s)).collect();
@@ -1908,6 +1913,11 @@ mod tests {
             pg.on().await.unwrap();
             for r in login(&pg).await {
                 r.unwrap();
+            }
+            for user in LOGINS {
+                let mut c = pg.login(user).await.unwrap();
+                let logged = c.query_one("SHOW log_min_error_statement", T).await.unwrap();
+                assert_eq!(logged.as_deref(), Some("panic"), "{user}: its statements stay out of the log");
             }
             ok(&mut m, "CREATE TABLE was_open (x int)").await;
             ok(
