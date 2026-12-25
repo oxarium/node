@@ -2464,7 +2464,7 @@ storage_status() {
     held=$(du -sh "$dir" 2>/dev/null | cut -f1)
     state="$state, ${held:-nothing} on this disk"
     ! stored_bucket ||
-      state="$state; a bucket took over: a database's old backups here go four days after its first one there"
+      state="$state; a bucket took over: all of it goes seven days after the last database's first backup there"
   fi
   printf '  %-24s %s\n' "${unit%.*}" "$state"
 }
