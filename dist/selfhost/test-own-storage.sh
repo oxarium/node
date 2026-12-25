@@ -14,7 +14,7 @@ PREFIX=$T/opt ETC=$T/etc UNITS=$T/units RELEASE_DIR="" GARAGE_BUCKET=oxarium-bac
 eval "$(grep -E '^(STORAGE_PORT|STORAGE_OFF)=' oxarium-install)"
 for f in env_value env_set version_of bridge_gateway storage_root install_storage storage_units storage_answers \
   own_storage_on cmd_own_storage room_for_backups own_storage_by_default storage_off has_bucket stored_bucket \
-  bucket_elsewhere garage_here superseded; do
+  bucket_elsewhere garage_here superseded cmd_rollback point; do
   code=$(sed -n "/^$f() {.*}/p" oxarium-install)
   [ -n "$code" ] || code=$(sed -n "/^$f() {/,/^}/p" oxarium-install)
   [ -n "$code" ] || fail "$f is not in oxarium-install"
@@ -32,6 +32,7 @@ ip() { echo "9: oxarium-br0    inet $GATEWAY/16 scope global oxarium-br0"; }
 df() { printf 'Size Avail\n%sM %sM\n' "$SIZE" "$FREE"; }
 curl() { printf '%s' "$ANSWER"; }
 systemctl() { case "$*" in *restart* | *enable* | *disable*) echo "$*" >> "$T/done" ;; esac; }
+switch_to() { echo "switch to $1" >> "$T/done"; point current "$1"; }
 # Whether the backend comes up: with the storage, and without it.
 healthy() { if [ -n "$(env_value "$ETC/backend.env" STORAGE_LOCAL_ENDPOINT)" ]; then "$WITH"; else "$WITHOUT"; fi; }
 platform_db() { case "$1" in *instance_settings*) echo "$STORED" ;; *superseded_at*) echo "$SUPERSEDED" ;; esac; }
@@ -120,6 +121,18 @@ fresh; rm "$RELEASE_DIR/selfhost/oxarium-storage.socket"; after "a release witho
 fresh; export ENDS=1; after "one that fails" "asked own-storage;"; unset ENDS
 grep -q "^WARNING: backups are not kept on this server" "$T/said" || fail "a failure without a warning"
 echo "ok: an upgrade gives it to servers without any, and works without"
+
+# --- back to a release that does not know it, and forward again ---
+fresh "STORAGE_LOCAL_ENDPOINT=http://10.96.0.1:3900"
+after "before the rollback" "asked own-storage;"; : > "$T/done"
+mkdir -p "$PREFIX/releases/1/selfhost"; ln -s releases/1 "$PREFIX/previous"; touch "$UNITS/oxarium-storage.socket"
+run cmd_rollback || fail "a rollback"
+is "back" "$(did)" "$off;switch to 1;"
+is "the line stays" "$(endpoint)" http://10.96.0.1:3900
+: > "$T/done"
+run cmd_rollback || fail "forward again"
+is "forward" "$(did)" "switch to 2;asked own-storage;"
+echo "ok: a rollback turns it off, and forward again it is back"
 
 # --- which backups outlive the server ---
 elsewhere() { if bucket_elsewhere; then echo yes; else echo no; fi; }

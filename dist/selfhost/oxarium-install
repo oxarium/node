@@ -1108,9 +1108,9 @@ room_for_backups() {
     die "no room for backups on this server: $avail MiB of its disk are free, and they want $((3 * reserve)) (a bucket elsewhere wants none: oxa settings storage)"
 }
 
-# The end of an upgrade and of a restore: a server without a place for its backups gets one here, and one
-# that has it is put right (after a rollback to a release without it, too). The rest has worked whatever
-# comes of it, so it runs in a process of its own.
+# The end of an upgrade, a rollback and a restore: a server without a place for its backups gets one here, and
+# one that has it is put right (after a rollback to a release without it, and forward again, too). The rest has
+# worked whatever comes of it, so it runs in a process of its own.
 own_storage_by_default() {
   [ -f "$RELEASE_DIR/selfhost/oxarium-storage.socket" ] || return 0
   if [ -z "$(env_value "$ETC/backend.env" STORAGE_LOCAL_ENDPOINT)" ]; then
@@ -1940,6 +1940,8 @@ cmd_rollback() {
   switch_to "$prev" || die "release $prev is not healthy (journalctl -u oxarium-backend)"
   point previous "$cur"
   log "release $prev is running ($cur kept)"
+  RELEASE_DIR="$PREFIX/releases/$prev"
+  own_storage_by_default
 }
 
 # --- status, uninstall --------------------------------------------------------
