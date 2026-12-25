@@ -2094,6 +2094,75 @@ mod tests {
 
         /// I4: a restore keeps the dump's grants and gets no defaults, no RLS of its own.
         #[tokio::test]
+        async fn dump_experiment() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            let mut m = pg.tenant().await;
+            ok(&mut m, "CREATE TABLE notes (id int); ALTER TABLE notes ENABLE ROW LEVEL SECURITY").await;
+            let mut su = pg.su().await;
+            let bin = PathBuf::from(std::env::var_os("OXA_TEST_PG_BIN").unwrap());
+            for (what, sql) in [
+                ("as it is", "SELECT 1"),
+                (
+                    "taken from PUBLIC",
+                    "REVOKE ALL ON pg_catalog.pg_prepared_statements FROM PUBLIC; \
+                     REVOKE ALL ON FUNCTION pg_catalog.pg_prepared_statement() FROM PUBLIC",
+                ),
+                (
+                    "and recorded as the initial privileges",
+                    "UPDATE pg_catalog.pg_init_privs i SET initprivs = c.relacl FROM pg_catalog.pg_class c \
+                       WHERE i.classoid = 'pg_catalog.pg_class'::regclass AND i.objoid = c.oid AND i.objsubid = 0 \
+                         AND c.oid = 'pg_catalog.pg_prepared_statements'::regclass; \
+                     INSERT INTO pg_catalog.pg_init_privs (objoid, classoid, objsubid, privtype, initprivs) \
+                       SELECT p.oid, 'pg_catalog.pg_proc'::regclass, 0, 'i', p.proacl FROM pg_catalog.pg_proc p \
+                       WHERE p.oid = 'pg_catalog.pg_prepared_statement()'::regprocedure",
+                ),
+            ] {
+                ok(&mut su, sql).await;
+                eprintln!("== {what}");
+                for q in [
+                    "SELECT string_agg(i.objoid::text || ' ' || i.privtype::text || ' ' || i.initprivs::text, '; ') FROM pg_init_privs i \
+                     WHERE i.objoid IN ('pg_prepared_statements'::regclass::oid, 'pg_prepared_statement()'::regprocedure::oid)",
+                    "SELECT coalesce((SELECT relacl::text FROM pg_class WHERE oid = 'pg_prepared_statements'::regclass), '-') || ' / ' \
+                     || coalesce((SELECT proacl::text FROM pg_proc WHERE oid = 'pg_prepared_statement()'::regprocedure), '-')",
+                ] {
+                    eprintln!("   {}", pg.ask(q).await);
+                }
+                for user in ["migration", "readonly", "postgres"] {
+                    for args in [
+                        &["--schema-only"][..],
+                        &["--schema-only", "-N", "_platform"],
+                        &["--schema-only", "-n", "public"],
+                    ] {
+                        let out = Command::new(bin.join("pg_dump"))
+                            .arg("-h")
+                            .arg(pg.socket.parent().unwrap())
+                            .args(["-U", user, "-d", "main"])
+                            .args(args)
+                            .output()
+                            .unwrap();
+                        let said = String::from_utf8_lossy(&out.stdout);
+                        let error = String::from_utf8_lossy(&out.stderr);
+                        eprintln!(
+                            "-- {user} {args:?}: {}, {} lines; {}",
+                            out.status,
+                            said.lines().count(),
+                            error.trim()
+                        );
+                        for l in said.lines().filter(|l| {
+                            l.contains("pg_prepared")
+                                || l.starts_with("CREATE EVENT TRIGGER")
+                                || l.starts_with("CREATE SCHEMA")
+                                || ((l.starts_with("REVOKE") || l.starts_with("GRANT")) && l.contains("pg_catalog"))
+                        }) {
+                            eprintln!("     {l}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn a_restore_gets_no_defaults() {
             let Some(pg) = Server::start().await else { return };
             pg.on().await.unwrap();

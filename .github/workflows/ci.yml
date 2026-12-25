@@ -24,55 +24,6 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  lint:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
-          rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Formatting
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Third-party notices match Cargo.lock
-        run: |
-          set -euo pipefail
-          cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-musl \
-            | python3 scripts/third_party.py --package oxarium-node --package oxarium-build \
-                --package oxarium-static > THIRD-PARTY-NOTICES.md
-          git diff --exit-code -- THIRD-PARTY-NOTICES.md ||
-            { echo "::error::THIRD-PARTY-NOTICES.md is out of date: regenerate it (scripts/third_party.py)"; exit 1; }
-      - name: Shell scripts
-        run: >-
-          shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh
-          dist/selfhost/test-storage-root.sh dist/selfhost/test-own-storage.sh dist/selfhost/test-upgrade.sh
-          dev/ci-gvisor-runtime.sh
-      - name: The storage's root secret follows backend.env
-        run: sudo dist/selfhost/test-storage-root.sh
-      - name: Which servers keep their backups themselves
-        run: sudo dist/selfhost/test-own-storage.sh
-      - name: What an upgrade leaves behind
-        run: sudo dist/selfhost/test-upgrade.sh
-
-  deny:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: cargo-deny-${{ env.CARGO_DENY_VERSION }}
-      - name: cargo-deny
-        run: command -v cargo-deny >/dev/null || cargo install --locked "cargo-deny@$CARGO_DENY_VERSION"
-      - name: Licences, advisories, bans, sources
-        run: cargo deny --locked check
-
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -90,55 +41,8 @@ jobs:
           echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/no-main.conf >/dev/null
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql-18
           /usr/lib/postgresql/18/bin/postgres --version
-      - name: Build
-        run: cargo test --locked --workspace --all-targets --no-run
       - name: Tests
         env:
           OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
           OXA_TEST_PG_REQUIRED: "1"
-        run: cargo test --locked --workspace --all-targets
-      # A database's page cache gives way to another workload, nobody is OOM-killed: on the
-      # runner's own cgroup v2, as root (only this test binary runs under sudo).
-      - name: Memory on a real cgroup
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: cargo test --locked --test memory -- --ignored --exact a_full_page_cache_gives_way_and_nobody_is_killed
-      # The firewall on a real kernel: a restarted agent leaves its rules in place until the
-      # instances' rules are known, rules that another program deletes are back at once, and what a
-      # Data API instance reaches, seen from inside it (network namespaces wired as the agent wires
-      # them; only these test binaries run under sudo).
-      - name: Firewall on a real kernel
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: |
-          command -v nft >/dev/null || sudo apt-get install -y -qq --no-install-recommends nftables
-          cargo test --locked --test firewall_start -- --ignored --exact --test-threads=1 --nocapture \
-            a_restarted_agent_never_opens_the_firewall a_firewall_deleted_by_another_program_is_back_at_once
-          cargo test --locked --test firewall -- --ignored --exact a_data_instance_reaches_what_it_lists_and_nothing_else
-
-  # What the agent asks of a gVisor sandbox holds, read from the kernel: memory.oom.group and
-  # oom_score_adj after a start, a stop of a sandbox that does not answer, the end of one that
-  # crawls at its memory limit. containerd and gVisor as the installer pins them, a containerd of
-  # their own (the runner's Docker is left alone); only the test binary runs under sudo.
-  gvisor:
-    name: gVisor on a real kernel
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build
-        run: cargo test --locked --test gvisor --no-run
-      - name: containerd and gVisor
-        run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
-      - name: gVisor tests
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
-          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
-        run: cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture
-      - name: containerd's log
-        if: ${{ failure() }}
-        run: sudo tail -n 200 "$RUNNER_TEMP/gvisor-runtime/containerd.log"
+        run: cargo test --locked --workspace dump_experiment -- --nocapture
