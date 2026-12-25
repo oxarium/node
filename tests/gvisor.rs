@@ -6,7 +6,8 @@
 //! - a sandbox whose sentry does not answer (SIGSTOP) still stops within its
 //!   grace time and 2 s;
 //! - a sandbox that crawls at its memory limit is seen by the crawl rule
-//!   (or killed by the kernel as a whole) and ended at once.
+//!   (or killed by the kernel as a whole) and ended at once;
+//! - one that the kernel ended is deleted as soon as it is seen gone.
 //!
 //! Needs root, cgroup v2 and a containerd at `$OXA_TEST_CONTAINERD_SOCKET`
 //! whose PATH has runsc and its shim; ignored by default. CI runs it as root
@@ -244,6 +245,28 @@ async fn a_sandbox_that_does_not_answer_still_stops() {
     );
     assert!(took < grace + Duration::from_secs(2), "{took:?}");
     assert!(processes(&dir).is_empty(), "every process is gone");
+    sandbox.remove().await;
+}
+
+/// runsc tells that a sandbox is gone some milliseconds before its shim has noted it, and the shim
+/// deletes only what it has noted: a deletion right after the look falls into that gap.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_sandbox_the_kernel_ended_is_deleted_at_once() {
+    let sandbox = Sandbox::start("gone", SLEEP, 128 * MIB).await;
+    let mut took = Duration::ZERO;
+    for round in 1..=10 {
+        ok(std::fs::write(sandbox.cgroup().join("cgroup.kill"), "1"), "cgroup.kill");
+        let killed = Instant::now();
+        while sandbox.running().await {
+            assert!(killed.elapsed() < Duration::from_secs(10), "round {round}: still running");
+        }
+        let began = Instant::now();
+        ok(sandbox.runtime.delete_task(&sandbox.id).await, &format!("round {round}: delete"));
+        took = took.max(began.elapsed());
+        ok(sandbox.runtime.start(&sandbox.id).await, "start again");
+    }
+    println!("gone: ten deletions right after the end, the longest {} ms", took.as_millis());
     sandbox.remove().await;
 }
 
