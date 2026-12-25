@@ -1866,6 +1866,7 @@ cmd_status() {
     ! systemctl is-active -q oxarium-registry.service 2>/dev/null || state="running"
     printf '  %-24s %s\n' oxarium-registry "$state"
   fi
+  storage_status
   platform_backup_status
   printf '  %-24s %s\n' health "$(curl -fsS -m 3 http://127.0.0.1:8080/healthz 2>/dev/null || echo unreachable)"
   status_memory
@@ -2076,8 +2077,10 @@ NO_KEY="no recovery key ($PLATFORM_KEY): an installer from before the platform b
 # In backend.env (the server's own storage too), or set later (`oxa settings storage`: in the control
 # plane's database).
 has_bucket() {
-  grep -qE '^(BACKUP_S3_BUCKET|STORAGE_LOCAL_ENDPOINT)=.' "$ETC/backend.env" 2>/dev/null ||
-    [ "$(platform_db "SELECT 1 FROM instance_settings WHERE settings_group = 'storage' AND vals ->> 'bucket' <> ''" 2>/dev/null)" = 1 ]
+  grep -qE '^(BACKUP_S3_BUCKET|STORAGE_LOCAL_ENDPOINT)=.' "$ETC/backend.env" 2>/dev/null || stored_bucket
+}
+stored_bucket() { # from the console or 'oxa settings storage'
+  [ "$(platform_db "SELECT 1 FROM instance_settings WHERE settings_group = 'storage' AND vals ->> 'bucket' <> ''" 2>/dev/null)" = 1 ]
 }
 
 # One run of `oxarium-backend platform-backup <args>` as the timer's unit runs it (user oxarium,
@@ -2329,6 +2332,26 @@ cmd_recovery_key() {
 }
 
 # For cmd_status: the timer and the last attempts.
+# The backups on this server: does their storage listen, and what do they take of the disk.
+storage_status() {
+  local unit dir state held
+  if [ -f "$UNITS/oxarium-storage.socket" ]; then
+    unit=oxarium-storage.socket dir=/var/lib/oxarium/storage
+  elif [ -f "$UNITS/oxarium-garage.service" ]; then
+    unit=oxarium-garage.service dir=/var/lib/oxarium/garage
+  else
+    return 0
+  fi
+  state=$(systemctl is-active "$unit" 2>/dev/null || true)
+  [ "$unit $state" != "oxarium-storage.socket active" ] || state="listening (runs only while it is used)"
+  if [ "$(id -u)" -eq 0 ]; then
+    held=$(du -sh "$dir" 2>/dev/null | cut -f1)
+    state="$state, ${held:-nothing} on this disk"
+    ! stored_bucket ||
+      state="$state; a bucket took over: a database's old backups here go four days after its first one there"
+  fi
+  printf '  %-24s %s\n' "${unit%.*}" "$state"
+}
 platform_backup_status() {
   local state last good
   if [ ! -f "$PLATFORM_KEY" ]; then
