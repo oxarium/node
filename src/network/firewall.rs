@@ -13,7 +13,8 @@
 //!   `ingress_from` (and the node itself): routed traffic is filtered in the
 //!   inet forward chain, traffic from instances on the same bridge in the
 //!   bridge family's forward chain (bridged frames never reach the inet
-//!   hooks without `br_netfilter`, which the agent does not load);
+//!   hooks without `br_netfilter`, which the agent does not load). While it
+//!   is removed that list is empty: only the node itself, until it is gone;
 //! * instances may not reach link-local addresses (cloud metadata
 //!   services such as 169.254.169.254) nor open connections to the host
 //!   services of this node (bridge) or any other node (overlay addresses),
@@ -602,6 +603,10 @@ mod tests {
         assert!(text.contains(
             "iifname \"oxarium-br0\" counter drop comment \"instances may not open connections to the node\""
         ));
+
+        // A database that is being removed (nobody in `allow_from`) still reaches it.
+        p.rules.postgres.push(PostgresIngress { address: Ipv4Addr::new(10, 96, 7, 13), allow_from: vec![] });
+        at(&ruleset(&p), "ip saddr { 10.96.7.12, 10.96.7.13 } ip daddr 10.96.7.1 tcp dport 3900 accept");
 
         // No postgres instance: nothing is accepted, the port stays closed elsewhere.
         let mut none = policy(InstanceRules::default());

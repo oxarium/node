@@ -162,6 +162,13 @@ impl Drop for AppEntry {
     }
 }
 
+/// The databases that stay: the desired ones, and those whose entry is refused without asking to
+/// stop (what runs is left alone).
+fn kept_postgres(desired: &DesiredState) -> HashSet<&str> {
+    let refused = desired.rejected.iter().filter(|r| !r.stopped).map(|r| r.id.as_str());
+    desired.postgres.iter().map(|p| p.id.as_str()).chain(refused).collect()
+}
+
 /// The firewall rules of an isolated app instance.
 fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
     let isolation = d.spec.app.as_ref()?.isolation.as_ref()?;
@@ -750,7 +757,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         // them before anything starts listening.
         let new_pg = self.allocate_postgres(&desired, &mut pg_by_instance, &mut used);
         let new_apps = self.allocate_apps(&desired, &mut app_by_instance, &mut used);
-        let rules_ok = self.apply_rules(&desired, &new_pg, &new_apps, &by_instance).await;
+        let rules_ok = self.apply_rules(&desired, &new_pg, &pg_by_instance, &new_apps, &by_instance).await;
 
         // Listed instances.
         let mut listed: HashSet<&str> = HashSet::new();
@@ -1704,6 +1711,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         &mut self,
         desired: &DesiredState,
         new_pg: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
+        left_pg: &HashMap<String, Vec<ObservedWorkload>>,
         new_apps: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
         observed: &HashMap<String, Vec<ObservedWorkload>>,
     ) -> bool {
@@ -1716,17 +1724,20 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             },
             ..Default::default()
         };
+        // A database that is removed keeps its rule until its container is gone, with nobody in
+        // `allow_from` from the pass on that begins it: its last WAL still gets into the storage
+        // on this node. So does a container that no task supervises yet (`converge_postgres`).
+        let kept = kept_postgres(desired);
         for (id, entry) in &self.pg {
-            if entry.retiring {
-                continue;
-            }
-            if let Some(d) = entry.spawned.desired.borrow().as_ref() {
-                rules
-                    .postgres
-                    .push(PostgresIngress { address: entry.address, allow_from: d.spec.ingress_from.clone() });
-            } else {
-                tracing::debug!(instance = %id, "postgres task without spec");
-            }
+            let allow_from = match entry.spawned.desired.borrow().as_ref() {
+                Some(d) if !entry.retiring && kept.contains(id.as_str()) => d.spec.ingress_from.clone(),
+                _ => Vec::new(),
+            };
+            rules.postgres.push(PostgresIngress { address: entry.address, allow_from });
+        }
+        let left = left_pg.iter().filter(|(id, _)| !kept.contains(id.as_str()) && !self.pg.contains_key(*id));
+        for address in left.flat_map(|(_, workloads)| workloads).filter_map(|w| w.address) {
+            rules.postgres.push(PostgresIngress { address, allow_from: Vec::new() });
         }
         for (id, address, _) in new_pg {
             if let Some(p) = desired.postgres.iter().find(|p| &p.id == id) {
@@ -1741,7 +1752,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 rule.allow_from = p.spec.ingress_from.clone();
             }
         }
+        rules.postgres.retain(|r| !r.address.is_unspecified());
         rules.postgres.sort();
+        rules.postgres.dedup();
         // Isolated apps: the rules of the spec arriving this pass; an
         // instance being removed keeps its last rules until it is gone.
         for (id, entry) in &self.apps {
@@ -1829,8 +1842,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             .and_then(|g| Ipv4Net::new(g, 32).ok())
             .into_iter()
             .collect();
-        // Refused without an accepted spec, and not asked to stop: what runs is left alone.
-        let rejected: HashSet<&str> = desired.rejected.iter().filter(|r| !r.stopped).map(|r| r.id.as_str()).collect();
+        let kept = kept_postgres(desired);
         let to_pg = |p: &crate::validate::DesiredPostgres| PgDesired {
             generation: p.generation,
             run: p.desired,
@@ -1853,7 +1865,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 Some(_) => {}
                 // An invalid new spec never touches a running database: it
                 // keeps its last valid spec (the instance reports failed).
-                None if rejected.contains(id.as_str()) => {}
+                None if kept.contains(id.as_str()) => {}
                 None => {
                     if !entry.retiring {
                         entry.retiring = true;
@@ -1873,10 +1885,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             let volume = p.spec.volume.id.clone();
             self.spawn_postgres(id, address, volume, Some(d), observed);
         }
-        let keep: HashSet<&str> =
-            desired.postgres.iter().map(|p| p.id.as_str()).chain(rejected.iter().copied()).collect();
         for (id, observed) in pg_by_instance {
-            if keep.contains(id.as_str()) || self.pg.contains_key(&id) || observed.is_empty() {
+            if kept.contains(id.as_str()) || self.pg.contains_key(&id) || observed.is_empty() {
                 continue;
             }
             let address = observed.iter().find_map(|w| w.address).unwrap_or(Ipv4Addr::UNSPECIFIED);

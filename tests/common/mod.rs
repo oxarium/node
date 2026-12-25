@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, NetworkDriver};
+use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
     BindMount, CreateRequest, Created, ExecOutput, ExecRequest, ObservedWorkload, PullAuth, RuntimeDriver,
     RuntimeError, TaskState, TaskStatus, WorkloadKey, WorkloadKind,
@@ -69,6 +69,8 @@ struct RuntimeState {
     refuse_stops: u32,
     /// How long a container that is removed drains first.
     drain: Duration,
+    /// When the container of an instance was removed ([`step`]).
+    removed: HashMap<String, u64>,
     /// Starts still to come whose task ends at once.
     crash_at_start: u32,
     exit_tx: Option<mpsc::Sender<()>>,
@@ -153,6 +155,38 @@ impl FakeRuntime {
     /// A container that is removed goes on for `time` first, as a router with open connections.
     pub fn drain_for(&self, time: Duration) {
         self.with(|s| s.drain = time);
+    }
+
+    /// When the container of `instance_id` was removed.
+    pub fn removed_at(&self, instance_id: &str) -> Option<u64> {
+        self.with(|s| s.removed.get(instance_id).copied())
+    }
+
+    /// The container of a database that an earlier agent process started and left running.
+    pub fn left_postgres(&self, instance_id: &str, address: Ipv4Addr) {
+        let key = WorkloadKey::new(instance_id, 1);
+        self.with(|s| {
+            s.next_pid += 1;
+            let container = FakeContainer {
+                key: key.clone(),
+                image: "oxarium-registry:5000/oxarium/postgres:18.7-1".into(),
+                sandbox: Sandbox::Runc,
+                address: Some(address),
+                spec_hash: String::new(),
+                task: Some(TaskState { pid: 100_000 + s.next_pid, status: TaskStatus::Running, exited_at: None }),
+                starts: 1,
+                kind: WorkloadKind::Postgres,
+                env: BTreeMap::new(),
+                secret_env: BTreeMap::new(),
+                mounts: Vec::new(),
+                user: None,
+                locked_down: true,
+                pids_limit: 0,
+                builder: None,
+                first_start: None,
+            };
+            s.containers.insert(key.container_id(), container);
+        });
     }
 
     /// The tasks of the next `n` starts end at once.
@@ -341,7 +375,11 @@ impl RuntimeDriver for FakeRuntime {
 
     async fn remove(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
         tokio::time::sleep(self.with(|s| s.drain)).await;
-        self.with(|s| s.containers.remove(container_id));
+        self.with(|s| {
+            if let Some(c) = s.containers.remove(container_id) {
+                s.removed.insert(c.key.instance_id, step());
+            }
+        });
         Ok(())
     }
 
@@ -414,6 +452,14 @@ impl FakeNetwork {
     /// The step of the first rules handed over that `holds` says yes to.
     pub fn first_rules(&self, holds: impl Fn(&InstanceRules) -> bool) -> Option<u64> {
         self.rules_history.lock().ok()?.iter().find(|(_, r)| holds(r)).map(|(at, _)| *at)
+    }
+
+    /// The rules of the databases as they were handed over, without repeats.
+    pub fn postgres_rules(&self) -> Vec<Vec<PostgresIngress>> {
+        let mut given: Vec<_> =
+            self.rules_history.lock().map(|h| h.iter().map(|(_, r)| r.postgres.clone()).collect()).unwrap_or_default();
+        given.dedup();
+        given
     }
 
     /// Sets the number of open connections to `address:port`.

@@ -22,7 +22,7 @@ use oxarium_node::agent::daemon::{Exit, run_with};
 use oxarium_node::agent::join::{JoinArgs, join};
 use oxarium_node::config::Config;
 use oxarium_node::identity::WireguardKey;
-use oxarium_node::network::InstanceRules;
+use oxarium_node::network::{InstanceRules, PostgresIngress};
 use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -590,6 +590,95 @@ async fn a_replaced_router_ends_beside_the_new_one() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
+/// A database as the control plane sends it.
+fn database(id: &str, verifier: &str, s3_secret: &str, encryption_key: &str) -> Value {
+    json!({
+        "id": id,
+        "workload_id": "0193aaaa-0000-7000-8000-000000000002",
+        "generation": 1,
+        "kind": "postgres",
+        "desired_state": "running",
+        "spec": {
+            "database_id": "0193aaaa-bbbb-7ccc-8ddd-000000000001",
+            "ref": "k3x9p2m7q4r8tz",
+            "kind": "project",
+            "image": "oxarium-registry:5000/oxarium/postgres:18.7-1",
+            "resources": { "cpu_millis": 500, "memory_bytes": 268435456 },
+            "volume": { "id": format!("{}f{}", &id[..24], &id[25..]), "quota_bytes": 268435456 },
+            "sleep_after_s": 600,
+            "settings": {},
+            "statement_timeout_ms": 30000,
+            "roles": [ { "name": "app", "verifier": verifier }, { "name": "migration", "verifier": verifier },
+                       { "name": "readonly", "verifier": verifier } ],
+            "extensions": ["vector"],
+            "workspace": null,
+            "ingress_from": ["10.90.0.3/32"],
+            "backup": {
+                "mode": "pitr", "base_backup_interval_h": 24, "retain_full": 7,
+                "storage": { "endpoint": "http://oxarium-s3:8333", "region": "us-east-1", "bucket": "oxarium-backups",
+                             "prefix": "databases/0193aaaa-bbbb-7ccc-8ddd-000000000001/", "access_key_id": "k",
+                             "secret_access_key": s3_secret, "force_path_style": true },
+                "encryption_key": encryption_key
+            },
+            "init": { "mode": "new" }
+        }
+    })
+}
+
+/// A database that is removed stays in the firewall's rules until its container is gone, with
+/// nobody in `allow_from` from the pass on that begins it: nothing else reaches it while it stops,
+/// and its last WAL still gets into the storage on this node. So does one that an earlier agent
+/// process left running and that is no longer desired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_stays_in_the_rules_until_it_is_gone() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+
+    let (id, address) = ("0193eeee-0000-7000-8000-000000000011", Ipv4Addr::new(10, 96, 1, 11));
+    let (left, left_address) = ("0193eeee-0000-7000-8000-000000000012", Ipv4Addr::new(10, 96, 1, 12));
+    runtime.left_postgres(id, address);
+    runtime.left_postgres(left, left_address);
+    // No volume can be prepared in a file, whoever runs the test: the agent keeps to the
+    // containers it finds.
+    std::fs::write(&config.storage_dir, "").unwrap_or_else(|e| panic!("{e}"));
+    // Long enough for several passes (`resync_interval`).
+    runtime.drain_for(Duration::from_secs(2));
+    let verifier = "SCRAM-SHA-256$4096:YS1zYWx0LWZvci10ZXN0cw==$YS1zdG9yZWQta2V5LW9mLTMyLWJ5dGVzLW9mLXRlc3Q=:YS1zZXJ2ZXIta2V5LW9mLTMyLWJ5dGVzLW9mLXRlc3Q=";
+    cp.set_instances(&node, vec![database(id, verifier, "s3-secret", "YW4tZW5jcnlwdGlvbi1rZXktb2YtMzItYnl0ZXMteHk=")]);
+    let agent = start_agent(&config, &runtime, &network);
+    let gone = |id: &str, rules: usize| {
+        (runtime.container(id).is_none() && network.rules().is_some_and(|r| r.postgres.len() == rules)).then_some(())
+    };
+    eventually("the one that was left is gone", WAIT, || gone(left, 1)).await;
+    cp.set_instances(&node, vec![]);
+    eventually("the other is gone", WAIT, || gone(id, 0)).await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+
+    let rule = |address, from: &[&str]| PostgresIngress {
+        address,
+        allow_from: from.iter().filter_map(|net| net.parse().ok()).collect(),
+    };
+    let router = ["10.90.0.3/32"];
+    assert_eq!(
+        network.postgres_rules(),
+        [
+            vec![rule(address, &router), rule(left_address, &[])],
+            vec![rule(address, &router)],
+            vec![rule(address, &[])],
+            vec![],
+        ]
+    );
+    for (id, address) in [(left, left_address), (id, address)] {
+        let removed = runtime.removed_at(id).unwrap_or_else(|| panic!("{id} was not removed"));
+        let without = network.first_rules(|r| r.postgres.iter().all(|p| p.address != address)).unwrap_or_default();
+        assert!(removed < without, "{id}: gone at step {removed}, out of the rules at step {without}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_secrets_stay_out_of_logs_reports_and_status() {
     const SERVER_KEY: &str = "bGVha3Rlc3Qtc2VydmVyLWtleS0zMi1ieXRlcy14eXo=";
@@ -598,39 +687,6 @@ async fn postgres_secrets_stay_out_of_logs_reports_and_status() {
     const ENC_KEY: &str = "bGVha3Rlc3QtZW5jcnlwdGlvbi1rZXktMzJieXRlcyE=";
     const BAD_VERIFIER: &str = "SCRAM-SHA-256$4096:leaktest-invalid-verifier-marker";
     let verifier = format!("SCRAM-SHA-256$4096:bGVha3Rlc3Qtc2FsdC0xMjM0${STORED_KEY}:{SERVER_KEY}");
-    let database = |id: &str, verifier: &str| {
-        json!({
-            "id": id,
-            "workload_id": "0193aaaa-0000-7000-8000-000000000002",
-            "generation": 1,
-            "kind": "postgres",
-            "desired_state": "running",
-            "spec": {
-                "database_id": "0193aaaa-bbbb-7ccc-8ddd-000000000001",
-                "ref": "k3x9p2m7q4r8tz",
-                "kind": "project",
-                "image": "oxarium-registry:5000/oxarium/postgres:18.7-1",
-                "resources": { "cpu_millis": 500, "memory_bytes": 268435456 },
-                "volume": { "id": format!("{}f{}", &id[..24], &id[25..]), "quota_bytes": 268435456 },
-                "sleep_after_s": 600,
-                "settings": {},
-                "statement_timeout_ms": 30000,
-                "roles": [ { "name": "app", "verifier": verifier }, { "name": "migration", "verifier": verifier },
-                           { "name": "readonly", "verifier": verifier } ],
-                "extensions": ["vector"],
-                "workspace": null,
-                "ingress_from": ["10.90.0.3/32"],
-                "backup": {
-                    "mode": "pitr", "base_backup_interval_h": 24, "retain_full": 7,
-                    "storage": { "endpoint": "http://oxarium-s3:8333", "region": "us-east-1", "bucket": "oxarium-backups",
-                                 "prefix": "databases/0193aaaa-bbbb-7ccc-8ddd-000000000001/", "access_key_id": "k",
-                                 "secret_access_key": S3_SECRET, "force_path_style": true },
-                    "encryption_key": ENC_KEY
-                },
-                "init": { "mode": "new" }
-            }
-        })
-    };
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
     let config = node_config(&tmp.path().join("n"));
@@ -641,6 +697,7 @@ async fn postgres_secrets_stay_out_of_logs_reports_and_status() {
 
     let good = "0193eeee-0000-7000-8000-000000000001";
     let bad = "0193eeee-0000-7000-8000-000000000002";
+    let database = |id, verifier| database(id, verifier, S3_SECRET, ENC_KEY);
     cp.set_instances(&node, vec![database(good, &verifier), database(bad, BAD_VERIFIER)]);
     let b = eventually("invalid database failed", WAIT, || {
         reported_instance(&cp, &node, bad).filter(|i| i["state"] == "failed")
