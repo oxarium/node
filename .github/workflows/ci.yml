@@ -49,9 +49,11 @@ jobs:
       - name: Shell scripts
         run: >-
           shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh
-          dist/selfhost/test-storage-root.sh dev/ci-gvisor-runtime.sh
+          dist/selfhost/test-storage-root.sh dist/selfhost/test-own-storage.sh dev/ci-gvisor-runtime.sh
       - name: The storage's root secret follows backend.env
         run: sudo dist/selfhost/test-storage-root.sh
+      - name: Which servers keep their backups themselves
+        run: sudo dist/selfhost/test-own-storage.sh
 
   deny:
     runs-on: ubuntu-24.04

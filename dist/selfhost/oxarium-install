@@ -53,6 +53,9 @@
 #       [--no-dns-check] [--yes]
 #                                 (other names for this server: its data stays, its apps start again
 #                                 one environment after another, the names it had go on for 90 days)
+#   oxarium-install own-storage
+#                                 (a server that has no place for backups and logs keeps them on its own
+#                                 disk from now on, as with --own-storage; an upgrade does it by itself)
 #   oxarium-install backup [--now] | --to <file>
 #                                 (the platform's own backup: to the bucket, or to a file)
 #   oxarium-install recovery-key [--new]
@@ -132,6 +135,15 @@ DB_POOL=5
 die() { echo "oxarium-install: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
 need_root() { [ "$(id -u)" = 0 ] || die "run as root"; }
+
+# One line of an environment file: what it holds, and another in its place (none without a value). The file
+# is replaced as a whole, with its owner and mode.
+env_value() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1; } # file name
+env_set() { # file name value
+  rm -f "$1.new"
+  { grep -v "^$2=" "$1" || true; [ -z "$3" ] || printf '%s=%s\n' "$2" "$3"; } > "$1.new"
+  chown --reference="$1" "$1.new" && chmod --reference="$1" "$1.new" && mv -T "$1.new" "$1"
+}
 
 # Two working directories, both removed on every exit (a failed step and Ctrl-C too). Downloads and
 # unpacked files go to the disk: /tmp is in memory on many servers (Debian), and a 1 GB server has
@@ -1022,6 +1034,95 @@ storage_units() {
   install -m 0644 "$RELEASE_DIR/selfhost/oxarium-storage.service" "$UNITS/oxarium-storage.service"
 }
 
+# Whether it runs: a request without a signature is refused by the program itself.
+storage_answers() { # address
+  local i
+  for i in 1 2 3; do
+    [ "$(curl -s --noproxy '*' --connect-timeout 5 -m 20 -o /dev/null -w '%{http_code}' "http://$1:$STORAGE_PORT/" || true)" != 403 ] || return 0
+    sleep "$i"
+  done
+  return 1
+}
+
+# All that keeps backups and logs on this server, each step only where it is missing, so that an install,
+# an upgrade and a second try are the same. The backend is told last, when the storage answers; if it does
+# not come up with it, it goes on without.
+own_storage_on() {
+  local v gateway endpoint had
+  v=$(version_of current) || die "not installed"
+  RELEASE_DIR="$PREFIX/releases/$v"
+  [ -f "$RELEASE_DIR/selfhost/oxarium-storage.socket" ] || die "release $v does not know the storage on the server itself: upgrade first"
+  [ -n "$(env_value "$ETC/backend.env" STORAGE_ROOT_SECRET)" ] ||
+    env_set "$ETC/backend.env" STORAGE_ROOT_SECRET "$(openssl rand -hex 32)"
+  if [ -z "$(env_value "$ETC/node.env" OXARIUM_NODE_LOCAL_STORAGE_PORT)" ]; then
+    # The agent brings the instance bridge up for it, and lets the databases reach the port.
+    env_set "$ETC/node.env" OXARIUM_NODE_LOCAL_STORAGE_PORT "$STORAGE_PORT"
+    systemctl restart oxarium-node
+  fi
+  gateway=$(bridge_gateway)
+  install_storage "$gateway"
+  endpoint=http://$gateway:$STORAGE_PORT had=$(env_value "$ETC/backend.env" STORAGE_LOCAL_ENDPOINT)
+  if ! storage_answers "$gateway"; then
+    [ -n "$had" ] || systemctl disable -q --now oxarium-storage.socket || true
+    die "the storage on this server does not answer at $gateway (journalctl -u oxarium-storage; when that says nothing, a firewall rule of yours changes the source address of this server's own connections to it)"
+  fi
+  [ "$had" != "$endpoint" ] || return 0
+  # Not BACKUP_S3_*: a bucket set later (oxa settings storage) takes over from it.
+  env_set "$ETC/backend.env" STORAGE_LOCAL_ENDPOINT "$endpoint"
+  # The sockets stay open: requests wait for the restart instead of failing.
+  systemctl restart oxarium-backend
+  ! healthy "$v" 180 || return 0
+  env_set "$ETC/backend.env" STORAGE_LOCAL_ENDPOINT "$had"
+  [ -n "$had" ] || systemctl disable -q --now oxarium-storage.socket || true
+  systemctl restart oxarium-backend
+  healthy "$v" 180 || die "the backend does not become healthy (journalctl -u oxarium-backend)"
+  die "the backend did not become healthy with the storage on this server: it runs as before (journalctl -u oxarium-backend)"
+}
+
+# `oxarium-install own-storage`: for a server without any; one that has it is put right.
+cmd_own_storage() {
+  need_root
+  [ $# -eq 0 ] || die "own-storage takes nothing"
+  if [ -z "$(env_value "$ETC/backend.env" STORAGE_LOCAL_ENDPOINT)" ]; then
+    ! has_bucket || die "the backups of this server have their place already (oxa settings storage)"
+    ! superseded || die "this installation runs on another server now, which makes its backups"
+    room_for_backups
+    own_storage_on
+    sed -i "/^$STORAGE_OFF/d" "$ETC/backend.env"
+    echo "Backups are now kept on this server, for 3 days. A bucket elsewhere survives the loss of this server: oxa settings storage."
+  else
+    own_storage_on
+  fi
+}
+
+# Below twice the agent's reserve (5 % of the disk, 1 to 10 GiB) the storage takes no backup: a server
+# that is close to it gets none at all, before the segments of the databases fill what is left.
+room_for_backups() {
+  local at=/var/lib/oxarium size avail reserve
+  [ -d "$at" ] || at=/var/lib
+  read -r size avail < <(df -BM --output=size,avail "$at" | tail -1 | tr -d M)
+  reserve=$((size / 20))
+  [ "$reserve" -ge 1024 ] || reserve=1024
+  [ "$reserve" -le 10240 ] || reserve=10240
+  [ "$avail" -ge $((3 * reserve)) ] ||
+    die "no room for backups on this server: $avail MiB of its disk are free, and they want $((3 * reserve)) (a bucket elsewhere wants none: oxa settings storage)"
+}
+
+# The end of an upgrade and of a restore: a server without a place for its backups gets one here, and one
+# that has it is put right (after a rollback to a release without it, too). The rest has worked whatever
+# comes of it, so it runs in a process of its own.
+own_storage_by_default() {
+  [ -f "$RELEASE_DIR/selfhost/oxarium-storage.socket" ] || return 0
+  if [ -z "$(env_value "$ETC/backend.env" STORAGE_LOCAL_ENDPOINT)" ]; then
+    if storage_off || has_bucket || superseded; then return 0; fi
+  fi
+  bash "$RELEASE_DIR/selfhost/oxarium-install" own-storage ||
+    log "WARNING: backups are not kept on this server (why: above). Everything else has worked; 'sudo oxarium-install own-storage' tries it again"
+}
+# Installed without a storage on purpose: a line of backend.env says so.
+STORAGE_OFF="# STORAGE=off"
+storage_off() { grep -q "^$STORAGE_OFF" "$ETC/backend.env" 2>/dev/null; }
+
 cmd_garage_dry_run() {
   local address="" dir=""
   while [ $# -gt 0 ]; do
@@ -1164,7 +1265,7 @@ cmd_install() {
   [ -n "$console_host" ] || console_host="console.$domain"
   check_names "$domain" "$console_host" "$public_address"
   [[ "$registry" =~ ^(on|off)$ ]] || die "--registry takes on or off"
-  # Object storage (Cloudflare R2 or any S3) is optional: without it databases run without
+  # Without a bucket elsewhere (Cloudflare R2 or any S3) and without --own-storage databases run without
   # backups, WAL archive or point-in-time restore, and the platform says "storage not configured".
   local storage=false
   if $local_s3 && [ -n "$s3_endpoint$s3_bucket$s3_key_id$s3_secret_file" ]; then
@@ -1319,6 +1420,7 @@ cmd_install() {
     fi
     # Every key of the server's own storage is derived from it; a restore brings the backup's.
     ! $own_storage || echo "STORAGE_ROOT_SECRET=$(openssl rand -hex 32)"
+    $storage || $local_s3 || $own_storage || echo "$STORAGE_OFF (installed without backups and logs: an upgrade adds none, oxarium-install own-storage does)"
     if [ "$MEM_MB" -lt 2048 ]; then
       # A small server: tiers that let a database, the Workspace DB and an app share it.
       echo "DB_FREE_MEMORY_MB=128"
@@ -1447,15 +1549,7 @@ cmd_install() {
     systemctl restart oxarium-backend
     healthy "$v" 180 || die "the backend did not become healthy with the local storage (journalctl -u oxarium-backend)"
   fi
-  if $own_storage; then
-    local own_address
-    own_address=$(bridge_gateway)
-    install_storage "$own_address"
-    # Not BACKUP_S3_*: a bucket set later (oxa settings storage) takes over from it.
-    echo "STORAGE_LOCAL_ENDPOINT=http://$own_address:$STORAGE_PORT" >> "$ETC/backend.env"
-    systemctl restart oxarium-backend
-    healthy "$v" 180 || die "the backend did not become healthy with its own storage (journalctl -u oxarium-backend)"
-  fi
+  if $own_storage; then own_storage_on; fi
 
   log "waiting for the edge (the agent pulls and starts the HTTP router)"
   local deadline=$((SECONDS + 300))
@@ -1489,7 +1583,8 @@ cmd_install() {
   fi
   ! $local_s3 || echo "  Backups go to Garage on this server: they are lost with its disk. Copy them off the server, or move to a bucket elsewhere."
   ! $own_storage || echo "  Backups stay on this server for 3 days. A bucket elsewhere survives the loss of this server: oxa settings storage."
-  $storage || $local_s3 || $own_storage || echo "  No bucket yet: databases run without backups, and the console shows no app logs. Set one any time with 'oxa settings storage'; the console then asks about the recovery key."
+  ! storage_off ||
+    echo "  Databases run without backups, and the console shows no app logs. 'sudo oxarium-install own-storage' keeps both on this server, 'oxa settings storage' in a bucket."
   # The accounts, mail and certificates came back with the backup; restore says the rest.
   [ -z "$RESTORE_DIR" ] || return 0
   [ -n "$acme_email" ] || echo "  Custom domains of apps get no certificate: reinstall with --acme-email, or set ACME_DIRECTORY_URL and ACME_CONTACT_EMAIL in $ETC/backend.env."
@@ -1827,6 +1922,7 @@ cmd_upgrade() {
     case "$(basename "$r")" in "$new" | "$old") ;; *) rm -rf "$r" ;; esac
   done
   log "release $new is running ($old kept for rollback)"
+  own_storage_by_default
   ! $first || platform_key_notice
 }
 
@@ -1836,6 +1932,11 @@ cmd_rollback() {
   cur=$(version_of current) || die "not installed"
   prev=$(version_of previous) || die "no previous release to go back to"
   log "rollback $cur -> $prev"
+  if [ -f "$UNITS/oxarium-storage.socket" ] && [ ! -f "$PREFIX/releases/$prev/selfhost/oxarium-storage.socket" ]; then
+    systemctl disable -q --now oxarium-storage.socket
+    systemctl stop oxarium-storage.service
+    log "release $prev does not know the storage on this server: databases run without backups until the next upgrade; what is stored stays"
+  fi
   switch_to "$prev" || die "release $prev is not healthy (journalctl -u oxarium-backend)"
   point previous "$cur"
   log "release $prev is running ($cur kept)"
@@ -2086,6 +2187,10 @@ bucket_elsewhere() {
 garage_here() {
   [ -f "$UNITS/oxarium-garage.service" ] &&
     grep -qx "BACKUP_S3_REGION=garage" "$ETC/backend.env" && grep -qx "BACKUP_S3_BUCKET=$GARAGE_BUCKET" "$ETC/backend.env"
+}
+# Recovered on another server, which makes the backups since then (self-host.md "Two servers").
+superseded() {
+  [ "$(platform_db "SELECT 1 FROM platform_installation WHERE superseded_at IS NOT NULL" 2>/dev/null)" = 1 ]
 }
 
 # One run of `oxarium-backend platform-backup <args>` as the timer's unit runs it (user oxarium,
@@ -2346,6 +2451,9 @@ storage_status() {
   elif [ -f "$UNITS/oxarium-garage.service" ]; then
     unit=oxarium-garage.service dir=/var/lib/oxarium/garage
   else
+    if [ "$(id -u)" -eq 0 ] && ! has_bucket; then
+      printf '  %-24s %s\n' storage "none: databases run without backups (sudo oxarium-install own-storage keeps them on this server)"
+    fi
     return 0
   fi
   state=$(systemctl is-active "$unit" 2>/dev/null || true)
@@ -2528,7 +2636,8 @@ cmd_restore() {
   RESTORE_CREATED_AT=$made
 
   # The install's choices come from the backup's backend.env; the machine's from here.
-  local env="$RESTORE_DIR/content/backend.env" port
+  local env="$RESTORE_DIR/content/backend.env" port on_its_disk=""
+  [ -z "$(env_value "$env" STORAGE_LOCAL_ENDPOINT)" ] || on_its_disk=" What the old server kept itself is on its disk, in /var/lib/oxarium/storage."
   [ -n "$(domain_of "$env")" ] && [ -n "$(console_host_of "$env")" ] ||
     die "the backup's backend.env has no usable APPS_DOMAIN or PUBLIC_DASHBOARD_URL"
   restore_names "$env" "$public_address" "$domain" "$console_host"
@@ -2555,8 +2664,6 @@ cmd_restore() {
       --s3-access-key-id "$s3_key_id" --s3-secret-access-key-file "$s3_secret_file")
     ! $s3_path_style || args+=(--s3-path-style)
     [ -z "$s3_prefix" ] || args+=(--s3-prefix "$s3_prefix")
-  elif grep -q '^STORAGE_LOCAL_ENDPOINT=.' "$env"; then
-    args+=(--own-storage)
   fi
   install -d -m 0750 "$ETC"
   install -m 0600 -o root -g root "$key" "$PLATFORM_KEY"
@@ -2564,6 +2671,7 @@ cmd_restore() {
   cmd_install "${args[@]}" "${pass[@]}"
   rm -rf "$RESTORE_DIR"
   RESTORE_DIR=""
+  own_storage_by_default
 
   # 5. What has to point here, and what did not come back.
   echo
@@ -2574,11 +2682,16 @@ cmd_restore() {
   echo "  Custom domains of apps have to point here too."
   [ "${RESTORE_IMAGE_LOST:-0}" = 0 ] ||
     echo "  $RESTORE_IMAGE_LOST app(s) had their image in the old server's registry: deploy them again."
-  echo "  Databases come back one at a time from the bucket (the console shows each)."
+  [ "${RESTORE_COMING:-0}" = 0 ] || echo "  Databases come back one at a time from the bucket (the console shows each)."
   [ -z "${RESTORE_OLD_NODES:-}" ] ||
     echo "  If $RESTORE_OLD_NODES still runs, stop it: its apps go on using its old databases, and within 10 minutes it stops its backups."
-  [ -z "${RESTORE_NO_BACKUP:-}" ] ||
-    echo "  Not in the bucket, so not coming back (never backed up): $RESTORE_NO_BACKUP"
+  if [ -n "${RESTORE_NO_BACKUP:-}" ]; then
+    if bucket_elsewhere; then
+      echo "  Not in the bucket, so not coming back (never backed up): $RESTORE_NO_BACKUP"
+    else
+      echo "  No bucket to bring them back from: $RESTORE_NO_BACKUP.$on_its_disk"
+    fi
+  fi
 }
 
 domain_of() { # backend.env
@@ -2669,7 +2782,8 @@ restore_database() {
     ${RESTORE_REGISTRY_WAS:+--registry-was "$RESTORE_REGISTRY_WAS"}) ||
     die "recover failed (the database is restored but not fenced, and nothing starts the backend): oxarium-install uninstall --purge, then the same restore"
   RESTORE_IMAGE_LOST=$(jq -r '.image_lost // 0' <<<"$answer")
-  log "recovered: epoch $(jq -r .epoch <<<"$answer"), $(jq -r '.databases_restoring | length' <<<"$answer") database(s) to restore"
+  RESTORE_COMING=$(jq -r '.databases_restoring | length' <<<"$answer")
+  log "recovered: epoch $(jq -r .epoch <<<"$answer"), $RESTORE_COMING database(s) to restore"
   RESTORE_NO_BACKUP=$(jq -r '.no_backup | join(", ")' <<<"$answer")
   RESTORE_OLD_NODES=$(jq -r '.nodes_removed | join(", ")' <<<"$answer")
 }
@@ -2684,9 +2798,10 @@ case "${1:-}" in
   preflight) if [ "${2:-}" = restore ]; then restore_preflight; else preflight; fi ;;
   garage-dry-run) shift; cmd_garage_dry_run "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
+  own-storage) shift; cmd_own_storage "$@" ;;
   backup) shift; cmd_backup "$@" ;;
   recovery-key) shift; cmd_recovery_key "$@" ;;
   restore) shift; cmd_restore "$@" ;;
   -h | --help | "") sed -n '2,/^# A release is/p' "$0" | sed '$d' ;;
-  *) die "unknown command: $1 (install, upgrade, rollback, status, certificates, domain, backup, recovery-key, restore, uninstall)" ;;
+  *) die "unknown command: $1 (install, upgrade, rollback, status, certificates, domain, own-storage, backup, recovery-key, restore, uninstall)" ;;
 esac
