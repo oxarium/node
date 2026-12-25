@@ -421,7 +421,7 @@ impl Persisted {
             r.backups.clear();
             r.last_archived_wal = None;
             r.last_archived_wal_at = None;
-            r.archive_failing = false;
+            (r.archive_failing, r.backup_no_room) = (false, false);
             (r.wal_tail_at, r.wal_tail_commit_at, r.wal_tail_commit_xid) = (None, None, None);
             (r.retention_failures, r.retention_failed_at, r.retention_error) = (0, None, None);
         }
@@ -2986,7 +2986,7 @@ mod tests {
             ..Default::default()
         };
         p.report.last_archived_wal_at = Some(at(150));
-        p.report.archive_failing = true;
+        (p.report.archive_failing, p.report.backup_no_room) = (true, true);
         p.report.wal_tail_at = Some(at(155));
         p.report.retention_failures = 2;
         // The state of an older agent, with the storage it had: only written down.
