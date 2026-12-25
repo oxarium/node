@@ -270,9 +270,9 @@ version_of() { # link
 }
 
 # What changes with the release: the dashboard files and the pinned images.
-write_release_env() { # version
-  local m="$PREFIX/releases/$1/manifest.json"
-  cat > "$ETC/release.env.new" <<EOF
+release_env() { # version
+  local m="$PREFIX/releases/$1/manifest.json" data
+  cat <<EOF
 # Written by oxarium-install for release $1.
 OXARIUM_RELEASE=$1
 DASHBOARD_DIR=$PREFIX/releases/$1/dashboard
@@ -281,10 +281,17 @@ HTTP_ROUTER_IMAGE=$(jq -er .images.http_router "$m")
 POSTGRES_IMAGE=$(jq -er .images.postgres "$m")
 EOF
   # The Data API's service. A release from before it has no such image.
-  local data
   data=$(jq -r '.images.data // empty' "$m")
-  [ -z "$data" ] || echo "DATA_IMAGE=$data" >> "$ETC/release.env.new"
+  [ -z "$data" ] || echo "DATA_IMAGE=$data"
+}
+write_release_env() { # version
+  release_env "$1" > "$ETC/release.env.new"
   chmod 0600 "$ETC/release.env.new" && mv -T "$ETC/release.env.new" "$ETC/release.env"
+}
+# Whether the running release lacks what this installer puts beside it. The one of the release before
+# (`oxarium-install upgrade` instead of install.sh's) put it in place then, and knew only its own.
+unfinished() { # version
+  ! release_env "$1" | cmp -s - "$ETC/release.env" || ! grep -q '^DATA_ADDR=.' "$ETC/backend.env"
 }
 
 healthy() { # version timeout_s
@@ -1891,18 +1898,23 @@ cmd_upgrade() {
     [ $# -ge 2 ] || die "$1 needs a value"
     shift 2
   done
-  local old new
+  local old new again=false
   old=$(version_of current) || die "not installed"
   tmp_room
   tmpdir   # here, not in the command substitution: its directory must be the one cleanup removes
   new=$(stage_release "$from" "$version" "$base")
-  [ "$new" != "$old" ] || die "release $new is already running"
   RELEASE_DIR="$PREFIX/releases/$new"
-  log "upgrade $old -> $new"
+  if [ "$new" != "$old" ]; then
+    log "upgrade $old -> $new"
+  else
+    unfinished "$new" || die "release $new is already running"
+    again=true
+    log "release $new runs, put in place by an older installer: adding what that one did not know"
+  fi
   # A migration cannot be undone: a backup first, before anything of the new release runs.
   local first=false
   [ -f "$PLATFORM_KEY" ] || first=true
-  platform_backup_before_upgrade "$old" "$no_backup"
+  $again || platform_backup_before_upgrade "$old" "$no_backup"
   local u
   for u in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket; do
     install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"
@@ -1925,12 +1937,20 @@ cmd_upgrade() {
   ensure_pg_hba
   huge_pages
   upgrade_data_addr
+  local before
+  before=$(cat "$ETC/release.env")
   if ! switch_to "$new"; then
+    if $again; then
+      printf '%s\n' "$before" > "$ETC/release.env"
+      systemctl restart oxarium-backend
+      healthy "$new" 120 || die "release $new is not healthy any more (journalctl -u oxarium-backend)"
+      die "release $new is not healthy with what it lacks (journalctl -u oxarium-backend); it runs as before"
+    fi
     log "release $new is not healthy: back to $old"
     switch_to "$old" || die "rollback to $old failed too (journalctl -u oxarium-backend)"
     die "upgrade to $new failed; $old runs again"
   fi
-  point previous "$old"
+  $again || point previous "$old"
   upgrade_registry
   apply_postgres_conf
   install -m 0755 "$RELEASE_DIR/selfhost/oxarium-install" /usr/local/sbin/oxarium-install
@@ -1939,6 +1959,7 @@ cmd_upgrade() {
   ! $first || platform_first_backup
   # Keep the running release and the one before it.
   local r
+  old=$(version_of previous || echo "$new")
   for r in "$PREFIX"/releases/*; do
     case "$(basename "$r")" in "$new" | "$old") ;; *) rm -rf "$r" ;; esac
   done

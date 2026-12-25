@@ -1,0 +1,116 @@
+#!/bin/bash
+# What an upgrade leaves behind (oxarium-install, upgrade): the links, the releases that stay, the two environment
+# files and what is restarted, with the machine's own commands played by functions here. The real machine is in the
+# front repository's tests.
+set -euo pipefail
+cd "$(dirname "$0")"
+ALL=$(mktemp -d)   # a folder for each case; they stay in the system's temporary folder
+T=$ALL
+fail() { echo "FAILED: $*" >&2; exit 1; }
+
+# --- the installer's own functions and constants ---
+# shellcheck disable=SC2034   # the functions below use them
+PREFIX=$T/opt ETC=$T/etc UNITS=$T/units PLATFORM_KEY=$T/etc/recovery.key RELEASE_DIR="" BASE_URL_DEFAULT="" YES=false
+eval "$(grep -E '^DATA_ADDR=' oxarium-install)"
+for f in version_of point release_env write_release_env unfinished switch_to upgrade_data_addr cmd_upgrade; do
+  code=$(sed -n "/^$f() {.*}/p" oxarium-install)
+  [ -n "$code" ] || code=$(sed -n "/^$f() {/,/^}/p" oxarium-install)
+  [ -n "$code" ] || fail "$f is not in oxarium-install"
+  eval "$code"
+done
+
+# --- the machine ---
+die() { echo "die: $*" >> "$T/said"; exit 1; }
+log() { echo "$*" >> "$T/said"; }
+note() { echo "$*" >> "$T/done"; }
+systemctl() { case "$*" in restart*) note "$*" ;; esac; }
+install() { case "${!#}" in /usr/local/*) note "its installer" ;; *) command install "$@" ;; esac; }
+# Whether the backend comes up: with the Data API's image, and without it.
+healthy() { if grep -q '^DATA_IMAGE=' "$ETC/release.env"; then "$WITH"; else "$WITHOUT"; fi; }
+stage_release() { echo "$1"; }   # --from names the release: each is there already
+platform_backup_before_upgrade() { note "backup before"; }
+platform_backup_install() { touch "$PLATFORM_KEY"; }
+platform_first_backup() { note "first backup"; }
+platform_key_notice() { note "the key"; }
+own_storage_by_default() { note "own storage"; }
+for f in need_root tmp_room tmpdir protect_platform apply_containerd ensure_pg_hba huge_pages upgrade_registry \
+  apply_postgres_conf; do
+  eval "$f() { :; }"
+done
+
+release() { # version image of the Data API's service, or nothing
+  mkdir -p "$PREFIX/releases/$1/selfhost"
+  cp oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket oxarium-install "$PREFIX/releases/$1/selfhost/"
+  printf '{"images": {"router": "r%s", "http_router": "h%s", "postgres": "p%s"%s}}\n' "$1" "$1" "$1" "${2:+, \"data\": \"$2\"}" \
+    > "$PREFIX/releases/$1/manifest.json"
+}
+# A server with release 2 and 1 before it; 3 is the first one with the Data API.
+fresh() {
+  T=$(mktemp -d "$ALL/case.XXXXXX")
+  PREFIX=$T/opt ETC=$T/etc UNITS=$T/units PLATFORM_KEY=$T/etc/recovery.key WITH=true WITHOUT=true
+  mkdir -p "$PREFIX" "$ETC" "$UNITS"
+  release 1; release 2; release 3 d3
+  point current 2; point previous 1
+  echo "DATABASE_URL=postgres://here" > "$ETC/backend.env"
+  write_release_env 2
+  touch "$PLATFORM_KEY"
+  : > "$T/said"; : > "$T/done"
+}
+# The same after the installer of release 2 has put release 3 in place: it knows nothing of the Data API.
+by_older() {
+  fresh
+  grep -v '^DATA_IMAGE=' <(release_env 3) > "$ETC/release.env"
+  point current 3; point previous 2; rm -r "$PREFIX/releases/1"
+}
+run() { (set -e; "$@") >> "$T/said" 2>&1; }
+is() { # what got wanted
+  [ "$2" = "$3" ] || { cat "$T/said" >&2; fail "$1: '$2', not '$3'"; }
+}
+did() { tr '\n' ';' < "$T/done"; }
+runs() { echo "$(version_of current) after $(version_of previous) of $(ls "$PREFIX/releases" | xargs)"; }
+data() { grep -h '^DATA_' "$ETC/release.env" "$ETC/backend.env" | xargs || true; }
+both="restart oxarium-backend;restart oxarium-node;"
+all="DATA_IMAGE=d3 DATA_ADDR=$DATA_ADDR"
+
+# --- a new release ---
+fresh
+run cmd_upgrade --from 3 || fail "an upgrade"
+is "an upgrade" "$(runs)" "3 after 2 of 2 3"
+is "what it does" "$(did)" "backup before;${both}its installer;own storage;"
+is "what it brings" "$(data)" "$all"
+echo "ok: a new release has what it brings, and the one before it stays"
+
+# --- the same again ---
+cat "$ETC/release.env" "$ETC/backend.env" > "$T/before"; : > "$T/done"
+! run cmd_upgrade --from 3 || fail "the same release again"
+grep -qx "die: release 3 is already running" "$T/said" || fail "it does not say why"
+is "the same again" "$(runs) $(did)" "3 after 2 of 2 3 "
+cat "$ETC/release.env" "$ETC/backend.env" | cmp -s - "$T/before" || fail "the same again changes a file"
+echo "ok: the same release again is refused, and nothing is touched"
+
+# --- put in place by the installer of the release before ---
+by_older
+run cmd_upgrade --from 3 || fail "an unfinished one"
+is "an unfinished one" "$(runs)" "3 after 2 of 2 3"
+is "what it does then" "$(did)" "${both}its installer;own storage;"
+is "what it brings then" "$(data)" "$all"
+is "the file's mode" "$(stat -c %a "$ETC/release.env")" 600
+! run cmd_upgrade --from 3 || fail "an unfinished one, twice"
+by_older; echo "DATA_ADDR=:9999" >> "$ETC/backend.env"
+run cmd_upgrade --from 3 || fail "an unfinished one with an address of its own"
+is "an address of its own" "$(data)" "DATA_IMAGE=d3 DATA_ADDR=:9999"
+by_older; rm "$PLATFORM_KEY"
+run cmd_upgrade --from 3 || fail "an unfinished one without a recovery key"
+is "without a recovery key" "$(did)" "${both}its installer;first backup;own storage;the key;"
+echo "ok: one that an older installer put in place gets the rest, and keeps its way back"
+
+# --- one that does not come up ---
+by_older; WITH=false; cp "$ETC/release.env" "$T/before"
+! run cmd_upgrade --from 3 || fail "an unfinished one that does not come up"
+is "it runs as before" "$(runs) $(did)" "3 after 2 of 2 3 restart oxarium-backend;restart oxarium-backend;"
+cmp -s "$ETC/release.env" "$T/before" || fail "release.env is not as it was"
+fresh; WITH=false
+! run cmd_upgrade --from 3 || fail "a new one that does not come up"
+is "back to the one before" "$(runs) $(did)" "2 after 1 of 1 2 3 backup before;restart oxarium-backend;$both"
+is "without what it brings" "$(grep -c '^DATA_IMAGE=' "$ETC/release.env" || true)" 0
+echo "ok: what does not come up leaves the release that ran"
