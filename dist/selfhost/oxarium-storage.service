@@ -54,7 +54,9 @@ InaccessiblePaths=-/run/postgresql
 IPAddressDeny=any
 RestrictNamespaces=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
+# RestrictSUIDSGID is left out on purpose: it answers openat2() with "not implemented", and that call
+# is what keeps every path below the data folder. A set-user-ID file would only be this user's own,
+# in a folder that nobody else can enter.
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
