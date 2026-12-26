@@ -14,6 +14,8 @@
 //! - a service that may come to an end is started again until it has, and then by no agent;
 //! - an image comes although its registry was away for a moment;
 //! - the services of a stack talk to each other by name, and no other stack does;
+//! - a service that joins a stack finds its services by their names, also after it slept, and is
+//!   otherwise what it was;
 //! - the disks of an app that writes all the time are saved as they were at one moment, by a program
 //!   that has them and little else of the node, and come back on others;
 //! - a command that a person asks for runs as the container's own program does, under runc and gVisor,
@@ -652,6 +654,87 @@ async fn services_of_a_stack_talk_by_name_and_another_stack_gets_nothing() {
     node.until("an answer of the new version", 60, || says(2, "four")).await;
     assert!(pids.0.is_some() && pids.1.is_some());
     assert_eq!((node.pid(2).await, node.pid(3).await), pids);
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn a_service_that_joins_a_stack_finds_it_and_stays_what_it_was() {
+    let node = Node::start().await;
+    let redis = |n: u8, text: &str| {
+        let fields = json!({
+            "command": ["httpd", "-f", "-p", "6379", "-h", "/www"],
+            "files": [{ "path": "/www/index.html", "content": BASE64.encode(text.as_bytes()) }],
+            "ports": tcp(6379),
+            "stop_grace_s": 1,
+            "stack": { "id": id("eeee", 1), "names": ["redis"] }
+        });
+        app(n, 1, BUSYBOX, &fields)
+    };
+    // A service of the project's own code: nothing in it says that it knows of a stack.
+    let web = |generation: u64, stack: Value, word: &str| {
+        let script = "id; echo \"$WORD\"; exec httpd -f -p 8080";
+        let fields = json!({
+            "command": ["/bin/sh", "-c", script],
+            "env": { "WORD": word },
+            "ports": tcp(8080),
+            "stop_grace_s": 1,
+            "sleep_after_s": 10,
+            "stack": stack
+        });
+        app(2, generation, BUSYBOX, &fields)
+    };
+    let joins = json!({ "id": id("eeee", 1), "joins": true });
+    // What a command in it gets by the name, and who it is.
+    let asks = async |nth: u16| {
+        // A name that is not in the file would be looked for elsewhere, for a long time.
+        let get = "wget -q -T 2 -O - http://redis:6379/";
+        let script = format!("if grep -q redis /etc/hosts; then {get}; else echo nothing; fi; id");
+        node.ask(vec![shell(nth, 2, &script, &json!({}))]);
+        node.answer(nth).await.1
+    };
+    // Whether the other one reaches it, at its address: it has no name there.
+    let is_reached = async |nth: u16| {
+        let address = node.reported("instances", &id("aaaa", 2)).map(|web| web["address"].clone());
+        let address = address.as_ref().and_then(Value::as_str).unwrap_or_default();
+        let script = format!("wget -q -T 2 -O - http://{address}:8080/etc/hostname");
+        node.ask(vec![shell(nth, 1, &script, &json!({}))]);
+        node.answer(nth).await.0 == json!(0)
+    };
+
+    let first = redis(1, "one\n");
+    node.set(vec![first.clone(), web(1, Value::Null, "a")]);
+    node.running(1, 1, 120).await;
+    node.running(2, 1, 120).await;
+    let alone = asks(1).await;
+    let who = alone.strip_prefix("nothing\n").unwrap_or_else(|| panic!("{alone:?}")).to_owned();
+    let pid = node.pid(2).await;
+    assert!(pid.is_some());
+    assert!(!is_reached(11).await, "it is no part of the stack yet");
+
+    // It gets in as it is: the same container, by which nobody was disturbed.
+    node.set(vec![first.clone(), web(2, joins.clone(), "a")]);
+    node.running(2, 2, 60).await;
+    assert_eq!(asks(2).await, format!("one\n{who}"));
+    assert!(is_reached(12).await);
+    assert_eq!(node.pid(2).await, pid);
+    // And so does a new one, that of its next deployment.
+    node.set(vec![first.clone(), web(3, joins.clone(), "b")]);
+    node.running(2, 3, 60).await;
+    assert_eq!(asks(3).await, format!("one\n{who}"));
+    assert_ne!(node.pid(2).await, pid);
+
+    // While it sleeps the other gets another address.
+    let slept = web(3, joins, "b");
+    node.until("it sleeps", 60, || sleeps(&node, 2)).await;
+    let next = redis(4, "four\n");
+    node.set(vec![first.clone(), slept.clone(), next.clone()]);
+    let moved = node.running(4, 1, 60).await["address"].clone();
+    assert_ne!(node.reported("instances", &id("aaaa", 1)).map(|one| one["address"].clone()), Some(moved));
+    node.set(vec![slept, next]);
+    node.until("the first is gone", 60, || node.reported("instances", &id("aaaa", 1)).is_none().then_some(())).await;
+    assert!(sleeps(&node, 2).is_some(), "it was woken by what the other did");
+    assert_eq!(asks(4).await, format!("four\n{who}"));
     node.end().await;
 }
 
