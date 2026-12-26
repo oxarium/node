@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{FakeNetwork, FakeRuntime, Mortal, Silent, eventually};
+use common::{Client, FakeNetwork, FakeRuntime, Mortal, Silent, eventually};
 use data_encoding::BASE64;
 use oxarium_fakecp::{Handle, Options};
 use oxarium_node::agent::daemon::run_with;
@@ -19,6 +19,7 @@ use oxarium_node::config::Config;
 use oxarium_node::identity::WireguardKey;
 use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -103,6 +104,13 @@ impl World {
     /// The control plane lists these commands from now on.
     fn ask(&self, commands: &[Value]) {
         self.cp.set_operations(&self.node, commands.to_vec());
+    }
+
+    /// Asks for a command, and is its client.
+    async fn client(&self, command: &Value) -> Client {
+        let stream = self.cp.expect_stream(command["id"].as_str().unwrap_or_default(), 0);
+        self.ask(std::slice::from_ref(command));
+        Client::joined(stream).await
     }
 
     /// The first end that the control plane was told.
@@ -206,6 +214,15 @@ fn command(n: u8, words: &[&str], more: Value) -> Value {
 
 fn shell(n: u8, script: &str, more: Value) -> Value {
     command(n, &["sh", "-c", script], more)
+}
+
+/// One with a client in front of it.
+fn streamed(n: u8, script: &str, more: Value) -> Value {
+    let mut command = shell(n, script, json!({ "timeout_s": null, "stream": true }));
+    if let (Some(params), Some(more)) = (command["params"].as_object_mut(), more.as_object()) {
+        params.extend(more.clone());
+    }
+    command
 }
 
 /// The same once the control plane has heard of it: without its secrets, and too late for a start.
@@ -440,17 +457,24 @@ async fn an_agent_that_is_killed_at_a_start_does_not_start_it_again() {
     // It runs, and nobody has heard of it.
     world.runtime.silence(Some(Silent::AfterStart));
     let input = json!({ "stdin": BASE64.encode(b"leaktest-half-an-input") });
-    world.ask(&[shell(2, &waits_for(&world.file("go")), json!({})), shell(3, "cat; echo end", input)]);
-    eventually("they run", WAIT, || (world.runtime.started_commands().len() == 2).then_some(())).await;
+    let _client = world.cp.expect_stream(&id(4), 0);
+    world.ask(&[
+        shell(2, &waits_for(&world.file("go")), json!({})),
+        shell(3, "cat; echo end", input),
+        streamed(4, LISTENS, json!({})),
+    ]);
+    eventually("they run", WAIT, || (world.runtime.started_commands().len() == 3).then_some(())).await;
     world.kill();
     world.runtime.silence(None);
     world.start();
     // One that did not get what it was to read is ended: the end of its input would be a lie.
     assert_eq!(world.word(3).await, "unknown_end");
+    // And so is one whose client was gone with the agent.
+    assert_eq!(world.end(4).await["result"], json!({ "exit_code": 5 }));
     ok(fs::write(world.file("go"), ""));
     assert_eq!(result(&world.end(2).await), ended(0, "begun\ndone\n"));
     world.a_while().await;
-    assert_eq!(world.runtime.started_commands().len(), 2);
+    assert_eq!(world.runtime.started_commands().len(), 3);
     eventually("they are forgotten", WAIT, || world.runtime.known_commands().is_empty().then_some(())).await;
     world.nowhere(&["leaktest-half-an-input"]);
 }
@@ -494,6 +518,183 @@ async fn a_command_wakes_an_instance_and_keeps_it_awake() {
     let more = json!({ "instance_id": OTHER });
     world.ask(&[shell(1, "echo awake; sleep 12; echo still", more)]);
     assert_eq!(result(&world.end(1).await), ended(0, "awake\nstill\n"));
+    eventually("it sleeps again", WAIT, asleep).await;
+    assert_eq!(world.runtime.stops(), [container.clone(), container]);
+}
+
+/// Ends with 5 when it is told that its client has left.
+const LISTENS: &str = "trap 'exit 5' HUP; echo begun; while :; do sleep 0.05; done";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_and_a_command_hear_each_other() {
+    const TYPED: &str = "leaktest-typed-into-a-stream";
+    const VALUE: &str = "leaktest-stream-env-value";
+    let world = World::new().await;
+    let script = "read -r line; echo \"got $line\"; echo \"$WORD\" >&2; cat; exit 3";
+    let mut client = world.client(&streamed(1, script, json!({ "env": { "WORD": VALUE } }))).await;
+    client.types(&format!("{TYPED}\n")).await;
+    client.sees("got ").await;
+    assert_eq!(client.told, [json!({ "started": {} })]);
+    client.types("one ").await;
+    client.sees("one ").await;
+    client.types("two").await;
+    client.says(json!({ "eof": true })).await;
+    assert_eq!(client.end().await, Some(json!({ "exit_code": 3, "problem": null })));
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    assert_eq!((text(&client.stdout), text(&client.stderr)), (format!("got {TYPED}\none two"), format!("{VALUE}\n")));
+    // The report has the code and nothing of what went through the stream.
+    let end = world.end(1).await;
+    assert_eq!((&end["state"], &end["result"]), (&json!("succeeded"), &json!({ "exit_code": 3 })));
+    eventually("it is forgotten", WAIT, || world.runtime.known_commands().is_empty().then_some(())).await;
+    world.nowhere(&[VALUE, TYPED]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_hears_why_nothing_runs() {
+    let world = World::new().await;
+    let ended = |word: &str| Some(json!({ "exit_code": null, "problem": word }));
+    // Its agent reaches other processes of the control plane first.
+    let stream = world.cp.expect_stream(&id(1), 3);
+    world.ask(&[streamed(1, "", json!({ "command": ["no-such-program"] }))]);
+    let mut client = Client::joined(stream).await;
+    assert_eq!((client.end().await, client.told.len()), (ended("not_found"), 1));
+    assert_eq!(world.word(1).await, "not_found");
+
+    world.runtime.without(&["bash", "sh"]);
+    let mut client = world.client(&streamed(2, "", json!({ "command": null }))).await;
+    assert_eq!((client.end().await, client.told.len()), (ended("no_shell"), 1));
+    assert_eq!(world.word(2).await, "no_shell");
+    world.runtime.without(&[]);
+
+    // Nobody waits for the third one, and there is no instance for the fourth.
+    world.ask(&[streamed(3, "echo ran", json!({})), streamed(4, "echo ran", json!({ "instance_id": OTHER }))]);
+    assert_eq!((world.word(3).await.as_str(), world.word(4).await.as_str()), ("not_started", "not_running"));
+    assert!(world.runtime.started_commands().is_empty() && world.runtime.known_commands().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_ends_with_its_client() {
+    let world = World::new().await;
+    let mut client = world.client(&streamed(1, LISTENS, json!({}))).await;
+    client.sees("begun\n").await;
+    drop(client);
+    assert_eq!(world.end(1).await["result"], json!({ "exit_code": 5 }));
+
+    // One that does not listen, and goes on writing.
+    let deaf = "trap '' HUP; echo begun; while :; do echo still here; sleep 0.01; done";
+    let mut client = world.client(&streamed(2, deaf, json!({}))).await;
+    client.sees("begun\n").await;
+    drop(client);
+    let left = Instant::now();
+    assert_eq!(world.end(2).await["result"], json!({ "exit_code": 137 }));
+    assert!(left.elapsed() >= Duration::from_secs(5), "it was asked first");
+
+    // One that does not read what is typed: that does not hide that its client has left.
+    let mut client = world.client(&streamed(3, "echo begun; exec sleep 60", json!({}))).await;
+    client.sees("begun\n").await;
+    for _ in 0..9 {
+        client.send(0, &[b'x'; 32 * 1024]).await;
+    }
+    drop(client);
+    assert_eq!(world.end(3).await["result"], json!({ "exit_code": 129 }));
+
+    // One that says what is no piece of a stream.
+    let mut client = world.client(&streamed(4, LISTENS, json!({}))).await;
+    client.sees("begun\n").await;
+    client.send(1, b"?").await;
+    assert_eq!(client.end().await, None);
+    assert_eq!(world.end(4).await["result"], json!({ "exit_code": 5 }));
+    eventually("they are forgotten", WAIT, || world.runtime.known_commands().is_empty().then_some(())).await;
+    assert_eq!(fs::read_dir(world.config.run_dir.join("commands")).map_or(0, Iterator::count), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_reads_slowly_gets_all() {
+    let world = World::new().await;
+    let numbers = |to: u32| (1..=to).map(|n| format!("{n}\n")).collect::<String>().into_bytes();
+    let mut client = world.client(&streamed(1, "seq 1 3000000; echo end >&2", json!({}))).await;
+    // It waits with the first ones: the pipes, and what a connection holds.
+    for _ in 0..3 {
+        client.sees("1\n").await;
+        world.a_while().await;
+    }
+    world.told_to_run(1).await;
+    assert_eq!(world.runtime.known_commands(), [id(1)], "it runs still");
+    assert_eq!(client.end().await, Some(json!({ "exit_code": 0, "problem": null })));
+    assert!(client.stdout == numbers(3_000_000), "{} bytes", client.stdout.len());
+    assert_eq!(client.stderr, b"end\n");
+
+    // The other way, with the end of what is typed behind it.
+    let mut client = world.client(&streamed(2, "sleep 1; sha256sum", json!({}))).await;
+    let all = numbers(1_000_000);
+    for part in all.chunks(32 * 1024) {
+        client.send(0, part).await;
+    }
+    client.says(json!({ "eof": true })).await;
+    assert_eq!(client.end().await, Some(json!({ "exit_code": 0, "problem": null })));
+    let sum = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&all));
+    assert_eq!(String::from_utf8_lossy(&client.stdout), format!("{sum}  -\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_with_a_client_ends_with_the_agent_and_with_its_container() {
+    let mut world = World::new().await;
+    let container = world.container(APP).await;
+    let command = streamed(1, LISTENS, json!({}));
+    let mut client = world.client(&command).await;
+    client.sees("begun\n").await;
+    world.noted_to_run(1).await;
+    world.kill();
+    assert_eq!(client.end().await, None, "nobody has said how it ended");
+    world.ask(&[listed_again(&command)]);
+    world.start();
+    assert_eq!(world.end(1).await["result"], json!({ "exit_code": 5 }));
+
+    let mut client = world.client(&streamed(2, "echo begun; exec sleep 60", json!({}))).await;
+    client.sees("begun\n").await;
+    world.runtime.crash(&container, 137);
+    assert_eq!(client.end().await, Some(json!({ "exit_code": null, "problem": "container_ended" })));
+    assert_eq!((world.word(2).await.as_str(), &world.end(2).await["result"]), ("container_ended", &json!({})));
+    assert_eq!(world.runtime.started_commands(), [id(1), id(2)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_has_the_size_of_its_window() {
+    let world = World::new().await;
+    let size = |cols: u16, rows: u16| json!({ "cols": cols, "rows": rows });
+    let terminal = json!({ "terminal": size(120, 40) });
+    let mut client = world.client(&streamed(1, "echo begun; echo the same >&2; cat", terminal)).await;
+    client.sees("begun\nthe same\n").await;
+    client.says(json!({ "resize": size(100, 30) })).await;
+    let sizes = || (world.runtime.sizes(&id(1)) == [(120, 40), (100, 30)]).then_some(());
+    eventually("both sizes", WAIT, sizes).await;
+    // The end of what is typed is a key there, and more can be typed after it.
+    client.says(json!({ "eof": true })).await;
+    client.types("more\n").await;
+    client.sees("\u{4}more\n").await;
+    assert!(client.stderr.is_empty());
+    drop(client);
+    assert_eq!(world.end(1).await["result"], json!({ "exit_code": 129 }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_wakes_an_instance_and_keeps_it_awake_without_a_word() {
+    let world = World::new().await;
+    world.runtime.answer(Some(Ok(())));
+    let health = json!({ "command": ["true"], "interval_s": 5 });
+    let ports = json!([{ "name": "main", "container_port": 8080, "protocol": "tcp" }]);
+    let sleeps = app(OTHER, json!({ "sleep_after_s": 10, "ports": ports, "health": health }));
+    world.cp.set_instances(&world.node, vec![app(APP, json!({})), sleeps]);
+    let container = world.container(OTHER).await;
+    let asleep = || (!world.runtime.task_running(&container)).then_some(());
+    eventually("it sleeps", WAIT, asleep).await;
+    let mut client = world.client(&streamed(1, "echo awake; cat", json!({ "instance_id": OTHER }))).await;
+    client.sees("awake\n").await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    client.types("still").await;
+    client.sees("still").await;
+    client.says(json!({ "eof": true })).await;
+    assert_eq!(client.end().await, Some(json!({ "exit_code": 0, "problem": null })));
     eventually("it sleeps again", WAIT, asleep).await;
     assert_eq!(world.runtime.stops(), [container.clone(), container]);
 }

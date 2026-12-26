@@ -19,6 +19,7 @@ use std::time::Duration;
 use nix::fcntl::OFlag;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
+use oxarium_fakecp::Stream;
 use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
     BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, MountedVolume, NotStarted,
@@ -26,6 +27,8 @@ use oxarium_node::runtime::{
     TaskStatus, VolumeMount, Window, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -932,4 +935,176 @@ pub fn captured_logs() -> String {
     LOGS.get()
         .map(|b| String::from_utf8_lossy(&b.lock().unwrap_or_else(PoisonError::into_inner)).into_owned())
         .unwrap_or_default()
+}
+
+/// How long a client waits for anything that is to come.
+const CLIENT_WAITS: Duration = Duration::from_secs(60);
+
+/// The client in front of a command, with the console between it and the agent.
+pub struct Client {
+    hears: Hears,
+    types: Types,
+}
+
+/// What a client hears.
+pub struct Hears {
+    from: ReadHalf<Stream>,
+    /// What the command has written so far.
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// What the agent has said beside that.
+    pub told: Vec<Value>,
+}
+
+/// What a client sends.
+pub struct Types(WriteHalf<Stream>);
+
+impl std::ops::Deref for Client {
+    type Target = Hears;
+    fn deref(&self) -> &Hears {
+        &self.hears
+    }
+}
+
+impl std::ops::DerefMut for Client {
+    fn deref_mut(&mut self) -> &mut Hears {
+        &mut self.hears
+    }
+}
+
+impl Client {
+    pub async fn joined(stream: oneshot::Receiver<Stream>) -> Self {
+        let stream = tokio::time::timeout(CLIENT_WAITS, stream).await;
+        let Ok(Ok(stream)) = stream else { panic!("the agent does not come") };
+        let (from, to) = tokio::io::split(stream);
+        let hears = Hears { from, stdout: Vec::new(), stderr: Vec::new(), told: Vec::new() };
+        Self { hears, types: Types(to) }
+    }
+
+    /// For one that sends and hears at the same time.
+    pub fn apart(self) -> (Hears, Types) {
+        (self.hears, self.types)
+    }
+
+    pub async fn send(&mut self, channel: u8, content: &[u8]) {
+        self.types.send(channel, content).await;
+    }
+
+    pub async fn types(&mut self, text: &str) {
+        self.send(0, text.as_bytes()).await;
+    }
+
+    pub async fn says(&mut self, what: Value) {
+        self.send(3, what.to_string().as_bytes()).await;
+    }
+}
+
+impl Types {
+    pub async fn send(&mut self, channel: u8, content: &[u8]) {
+        let mut piece = vec![channel];
+        piece.extend(u32::try_from(content.len()).unwrap_or(u32::MAX).to_be_bytes());
+        piece.extend(content);
+        let sent = async {
+            self.0.write_all(&piece).await?;
+            self.0.flush().await
+        };
+        let sent = tokio::time::timeout(CLIENT_WAITS, sent).await;
+        assert!(matches!(sent, Ok(Ok(()))), "the agent takes nothing: {sent:?}");
+    }
+}
+
+impl Hears {
+    /// The next piece. `None`: the agent has closed its side, or is gone.
+    async fn piece(&mut self) -> Option<(u8, Vec<u8>)> {
+        let mut head = [0; 5];
+        self.from.read_exact(&mut head).await.ok()?;
+        let [channel, length @ ..] = head;
+        let length = u32::from_be_bytes(length);
+        assert!((1..=32 * 1024).contains(&length), "a piece of {length} bytes on channel {channel}");
+        let mut content = vec![0; length as usize];
+        self.from.read_exact(&mut content).await.ok()?;
+        Some((channel, content))
+    }
+
+    /// Takes the next piece. `false`: there is none.
+    async fn next(&mut self) -> bool {
+        let piece = tokio::time::timeout(CLIENT_WAITS, self.piece()).await;
+        match piece.unwrap_or_else(|_| panic!("nothing comes any more after {}", self.last())) {
+            Some((1, content)) => self.stdout.extend(content),
+            Some((2, content)) => self.stderr.extend(content),
+            Some((channel, content)) => {
+                assert_eq!(channel, 3);
+                self.told.push(serde_json::from_slice(&content).unwrap_or_else(|e| panic!("{e}")));
+            }
+            None => return false,
+        }
+        true
+    }
+
+    fn last(&self) -> String {
+        let text = &self.stdout[self.stdout.len().saturating_sub(2000)..];
+        format!("{:?} and {:?}", String::from_utf8_lossy(text), self.told)
+    }
+
+    /// Whether the command has written this so far, on whichever stream.
+    pub fn has(&self, text: &str) -> bool {
+        let there = |bytes: &[u8]| bytes.windows(text.len()).any(|part| part == text.as_bytes());
+        there(&self.stdout) || there(&self.stderr)
+    }
+
+    pub async fn sees(&mut self, text: &str) {
+        while !self.has(text) {
+            assert!(self.next().await, "no {text:?} after {}", self.last());
+        }
+    }
+
+    /// Reads all that comes, and says how the command ended. `None`: nobody has said so.
+    pub async fn end(&mut self) -> Option<Value> {
+        while self.next().await {}
+        Some(self.told.last()?.get("ended")?.clone())
+    }
+}
+
+/// A runtime with one thread, as the agent's program has it, for an agent that ends as a process
+/// that is killed: in the middle of whatever it does.
+pub struct Mortal {
+    pub handle: tokio::runtime::Handle,
+    lives: Option<(oneshot::Sender<()>, std::thread::JoinHandle<()>)>,
+}
+
+impl Mortal {
+    pub fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let runtime = runtime.unwrap_or_else(|e| panic!("a runtime: {e}"));
+        let handle = runtime.handle().clone();
+        let (kill, killed) = oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = runtime.block_on(killed);
+            runtime.shutdown_timeout(Duration::from_secs(20));
+        });
+        Self { handle, lives: Some((kill, thread)) }
+    }
+}
+
+impl Drop for Mortal {
+    fn drop(&mut self) {
+        if let Some((kill, thread)) = self.lives.take() {
+            drop(kill);
+            let _ = tokio::task::block_in_place(|| thread.join());
+        }
+    }
+}
+
+/// Polls `check` every 50 ms until it returns `Some` or `timeout` passes.
+pub async fn eventually<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(v) = check() {
+            return v;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("timed out waiting for: {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

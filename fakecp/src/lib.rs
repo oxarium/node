@@ -31,6 +31,9 @@
 //! A real database router: `PUT /admin/router/routes` sets the snapshot that
 //! `GET /agent/v1/router/routes` serves to it, each time as a new generation;
 //! its reports are accepted and dropped.
+//!
+//! Streams of commands: `GET /agent/v1/streams/{id}` is joined to the test that
+//! waits for it ([`Handle::expect_stream`]), which plays the client.
 
 mod logs;
 pub mod pki;
@@ -54,7 +57,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 pub const OVERLAY_CIDR: &str = "10.90.0.0/16";
@@ -172,6 +175,17 @@ struct Persisted {
     next_index: u32,
 }
 
+/// The connection of a command's stream after both sides have left HTTP.
+pub type Stream = TokioIo<hyper::upgrade::Upgraded>;
+const STREAM_PROTOCOL: &str = "oxarium-exec";
+
+/// A client that waits for a command.
+struct Waiting {
+    /// So often its agent reaches another process of the control plane first.
+    elsewhere: usize,
+    joined: oneshot::Sender<Stream>,
+}
+
 struct Inner {
     data: Mutex<Persisted>,
     wake: Mutex<HashMap<String, watch::Sender<u64>>>,
@@ -180,6 +194,8 @@ struct Inner {
     admin_addr: Mutex<Option<SocketAddr>>,
     /// What the database routers are told; in memory only.
     routes: watch::Sender<Value>,
+    /// By the ids of the operations.
+    streams: Mutex<HashMap<String, Waiting>>,
 }
 
 impl Inner {
@@ -613,6 +629,39 @@ async fn router_report(Extension(DbRouter(allowed)): Extension<DbRouter>) -> Res
     if allowed { StatusCode::NO_CONTENT.into_response() } else { problem(StatusCode::FORBIDDEN, "forbidden") }
 }
 
+async fn stream(
+    State(inner): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Path(id): Path<String>,
+    mut request: axum::extract::Request,
+) -> Response {
+    if let Err(refused) = authenticate(&inner, &peer) {
+        return refused;
+    }
+    if request.headers().get(header::UPGRADE).is_none_or(|protocol| protocol != STREAM_PROTOCOL) {
+        return problem(StatusCode::UPGRADE_REQUIRED, "upgrade_required");
+    }
+    let waiting = {
+        let mut streams = inner.streams.lock().unwrap_or_else(|p| p.into_inner());
+        match streams.get_mut(&id) {
+            Some(waiting) if waiting.elsewhere > 0 => {
+                waiting.elsewhere -= 1;
+                return problem(StatusCode::CONFLICT, "other_console");
+            }
+            _ => streams.remove(&id),
+        }
+    };
+    let Some(waiting) = waiting else { return problem(StatusCode::NOT_FOUND, "not_found") };
+    let upgrade = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        if let Ok(stream) = upgrade.await {
+            let _ = waiting.joined.send(TokioIo::new(stream));
+        }
+    });
+    let headers = [(header::CONNECTION, "upgrade"), (header::UPGRADE, STREAM_PROTOCOL)];
+    (StatusCode::SWITCHING_PROTOCOLS, headers).into_response()
+}
+
 // ---------------------------------------------------------------------------
 // Admin API (plain HTTP; for tests and the dev cluster only)
 
@@ -826,6 +875,15 @@ impl Handle {
         set_list(&self.inner, node_id, |n| n.operations = operations)
     }
 
+    /// A client waits for the stream of this operation from now on. Its agent reaches another
+    /// process of the control plane `elsewhere` times before the one that has the client.
+    pub fn expect_stream(&self, operation_id: &str, elsewhere: usize) -> oneshot::Receiver<Stream> {
+        let (joined, stream) = oneshot::channel();
+        let mut streams = self.inner.streams.lock().unwrap_or_else(|p| p.into_inner());
+        streams.insert(operation_id.to_owned(), Waiting { elsewhere, joined });
+        stream
+    }
+
     pub fn revoke(&self, node_id: &str) -> bool {
         revoke(&self.inner, node_id)
     }
@@ -896,6 +954,7 @@ fn agent_router(inner: Arc<Inner>) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         // Streamed: its own handler bounds what it buffers.
         .route("/agent/v1/logs/tail", post(logs::tail))
+        .route("/agent/v1/streams/{id}", get(stream))
         .with_state(inner)
 }
 
@@ -956,6 +1015,7 @@ pub async fn start(options: Options) -> Result<Handle, String> {
         logs: logs::LogState::default(),
         admin_addr: Mutex::new(None),
         routes: watch::channel(Value::Null).0,
+        streams: Mutex::default(),
     });
     inner.save();
 
@@ -970,6 +1030,8 @@ pub async fn start(options: Options) -> Result<Handle, String> {
             tokio::select! {
                 accepted = listener.accept() => {
                     let Ok((tcp, _)) = accepted else { continue };
+                    // As the real one. Else a short answer waits for what the other kernel says late.
+                    let _ = tcp.set_nodelay(true);
                     let acceptor = acceptor.clone();
                     let router = router.clone();
                     connections.spawn(async move {
@@ -982,6 +1044,7 @@ pub async fn start(options: Options) -> Result<Handle, String> {
                         let service = TowerToHyperService::new(router.layer(Extension(peer)).layer(Extension(db_router)));
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(TokioIo::new(stream), service)
+                            .with_upgrades()
                             .await;
                     });
                 }
