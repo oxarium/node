@@ -2,29 +2,16 @@
 //! none is deleted while a container is made that gets it, and none is written to while it is read as
 //! it was at one moment ([`super::still`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
 
 use super::container::Container;
+use crate::named::Named;
 use crate::runtime::ObservedWorkload;
-
-/// Locks by name. One is there for as long as somebody has it.
-#[derive(Default)]
-struct Named<L>(Mutex<HashMap<String, Weak<L>>>);
-
-impl<L: Default> Named<L> {
-    fn get(&self, name: &str) -> Arc<L> {
-        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        all.retain(|_, lock| lock.strong_count() > 0);
-        let lock = all.get(name).and_then(Weak::upgrade).unwrap_or_default();
-        all.insert(name.to_owned(), Arc::downgrade(&lock));
-        lock
-    }
-}
 
 #[derive(Default)]
 pub struct VolumeLocks {
@@ -202,9 +189,6 @@ mod tests {
         drop(locks.turn("worker").await);
         drop(first);
         drop(locks.turn("web").await);
-        drop(locks.turn("other").await);
-        let left = locks.starts.0.lock().unwrap_or_else(PoisonError::into_inner).len();
-        assert_eq!(left, 1, "nothing stays of the earlier ones");
     }
 
     #[test]
