@@ -14,7 +14,10 @@
 //! - the disks of an app that writes all the time are saved as they were at one moment, by a program
 //!   that has them and little else of the node, and come back on others;
 //! - a command that a person asks for runs as the container's own program does, under runc and gVisor,
-//!   once at most whenever the agent is killed, and what is secret in it stays in memory.
+//!   once at most whenever the agent is killed, and what is secret in it stays in memory;
+//! - one with a client in front of it has a terminal that follows the client's window, passes on all
+//!   that the two write, however slow they are, and ends with its client, with the agent and with its
+//!   container.
 //!
 //! Needs root, cgroup v2, a containerd at `$OXA_TEST_CONTAINERD_SOCKET` whose PATH has runsc and
 //! its shim (`$OXA_TEST_SHIM_DIR`, with runc), the plugins in `$OXA_TEST_CNI_DIR`, nft, and the
@@ -37,7 +40,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::Mortal;
+use common::{Client, Mortal};
 use data_encoding::BASE64;
 use oxarium_fakecp::{Handle, Options};
 use oxarium_node::agent::AgentError;
@@ -51,6 +54,7 @@ use oxarium_node::runtime::RuntimeDriver;
 use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
 use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::oneshot;
@@ -63,6 +67,7 @@ const KUMA: &str =
 const N8N: &str = "docker.io/n8nio/n8n:latest@sha256:159f0a34add1ebc16dfc788997f2c2d7efafc505527ce735564245520df7d7b4";
 const BUSYBOX: &str =
     "docker.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028";
+/// One program and nothing beside it.
 const MIB: u64 = 1 << 20;
 
 fn ok<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> T {
@@ -1097,5 +1102,260 @@ async fn a_command_does_not_begin_while_its_app_stands_still_for_a_backup() {
         }
     }
     assert!(!common::captured_logs().contains("StandsStill"), "one was asked for in that moment");
+    node.end().await;
+}
+
+/// One with a client in front of it.
+fn streamed(nth: u16, n: u8, words: Value, more: &Value) -> Value {
+    let mut params = json!({ "command": words, "timeout_s": null, "stream": true });
+    if let (Some(params), Some(more)) = (params.as_object_mut(), more.as_object()) {
+        params.extend(more.clone());
+    }
+    command(nth, n, &[], &params)
+}
+
+fn terminal(cols: u16, rows: u16) -> Value {
+    json!({ "terminal": { "cols": cols, "rows": rows } })
+}
+
+fn script(text: &str) -> Value {
+    json!(["sh", "-c", text])
+}
+
+impl Node {
+    /// Asks for a command, and is its client.
+    async fn client(&self, command: Value) -> Client {
+        let stream = self.cp.expect_stream(command["id"].as_str().unwrap_or_default(), 0);
+        self.ask(vec![command]);
+        Client::joined(stream).await
+    }
+
+    /// What the report says of the end of a command: with a stream that has no output.
+    async fn code(&self, command: u16) -> Value {
+        let (how, stdout, stderr) = self.answer(command).await;
+        assert_eq!((stdout.as_str(), stderr.as_str()), ("", ""));
+        how
+    }
+}
+
+fn ended_with(code: u32) -> Option<Value> {
+    Some(json!({ "exit_code": code, "problem": null }))
+}
+
+/// Ends with 5 when it is told that its client has left.
+const LISTENS: &str = "trap 'exit 5' HUP; echo begun; while :; do sleep 0.1; done";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn a_shell_in_a_terminal_follows_its_window() {
+    let node = both_wait().await;
+    for (n, sandbox) in SANDBOXES {
+        println!("== {sandbox}");
+        let at = |k: u16| 200 + 100 * u16::from(n) + k;
+        let mut client = node.client(streamed(at(1), n, Value::Null, &terminal(120, 40))).await;
+        let sized = |rows: u16, cols: u16, word: &str| {
+            format!("until [ \"$(stty size)\" = '{rows} {cols}' ]; do sleep 0.1; done; echo {word}\n")
+        };
+        // What is typed comes back on the screen, so no line has the word in it that it prints.
+        client.types(&sized(40, 120, "as''ked")).await;
+        client.sees("asked").await;
+        client.types("[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo $TERM, $(id -u), $(pwd)\n").await;
+        client.sees("xterm-256color, 33, /srv").await;
+        client.says(json!({ "resize": { "cols": 91, "rows": 17 } })).await;
+        client.types(&sized(17, 91, "resi''zed")).await;
+        client.sees("resized").await;
+        // Who sits in front there is told of it. Not under gVisor: only the shell itself is.
+        let program = "sh -c 'trap \"echo to''ld; exit\" WINCH; echo wai''ts; while :; do sleep 0.1; done'\n";
+        client.types(program).await;
+        client.sees("waits").await;
+        client.says(json!({ "resize": { "cols": 100, "rows": 30 } })).await;
+        if sandbox == "runc" {
+            client.sees("told").await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            client.types("\u{3}").await;
+        }
+        client.types("echo slee''ps; sleep 300\n").await;
+        client.sees("sleeps").await;
+        client.types("\u{3}").await;
+        client.types("echo code=$?\n").await;
+        client.sees("code=130").await;
+        println!("{sandbox}: a program was told of the new size: {}", client.has("told"));
+        // Ctrl-D is for whoever reads at that moment: the shell, when it has asked for the next line.
+        client.types("PS1='ne''xt '; (exit 7)\n").await;
+        client.sees("next ").await;
+        client.says(json!({ "eof": true })).await;
+        assert_eq!((client.end().await, client.stderr.len()), (ended_with(7), 0));
+        assert_eq!(node.code(at(1)).await, json!(7));
+
+        // Its client is gone: the shell hangs up, and what runs in front of it too.
+        let mut client = node.client(streamed(at(2), n, Value::Null, &terminal(80, 24))).await;
+        client.types("trap 'echo hung up > /out/hup' HUP; echo rea''dy; read -r line\n").await;
+        client.sees("ready").await;
+        drop(client);
+        let how = node.code(at(2)).await;
+        println!("{sandbox}: a shell whose client has left ended with {how}");
+        assert_eq!(node.out(n, "hup"), "hung up\n");
+
+        // Without a terminal there is none.
+        let words = script("[ -t 0 ] || [ -t 1 ] || echo no terminal; echo $TERM.");
+        let mut client = node.client(streamed(at(3), n, words, &json!({}))).await;
+        assert_eq!((client.end().await, client.stdout.as_slice()), (ended_with(0), &b"no terminal\n.\n"[..]));
+    }
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn a_command_with_a_client_ends_with_it_and_with_the_agent_and_with_its_container() {
+    let mut node = both_wait().await;
+    let plain = json!({});
+    for (n, sandbox) in SANDBOXES {
+        println!("== {sandbox}");
+        let at = |k: u16| 200 + 100 * u16::from(n) + k;
+        for (k, text, code) in [
+            (1, LISTENS, 5),
+            (2, "trap '' HUP; echo begun; while :; do sleep 0.1; done", 137),
+            (3, "echo begun; exec yes a line without end", 129),
+        ] {
+            let mut client = node.client(streamed(at(k), n, script(text), &plain)).await;
+            client.sees("begun\n").await;
+            let left = Instant::now();
+            drop(client);
+            assert_eq!(node.code(at(k)).await, json!(code), "{text}");
+            println!("{sandbox}: {code} after {} ms", left.elapsed().as_millis());
+        }
+        for (k, words, word) in [(4, json!(["no-such-program"]), "not_found"), (5, json!(["/etc/passwd"]), "not_found")]
+        {
+            let mut client = node.client(streamed(at(k), n, words, &plain)).await;
+            assert_eq!(client.end().await, Some(json!({ "exit_code": null, "problem": word })));
+            assert_eq!(node.code(at(k)).await, json!(word));
+        }
+    }
+
+    // The agent is killed.
+    let mut own = None;
+    node.kill(&mut own).await;
+    for (n, _) in SANDBOXES {
+        node.running(n, 1, 30).await;
+    }
+    let at = |n: u8, k: u16| 200 + 100 * u16::from(n) + k;
+    let streams = SANDBOXES.map(|(n, _)| node.cp.expect_stream(&asked(at(n, 10)), 0));
+    node.ask(SANDBOXES.map(|(n, _)| streamed(at(n, 10), n, script(LISTENS), &plain)).to_vec());
+    let mut clients = Vec::new();
+    for stream in streams {
+        let mut client = Client::joined(stream).await;
+        client.sees("begun\n").await;
+        clients.push(client);
+    }
+    node.kill(&mut own).await;
+    for ((n, sandbox), mut client) in SANDBOXES.into_iter().zip(clients) {
+        assert_eq!(client.end().await, None, "{sandbox}: nobody has said how it ended");
+        assert_eq!(node.code(at(n, 10)).await, json!(5), "{sandbox}");
+    }
+    node.restart().await;
+    drop(own);
+
+    // Their containers are replaced.
+    let streams = SANDBOXES.map(|(n, _)| node.cp.expect_stream(&asked(at(n, 11)), 0));
+    let sleeps = script("echo begun; exec sleep 300");
+    node.ask(SANDBOXES.map(|(n, _)| streamed(at(n, 11), n, sleeps.clone(), &terminal(80, 24))).to_vec());
+    let mut clients = Vec::new();
+    for stream in streams {
+        let mut client = Client::joined(stream).await;
+        client.sees("begun").await;
+        clients.push(client);
+    }
+    node.set(SANDBOXES.map(|(n, sandbox)| waits(n, 2, sandbox)).to_vec());
+    for ((n, sandbox), mut client) in SANDBOXES.into_iter().zip(clients) {
+        let ended = json!({ "exit_code": null, "problem": "container_ended" });
+        assert_eq!(client.end().await, Some(ended), "{sandbox}");
+        assert_eq!(node.code(at(n, 11)).await, json!("container_ended"), "{sandbox}");
+        node.running(n, 2, 60).await;
+    }
+    node.end().await;
+}
+
+/// What this program has in memory now, the agent with it: MiB.
+fn resident() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:"));
+    let kib: f64 = line.and_then(|line| line.split_whitespace().next()?.parse().ok()).unwrap_or_default();
+    kib / 1024.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn all_that_the_two_write_arrives_however_slow_the_other_is() {
+    const VALUE: &str = "leaktest-of-a-streams-variable";
+    const TYPED: &str = "leaktest-typed-into-a-stream";
+    let node = both_wait().await;
+    let plain = json!({});
+    let all = bucket::noise(7, 100 * MIB as usize);
+    let part = &all[..20 * MIB as usize];
+    let sum = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(part));
+    for (n, sandbox) in SANDBOXES {
+        println!("== {sandbox}");
+        let at = |k: u16| 200 + 100 * u16::from(n) + k;
+
+        // Both ways at once.
+        let began = Instant::now();
+        let client = node.client(streamed(at(1), n, json!(["cat"]), &plain)).await;
+        let (mut from, mut to) = client.apart();
+        let sends = async {
+            for piece in all.chunks(32 * 1024) {
+                to.send(0, piece).await;
+            }
+            to.send(3, br#"{"eof":true}"#).await;
+        };
+        let ((), said) = tokio::join!(sends, from.end());
+        assert_eq!(said, ended_with(0));
+        println!("{sandbox}: 100 MiB through `cat` in {} ms", began.elapsed().as_millis());
+        assert!(from.stdout == all, "{} bytes came back", from.stdout.len());
+        drop((from, to));
+
+        // One that begins to read late, and says itself what it got.
+        let mut client = node.client(streamed(at(2), n, script("sleep 3; sha256sum"), &plain)).await;
+        for piece in part.chunks(32 * 1024) {
+            client.send(0, piece).await;
+        }
+        client.says(json!({ "eof": true })).await;
+        assert_eq!(client.end().await, ended_with(0));
+        assert_eq!(String::from_utf8_lossy(&client.stdout), format!("{sum}  -\n"));
+
+        // A client that reads nothing: the command waits, and nothing piles up here.
+        let mut client = node.client(streamed(at(3), n, script("echo begun; exec yes"), &plain)).await;
+        client.sees("begun\n").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = resident();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let after = resident();
+        println!("{sandbox}: {before:.1} MiB, and {after:.1} MiB after 5 s in which nobody read");
+        assert!(after - before < 2.0);
+        drop(client);
+        assert_eq!(node.code(at(3)).await, json!(129));
+
+        // What is typed and what the variables say is in no file.
+        let words = script("read -r line; echo $line; echo $WORD >&2; read -r line");
+        let mut client = node.client(streamed(at(4), n, words, &json!({ "env": { "WORD": VALUE } }))).await;
+        client.types(&format!("{TYPED}\n")).await;
+        client.sees(TYPED).await;
+        client.sees(VALUE).await;
+        node.nowhere(&[VALUE, TYPED]);
+        client.types("\n").await;
+        assert_eq!(client.end().await, ended_with(0));
+
+        let mut took = Vec::new();
+        for k in 20..30 {
+            let began = Instant::now();
+            let mut client = node.client(streamed(at(k), n, json!(["echo", "begun"]), &plain)).await;
+            client.sees("begun\n").await;
+            took.push(began.elapsed().as_millis());
+            assert_eq!(client.end().await, ended_with(0));
+        }
+        took.sort_unstable();
+        println!("{sandbox}: from asking for a command to its first byte at the client: {took:?} ms");
+    }
+    node.nowhere(&[VALUE, TYPED]);
     node.end().await;
 }
