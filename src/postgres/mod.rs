@@ -18,6 +18,9 @@ pub mod files;
 pub mod instance;
 pub mod spec;
 pub mod sql;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub mod testserver;
 pub mod walg;
 pub mod wire;
 

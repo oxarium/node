@@ -1215,12 +1215,10 @@ mod tests {
         assert!(!failure_sentence(None).contains("SQLSTATE"));
     }
 
-    /// Against a real server: `OXA_TEST_PG_BIN` names the directory of PostgreSQL 18's `initdb`
-    /// and `postgres` (CI's `test` job installs it). Without it these tests pass without running,
-    /// unless `OXA_TEST_PG_REQUIRED` is set. Each is an attack or an accident.
+    /// Against a real server (see [`crate::postgres::testserver`]). Each is an attack or an accident.
     mod server {
         use std::path::PathBuf;
-        use std::process::{Child, Command, Stdio};
+        use std::process::Command;
         use std::time::Duration;
 
         use super::super::*;
@@ -1228,90 +1226,35 @@ mod tests {
         use crate::postgres::instance::{parse_activity, tell_quota};
         use crate::postgres::spec::PostgresSpec;
         use crate::postgres::sql;
+        use crate::postgres::testserver::Cluster;
         use crate::postgres::wire::{PgConn, PgError};
 
         const T: Duration = Duration::from_secs(60);
         const ALICE: &str = "11111111-1111-1111-1111-111111111111";
 
         struct Server {
-            child: Child,
+            cluster: Cluster,
             socket: PathBuf,
-            _dir: tempfile::TempDir,
-        }
-
-        impl Drop for Server {
-            fn drop(&mut self) {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
         }
 
         impl Server {
             /// A fresh cluster with the agent's roles and `main`, Data API not yet on.
             async fn start() -> Option<Self> {
-                let Some(bin) = std::env::var_os("OXA_TEST_PG_BIN") else {
-                    assert!(std::env::var_os("OXA_TEST_PG_REQUIRED").is_none(), "OXA_TEST_PG_BIN is not set");
-                    eprintln!("OXA_TEST_PG_BIN is not set: skipped");
-                    return None;
-                };
-                let bin = PathBuf::from(bin);
-                let dir = tempfile::tempdir().unwrap();
-                let data = dir.path().join("data");
-                let status = Command::new(bin.join("initdb"))
-                    .args(["-U", "postgres", "--auth=trust", "--no-sync", "-E", "UTF8", "--locale=C", "-D"])
-                    .arg(&data)
-                    .stdout(Stdio::null())
-                    .status()
-                    .unwrap();
-                assert!(status.success());
-                let child = Command::new(bin.join("postgres"))
-                    .arg("-D")
-                    .arg(&data)
-                    .arg("-k")
-                    .arg(dir.path())
-                    .args([
-                        "-c",
-                        "listen_addresses=",
-                        "-c",
-                        "fsync=off",
-                        "-c",
-                        "max_connections=30",
-                        "-c",
-                        "track_functions=pl",
-                        "-c",
-                        "track_commit_timestamp=on",
-                        "-c",
-                        "compute_query_id=on",
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(std::fs::File::create(dir.path().join("server.log")).unwrap())
-                    .spawn()
-                    .unwrap();
-                let server = Self { child, socket: dir.path().join(".s.PGSQL.5432"), _dir: dir };
+                let settings =
+                    ["max_connections=30", "track_functions=pl", "track_commit_timestamp=on", "compute_query_id=on"];
+                let cluster = Cluster::start(&settings, None)?;
+                let server = Self { socket: cluster.socket(), cluster };
                 server.converge_base(&spec()).await;
                 Some(server)
             }
 
             /// The agent's base scripts (roles, `main`) for `spec`.
             async fn converge_base(&self, spec: &PostgresSpec) {
-                let mut admin = self.su_db(sql::ADMIN_DB).await;
-                admin.query(&sql::roles(spec), T).await.unwrap();
-                if admin.query_one(sql::MAIN_EXISTS, T).await.unwrap().as_deref() == Some("0") {
-                    let postgres = admin.query_one(sql::POSTGRES_EXISTS, T).await.unwrap();
-                    admin.query(sql::make_main(postgres.as_deref() == Some("1")), T).await.unwrap();
-                }
-                admin.close().await;
-                self.su().await.query(&sql::main(spec), T).await.unwrap();
+                self.cluster.bootstrap(spec).await;
             }
 
             async fn su_db(&self, db: &str) -> PgConn {
-                for _ in 0..300 {
-                    match PgConn::connect(&self.socket, "postgres", db, T).await {
-                        Ok(c) => return c,
-                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                    }
-                }
-                panic!("the test server did not start");
+                self.cluster.agent(db).await
             }
 
             /// The agent's own session on `main`.
