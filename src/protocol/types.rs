@@ -493,6 +493,29 @@ pub struct WireguardReport {
     pub peers_up: u32,
 }
 
+/// An image of the desired state's `prefetch`. One that is on its way, or waits for its turn, is
+/// not in the report.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrefetchReport {
+    pub image: String,
+    pub state: PrefetchState,
+    /// With `failed`: how often in a row, and what the last try said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefetchState {
+    Held,
+    /// Tried again after a pause.
+    Failed,
+    /// The disk is too full for what nobody needs yet.
+    NotNow,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Report {
     pub observed_generation: u64,
@@ -502,6 +525,9 @@ pub struct Report {
     pub operations: Vec<OperationReport>,
     pub wireguard: WireguardReport,
     pub volumes: Vec<VolumeReport>,
+    /// While the desired state has a `prefetch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<Vec<PrefetchReport>>,
     /// Ids of log chunks uploaded since the last accepted report.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log_chunks: Vec<String>,

@@ -634,6 +634,7 @@ async fn report_loop<N: NetworkDriver>(
             operations: status.operations,
             wireguard: WireguardReport { public_key: mesh.public_key, peers_up: mesh.peers_up },
             volumes: status.volumes,
+            prefetch: status.prefetch,
             // Uploaded chunks are confirmed here; they leave the node when
             // this report is accepted.
             log_chunks: log_chunks.uploaded(MAX_CONFIRMED_CHUNKS),

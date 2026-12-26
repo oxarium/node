@@ -31,6 +31,7 @@
 //!   workloads) stay on the path above.
 
 pub mod addresses;
+mod ahead;
 pub mod identity;
 pub mod operations;
 pub mod support;
@@ -48,6 +49,7 @@ use tokio::sync::{Notify, OwnedRwLockWriteGuard, Semaphore, mpsc, oneshot, watch
 use tokio::time::Instant;
 
 use self::addresses::{Addresses, NoAddress};
+use self::ahead::Ahead;
 use self::identity::{CertificateIssuer, Identities};
 use self::operations::OperationLog;
 use crate::app::container::{Stack, Volume};
@@ -61,7 +63,7 @@ use crate::network::{AppRules, InstanceRules, NetworkDriver, PostgresIngress, Re
 use crate::postgres::instance::{self as pg_instance, PgContext, Spawned};
 use crate::postgres::{OpResult, PgDesired, PgOp, WakeHandle};
 use crate::protocol::types::{
-    InstanceReport, InstanceState, OperationReport, RunReport, RunState as RunOutcome, VolumeReport,
+    InstanceReport, InstanceState, OperationReport, PrefetchReport, RunReport, RunState as RunOutcome, VolumeReport,
 };
 use crate::runtime::{
     BindMount, CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
@@ -82,8 +84,6 @@ const PULL_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const IMAGE_GC_INTERVAL: Duration = Duration::from_secs(600);
 /// Above this, image GC keeps only `postgres` prefetch entries.
 const PREFETCH_KEEP_DISK_MAX: f64 = 0.80;
-/// A prefetch that failed is tried again after this.
-const PREFETCH_RETRY: Duration = Duration::from_secs(600);
 const LOG_CAP_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a new generation has run when the previous one is told to stop. Until then both
 /// serve: the new one has to listen first, and the control plane hears of it while its
@@ -253,6 +253,7 @@ pub struct NodeStatus {
     pub network_error: Option<String>,
     pub runtime_error: Option<String>,
     pub volumes: Vec<VolumeReport>,
+    pub prefetch: Option<Vec<PrefetchReport>>,
 }
 
 impl NodeStatus {
@@ -264,6 +265,7 @@ impl NodeStatus {
             || self.network_error != new.network_error
             || self.runtime_error != new.runtime_error
             || self.volumes != new.volumes
+            || self.prefetch != new.prefetch
             || self.instances.len() != new.instances.len()
             || self.instances.iter().zip(&new.instances).any(|(old, new)| old.notable_change(new))
     }
@@ -413,10 +415,8 @@ pub struct Reconciler<R, N> {
     last_gc: Option<Instant>,
     /// The Postgres image this node last ran: kept by image GC (see [`keep_postgres_image`]).
     last_postgres_image: Option<String>,
-    /// Image prefetch: one pull at a time, images already held, failures.
-    prefetch_in_flight: bool,
-    prefetched: HashSet<ImageRef>,
-    prefetch_failed: HashMap<ImageRef, Instant>,
+    /// Images that are fetched before something needs them.
+    ahead: Ahead,
     last_log_cap: Option<Instant>,
     observed_generation: u64,
     storage: Arc<AnyStorage>,
@@ -534,9 +534,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             last_network_apply: None,
             last_gc: None,
             last_postgres_image: None,
-            prefetch_in_flight: false,
-            prefetched: HashSet::new(),
-            prefetch_failed: HashMap::new(),
+            ahead: Ahead::default(),
             last_log_cap: None,
             observed_generation: 0,
             storage: services.storage,
@@ -649,7 +647,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 wake = wake.min(at);
             }
         }
-        if let Some(at) = self.addresses.next_free() {
+        for at in [self.addresses.next_free(), self.ahead.next_try(Instant::now())].into_iter().flatten() {
             wake = wake.min(at);
         }
         wake.max(Instant::now() + Duration::from_millis(50))
@@ -658,17 +656,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Prefetched { image, result } => {
-                self.prefetch_in_flight = false;
-                match result {
-                    Ok(()) => {
-                        tracing::info!(image = %image, "image prefetched");
-                        self.prefetched.insert(image);
-                    }
-                    Err(e) => {
-                        tracing::warn!(image = %image, error = %e, "image prefetch failed");
-                        self.prefetch_failed.insert(image, Instant::now());
-                    }
+                match &result {
+                    Ok(()) => tracing::info!(image = %image, "image prefetched"),
+                    Err(e) => tracing::warn!(image = %image, error = %e, "image prefetch failed"),
                 }
+                self.ahead.ended(image, result.map_err(|e| e.to_string()), Instant::now());
             }
             Event::Pulled { image, result } => match result {
                 Ok(()) => {
@@ -1336,20 +1328,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
     /// Pulls the first listed image the node does not hold, in the node's
     /// background turn (#38), one at a time, never on a full disk.
     fn prefetch(&mut self, desired: &DesiredState, disk: f64) {
-        let now = Instant::now();
-        self.prefetch_failed.retain(|_, at| now.duration_since(*at) < PREFETCH_RETRY);
-        if self.prefetch_in_flight || disk >= self.settings.prefetch_disk_max {
-            return;
-        }
-        let Some(next) = desired
-            .prefetch
-            .iter()
-            .find(|p| !self.prefetched.contains(&p.image) && !self.prefetch_failed.contains_key(&p.image))
-        else {
-            return;
-        };
+        let full = disk >= self.settings.prefetch_disk_max;
+        let Some(next) = self.ahead.next(&desired.prefetch, full, Instant::now()) else { return };
         let Ok(permit) = self.app_ctx.budget.try_background(false) else { return };
-        self.prefetch_in_flight = true;
+        self.ahead.started();
         let puller = self.app_ctx.puller.clone();
         let events = self.events_tx.clone();
         let image = next.image.clone();
@@ -2146,7 +2128,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         );
         let disk = disk_share(&self.settings.disk_path);
         self.prefetch(desired, disk);
-        let pulls_idle = !self.pulls.values().any(|p| p.in_flight) && !self.prefetch_in_flight;
+        let pulls_idle = !self.pulls.values().any(|p| p.in_flight) && !self.ahead.in_flight();
         if pulls_idle && self.last_gc.is_none_or(|at| now.duration_since(at) >= IMAGE_GC_INTERVAL) {
             self.last_gc = Some(now);
             let mut keep: HashSet<String> =
@@ -2154,13 +2136,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             keep.extend(desired.postgres.iter().map(|p| p.spec.image.as_str().to_owned()));
             keep.extend(self.last_postgres_image.clone());
             keep.extend(prefetch_keep(&desired.prefetch, disk));
-            // Re-checked after GC: what it removed is pulled again when there is room.
-            self.prefetched.clear();
             if let Ok(list) = self.runtime.list().await {
                 keep.extend(list.into_iter().map(|w| w.image));
             } else {
                 return;
             }
+            // What GC removes is pulled again when there is room.
+            self.ahead.collected(&keep);
             if let Err(e) = self.runtime.gc_images(&keep).await {
                 tracing::warn!(error = %e, "image garbage collection failed");
             }
@@ -2292,6 +2274,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             network_error: self.network_error.clone(),
             runtime_error: self.runtime_error.clone(),
             volumes,
+            prefetch: self.ahead.report(&desired.prefetch),
         };
         // Usage numbers of apps are stored for the next periodic report;
         // only a real change announces itself.
