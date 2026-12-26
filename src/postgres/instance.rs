@@ -407,6 +407,7 @@ impl Persisted {
             r.last_archived_wal = None;
             r.last_archived_wal_at = None;
             (r.archive_failing, r.backup_no_room) = (false, false);
+            r.backup_unchanged_at = None;
             (r.wal_tail_at, r.wal_tail_commit_at, r.wal_tail_commit_xid) = (None, None, None);
             (r.retention_failures, r.retention_failed_at, r.retention_error) = (0, None, None);
         }
@@ -2189,7 +2190,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let Some((interval, spread)) = backup_interval(&spec) else { return };
         tracing::info!(instance = %self.id, "skipping base backup of a sleeping database without new WAL");
         let jitter = time::Duration::try_from(jitter(&self.id, "backup", spread)).unwrap_or(time::Duration::ZERO);
-        self.persisted.next_backup_at = Some(OffsetDateTime::now_utc() + interval + jitter);
+        let now = OffsetDateTime::now_utc();
+        self.persisted.next_backup_at = Some(now + interval + jitter);
+        // The control plane sees the last backup only, and would miss the one that is left out.
+        self.persisted.report.backup_unchanged_at = Some(now);
         self.save().await;
     }
 
@@ -2226,6 +2230,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        // Not the one of the sleep before: without it a base backup is needed.
+        self.persisted.xid_at_sleep = None;
         if let Ok(rows) = c.query(sql::STATS, SQL_TIMEOUT).await
             && let Some(row) = rows.into_iter().next()
         {
@@ -3133,8 +3139,10 @@ mod tests {
         (p.report.archive_failing, p.report.backup_no_room) = (true, true);
         p.report.wal_tail_at = Some(at(155));
         p.report.retention_failures = 2;
+        p.report.backup_unchanged_at = Some(at(160));
         // The state of an older agent, with the storage it had: only written down.
         assert!(!p.backups_go_to("here".into(), "here", at(300)));
+        assert_eq!(p.report.backup_unchanged_at, Some(at(160)));
         assert_eq!((p.last_backup_at, p.next_backup_at), (Some(at(100)), Some(at(900))));
         assert_eq!((p.backup_place.as_deref(), p.backup_place_since), (Some("here"), None));
         assert_eq!(p.archiver(&row("a", 150, Some(160))), (Some(("a".into(), at(150))), Some(at(160))));

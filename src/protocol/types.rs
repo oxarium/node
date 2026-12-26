@@ -296,6 +296,10 @@ pub struct PostgresReport {
     /// until one ends well.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backup_no_room: bool,
+    /// Up to this moment the last base backup held all there is: a sleeping database, to which
+    /// nothing was written since, left its turn for the next one out. A backup after it is newer.
+    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    pub backup_unchanged_at: Option<OffsetDateTime>,
     /// More than [`CRASH_LOOP_EXITS`] unexpected exits in the last 10 min
     /// (fleet-protocol "Crash loops", YouTube P0 #39).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
