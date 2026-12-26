@@ -18,15 +18,16 @@ use super::Id;
 use super::clean::Keep;
 use super::object::Key;
 use super::pace::Point;
-use crate::postgres::spec::{BackupStorage, RawStorage, parse_storage, valid_encryption_key};
+use crate::postgres::spec::{BackupStorage, RawStorage, parse_storage, valid_app_name, valid_encryption_key};
 use crate::secret::Secret;
 
 pub const BACKUP: &str = "disks.backup";
 pub const RESTORE: &str = "disks.restore";
 pub const CHECK: &str = "disks.check";
 
-/// Disks of an app, at most.
+/// Disks and databases of an app, at most.
 const DISKS: usize = 1024;
+const DATABASES: usize = 30;
 /// How long the name of one is, at most. That of a folder of the container is its service and its path.
 const NAME: usize = 2048;
 
@@ -58,12 +59,24 @@ pub struct Volume {
     pub volume_id: String,
 }
 
+/// A database of the app, in a Postgres on this server that several apps share.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Database {
+    /// The service of the compose file in whose place it is.
+    pub name: String,
+    pub instance_id: String,
+    /// What it is called there, as its role.
+    pub database: String,
+}
+
 /// The parameters of an operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Order {
     pub set_id: Id,
     pub work: Work,
     pub disks: Vec<Volume>,
+    pub databases: Vec<Database>,
     pub storage: BackupStorage,
     /// Base64 of 32 bytes.
     pub encryption_key: Secret,
@@ -74,6 +87,10 @@ pub struct Order {
 pub struct Places {
     /// The directories of the disks, in the order of the parameters.
     pub disks: Vec<PathBuf>,
+    /// The named pipes for the databases, in the order of the parameters: one at a time comes out of
+    /// its pipe, or goes into it.
+    #[serde(default)]
+    pub databases: Vec<PathBuf>,
     /// A folder for the work of this set, on the file system of the disks.
     pub work: PathBuf,
     /// The socket at which the agent listens.
@@ -86,21 +103,63 @@ pub struct Places {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Say {
-    /// Nobody may write to the disks any more.
+    /// Nobody may write to the disks any more, and the databases are kept in mind as they are then.
     StandStill,
     /// The app may go on.
     GoOn,
     Progress(Point),
+    /// A database is to come through its pipe, as it was when the app stood still for the last time.
+    /// Somebody reads there already.
+    Dump {
+        name: String,
+    },
+    /// The pipe had an end. Was that everything?
+    Dumped {
+        name: String,
+    },
+    /// A database is to be filled with what goes into its pipe. `was`: what it was called in the
+    /// backup, of which `about` is what its dump does not say ([`super::dump::About`]).
+    Fill {
+        name: String,
+        was: String,
+        about: Value,
+    },
+    /// That was everything. Did it arrive?
+    Filled {
+        name: String,
+    },
 }
 
-/// What the agent answers to the first two.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What the agent answers to all of them but the progress.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Reply {
     /// The app stands still for so long from now on.
     pub for_ms: u64,
     /// It stood still until it was told to go on.
     pub stood_still: bool,
+    /// Nobody knows yet: ask again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_yet: bool,
+    /// [`super::dump::About`] the database that comes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<Value>,
+    /// Nothing comes of it, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<Failed>,
+}
+
+impl From<Result<Self, Failed>> for Reply {
+    fn from(reply: Result<Self, Failed>) -> Self {
+        reply.unwrap_or_else(|failed| Self { failed: Some(failed), ..Self::default() })
+    }
+}
+
+/// A database that cannot be saved or brought back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub name: String,
+    pub why: String,
 }
 
 /// What came of it.
@@ -121,7 +180,10 @@ struct RawBackup {
     why: String,
     #[serde(default)]
     deployment_id: Option<String>,
+    #[serde(default)]
     disks: Vec<Volume>,
+    #[serde(default)]
+    databases: Vec<Database>,
     #[serde(default)]
     based_on: Option<String>,
     #[serde(default)]
@@ -131,7 +193,7 @@ struct RawBackup {
     encryption_key: String,
 }
 
-/// Of a restore or a check. A check has no disks.
+/// Of a restore or a check. A check has neither disks nor databases.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawOther {
@@ -142,6 +204,8 @@ struct RawOther {
     newest: bool,
     #[serde(default)]
     disks: Vec<Volume>,
+    #[serde(default)]
+    databases: Vec<Database>,
     storage: RawStorage,
     encryption_key: String,
 }
@@ -159,24 +223,52 @@ fn id(name: &str, text: &str) -> Result<Id, String> {
     text.parse().map_err(|()| format!("params.{name} must be a UUID"))
 }
 
-fn checked(disks: Vec<Volume>) -> Result<Vec<Volume>, String> {
-    let named = |name: &str| (1..=NAME).contains(&name.len()) && !name.chars().any(char::is_control);
-    let good = |disk: &Volume| named(&disk.name) && crate::storage::valid_volume_id(&disk.volume_id);
-    if disks.is_empty() || disks.len() > DISKS || !disks.iter().all(good) {
-        return Err(format!("params.disks must be 1 to {DISKS} disks, each with name and volume_id"));
+fn is_name(name: &str) -> bool {
+    (1..=NAME).contains(&name.len()) && !name.chars().any(char::is_control)
+}
+
+fn differ<'a>(all: impl Iterator<Item = &'a str>, count: usize) -> bool {
+    all.collect::<BTreeSet<_>>().len() == count
+}
+
+fn checked(disks: &[Volume]) -> Result<(), String> {
+    let good = |disk: &Volume| is_name(&disk.name) && crate::storage::valid_volume_id(&disk.volume_id);
+    if disks.len() > DISKS || !disks.iter().all(good) {
+        return Err(format!("params.disks must be up to {DISKS} disks, each with name and volume_id"));
     }
-    let names: BTreeSet<&str> = disks.iter().map(|disk| disk.name.as_str()).collect();
-    let volumes: BTreeSet<&str> = disks.iter().map(|disk| disk.volume_id.as_str()).collect();
-    if names.len() < disks.len() || volumes.len() < disks.len() {
-        return Err("params.disks names a disk twice".to_owned());
+    let count = disks.len();
+    if differ(disks.iter().map(|disk| disk.name.as_str()), count)
+        && differ(disks.iter().map(|disk| disk.volume_id.as_str()), count)
+    {
+        return Ok(());
     }
-    Ok(disks)
+    Err("params.disks names a disk twice".to_owned())
+}
+
+fn checked_databases(databases: &[Database]) -> Result<(), String> {
+    let good = |of: &Database| {
+        is_name(&of.name)
+            && valid_app_name(&of.database)
+            && crate::validate::parse_uuid(&of.instance_id).is_ok_and(|id| id == of.instance_id)
+    };
+    if databases.len() > DATABASES || !databases.iter().all(good) {
+        return Err(format!(
+            "params.databases must be up to {DATABASES} databases, each with name, instance_id and database"
+        ));
+    }
+    let count = databases.len();
+    if differ(databases.iter().map(|of| of.name.as_str()), count)
+        && differ(databases.iter().map(|of| of.database.as_str()), count)
+    {
+        return Ok(());
+    }
+    Err("params.databases names a database twice".to_owned())
 }
 
 impl Order {
     /// Of one of the three kinds.
     pub fn parse(kind: &str, params: &Value) -> Result<Self, String> {
-        let (set_id, work, disks, storage, encryption_key) = if kind == BACKUP {
+        let (set_id, work, disks, databases, storage, encryption_key) = if kind == BACKUP {
             let raw: RawBackup = raw(kind, params)?;
             if raw.why.is_empty() || raw.why.len() > 32 || !raw.why.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
             {
@@ -193,27 +285,31 @@ impl Order {
                 stop_app: raw.stop_app,
                 keep: raw.keep,
             };
-            (raw.set_id, Work::Backup(backup), checked(raw.disks)?, raw.storage, raw.encryption_key)
+            (raw.set_id, Work::Backup(backup), raw.disks, raw.databases, raw.storage, raw.encryption_key)
         } else {
             let raw: RawOther = raw(kind, params)?;
             let which = raw.backup_id.map(|text| id("backup_id", &text)).transpose()?;
             if which.is_some() == raw.newest {
                 return Err("params needs either backup_id or newest".to_owned());
             }
-            let restore = kind == RESTORE;
-            if !restore && !raw.disks.is_empty() {
-                return Err("params.disks does not belong to a check".to_owned());
-            }
-            let disks = if restore { checked(raw.disks)? } else { Vec::new() };
-            let work = if restore { Work::Restore(which) } else { Work::Check(which) };
-            (raw.set_id, work, disks, raw.storage, raw.encryption_key)
+            let work = if kind == RESTORE { Work::Restore(which) } else { Work::Check(which) };
+            (raw.set_id, work, raw.disks, raw.databases, raw.storage, raw.encryption_key)
         };
+        checked(&disks)?;
+        checked_databases(&databases)?;
+        match (&work, disks.is_empty() && databases.is_empty()) {
+            (Work::Check(_), false) => return Err("a check has neither params.disks nor params.databases".to_owned()),
+            (Work::Backup(_) | Work::Restore(_), true) => {
+                return Err("params.disks or params.databases must have something".to_owned());
+            }
+            _ => {}
+        }
         if !valid_encryption_key(&encryption_key) {
             return Err("params.encryption_key must be base64 of 32 bytes".to_owned());
         }
         let set_id = id("set_id", &set_id)?;
         let storage = parse_storage("params.storage", storage).map_err(|e| e.0)?;
-        Ok(Self { set_id, work, disks, storage, encryption_key: Secret::new(encryption_key) })
+        Ok(Self { set_id, work, disks, databases, storage, encryption_key: Secret::new(encryption_key) })
     }
 
     pub fn kind(&self) -> &'static str {
@@ -243,8 +339,10 @@ impl Order {
             "encryption_key": self.encryption_key.expose(),
         });
         if !self.disks.is_empty() {
-            let disk = |disk: &Volume| json!({ "name": disk.name, "volume_id": disk.volume_id });
-            params["disks"] = self.disks.iter().map(disk).collect();
+            params["disks"] = json!(self.disks);
+        }
+        if !self.databases.is_empty() {
+            params["databases"] = json!(self.databases);
         }
         match &self.work {
             Work::Backup(backup) => {
@@ -282,8 +380,8 @@ impl Order {
             return Err(format!("unknown kind {kind:?}"));
         }
         let order = Self::parse(&kind, &params)?;
-        if places.disks.len() != order.disks.len() {
-            return Err("every disk needs a place".to_owned());
+        if places.disks.len() != order.disks.len() || places.databases.len() != order.databases.len() {
+            return Err("every disk and every database needs a place".to_owned());
         }
         Ok((order, places))
     }
@@ -323,15 +421,25 @@ mod tests {
                { "name": "wp", "volume_id": "0193aaaa-bbbb-7ccc-8ddd-0000000000f2" }])
     }
 
+    fn database(name: &str, database: &str) -> Value {
+        json!({ "name": name, "instance_id": "0193aaaa-bbbb-7ccc-8ddd-0000000000d1", "database": database })
+    }
+
     #[test]
     fn an_order_reaches_the_program_as_it_came() {
         let backup = json!({ "why": "night", "disks": disks(), "keep": { "days": 7, "weeks": 4 }, "based_on": ID });
         let restore = json!({ "disks": [disks()[0], disk(1023)] });
-        for (kind, more) in [(BACKUP, backup), (RESTORE, restore), (CHECK, json!({}))] {
+        let both =
+            json!({ "disks": disks(), "databases": [database("db", "a_7hq2m4xk"), database("log", "a_00000000")] });
+        let alone = json!({ "databases": [database("db", "a_7hq2m4xk")] });
+        for (kind, more) in
+            [(BACKUP, backup), (RESTORE, restore), (RESTORE, both), (RESTORE, alone), (CHECK, json!({}))]
+        {
             let order = Order::parse(kind, &params(more)).unwrap();
             assert_eq!(order.kind(), kind);
             let places = Places {
                 disks: order.disks.iter().map(|disk| PathBuf::from(format!("/disks/{}", disk.name))).collect(),
+                databases: order.databases.iter().map(|of| PathBuf::from(format!("/agent/{}", of.name))).collect(),
                 work: "/work".into(),
                 agent: "/agent/socket".into(),
                 reserve_bytes: 5,
@@ -357,9 +465,16 @@ mod tests {
         for (more, expected) in [
             (json!({ "set_id": "../x" }), "params.set_id must be a UUID"),
             (json!({ "why": "No Reason" }), "params.why must be a word"),
-            (json!({ "disks": [] }), "params.disks must be"),
+            (json!({ "disks": [] }), "params.disks or params.databases must have something"),
             (json!({ "disks": twice }), "params.disks names a disk twice"),
             (json!({ "disks": [disk(4096)] }), "params.disks must be"),
+            (json!({ "databases": [database("db", "postgres")] }), "params.databases must be"),
+            (json!({ "databases": [database("", "a_7hq2m4xk")] }), "params.databases must be"),
+            (json!({ "databases": [{ "name": "db", "database": "a_7hq2m4xk" }] }), "params: missing field"),
+            (
+                json!({ "databases": [database("db", "a_7hq2m4xk"), database("log", "a_7hq2m4xk")] }),
+                "params.databases names a database twice",
+            ),
             (json!({ "encryption_key": SECRET }), "params.encryption_key must be"),
             (json!({ "encryption_key": [SECRET] }), "params are not those of disks.backup"),
             (json!({ "colour": "red" }), "params: unknown field `colour`"),
@@ -369,7 +484,9 @@ mod tests {
         }
         assert!(Order::parse(RESTORE, &params(json!({}))).is_err(), "no disks");
         assert!(Order::parse(RESTORE, &params(json!({ "disks": disks(), "newest": true }))).is_err(), "which one");
-        assert!(Order::parse(CHECK, &params(json!({ "disks": disks() }))).is_err());
+        for more in [json!({ "disks": disks() }), json!({ "databases": [database("db", "a_7hq2m4xk")] })] {
+            assert!(Order::parse(CHECK, &params(more)).is_err());
+        }
         let error = Order::read(&b"{ \"kind\": \"disks.backup\", \"params\": \"secret"[..]).unwrap_err();
         assert!(!error.contains("secret"), "{error}");
     }
@@ -381,13 +498,20 @@ mod tests {
             (Say::StandStill, r#""stand_still""#),
             (Say::GoOn, r#""go_on""#),
             (Say::Progress(point), r#"{"progress":{"phase":"reading","done_bytes":1,"bytes":0}}"#),
+            (Say::Dump { name: "db".to_owned() }, r#"{"dump":{"name":"db"}}"#),
+            (
+                Say::Fill { name: "db".to_owned(), was: "a_7hq2m4xk".to_owned(), about: json!({}) },
+                r#"{"fill":{"name":"db","was":"a_7hq2m4xk","about":{}}}"#,
+            ),
         ] {
             assert_eq!(serde_json::to_string(&say).unwrap(), line);
             assert_eq!(serde_json::from_str::<Say>(line).unwrap(), say);
         }
         // An agent of another release may say more or less.
         let reply: Reply = serde_json::from_str(r#"{"stood_still":true,"more":1}"#).unwrap();
-        assert_eq!(reply, Reply { for_ms: 0, stood_still: true });
+        assert_eq!(reply, Reply { stood_still: true, ..Reply::default() });
+        // One of a release without databases reads what it knows.
+        assert_eq!(serde_json::to_string(&reply).unwrap(), r#"{"for_ms":0,"stood_still":true}"#);
         assert_eq!(
             serde_json::to_string(&Outcome::Failed("no_room: x".to_owned())).unwrap(),
             r#"{"failed":"no_room: x"}"#

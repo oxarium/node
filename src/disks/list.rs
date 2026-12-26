@@ -57,6 +57,8 @@ pub struct Tree {
 
 /// The kind of a tree that is an app's disk.
 pub const DISK: &str = "disk";
+/// The kind of a tree that is a database ([`super::dump`]).
+pub const POSTGRES: &str = "postgres";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]

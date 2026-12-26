@@ -1,12 +1,14 @@
-//! Brings a backup back into empty directories, or into nothing, to see whether it could be done.
+//! Brings a backup back into empty directories and empty databases, or into nothing, to see whether it
+//! could be done.
 
 use std::fs::File;
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat};
@@ -14,19 +16,22 @@ use nix::sys::stat::{Mode, UtimensatFlags, fchmod, futimens, mkdirat, utimensat}
 use nix::sys::time::TimeSpec;
 use nix::unistd::{Gid, Uid, fchown, fchownat, linkat, mkfifoat, symlinkat, syncfs};
 
+use super::dump::{ABOUT, DUMP};
 use super::file::sha256;
-use super::list::{self, Block, Checked, DISK, Is, Node, Tree};
+use super::list::{self, Block, Checked, DISK, Is, Node, POSTGRES, Tree};
 use super::look::{self, DIRECTORY};
 use super::object::{self, Opener, SALT};
 use super::pace::{Phase, Progress};
 use super::room::Room;
 use super::set::Set;
 use super::summary::{Summary, TreeSummary};
-use super::{Disk, Error, Id, attributes};
+use super::{Database, Disk, Error, Id, attributes};
 
 /// How much is fetched together, sealed, and into how many files at most.
 const TOGETHER: u64 = 32 << 20;
 const FILES: usize = 512;
+/// How much of a database is fetched together: it waits in memory until all before it is there.
+const IN_ORDER: u64 = 16 << 20;
 /// What one request asks for, at most, and how much that nobody needs it brings along.
 const REQUEST: u64 = 4 << 20;
 const GAP: u64 = 64 << 10;
@@ -189,7 +194,7 @@ fn find(set: &Set<'_>, id: Option<Id>) -> Result<Summary, Error> {
 }
 
 /// The list of a backup, for whoever goes through it.
-fn open(set: &Set<'_>, summary: &Summary, work: &Path) -> Result<Checked<impl std::io::Read + use<>>, Error> {
+fn open(set: &Set<'_>, summary: &Summary, work: &Path) -> Result<Checked<impl Read + use<>>, Error> {
     std::fs::create_dir_all(work).map_err(|e| Error::disk("the folder for the work", e))?;
     let list = set.list(&summary.list, &work.join("list"))?;
     let list = std::io::BufReader::with_capacity(256 << 10, list);
@@ -252,6 +257,23 @@ pub fn check(set: &Set<'_>, id: Option<Id>, work: &Path, progress: &Progress) ->
     Ok(Found { id: summary.id, blocks: fetch.blocks, bytes_read: fetch.read.into_inner(), damaged })
 }
 
+/// Takes databases that come back.
+pub trait Server {
+    /// Makes ready for a database. Its dump goes into what this returns. `was`: what it was called in the
+    /// backup, and `about` is its [`super::dump::About`].
+    fn fill(&mut self, name: &str, was: &str, about: &[u8]) -> Result<Box<dyn Write>, Error>;
+
+    /// That was all of it. An error: it did not arrive.
+    fn filled(&mut self, name: &str) -> Result<(), Error>;
+}
+
+/// What a backup is brought back to. What it does not have stays empty.
+pub struct To<'a> {
+    pub disks: &'a [Disk],
+    pub databases: &'a [Database],
+    pub server: &'a mut dyn Server,
+}
+
 /// What a restore has done.
 #[derive(Debug)]
 pub struct Restored {
@@ -260,16 +282,17 @@ pub struct Restored {
     pub left_out: u64,
 }
 
-/// Fills these disks, which are empty, from a backup. One that the backup does not have stays empty.
-/// `reserve`: this much stays free on their file system.
+/// Fills disks and databases, which are empty, from a backup. `reserve`: this much stays free on their file
+/// system, which is that of `work` too.
 pub fn run(
     set: &Set<'_>,
     id: Option<Id>,
-    disks: &[Disk],
+    to: To<'_>,
     work: &Path,
     reserve: u64,
     progress: &Progress,
 ) -> Result<Restored, Error> {
+    let To { disks, databases, server } = to;
     progress.begin(Phase::Restoring, 0);
     let summary = find(set, id)?;
     progress.begin(Phase::Restoring, summary.bytes);
@@ -284,13 +307,18 @@ pub fn run(
     }
     let room = Room::new(reserve);
     // Said before anything is written, and not hours later.
-    let asked = |tree: &&TreeSummary| tree.kind == DISK && disks.iter().any(|disk| disk.name == tree.name);
-    let needs = summary.trees.iter().filter(asked).map(|tree| tree.disk_bytes).sum();
-    if let Some((_, root)) = roots.first() {
-        let free = room.free(root).map_err(|e| Error::disk("the server's disk", e))?;
-        if needs > free {
-            return Err(Error::TooLarge { needs, free });
-        }
+    let is_asked = |name: &str| databases.iter().any(|of| of.name == name);
+    let needs = |tree: &TreeSummary| match tree.kind.as_str() {
+        DISK if disks.iter().any(|disk| disk.name == tree.name) => tree.disk_bytes,
+        // Its server writes down what it does before it does it.
+        POSTGRES if is_asked(&tree.name) => tree.disk_bytes.saturating_mul(2),
+        _ => 0,
+    };
+    let needs = summary.trees.iter().map(needs).fold(0, u64::saturating_add);
+    let here = File::open(work).and_then(|work| room.free(&work));
+    let free = here.map_err(|e| Error::disk("the server's disk", e))?;
+    if needs > free {
+        return Err(Error::TooLarge { needs, free });
     }
     let (open, files, links) = (Vec::new(), Vec::new(), Vec::new());
     let fetch = Fetch::new(set);
@@ -298,6 +326,11 @@ pub fn run(
     while let Some(is) = entries.entry().map_err(|e| list::error(&summary.list.name, e))? {
         match is {
             Is::Pack(pack) => restore.fetch.packs.push(pack),
+            Is::Tree(tree) if tree.kind == POSTGRES && is_asked(&tree.name) => {
+                // The disks first: a database that was filled for nothing takes the longest.
+                restore.write(false)?;
+                restore.database(&tree, &mut entries, &summary.list.name, server)?;
+            }
             Is::Tree(tree) => restore.tree(&roots, tree)?,
             Is::Node(node) => restore.node(node)?,
             Is::Blocks(more) => restore.blocks(more.blocks)?,
@@ -465,6 +498,101 @@ impl Restore<'_> {
         Ok(())
     }
 
+    /// Hands a database to its server: what follows in the list up to the end of its tree.
+    fn database(
+        &mut self,
+        tree: &Tree,
+        entries: &mut Checked<impl Read>,
+        list: &str,
+        server: &mut dyn Server,
+    ) -> Result<(), Error> {
+        let (mut about, mut pipe) = (Vec::new(), None);
+        let poured = self.files_of(tree, entries, list, server, (&mut about, &mut pipe));
+        if pipe.take().is_none() {
+            // Nobody waits for more.
+            poured?;
+            return Err(Error::Damaged { object: list.to_owned(), place: 0 });
+        }
+        match poured {
+            // Its server knows why it took no more.
+            Err(Error::Disk { source, .. }) if source.kind() == io::ErrorKind::BrokenPipe => {
+                server.filled(&tree.name)?;
+                Err(Error::database(&tree.name, "its server took only a part of it"))
+            }
+            Err(e) => Err(e),
+            Ok(()) => server.filled(&tree.name),
+        }
+    }
+
+    /// The two files of a database, one into `about` and one into `pipe`, which is there only after the
+    /// first. Whatever else a later release may have written is passed over.
+    fn files_of(
+        &mut self,
+        tree: &Tree,
+        entries: &mut Checked<impl Read>,
+        list: &str,
+        server: &mut dyn Server,
+        (about, pipe): (&mut Vec<u8>, &mut Option<Box<dyn Write>>),
+    ) -> Result<(), Error> {
+        let (mut depth, mut open) = (0, None);
+        while let Some(is) = entries.entry().map_err(|e| list::error(list, e))? {
+            let blocks = match is {
+                Is::Pack(pack) => {
+                    self.fetch.packs.push(pack);
+                    continue;
+                }
+                Is::Node(node) => {
+                    self.pour(about, pipe)?;
+                    open = [ABOUT, DUMP].into_iter().find(|name| depth == 0 && node.name == name.as_bytes());
+                    depth += usize::from(node.is(list::Kind::Directory));
+                    if open == Some(DUMP) {
+                        *pipe = Some(server.fill(&tree.name, &tree.volume_id, about)?);
+                    }
+                    node.blocks
+                }
+                Is::Blocks(more) => more.blocks,
+                Is::Up(_) if depth == 0 => return self.pour(about, pipe),
+                Is::Up(_) => {
+                    depth -= 1;
+                    continue;
+                }
+                Is::Tree(_) | Is::End(_) => break,
+            };
+            if open.is_none() {
+                continue;
+            }
+            for block in blocks {
+                if block.skipped > 0 {
+                    self.pour(about, pipe)?;
+                    let mut hole = io::repeat(0).take(block.skipped);
+                    io::copy(&mut hole, into(about, pipe)).map_err(|e| Error::disk("a database", e))?;
+                }
+                self.at += u64::from(block.length);
+                let file = self.fetch.pieces.len();
+                if self.fetch.add(Piece { block, file, at: 0 }) || self.at >= IN_ORDER {
+                    self.pour(about, pipe)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetches what a database waits for, and writes it in its order.
+    fn pour(&mut self, about: &mut Vec<u8>, pipe: &mut Option<Box<dyn Write>>) -> Result<(), Error> {
+        self.at = 0;
+        let there: Vec<OnceLock<Vec<u8>>> = self.fetch.pieces.iter().map(|_| OnceLock::new()).collect();
+        let put = |piece: &Piece, content: &[u8]| {
+            let _ = there[piece.file].set(content.to_vec());
+            Ok(())
+        };
+        self.fetch.all(&put, &Err)?;
+        for content in there.into_iter().filter_map(OnceLock::into_inner) {
+            into(about, pipe).write_all(&content).map_err(|e| Error::disk("a database", e))?;
+            self.progress.add(content.len() as u64);
+        }
+        Ok(())
+    }
+
     /// The open directory has everything that belongs into it, so nothing gives it a new time any more.
     fn up(&mut self) -> Result<(), Error> {
         match self.open.pop() {
@@ -472,6 +600,14 @@ impl Restore<'_> {
             None => self.skipped -= 1,
         }
         Ok(())
+    }
+}
+
+/// As long as there is no pipe, the file before the dump is being read.
+fn into<'a>(about: &'a mut Vec<u8>, pipe: &'a mut Option<Box<dyn Write>>) -> &'a mut dyn Write {
+    match pipe {
+        Some(pipe) => pipe,
+        None => about,
     }
 }
 
