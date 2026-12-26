@@ -1,0 +1,4 @@
+services:
+  node2:
+    environment:
+      OXARIUM_NODE_INSECURE_UPLOAD_HOSTS: host.docker.internal:18080

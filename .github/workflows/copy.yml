@@ -1,0 +1,24 @@
+name: copy
+on:
+  push:
+    branches: ["bench/rc43-copy"]
+permissions:
+  contents: read
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Toolchain (pinned) and musl
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
+          rustup default "$RUST_VERSION"
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          sudo modprobe wireguard
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: A copy on a real node
+        run: dev/e2e-copy.sh
