@@ -1656,6 +1656,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             tracing::info!(instance = %id, "retiring app instance that is no longer desired");
             self.spawn_app(id, address, None, observed);
         }
+        let addresses = self.apps.iter().filter(|(_, e)| !e.address.is_unspecified());
+        self.registry.set_app_addresses(addresses.map(|(id, e)| (id.clone(), e.address)).collect());
     }
 
     /// Drops app tasks that finished retiring. Returns whether any did.
@@ -1667,6 +1669,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &gone {
+            self.registry.remove_app_address(id);
             if let Some(e) = self.apps.remove(id)
                 && !e.retiring
             {

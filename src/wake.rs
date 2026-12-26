@@ -16,6 +16,13 @@
 //!   `409 instance_not_wakeable`, `503 wake_timeout` (15 s for a database,
 //!   10 s for an app).
 //!
+//! `GET https://<overlay_address>:8491/node/v1/instances/{id}` tells the
+//! database router which address an app instance has (`apps.md` "Database
+//! router"): it knows an app's connections by it. `200 {address}` from before
+//! the instance starts until nothing of it runs any more, `404
+//! instance_not_found` after that, `503 not_ready` while the agent does not
+//! know its instances yet.
+//!
 //! The listener is bound on the overlay address only; nftables admits the
 //! port only from the overlay range on the WireGuard interface.
 
@@ -59,6 +66,8 @@ pub enum Target {
 #[derive(Clone, Default)]
 pub struct Registry {
     inner: Arc<RwLock<HashMap<String, Target>>>,
+    /// The addresses of the app instances by id; `None` until the first pass.
+    app_addresses: Arc<RwLock<Option<HashMap<String, Ipv4Addr>>>>,
     /// Called on every wake of an instance that is not ready: the runtime
     /// starts what it stopped while nothing changed.
     prewarm: Arc<RwLock<Option<Prewarm>>>,
@@ -85,6 +94,19 @@ impl Registry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Every app instance that has an address, also one that is starting or on its way out.
+    pub fn set_app_addresses(&self, addresses: HashMap<String, Ipv4Addr>) {
+        *self.app_addresses.write().unwrap_or_else(|p| p.into_inner()) = Some(addresses);
+    }
+
+    /// Nothing of the instance runs any more. Told before its address begins to rest: the database
+    /// router counts on that rest from the last time it heard the address.
+    pub fn remove_app_address(&self, id: &str) {
+        if let Some(known) = &mut *self.app_addresses.write().unwrap_or_else(|p| p.into_inner()) {
+            known.remove(id);
+        }
     }
 
     pub fn set_prewarm(&self, prewarm: Prewarm) {
@@ -223,6 +245,17 @@ async fn wake_on<V>(
     }
 }
 
+/// The address of an app instance.
+fn address(registry: &Registry, id: &str) -> Response<Full<Bytes>> {
+    match &*registry.app_addresses.read().unwrap_or_else(|p| p.into_inner()) {
+        None => problem(StatusCode::SERVICE_UNAVAILABLE, "not_ready"),
+        Some(known) => match known.get(id) {
+            Some(address) => json(StatusCode::OK, serde_json::json!({ "address": address.to_string() })),
+            None => problem(StatusCode::NOT_FOUND, "instance_not_found"),
+        },
+    }
+}
+
 /// Answers one request of a client with `identity`.
 async fn respond(
     method: &Method,
@@ -232,12 +265,24 @@ async fn respond(
 ) -> Response<Full<Bytes>> {
     // Only routers talk to this API at all.
     let Some(identity) = identity else { return problem(StatusCode::FORBIDDEN, "forbidden") };
-    let id = path.strip_prefix("/node/v1/instances/").and_then(|rest| rest.strip_suffix("/wake"));
-    let Some(id) = id else { return problem(StatusCode::NOT_FOUND, "not_found") };
-    if method != Method::POST {
+    let Some(rest) = path.strip_prefix("/node/v1/instances/") else {
+        return problem(StatusCode::NOT_FOUND, "not_found");
+    };
+    let (id, wakes) = match rest.split_once('/') {
+        Some((id, "wake")) => (id, true),
+        None => (rest, false),
+        Some(_) => return problem(StatusCode::NOT_FOUND, "not_found"),
+    };
+    if method != if wakes { Method::POST } else { Method::GET } {
         return problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
     }
     let Ok(id) = parse_uuid(id) else { return problem(StatusCode::NOT_FOUND, "instance_not_found") };
+    if !wakes {
+        return match identity {
+            ServiceIdentity::DbRouter => address(registry, &id),
+            _ => problem(StatusCode::FORBIDDEN, "forbidden"),
+        };
+    }
     match registry.get(&id) {
         // A router of the other kind learns nothing but "not yours".
         Some(target) if !may_wake(identity, &target) => problem(StatusCode::FORBIDDEN, "forbidden"),
@@ -514,7 +559,38 @@ mod tests {
         assert_eq!((status, v["code"].as_str()), (StatusCode::NOT_FOUND, Some("instance_not_found")));
         let (status, _) = body(respond(&Method::GET, &path(APP), &registry, http).await).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-        let (status, _) = body(respond(&post, "/node/v1/other", &registry, http).await).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        for other in ["/node/v1/other", &format!("{}/x", path(APP)), &format!("/node/v1/instances/{APP}/start")] {
+            let (status, v) = body(respond(&post, other, &registry, http).await).await;
+            assert_eq!((status, v["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_database_router_is_told_an_apps_address() {
+        let (registry, _pg, _) = registry_with(Phase::Running);
+        let ask = |identity: ServiceIdentity, method: Method, id: &'static str| {
+            let registry = registry.clone();
+            let path = format!("/node/v1/instances/{id}");
+            async move {
+                let (status, v) = body(respond(&method, &path, &registry, Some(identity)).await).await;
+                (status.as_u16(), v["address"].as_str().or(v["code"].as_str()).unwrap_or_default().to_owned())
+            }
+        };
+        let (db, http) = (ServiceIdentity::DbRouter, ServiceIdentity::HttpRouter);
+        let answer = |status: u16, text: &str| (status, text.to_owned());
+        // An agent that has just started says that it does not know, not that there is none.
+        registry.remove_app_address(APP);
+        assert_eq!(ask(db, Method::GET, APP).await, answer(503, "not_ready"));
+
+        // Without a view: the instance need not run, nor be one that can be woken.
+        registry.set_app_addresses(HashMap::from([(APP.to_owned(), Ipv4Addr::new(10, 96, 7, 31))]));
+        assert_eq!(ask(db, Method::GET, APP).await, answer(200, "10.96.7.31"));
+        assert_eq!(ask(db, Method::GET, ID).await, answer(404, "instance_not_found"), "a database is no app");
+        assert_eq!(ask(db, Method::GET, "nope").await, answer(404, "instance_not_found"));
+        assert_eq!(ask(db, Method::POST, APP).await, answer(405, "method_not_allowed"));
+        assert_eq!(ask(http, Method::GET, APP).await, answer(403, "forbidden"));
+
+        registry.remove_app_address(APP);
+        assert_eq!(ask(db, Method::GET, APP).await, answer(404, "instance_not_found"));
     }
 }
