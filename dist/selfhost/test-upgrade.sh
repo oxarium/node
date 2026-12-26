@@ -11,8 +11,9 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 # --- the installer's own functions and constants ---
 # shellcheck disable=SC2034   # the functions below use them
 PREFIX=$T/opt ETC=$T/etc UNITS=$T/units PLATFORM_KEY=$T/etc/recovery.key RELEASE_DIR="" BASE_URL_DEFAULT="" YES=false
-eval "$(grep -E '^DATA_ADDR=' oxarium-install)"
-for f in version_of point release_env write_release_env unfinished switch_to upgrade_data_addr cmd_upgrade; do
+eval "$(grep -E '^(DATA_ADDR|HTTP_ROUTER_WHOLE_FROM|HTTP_ROUTER_GREW)=' oxarium-install)"
+for f in env_value version_of point release_env write_release_env unfinished switch_to small_server upgrade_data_addr \
+  http_router_held_back memory_left http_router_fits upgrade_http_router cmd_upgrade; do
   code=$(sed -n "/^$f() {.*}/p" oxarium-install)
   [ -n "$code" ] || code=$(sed -n "/^$f() {/,/^}/p" oxarium-install)
   [ -n "$code" ] || fail "$f is not in oxarium-install"
@@ -28,6 +29,8 @@ install() { case "${!#}" in /usr/local/*) note "its installer" ;; *) command ins
 # Whether the backend comes up: with the Data API's image, and without it.
 healthy() { if grep -q '^DATA_IMAGE=' "$ETC/release.env"; then "$WITH"; else "$WITHOUT"; fi; }
 stage_release() { echo "$1"; }   # --from names the release: each is there already
+mem_mb() { echo "$MEM"; }
+platform_db() { [ -n "$LEFT" ] && echo "$LEFT"; }   # what is left of the memory; nothing: the database does not answer
 platform_backup_before_upgrade() { note "backup before"; }
 platform_backup_install() { touch "$PLATFORM_KEY"; }
 platform_first_backup() { note "first backup"; }
@@ -47,7 +50,7 @@ release() { # version image of the Data API's service, or nothing
 # A server with release 2 and 1 before it; 3 is the first one with the Data API.
 fresh() {
   T=$(mktemp -d "$ALL/case.XXXXXX")
-  PREFIX=$T/opt ETC=$T/etc UNITS=$T/units PLATFORM_KEY=$T/etc/recovery.key WITH=true WITHOUT=true
+  PREFIX=$T/opt ETC=$T/etc UNITS=$T/units PLATFORM_KEY=$T/etc/recovery.key WITH=true WITHOUT=true MEM=3900 LEFT=3000
   mkdir -p "$PREFIX" "$ETC" "$UNITS"
   release 1; release 2; release 3 d3
   point current 2; point previous 1
@@ -106,6 +109,47 @@ by_older; rm "$PLATFORM_KEY"
 run cmd_upgrade --from 3 || fail "an unfinished one without a recovery key"
 is "without a recovery key" "$(did)" "${both}its installer;first backup;own storage;the key;"
 echo "ok: one that an older installer put in place gets the rest, and keeps its way back"
+
+# --- the HTTP router of a server sold as 2 GB ---
+# As the installers before this one left it: 128 MiB for both routers on every server below 2048.
+small() { # its MiB, what is left of them
+  fresh; MEM=$1 LEFT=$2
+  small_server 1024 >> "$ETC/backend.env"
+  chmod 0600 "$ETC/backend.env"
+}
+sizes() { grep -h 'MEMORY_MB=' "$ETC/backend.env"; }
+about() { grep -c 'the HTTP router' "$T/said" || true; }
+grown() { [ -z "$(env_value "$ETC/backend.env" HTTP_ROUTER_MEMORY_MB)" ]; }
+small 1974 128; WITH=grown   # the backend comes up with it: it is written before the restart
+run cmd_upgrade --from 3 || fail "an upgrade of a server sold as 2 GB"
+is "what it does there" "$(did)" "backup before;${both}its installer;own storage;"
+is "its sizes" "$(sizes)" "$(small_server 1974)"
+grep -q "the HTTP router gets 256 MiB instead of 128" "$T/said" || fail "it does not say so"
+is "the file's mode then" "$(stat -c %a "$ETC/backend.env")" 600
+! run cmd_upgrade --from 3 || fail "the same again there"
+release 4 d4; WITH=true; echo "HTTP_ROUTER_MEMORY_MB=128" >> "$ETC/backend.env"
+run cmd_upgrade --from 4 || fail "the next one"
+is "a 128 that somebody wrote then" "$(env_value "$ETC/backend.env" HTTP_ROUTER_MEMORY_MB) $(about)" "128 1"
+echo "ok: a server with memory for it gets the larger HTTP router, once"
+for left in 127 -40 ""; do
+  small 1974 "$left"
+  run cmd_upgrade --from 3 || fail "an upgrade of a full one"
+  is "what a full one does" "$(did)" "backup before;${both}its installer;own storage;"
+  is "the sizes of a full one" "$(sizes)" "$(small_server 1024)"
+  grep -q "the HTTP router stays at 128 MiB" "$T/said" || fail "a full one does not say so"
+  ! run cmd_upgrade --from 3 || fail "a full one, the same again"
+done
+LEFT=128; : > "$T/done"
+run cmd_upgrade --from 3 || fail "one that has room by now"
+is "one that has room by now" "$(did) $(sizes)" "${both}its installer;own storage; $(small_server 1974)"
+echo "ok: a full one keeps the small one and says so, and the upgrade goes on"
+small 1799 1500
+run cmd_upgrade --from 3 || fail "an upgrade of a server with 1 GB"
+is "the sizes of one with 1 GB" "$(sizes) $(about)" "$(small_server 1024) 0"
+small 3900 3000; sed -i 's/^HTTP_ROUTER_MEMORY_MB=.*/HTTP_ROUTER_MEMORY_MB=192/' "$ETC/backend.env"
+run cmd_upgrade --from 3 || fail "an upgrade of one with a size of its own"
+is "a size of its own" "$(env_value "$ETC/backend.env" HTTP_ROUTER_MEMORY_MB) $(about)" "192 0"
+echo "ok: less memory, or a size that somebody chose, stays as it is"
 
 # --- one that does not come up ---
 by_older; WITH=false; cp "$ETC/release.env" "$T/before"

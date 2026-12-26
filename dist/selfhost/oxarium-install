@@ -118,6 +118,11 @@ AGENT_ADDR=127.0.0.1:8443
 # plane: this port on the overlay address of the server's own node, which the agent brings up (a
 # restored server is another node than the lost one); its firewall lets nobody else in.
 DATA_ADDR=:8444
+# From this much memory on (MiB) the HTTP router has its default of 256 MiB, twice the connections of 128. A server
+# sold as 2 GB shows a little less than 2048: the kernel takes its part first.
+HTTP_ROUTER_WHOLE_FROM=1800
+# The line of backend.env that says an upgrade took the 128 of an older installer out.
+HTTP_ROUTER_GREW="# HTTP_ROUTER_MEMORY_MB: the default (256) since an upgrade, 128 before"
 REGISTRY_ETC=/etc/oxarium-registry
 REGISTRY_HOSTS_DIR=/etc/oxarium/registry-hosts
 REGISTRY_UNITS="oxarium-registry.socket oxarium-registry-proxy.service oxarium-registry.service oxarium-registry-gc.service oxarium-registry-gc.timer"
@@ -291,7 +296,8 @@ write_release_env() { # version
 # Whether the running release lacks what this installer puts beside it. The one of the release before
 # (`oxarium-install upgrade` instead of install.sh's) put it in place then, and knew only its own.
 unfinished() { # version
-  ! release_env "$1" | cmp -s - "$ETC/release.env" || ! grep -q '^DATA_ADDR=.' "$ETC/backend.env"
+  ! release_env "$1" | cmp -s - "$ETC/release.env" || ! grep -q '^DATA_ADDR=.' "$ETC/backend.env" ||
+    { http_router_held_back && http_router_fits; }
 }
 
 healthy() { # version timeout_s
@@ -325,17 +331,35 @@ switch_to() { # version
 
 # --- install ------------------------------------------------------------------
 
+# The server's memory in MiB, or what its cgroup leaves it.
+mem_mb() {
+  local mem_kb limit
+  mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+  limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+  if [ "$limit" != max ] && [ $((limit / 1024)) -lt "$mem_kb" ]; then mem_kb=$((limit / 1024)); fi
+  echo $((mem_kb / 1024))
+}
+
+# What backend.env says on a server with little memory.
+small_server() { # its MiB
+  [ "$1" -lt 2048 ] || return 0
+  # Tiers that let a database, the Workspace DB and an app share it.
+  echo "DB_FREE_MEMORY_MB=128"
+  echo "DB_PAID_MEMORY_MB=256"
+  echo "APP_FREE_MEMORY_MB=128"
+  echo "APP_PAID_MEMORY_MB=256"
+  # The routers bound themselves to their limit (fleet-protocol.md "The routers bound themselves").
+  echo "ROUTER_MEMORY_MB=128"
+  [ "$1" -ge "$HTTP_ROUTER_WHOLE_FROM" ] || echo "HTTP_ROUTER_MEMORY_MB=128"
+}
+
 preflight() {
   need_root
   [ "$(uname -m)" = x86_64 ] || die "x86_64 only for now (other architectures need pinned checksums)"
   [ -d /run/systemd/system ] || die "systemd is required"
   [ -f /sys/fs/cgroup/cgroup.controllers ] || die "cgroup v2 is required"
-  local mem_kb limit
-  mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
-  limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
-  [ "$limit" != max ] && [ $((limit / 1024)) -lt "$mem_kb" ] && mem_kb=$((limit / 1024))
-  [ "$mem_kb" -ge $((900 * 1024)) ] || die "at least 900 MiB of memory is required ($((mem_kb / 1024)) MiB here)"
-  MEM_MB=$((mem_kb / 1024))
+  MEM_MB=$(mem_mb)
+  [ "$MEM_MB" -ge 900 ] || die "at least 900 MiB of memory is required ($MEM_MB MiB here)"
   tmp_room
   local taken
   taken=$(ports_taken)
@@ -1438,16 +1462,7 @@ cmd_install() {
     # Every key of the server's own storage is derived from it; a restore brings the backup's.
     ! $own_storage || echo "STORAGE_ROOT_SECRET=$(openssl rand -hex 32)"
     $storage || $local_s3 || $own_storage || echo "$STORAGE_OFF (installed without backups and logs: an upgrade adds none, oxarium-install own-storage does)"
-    if [ "$MEM_MB" -lt 2048 ]; then
-      # A small server: tiers that let a database, the Workspace DB and an app share it.
-      echo "DB_FREE_MEMORY_MB=128"
-      echo "DB_PAID_MEMORY_MB=256"
-      echo "APP_FREE_MEMORY_MB=128"
-      echo "APP_PAID_MEMORY_MB=256"
-      # The routers bound themselves to their limit (fleet-protocol.md "The routers bound themselves").
-      echo "ROUTER_MEMORY_MB=128"
-      echo "HTTP_ROUTER_MEMORY_MB=128"
-    fi
+    small_server "$MEM_MB"
     if [ -n "$acme_email" ]; then
       # Certificates for custom domains (HTTP-01; port 80 must be reachable).
       echo "ACME_DIRECTORY_URL=$acme_directory"
@@ -1883,6 +1898,39 @@ upgrade_data_addr() {
   mv -T "$env.new" "$env"
 }
 
+# Installers before this one gave the HTTP router 128 MiB on every server below 2048. From HTTP_ROUTER_WHOLE_FROM on
+# an upgrade gives it the default, once: another value stays, and so does a 128 that somebody writes afterwards.
+http_router_held_back() {
+  [ "$(env_value "$ETC/backend.env" HTTP_ROUTER_MEMORY_MB)" = 128 ] &&
+    ! grep -qxF "$HTTP_ROUTER_GREW" "$ETC/backend.env" && [ "$(mem_mb)" -ge "$HTTP_ROUTER_WHOLE_FROM" ]
+}
+# What the server's memory still has for new work, in MiB, counted as the scheduler counts it (fleet-protocol.md "Fit
+# on a `system` node"): less the platform's reserve, a quarter of what may sleep, half of an app that does not.
+memory_left() {
+  platform_db "SELECT (n.memory_bytes - 268435456 - COALESCE(sum(i.memory_bytes * CASE
+      WHEN w.name IN ('db-router', 'http-router') THEN 0
+      WHEN i.kind <> 'build' AND jsonb_typeof(i.spec -> 'sleep_after_s') = 'number' THEN 0.25
+      WHEN i.kind = 'container' AND jsonb_typeof(i.spec -> 'service') = 'object' THEN 0.5
+      ELSE 1 END), 0))::bigint >> 20
+    FROM nodes n LEFT JOIN instances i ON i.node_id = n.id LEFT JOIN system_workloads w ON w.id = i.workload_id
+    WHERE n.pool = 'system' AND n.status <> 'removed' GROUP BY n.id ORDER BY 1 LIMIT 1"
+}
+# Room for the 128 MiB more. The reserve holds the routers whatever their size, so nothing is moved for them: a server
+# whose apps and databases need the rest keeps the small one. No answer is no room.
+http_router_fits() {
+  local left
+  left=$(memory_left 2>/dev/null) && [[ "$left" =~ ^[0-9]+$ ]] && [ "$left" -ge 128 ]
+}
+# An upgrade never fails for this.
+upgrade_http_router() {
+  http_router_held_back || return 0
+  if http_router_fits && sed -i "s/^HTTP_ROUTER_MEMORY_MB=128\$/$HTTP_ROUTER_GREW/" "$ETC/backend.env"; then
+    log "the HTTP router gets 256 MiB instead of 128, for twice the connections (HTTP_ROUTER_MEMORY_MB in $ETC/backend.env sets another size)"
+  else
+    log "the HTTP router stays at 128 MiB: the apps and databases here leave no room for 256 (HTTP_ROUTER_MEMORY_MB=256 in $ETC/backend.env gives it that anyway)"
+  fi
+}
+
 cmd_upgrade() {
   need_root
   local from="" version="" base="$BASE_URL_DEFAULT" no_backup=false
@@ -1937,6 +1985,7 @@ cmd_upgrade() {
   ensure_pg_hba
   huge_pages
   upgrade_data_addr
+  upgrade_http_router
   local before
   before=$(cat "$ETC/release.env")
   if ! switch_to "$new"; then
@@ -2801,7 +2850,7 @@ restore_env() {
     echo "# Written by oxarium-install restore from the backup of $RESTORE_CREATED_AT. Secrets: keep this file 0600."
     grep -E "$machine" "$env"
     # The backup's lines, without this machine's keys, the setup token and BACKUP_S3_* of the old bucket.
-    grep -vE "$machine" "$old" | grep -vE '^(SETUP_TOKEN=|# Written by oxarium-install)'
+    grep -vE "$machine" "$old" | grep -vE '^(SETUP_TOKEN=|# Written by oxarium-install|# HTTP_ROUTER_MEMORY_MB: )'
     # Settings this release writes that the backup does not have.
     local line k
     while IFS= read -r line; do
