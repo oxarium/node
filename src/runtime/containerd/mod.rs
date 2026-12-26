@@ -736,11 +736,18 @@ impl RuntimeDriver for Containerd {
     }
 
     async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
-        let listed =
-            with_timeout(CALL_TIMEOUT, self.containers().list(containers::ListContainersRequest { filters: vec![] }))
-                .await?
-                .into_inner()
-                .containers;
+        // One container in a message, and only what is used of it is held: each brings its whole spec, and
+        // containerd sends no answer of more than 16 MiB.
+        let listed = async {
+            let request = containers::ListContainersRequest { filters: vec![] };
+            let mut stream = self.containers().list_stream(request).await?.into_inner();
+            let mut ours = Vec::new();
+            while let Some(message) = stream.message().await? {
+                ours.extend(message.container.as_ref().and_then(observed));
+            }
+            Ok(ours)
+        };
+        let mut listed = with_timeout(CALL_TIMEOUT, listed).await?;
         let processes =
             with_timeout(CALL_TIMEOUT, self.tasks().list(tasks::ListTasksRequest { filter: String::new() }))
                 .await?
@@ -750,14 +757,10 @@ impl RuntimeDriver for Containerd {
         if let Some(direct) = &self.direct {
             by_id.extend(direct.list().await?);
         }
-        Ok(listed
-            .iter()
-            .filter_map(|c| {
-                let mut w = observed(c)?;
-                w.task = by_id.get(c.id.as_str()).cloned();
-                Some(w)
-            })
-            .collect())
+        for w in &mut listed {
+            w.task = by_id.get(w.container_id.as_str()).cloned();
+        }
+        Ok(listed)
     }
 
     async fn image_ready(&self, image: &ImageRef) -> Result<bool, RuntimeError> {
@@ -805,6 +808,7 @@ impl RuntimeDriver for Containerd {
         let config = self.resolve(req.spec.image.as_str()).await?;
         let chain_id = config.chain_id().map_err(RuntimeError::Image)?;
         let process = config.process();
+        process.check_size().map_err(RuntimeError::Invalid)?;
         let lease = format!("oxarium-create-{id}");
         self.create_lease(&lease).await?;
         let result = async {
@@ -1547,9 +1551,210 @@ fn registry_resolver(
 
 #[cfg(test)]
 mod tests {
-    use super::api::containerd::types::Mount;
+    use std::collections::BTreeMap;
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
+
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::body::Frame;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    use super::api::containerd::types::{Descriptor, Mount};
     use super::*;
+    use crate::runtime::WorkloadNetwork;
     use crate::secret::Secret;
+    use crate::validate::{ContainerSpec, NetworkMode, Resources};
+
+    /// A containerd that has these images and containers, and takes whatever else it is asked for.
+    #[derive(Default)]
+    struct Fake {
+        /// The manifest's digest by the image's name.
+        images: HashMap<String, String>,
+        content: HashMap<String, Vec<u8>>,
+        containers: Vec<containers::Container>,
+        /// The containers that were made, by id.
+        made: Mutex<Vec<String>>,
+    }
+
+    fn digest_of(bytes: &[u8]) -> String {
+        format!("sha256:{}", data_encoding::HEXLOWER.encode(&Sha256::digest(bytes)))
+    }
+
+    #[allow(clippy::unwrap_used)]
+    impl Fake {
+        /// An image with one layer whose process has `env`.
+        fn with_image(&mut self, name: &ImageRef, env: &[String]) {
+            let config = serde_json::json!({
+                "config": { "User": "1000:1000", "Env": env, "Cmd": ["/app"] },
+                "rootfs": { "diff_ids": [digest_of(b"a layer")] },
+            });
+            let config = serde_json::to_vec(&config).unwrap();
+            let manifest = serde_json::json!({ "config": { "digest": digest_of(&config), "size": config.len() } });
+            let manifest = serde_json::to_vec(&manifest).unwrap();
+            self.images.insert(name.as_str().to_owned(), digest_of(&manifest));
+            self.content.extend([(digest_of(&config), config), (digest_of(&manifest), manifest)]);
+        }
+
+        /// The messages that answer `asked`.
+        fn answer(&self, call: &str, asked: &[u8]) -> Vec<Vec<u8>> {
+            match call {
+                "/containerd.services.images.v1.Images/Get" => {
+                    let name = images::GetImageRequest::decode(asked).unwrap().name;
+                    let digest = self.images[&name].clone();
+                    let target = Some(Descriptor { digest, ..Default::default() });
+                    let image = Some(images::Image { name, target, ..Default::default() });
+                    vec![images::GetImageResponse { image }.encode_to_vec()]
+                }
+                "/containerd.services.content.v1.Content/Read" => {
+                    let data = self.content[&content::ReadContentRequest::decode(asked).unwrap().digest].clone();
+                    vec![content::ReadContentResponse { offset: 0, data }.encode_to_vec()]
+                }
+                "/containerd.services.containers.v1.Containers/ListStream" => {
+                    let one =
+                        |c: &containers::Container| containers::ListContainerMessage { container: Some(c.clone()) };
+                    self.containers.iter().map(|c| one(c).encode_to_vec()).collect()
+                }
+                "/containerd.services.containers.v1.Containers/Create" => {
+                    let made = containers::CreateContainerRequest::decode(asked).unwrap().container.unwrap();
+                    self.made.lock().unwrap().push(made.id);
+                    vec![vec![]]
+                }
+                _ => vec![vec![]],
+            }
+        }
+
+        /// The driver, with this at the other end of its socket.
+        fn serve(self: &Arc<Self>, dir: &Path) -> Containerd {
+            let socket = dir.join("containerd.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let fake = self.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let fake = fake.clone();
+                    let service = hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                        let fake = fake.clone();
+                        async move {
+                            let call = request.uri().path().to_owned();
+                            let asked = request.into_body().collect().await?.to_bytes();
+                            let messages = fake.answer(&call, &asked[5..]).into_iter().map(|message| {
+                                let mut frame = vec![0];
+                                frame.extend(u32::try_from(message.len()).unwrap().to_be_bytes());
+                                frame.extend(message);
+                                Frame::data(Bytes::from(frame))
+                            });
+                            let ok =
+                                (http::HeaderName::from_static("grpc-status"), http::HeaderValue::from_static("0"));
+                            let frames = messages.chain([Frame::trailers(http::HeaderMap::from_iter([ok]))]);
+                            let body = StreamBody::new(futures_util::stream::iter(frames.map(Ok::<_, Infallible>)));
+                            let answer = http::Response::builder().header("content-type", "application/grpc");
+                            Ok::<_, hyper::Error>(answer.body(body).unwrap())
+                        }
+                    });
+                    let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                    tokio::spawn(server.serve_connection(TokioIo::new(stream), service));
+                }
+            });
+            Containerd::new(ContainerdConfig {
+                socket,
+                namespace: "test".to_owned(),
+                snapshotter: "overlayfs".to_owned(),
+                log_dir: dir.to_owned(),
+                run_dir: dir.to_owned(),
+                shim_search_path: vec![],
+                cgroup_root: dir.to_owned(),
+                insecure_registries: vec![],
+                registry_hosts_dir: None,
+                direct_runc: None,
+            })
+            .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn the_containers_are_listed_however_long_their_specs_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<WorkloadKey> =
+            (10..30).map(|i| WorkloadKey::new(format!("0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeee{i}"), 3)).collect();
+        let mut all: Vec<containers::Container> = keys
+            .iter()
+            .map(|key| containers::Container {
+                id: key.container_id(),
+                labels: HashMap::from([
+                    (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                    (LABEL_INSTANCE.to_owned(), key.instance_id.clone()),
+                    (LABEL_GENERATION.to_owned(), key.generation.to_string()),
+                ]),
+                spec: Some(Any { type_url: SPEC_TYPE_URL.to_owned(), value: vec![b' '; 1 << 20] }),
+                ..Default::default()
+            })
+            .collect();
+        all.insert(7, containers::Container { id: "somebody-elses".to_owned(), ..Default::default() });
+        // Too much for one answer of containerd.
+        assert!(all.iter().map(Message::encoded_len).sum::<usize>() > 16 << 20);
+        let containerd = Arc::new(Fake { containers: all, ..Default::default() }).serve(dir.path());
+        let listed: Vec<WorkloadKey> = containerd.list().await.unwrap().into_iter().map(|w| w.key).collect();
+        assert_eq!(listed, keys);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn an_image_that_brings_too_much_is_refused_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (large, usual): (ImageRef, ImageRef) = ("large".parse().unwrap(), "usual".parse().unwrap());
+        let mut fake = Fake::default();
+        fake.with_image(&large, &vec![format!("A={}", "x".repeat(1000)); 300]);
+        fake.with_image(&usual, &["PATH=/bin".to_owned(), format!("A={}", "x".repeat(1000))]);
+        let fake = Arc::new(fake);
+        let containerd = fake.serve(dir.path());
+        let request = |image: &ImageRef, instance: &str| CreateRequest {
+            key: WorkloadKey::new(instance, 1),
+            spec: ContainerSpec {
+                image: image.clone(),
+                command: None,
+                args: None,
+                env: BTreeMap::new(),
+                resources: Resources {
+                    cpu_millis: 250,
+                    memory_bytes: 64 << 20,
+                    cpu_max_millis: None,
+                    memory_max_bytes: None,
+                },
+                ports: vec![],
+                sandbox: Sandbox::Runc,
+                health: None,
+                identity: None,
+                network: NetworkMode::Bridge,
+                host_ports: vec![],
+                egress_to: None,
+                app: None,
+            },
+            spec_hash: String::new(),
+            network: WorkloadNetwork::Bridge {
+                address: Ipv4Addr::new(10, 96, 7, 2),
+                netns_path: dir.path().join("netns"),
+            },
+            hostname: "h".to_owned(),
+            etc_dir: dir.path().to_owned(),
+            pids_limit: 4096,
+            kind: WorkloadKind::Container,
+            mounts: vec![],
+            user: None,
+            locked_down: false,
+            volume: None,
+            builder: None,
+        };
+        let (large, usual) = (
+            request(&large, "0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeee1"),
+            request(&usual, "0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeee2"),
+        );
+        let refused = containerd.create(&large).await.err().unwrap();
+        assert!(refused.is_permanent() && refused.to_string().starts_with("image_env_too_large: "), "{refused}");
+        let created = containerd.create(&usual).await.unwrap();
+        assert_eq!((created.uid, created.gid), (1000, 1000));
+        assert_eq!(*fake.made.lock().unwrap(), [usual.key.container_id()]);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]
