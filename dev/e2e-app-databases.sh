@@ -174,10 +174,12 @@ root_sql() { # volume database sql: the superuser over the socket on the node
   nx db psql -h "/var/lib/oxarium-node/volumes/$1/pg/run" -U postgres -d "$2" -XAtq -v ON_ERROR_STOP=1 -c "$3"
 }
 
+declare -A LIMIT=()
 apps_spec() { # the apps that are listed: names as in APPS, or fewer
   for a in $1; do
-    jq -cn --arg name "${NAME[$a]}" --argjson keys "${ROLE_KEYS[$a]}" --arg app "$a" \
-      '{ name: $name, verifier: $keys.verifier, connections: 30, extensions: (if $app == "vectors" then ["vector"] else [] end) }'
+    jq -cn --arg name "${NAME[$a]}" --argjson keys "${ROLE_KEYS[$a]}" --arg app "$a" --argjson limit "${LIMIT[$a]:-null}" \
+      '{ name: $name, verifier: $keys.verifier, connections: 30, extensions: (if $app == "vectors" then ["vector"] else [] end) }
+        + (if $limit then { limit_bytes: $limit } else {} end)'
   done | jq -cs .
 }
 V_UNUSED=$(keys "$(random 32)" | jq -r .verifier)
@@ -429,7 +431,27 @@ refused "an extension that is not in the image" 'not available' as_app umami "CR
 pass "8: 20 extensions by the app itself, vector by the agent, pg_stat_statements by nobody"
 
 # ---------------------------------------------------------------------------
-say "9. a restore of the instance brings all five back; a copy of it is checked"
+say "9. an app over its share of the disk stops writing, alone"
+as_app many "CREATE TABLE much AS SELECT repeat(md5(i::text), 32) AS t FROM generate_series(1, 72000) i" || fail "72 MB of many"
+LIMIT[many]=67108864
+ON_DB[pg]=$(pg_json "$PG" "$PG_DB" "$PG_VOL" 4 "$APPS"); push db
+over() { [ "$(inst db "$PG" | jq -r --arg n "${NAME[many]}" '.postgres.apps[]? | select(.name == $n) | .over_limit // false')" = "$1" ]; }
+wait_for "many over its share" 60 over true
+echo "many: $(inst db "$PG" | jq -c --arg n "${NAME[many]}" '.postgres.apps[] | select(.name == $n)')"
+refused "a write of many" 'read-only transaction' as_app many "CREATE TABLE more AS SELECT 1"
+own many || fail "many does not read any more"
+for i in two umami vectors one-b; do as_app "$i" "CREATE TABLE more AS SELECT 1; DROP TABLE more" || fail "$i cannot write any more"; done
+as_app many "BEGIN READ WRITE; DROP TABLE much; COMMIT" || fail "many cannot make room"
+from=$SECONDS
+wait_for "many under its share" 90 over false
+as_app many "CREATE TABLE more AS SELECT 1; DROP TABLE more" || fail "many has room and cannot write"
+echo "many writes again $((SECONDS - from)) s after it made room"
+unset "LIMIT[many]"
+ON_DB[pg]=$(pg_json "$PG" "$PG_DB" "$PG_VOL" 5 "$APPS"); push db
+pass "9: with a share of 64 MiB one app read on and wrote no more, the others wrote; it made room itself and wrote again"
+
+# ---------------------------------------------------------------------------
+say "10. a restore of the instance brings all five back; a copy of it is checked"
 op() { node_json "${NODE[db]}" | jq -c --arg id "$1" '.operation_results[$id] // (.last_report.operations[]? | select(.id == $id))'; }
 finished() { [[ "$(op "$1" | jq -r .state)" =~ ^(succeeded|failed)$ ]]; }
 run_op() { # number kind params
@@ -462,10 +484,10 @@ wait_for "the copy checked" 300 checked
 report=$(inst node2 "$CHECK" | jq -c .postgres.verification); echo "the copy: $report"
 [ "$(jq -r .result <<<"$report")" = passed ] || fail "the check of the copy"
 [ "$(jq -r --arg t "${NAME[umami]}.public.mine" '.rows[] | select(.table == $t) | .rows' <<<"$report")" = 1000 ] || fail "the copy's rows of umami"
-pass "9: all five read their own in the restored instance, with what came after the backup; the checked copy counted the apps' tables"
+pass "10: all five read their own in the restored instance, with what came after the backup; the checked copy counted the apps' tables"
 
 # ---------------------------------------------------------------------------
-say "10. an app leaves: locked and kept, then dropped by its name"
+say "11. an app leaves: locked and kept, then dropped by its name"
 ON_DB[pg2]=$(pg_json "$PG2" "$PG2_DB" "$PG2_VOL" 2 "one two umami vectors" "$from_backup"); push db
 locked() { [ "$(app_state "$PG2" many)" = locked ]; }
 wait_for "many locked" 60 locked
@@ -477,10 +499,10 @@ echo "deleted: $(op "$(uuid 9 2)" | jq -c .)"
 dropped() { [ -z "$(app_state "$PG2" many)" ]; }
 wait_for "many out of the report" 90 dropped
 for i in two umami vectors one-b; do as_app "$i" "SELECT 1" >/dev/null || fail "$i after the deletion of many"; done
-pass "10: many was locked with its data kept, then dropped by name; the others stayed"
+pass "11: many was locked with its data kept, then dropped by name; the others stayed"
 
 # ---------------------------------------------------------------------------
-say "11. no secret in a log or a report"
+say "12. no secret in a log or a report"
 for n in db node2; do docker logs "oxarium-nodes-$n-1" >>"$work/logs" 2>&1; node_json "${NODE[$n]}" | jq -c .last_report >>"$work/logs"; done
 router_log >>"$work/logs"
 for a in $APPS; do
@@ -490,5 +512,5 @@ for a in $APPS; do
 done
 [ -s "$work/logs" ] || fail "no logs"
 echo "router: $(router_log | jq -Rr 'fromjson? | [.level, .message] | join(" ")' | sort | uniq -c | sort -rn | head -12)"
-pass "11: no verifier and no key in $(wc -c <"$work/logs") bytes of agents' and router's logs and reports"
+pass "12: no verifier and no key in $(wc -c <"$work/logs") bytes of agents' and router's logs and reports"
 summary
