@@ -56,12 +56,14 @@ use super::{
     LABEL_VOLUME, LABEL_VOLUMES, MountedVolume, ObservedApp, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError,
     TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
+use crate::app::container::{self, Container};
 use crate::storage::tree;
 use crate::validate::{ImageRef, Sandbox};
 
 use self::direct::Direct;
 pub use self::direct::Launcher;
 
+const SIGTERM: u32 = 15;
 const SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const PROCESS_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
 const RUNC_SHIM: &str = "io.containerd.runc.v2";
@@ -144,6 +146,12 @@ async fn with_timeout<T>(
         Ok(result) => result.map_err(status),
         Err(_) => Err(RuntimeError::Unavailable("containerd call timed out".to_owned())),
     }
+}
+
+/// The signal that asks the first process of an app's container to end.
+fn stop_signal(own: &Container, image: &image::ProcessConfig) -> Option<u32> {
+    let of_image = || image.stop_signal.as_deref().and_then(container::signal).unwrap_or(SIGTERM);
+    own.stop_signal.or_else(|| own.stack.is_some().then(of_image))
 }
 
 /// Finds the user that a container runs as, and fills its volumes. `root` has the image's files,
@@ -352,10 +360,12 @@ impl Containerd {
         let own = req.spec.app.as_ref().map(|app| &app.container);
         let user = match (req.user, own) {
             (Some((uid, gid)), _) => Whom::Plain(ImageUser::Ids { uid, gid: Some(gid) }),
-            (None, Some(own)) if own.user.is_some() || !own.groups.is_empty() => Whom::AsDocker {
-                user: own.user.as_deref().or(config.user.as_deref()).unwrap_or_default().trim().to_owned(),
-                groups: own.groups.clone(),
-            },
+            (None, Some(own)) if own.user.is_some() || !own.groups.is_empty() || own.stack.is_some() => {
+                Whom::AsDocker {
+                    user: own.user.as_deref().or(config.user.as_deref()).unwrap_or_default().trim().to_owned(),
+                    groups: own.groups.clone(),
+                }
+            }
             _ => Whom::Plain(image::parse_user(config.user.as_deref())),
         };
         let volumes = req.volumes.clone();
@@ -612,7 +622,7 @@ impl Containerd {
         };
         match own {
             Some(signal) => self.kill_process(container_id, "", signal, false).await,
-            None => self.kill(container_id, 15).await,
+            None => self.kill(container_id, SIGTERM).await,
         }
     }
 
@@ -938,7 +948,8 @@ impl RuntimeDriver for Containerd {
             if let Some(app) = &req.spec.app {
                 labels.insert(LABEL_STOP_GRACE.to_owned(), app.stop_grace_s.to_string());
                 labels.extend(app.service.as_ref().map(|s| (LABEL_SERVICE.to_owned(), s.id.clone())));
-                labels.extend(app.container.stop_signal.map(|s| (LABEL_STOP_SIGNAL.to_owned(), s.to_string())));
+                let signal = stop_signal(&app.container, &process);
+                labels.extend(signal.map(|s| (LABEL_STOP_SIGNAL.to_owned(), s.to_string())));
             }
             if self.runs_direct(req) {
                 labels.insert(LABEL_RUNNER.to_owned(), "runc".to_owned());
@@ -1649,6 +1660,21 @@ mod tests {
         containers: Vec<containers::Container>,
         /// The containers that were made, by id.
         made: Mutex<Vec<String>>,
+    }
+
+    #[test]
+    fn a_container_of_a_stack_is_asked_to_end_as_in_docker() {
+        let image = |signal: Option<&str>| image::ProcessConfig {
+            stop_signal: signal.map(str::to_owned),
+            ..Default::default()
+        };
+        let stack = container::Stack { id: "one".to_owned(), names: vec![] };
+        let of_stack = Container { stack: Some(stack), ..Default::default() };
+        for (signal, expected) in [(Some("SIGINT"), 2), (Some("no signal"), 15), (None, 15)] {
+            assert_eq!(stop_signal(&of_stack, &image(signal)), Some(expected), "{signal:?}");
+        }
+        assert_eq!(stop_signal(&Container { stop_signal: Some(3), ..of_stack }, &image(Some("SIGINT"))), Some(3));
+        assert_eq!(stop_signal(&Container::default(), &image(Some("SIGINT"))), None);
     }
 
     fn digest_of(bytes: &[u8]) -> String {

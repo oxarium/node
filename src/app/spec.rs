@@ -225,19 +225,19 @@ fn parse_secret_env(
     Ok(out)
 }
 
-/// A name for the instance's hosts file: lower-case DNS labels.
-fn valid_host_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 253
-        && name != "localhost"
-        && name.split('.').all(|label| {
-            let b = label.as_bytes();
-            !b.is_empty()
-                && b.len() <= 63
-                && b[0] != b'-'
-                && b[b.len() - 1] != b'-'
-                && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-        })
+/// A name for the instance's hosts file, as services in compose files have them: also of one
+/// label, with `_` and with capitals.
+pub(super) fn valid_host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        && !name.eq_ignore_ascii_case("localhost")
+}
+
+/// An id that is only compared.
+pub(super) fn valid_group(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 fn range(field: &str, value: u64, min: u32, max: u32) -> Result<u32, ValidationError> {
@@ -299,10 +299,7 @@ pub fn parse_app_fields(
     let isolation = match raw.isolation {
         None => None,
         Some(i) => {
-            let group_ok = !i.group.is_empty()
-                && i.group.len() <= 64
-                && i.group.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
-            if !group_ok {
+            if !valid_group(&i.group) {
                 return Err(invalid("isolation.group must be 1-64 characters of [A-Za-z0-9._:-]"));
             }
             let raw_ingress = i.ingress_from.unwrap_or_default();
@@ -345,7 +342,7 @@ pub fn parse_app_fields(
     for (name, address) in raw_hosts {
         if !valid_host_name(&name) {
             let shown: String = name.chars().take(64).collect();
-            return Err(invalid(format!("hosts: {shown:?} is not a lower-case host name")));
+            return Err(invalid(format!("hosts: {shown:?} is not a host name")));
         }
         let ip: Ipv4Addr = address.parse().map_err(|_| invalid(format!("hosts {name}: not an IPv4 address")))?;
         hosts.insert(name, ip);
@@ -363,6 +360,11 @@ pub fn parse_app_fields(
         }
     };
 
+    let container = Container::parse(raw.container)?;
+    if container.stack.is_some() && isolation.is_none() {
+        return Err(invalid("stack needs isolation"));
+    }
+
     Ok(AppSpec {
         image_pull,
         secret_env,
@@ -374,7 +376,7 @@ pub fn parse_app_fields(
         hosts,
         cron,
         build: None,
-        container: Container::parse(raw.container)?,
+        container,
     })
 }
 
@@ -566,6 +568,7 @@ pub mod tests {
             "tmpfs",
             "volumes",
             "files",
+            "stack",
         ] {
             nulls[key] = json!(null);
         }
@@ -633,13 +636,21 @@ pub mod tests {
             ("/isolation/egress_routers", json!(["0.0.0.0"])),
             ("/isolation/egress_routers", json!(["router.internal"])),
             ("/isolation/allow_all", json!(true)),
-            ("/hosts", json!({ "API.internal": "10.90.0.3" })),
+            ("/hosts", json!({ "": "10.90.0.3" })),
             ("/hosts", json!({ "api.internal": "10.90.0.300" })),
             ("/hosts", json!({ "api.internal": "fe80::1" })),
             ("/hosts", json!({ "api internal": "10.90.0.3" })),
             ("/hosts", json!({ "api.internal\n10.0.0.1 evil": "10.90.0.3" })),
-            ("/hosts", json!({ "localhost": "10.90.0.3" })),
+            ("/hosts", json!({ "Localhost": "10.90.0.3" })),
             ("/hosts", json!({ "-a.internal": "10.90.0.3" })),
+            ("/stack", json!({ "names": ["db"] })),
+            ("/stack", json!({ "id": "a b" })),
+            ("/stack", json!({ "id": "one", "names": ["db", "_db"] })),
+            ("/stack", json!({ "id": "one", "names": ["db\n10.0.0.1 evil"] })),
+            ("/stack", json!({ "id": "one", "names": ["localhost"] })),
+            ("/stack", json!({ "id": "one", "names": ["x".repeat(254)] })),
+            ("/stack", json!({ "id": "one", "names": vec!["db"; 33] })),
+            ("/stack", json!({ "id": "one", "aliases": [] })),
             ("/schedule", json!("0 18 * * *")),
             ("/schedule", json!({ "cron": "61 * * * *" })),
             ("/schedule", json!({ "cron": "0 18 * * *", "timeout_s": 3601 })),

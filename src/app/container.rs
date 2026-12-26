@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use data_encoding::BASE64;
 use nix::sys::signal::Signal;
@@ -11,7 +12,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use super::spec::put;
+use super::spec::{put, valid_group, valid_host_name};
 use crate::secret::Secret;
 use crate::validate::{ValidationError, parse_uuid};
 
@@ -19,6 +20,7 @@ const MAX_VOLUMES: usize = 32;
 const MAX_TMPFS: usize = 16;
 const MAX_TMPFS_BYTES: u64 = 1 << 40;
 const MAX_GROUPS: usize = 32;
+const MAX_NAMES: usize = 32;
 const MAX_FILES: usize = 64;
 /// All of a container's together.
 const MAX_FILES_BYTES: usize = 512 * 1024;
@@ -63,6 +65,16 @@ impl File {
     }
 }
 
+/// The app that a container belongs to: its containers on this node reach each other on every
+/// port and by their names. What has one comes from a compose file, and what its image says of
+/// the user and the stop signal means what it means in Docker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stack {
+    pub id: String,
+    /// What the others call this container.
+    pub names: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Container {
     /// `None`: its id.
@@ -72,14 +84,16 @@ pub struct Container {
     /// Groups that the user is in besides, names or numbers.
     pub groups: Vec<String>,
     pub working_dir: Option<String>,
-    /// Asks its first process to end. `None`: SIGTERM to all of them.
+    /// Asks its first process to end. `None`: the image's in a stack, else SIGTERM to all of them.
     pub stop_signal: Option<u32>,
     /// What `/dev/shm` holds at most.
     pub shm_bytes: Option<u64>,
     /// These, the volumes and the files each by `path`, which no two of all of them share.
     pub tmpfs: Vec<Tmpfs>,
     pub volumes: Vec<Volume>,
-    pub files: Vec<File>,
+    /// Shared: they may be long, and the spec is copied often.
+    pub files: Arc<[File]>,
+    pub stack: Option<Stack>,
 }
 
 /// The fields as they arrive.
@@ -95,6 +109,7 @@ pub struct RawContainer {
     pub volumes: Option<Vec<RawVolume>>,
     /// Read by hand, so that no parser error can quote a content.
     pub files: Option<Value>,
+    pub stack: Option<RawStack>,
 }
 
 impl RawContainer {
@@ -108,7 +123,16 @@ impl RawContainer {
             || self.tmpfs.is_some()
             || self.volumes.is_some()
             || self.files.is_some()
+            || self.stack.is_some()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawStack {
+    id: String,
+    #[serde(default)]
+    names: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +273,19 @@ fn parse_files(value: &Value, places: &mut Places) -> Result<Vec<File>, Validati
     Ok(files)
 }
 
+fn parse_stack(raw: RawStack) -> Result<Stack, ValidationError> {
+    if !valid_group(&raw.id) {
+        return Err(invalid("stack.id must be 1-64 characters of [A-Za-z0-9._:-]"));
+    }
+    let mut names = no_more("stack.names", raw.names, MAX_NAMES)?;
+    if let Some(name) = names.iter().find(|name| !valid_host_name(name)) {
+        return Err(invalid(format!("stack.names: {:?} is not a host name", shown(name))));
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(Stack { id: raw.id, names })
+}
+
 impl Container {
     pub fn parse(raw: RawContainer) -> Result<Self, ValidationError> {
         const ACCOUNT: &str = "1-64 characters of [A-Za-z0-9._-]";
@@ -304,7 +341,8 @@ impl Container {
             shm_bytes: checked(raw.shm_bytes, size, "shm_bytes must be between 1 and 1 TiB")?,
             tmpfs,
             volumes,
-            files,
+            files: files.into(),
+            stack: raw.stack.map(parse_stack).transpose()?,
         })
     }
 
@@ -313,8 +351,12 @@ impl Container {
     }
 
     /// Its part of [`super::spec::run_hash`]. Nothing of it: nothing is added, and a container
-    /// that was made before these fields keeps its hash.
+    /// that was made before these fields keeps its hash. Of the stack only that there is one: its
+    /// id and its names change in place.
     pub fn hash_into(&self, h: &mut Sha256) {
+        if self.stack.is_some() {
+            put(h, b"stack");
+        }
         for (field, value) in [("hostname", &self.hostname), ("user", &self.user), ("working_dir", &self.working_dir)] {
             for part in value.iter().flat_map(|value| [field, value]) {
                 put(h, part.as_bytes());
@@ -341,7 +383,7 @@ impl Container {
                 put(h, part.as_bytes());
             }
         }
-        for f in &self.files {
+        for f in self.files.iter() {
             for part in ["file", &f.path, &format!("{:o}", f.mode), f.content.expose()] {
                 put(h, part.as_bytes());
             }
@@ -400,6 +442,7 @@ mod tests {
             ("shm_bytes", json!(268_435_456)),
             ("tmpfs", json!([{ "path": "/tmp" }, { "path": "/run/x/", "bytes": 4096 }])),
             ("files", json!([{ "path": "/b", "content": "aGk=" }, { "path": "/a", "content": "", "mode": "0500" }])),
+            ("stack", json!({ "id": "env:1", "names": ["db", "WP_db", "db"] })),
         ] {
             v[key] = value;
         }
@@ -423,7 +466,8 @@ mod tests {
                     Tmpfs { path: "/tmp".to_owned(), bytes: None },
                 ],
                 volumes: vec![],
-                files: vec![file("/a", 0o500, ""), file("/b", 0o444, "aGk=")],
+                files: [file("/a", 0o500, ""), file("/b", 0o444, "aGk=")].into(),
+                stack: Some(Stack { id: "env:1".to_owned(), names: vec!["WP_db".to_owned(), "db".to_owned()] }),
             }
         );
         let hi = container(&parse(&v)).files[1].bytes().unwrap_or_else(|e| panic!("{e}"));
@@ -554,10 +598,22 @@ mod tests {
             ("files", json!([{ "path": "/data", "content": "" }])),
             ("files", json!([{ "path": "/data", "content": "aGk=" }])),
             ("files", json!([{ "path": "/data", "content": "aGk=", "mode": "0400" }])),
+            ("stack", json!({ "id": "one" })),
         ] {
             let hash = run_hash(&parse(&with(key, value.clone())));
             assert!(!seen.contains(&hash), "{key}: {value}");
             seen.push(hash);
         }
+        let renamed = run_hash(&parse(&with("stack", json!({ "id": "two", "names": ["db"] }))));
+        assert_eq!(Some(&renamed), seen.last(), "names change in place");
+    }
+
+    #[test]
+    fn a_stack_is_for_isolated_instances() {
+        let mut open = with("stack", json!({ "id": "one", "names": ["db"] }));
+        assert!(parse_container_spec(&open).is_ok());
+        open["isolation"] = json!(null);
+        let error = parse_container_spec(&open).err().map(|e| e.0);
+        assert_eq!(error.as_deref(), Some("stack needs isolation"));
     }
 }

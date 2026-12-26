@@ -21,7 +21,7 @@ const MODE: u32 = 0o644;
 
 /// The hosts file: loopback, the instance's own name (one with a dot also by its first part,
 /// as Docker writes it), static entries of the agent configuration (dev only), then the names
-/// of the spec.
+/// of the spec and the stack. One name a line: some images read no more than 511 bytes of one.
 pub fn render_hosts(
     hostname: &str,
     address: Ipv4Addr,
@@ -38,7 +38,10 @@ pub fn render_hosts(
         }
     }
     for (name, ip) in hosts {
-        out.push_str(&format!("{ip}\t{name}\n"));
+        // Its own name leads to itself, as above.
+        if name != hostname {
+            out.push_str(&format!("{ip}\t{name}\n"));
+        }
     }
     out
 }
@@ -141,7 +144,8 @@ mod tests {
 
     #[test]
     fn a_host_name_with_a_dot_is_found_by_its_first_part_too() {
-        let text = render_hosts("mail.example.com", Ipv4Addr::new(10, 96, 7, 5), &[], &BTreeMap::new());
+        let names = hosts(&[("mail.example.com", [10, 96, 7, 5])]);
+        let text = render_hosts("mail.example.com", Ipv4Addr::new(10, 96, 7, 5), &[], &names);
         assert!(text.ends_with("\n10.96.7.5\tmail.example.com mail\n"), "{text}");
     }
 

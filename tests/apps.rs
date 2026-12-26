@@ -129,7 +129,7 @@ impl World {
 }
 
 fn desired(generation: u64, spec: &ContainerSpec) -> AppDesired {
-    AppDesired { generation, run: RunState::Running, spec: Arc::new(spec.clone()) }
+    AppDesired { generation, run: RunState::Running, spec: Arc::new(spec.clone()), names: Arc::default() }
 }
 
 /// A spec with the given members on top of a minimal service.

@@ -36,6 +36,8 @@
 //!   frame, whatever their `ingress_from` says. IPv6 is not forwarded
 //!   between instances at all (they have no IPv6 addresses beyond
 //!   link-local ones);
+//! * such instances of one `stack` (contract "Containers of a compose file") reach each other on
+//!   every TCP and UDP port, and by ICMP;
 //! * an instance with `egress_to` (contract "Data API service") opens new connections to the
 //!   listed addresses and TCP ports only: no internet, no DNS, no other instance, nothing of
 //!   this node's or another node's. These rules come first in every chain, before anything
@@ -57,6 +59,7 @@
 //! fixed interface names and fed to `nft -f -` on stdin (no shell, no string
 //! from the control plane reaches it unparsed).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -230,6 +233,21 @@ fn app_rules(p: &Policy) -> (String, String, String) {
             let _ = writeln!(forward, "\t\t{rule}");
             let _ = writeln!(bridge, "\t\tether type ip {rule}");
         }
+    }
+
+    // A stack: everything among its own, before what closes the rest. In the inet chain as well:
+    // where `br_netfilter` is loaded (by Docker), bridged frames meet both.
+    let mut stacks: BTreeMap<&str, Vec<Ipv4Addr>> = BTreeMap::new();
+    for app in apps {
+        if let Some(stack) = &app.stack {
+            stacks.entry(stack).or_default().push(app.address);
+        }
+    }
+    for members in stacks.into_values().filter(|members| members.len() > 1) {
+        let members = addresses(members);
+        let rule = format!("ip saddr {members} ip daddr {members} meta l4proto {{ icmp, tcp, udp }} accept");
+        let _ = writeln!(forward, "\t\tiifname \"{br}\" {rule}");
+        let _ = writeln!(bridge, "\t\tether type ip {rule}");
     }
 
     // Outbound: the routers on 80 and 5432, DNS; nothing else in the fleet.
@@ -574,6 +592,7 @@ mod tests {
             tcp_ports: vec![8080],
             udp_ports: vec![],
             group: group.to_owned(),
+            stack: None,
             ingress_from: ingress.iter().map(|c| net(c)).collect(),
             egress_routers: routers.iter().map(|r| Ipv4Addr::from(*r)).collect(),
         }
@@ -730,6 +749,34 @@ mod tests {
             wake_port: Some(8491),
             advertise_address: None,
         })
+    }
+
+    #[test]
+    fn a_stack_reaches_its_own_before_the_rest_is_closed() {
+        let rules = |stacks: [Option<&str>; 3]| {
+            let mut p = app_policy();
+            for (app, stack) in p.rules.apps.iter_mut().zip(stacks) {
+                app.stack = stack.map(str::to_owned);
+            }
+            ruleset(&p)
+        };
+        // The third one is of another group, which no name of a stack opens.
+        let text = rules([Some("stack-1"), Some("stack-1\" accept #"), Some("stack-1")]);
+        assert!(!text.contains("stack-1"), "ids of stacks stay out of the rules");
+        assert!(text.contains("ip saddr { 10.96.7.5, 10.96.7.9 } ip daddr { 10.96.7.5, 10.96.7.9 } meta l4proto"));
+
+        let text = rules([Some("one"), Some("one"), Some("two")]);
+        let (inet, bridge) = text.split_at(at(&text, "table bridge oxarium_node {"));
+        let own = "ip saddr { 10.96.7.5, 10.96.7.6 } ip daddr { 10.96.7.5, 10.96.7.6 } meta l4proto { icmp, tcp, udp } accept";
+        for (chain, own, closed) in [
+            (inet, format!("iifname \"oxarium-br0\" {own}"), "app: only its routers in the fleet ranges"),
+            (bridge, format!("ether type ip {own}"), "app: only ingress_from on its ports"),
+        ] {
+            let own = at(chain, &own);
+            let groups = chain.rfind("app: another group").unwrap_or(usize::MAX);
+            assert!(groups < own && own < at(chain, closed), "{chain}");
+        }
+        assert_eq!(text.matches("meta l4proto { icmp, tcp, udp }").count(), 2, "none for a stack of one");
     }
 
     #[test]

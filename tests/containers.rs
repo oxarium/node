@@ -6,7 +6,8 @@
 //! - an image that runs as a user of its own writes into a new volume;
 //! - the user, the groups, the host name, the directory, the memory file systems and the signal
 //!   that a compose file gives are what the container has;
-//! - files that come with the spec are the container's user's to read and nobody's to change.
+//! - files that come with the spec are the container's user's to read and nobody's to change;
+//! - the services of a stack talk to each other by name, and no other stack does.
 //!
 //! Needs root, cgroup v2, a containerd at `$OXA_TEST_CONTAINERD_SOCKET` whose PATH has runsc and
 //! its shim (`$OXA_TEST_SHIM_DIR`), the plugins in `$OXA_TEST_CNI_DIR`, and nft; ignored by
@@ -393,5 +394,63 @@ async fn files_of_the_spec_are_in_the_container_and_nowhere_else() {
     let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
     assert_eq!(read("said"), "for its user\n400 33\nin a volume\nrefused\n");
     assert_eq!(read("inside"), "", "the volume has the place, not what is mounted there");
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn services_of_a_stack_talk_by_name_and_another_stack_gets_nothing() {
+    let node = Node::start().await;
+    let stack = |n: u8, name: &str| json!({ "id": id("eeee", n), "names": [name] });
+    let server = |n: u8, text: &str| {
+        let content = data_encoding::BASE64.encode(text.as_bytes());
+        let fields = json!({
+            "command": ["httpd", "-f", "-p", "9000", "-h", "/www"],
+            "files": [{ "path": "/www/index.html", "content": content }],
+            "ports": tcp(9000),
+            "stop_grace_s": 1,
+            "stack": stack(1, "db")
+        });
+        app(n, 1, BUSYBOX, &fields)
+    };
+    let client = |n: u8, generation: u64, stack: Value, hosts: Value| {
+        let script = "while :; do\n\
+                      wget -q -T 2 -O /out/new http://db:9000/ || echo nothing > /out/new\n\
+                      mv /out/new /out/said; sleep 1; done\n";
+        let fields = json!({
+            "command": ["/bin/sh", "-c", script],
+            "volumes": [volume(n, "/out")],
+            "stop_grace_s": 1,
+            "stack": stack,
+            "hosts": hosts
+        });
+        app(n, generation, BUSYBOX, &fields)
+    };
+    let said = |n: u8| std::fs::read_to_string(node.data(n).join("said")).unwrap_or_default();
+    let says = |n: u8, text: &str| (said(n) == text).then_some(());
+
+    let (first, web) = (server(1, "one"), client(2, 1, stack(1, "web"), json!({})));
+    node.set(vec![first.clone(), web.clone()]);
+    let address = node.running(1, 1, 120).await["address"].clone();
+    node.until("an answer by name", 60, || says(2, "one")).await;
+
+    // Another stack of the same group, which was told the address.
+    let other = |generation, stack| client(3, generation, stack, json!({ "db": address }));
+    node.set(vec![first.clone(), web.clone(), other(1, stack(2, "web"))]);
+    node.until("another stack tried", 60, || (!said(3).is_empty()).then_some(())).await;
+    assert_eq!(said(3), "nothing\n");
+    let pids = (node.pid(2).await, node.pid(3).await);
+    // In the stack the same container gets it.
+    node.set(vec![first.clone(), web.clone(), other(2, stack(1, "late"))]);
+    node.until("an answer once it is in the stack", 60, || says(3, "one")).await;
+
+    // The name goes over to a new version of the service, and the others run on.
+    let next = server(4, "four");
+    node.set(vec![first, web.clone(), other(2, stack(1, "late")), next.clone()]);
+    node.running(4, 1, 60).await;
+    node.set(vec![web, other(2, stack(1, "late")), next]);
+    node.until("an answer of the new version", 60, || says(2, "four")).await;
+    assert!(pids.0.is_some() && pids.1.is_some());
+    assert_eq!((node.pid(2).await, node.pid(3).await), pids);
     node.end().await;
 }

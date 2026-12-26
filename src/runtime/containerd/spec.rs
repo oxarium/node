@@ -320,7 +320,7 @@ pub fn build(
         options.extend(t.bytes.map(|bytes| format!("size={bytes}")));
         mounts.push(json!({ "destination": t.path, "type": "tmpfs", "source": "tmpfs", "options": options }));
     }
-    let files = own.map(|c| c.files.as_slice()).unwrap_or_default();
+    let files = own.map(|c| &*c.files).unwrap_or_default();
     for (n, file) in files.iter().enumerate() {
         mounts.push(json!({
             "destination": file.path,

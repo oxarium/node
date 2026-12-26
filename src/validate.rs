@@ -16,7 +16,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use crate::app::container::{RawContainer, RawTmpfs, RawVolume};
+use crate::app::container::{RawContainer, RawStack, RawTmpfs, RawVolume};
 use crate::app::spec::{AppSpec, RawAppFields, RawIsolation, RawSchedule, RawService, parse_app_fields};
 use crate::identity;
 use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec};
@@ -600,6 +600,8 @@ struct RawContainerSpec {
     tmpfs: Option<Vec<RawTmpfs>>,
     #[serde(default)]
     volumes: Option<Vec<RawVolume>>,
+    #[serde(default)]
+    stack: Option<RawStack>,
 }
 
 #[derive(Deserialize)]
@@ -926,6 +928,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
             tmpfs: raw.tmpfs,
             volumes: raw.volumes,
             files,
+            stack: raw.stack,
         },
     };
     let app = if app_fields.any() || health_is_app {

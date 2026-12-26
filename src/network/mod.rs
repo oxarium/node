@@ -68,6 +68,8 @@ pub struct AppRules {
     pub udp_ports: Vec<u16>,
     /// Opaque; only compared for equality.
     pub group: String,
+    /// The same. Instances of one stack reach each other on every port.
+    pub stack: Option<String>,
     pub ingress_from: Vec<Ipv4Net>,
     pub egress_routers: Vec<Ipv4Addr>,
 }

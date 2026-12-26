@@ -45,6 +45,7 @@ use super::idle::IdleTracker;
 use super::pressure::Pressure;
 use super::probe::{self, Target};
 use super::spec::{AppSpec, CronSpec, Restart, run_hash, run_hash_matches, tcp_ports};
+use super::stack::Names;
 use super::volumes::{VolumeLocks, other_writer};
 use super::{AppDesired, AppOp, AppView, OpResult, Phase, files};
 use crate::backoff::Backoff;
@@ -811,6 +812,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.ctx.pressure.remove(&self.id);
     }
 
+    /// The names in the hosts file: the stack's, but its own always lead to itself, and those of
+    /// the spec go before all.
+    fn names(&self, app: &AppSpec) -> Names {
+        // As they are now: a start may have begun, with the pull of its image, before they were.
+        let mut names = self.desired_rx.borrow().as_ref().map(|d| Names::clone(&d.names)).unwrap_or_default();
+        let own = app.container.stack.iter().flat_map(|stack| &stack.names);
+        names.extend(own.map(|name| (name.clone(), self.address)));
+        names.extend(app.hosts.clone());
+        names
+    }
+
     fn write_files(&self, app: &AppSpec, container_id: &str) -> std::io::Result<bool> {
         files::write_etc_files(
             &support::etc_dir(&self.ctx.run_dir, container_id),
@@ -818,7 +830,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.address,
             &self.ctx.instance_dns,
             &self.ctx.extra_hosts,
-            &app.hosts,
+            &self.names(app),
         )
     }
 

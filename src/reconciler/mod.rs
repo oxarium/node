@@ -48,11 +48,12 @@ use tokio::time::Instant;
 
 use self::identity::{CertificateIssuer, Identities};
 use self::operations::OperationLog;
-use crate::app::container::Volume;
+use crate::app::container::{Stack, Volume};
 use crate::app::instance::{self as app_instance, AppContext, Clock};
 use crate::app::pressure::Pressure;
 use crate::app::spec::{tcp_ports, udp_ports};
-use crate::app::{AppDesired, AppOp};
+use crate::app::stack::{Member, Names, names};
+use crate::app::{AppDesired, AppOp, Phase};
 use crate::backoff::Backoff;
 use crate::network::{AppRules, InstanceRules, NetworkDriver, PostgresIngress, RestrictedRules};
 use crate::postgres::instance::{self as pg_instance, PgContext, Spawned};
@@ -67,8 +68,8 @@ use crate::runtime::{
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver, UsageMonitor};
 use crate::validate::{
-    DesiredInstance, DesiredState, ImageRef, Ipv4Net, NetworkConfig, NetworkMode, OperationKind, RunState,
-    ServiceIdentity,
+    ContainerSpec, DesiredInstance, DesiredState, ImageRef, Ipv4Net, NetworkConfig, NetworkMode, OperationKind,
+    RunState, ServiceIdentity,
 };
 use crate::wake::{Registry, Target};
 
@@ -174,6 +175,19 @@ fn app_volumes(d: &DesiredInstance) -> impl Iterator<Item = &Volume> {
     d.spec.app.iter().flat_map(|app| &app.container.volumes)
 }
 
+fn stack_of(spec: &ContainerSpec) -> Option<&Stack> {
+    spec.app.as_ref()?.container.stack.as_ref()
+}
+
+/// Those of the stack that `spec` belongs to.
+fn names_for(spec: &ContainerSpec, stacks: &HashMap<&str, Arc<Names>>) -> Arc<Names> {
+    stack_of(spec).and_then(|stack| stacks.get(stack.id.as_str())).cloned().unwrap_or_default()
+}
+
+fn app_desired(d: &DesiredInstance, names: Arc<Names>) -> AppDesired {
+    AppDesired { generation: d.generation, run: d.desired, spec: Arc::new(d.spec.clone()), names }
+}
+
 /// The firewall rules of an isolated app instance.
 fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
     let isolation = d.spec.app.as_ref()?.isolation.as_ref()?;
@@ -182,6 +196,7 @@ fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
         tcp_ports: tcp_ports(&d.spec),
         udp_ports: udp_ports(&d.spec),
         group: isolation.group.clone(),
+        stack: stack_of(&d.spec).map(|stack| stack.id.clone()),
         ingress_from: isolation.ingress_from.clone(),
         egress_routers: isolation.egress_routers.clone(),
     })
@@ -584,6 +599,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     let reaped = (self.reap_postgres(), self.reap_apps());
                     need_pass = reaped.0 || reaped.1;
                     if !need_pass {
+                        self.share_names();
                         self.publish();
                     }
                 }
@@ -1593,17 +1609,48 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         out
     }
 
+    /// The names of every stack, by its id. `new`: instances that have no task yet.
+    fn stack_names<'a>(
+        &self,
+        desired: &'a DesiredState,
+        new: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
+    ) -> HashMap<&'a str, Arc<Names>> {
+        let members = desired.instances.iter().filter_map(|d| {
+            let stack = stack_of(&d.spec)?;
+            let (address, ready) = match self.apps.get(&d.id) {
+                Some(entry) if entry.retiring => return None,
+                Some(entry) => (entry.address, entry.spawned.view.borrow().phase == Phase::Running),
+                None => (new.iter().find(|(id, ..)| id == &d.id)?.1, false),
+            };
+            Some(Member { stack, instance: &d.id, address, ready })
+        });
+        names(members.collect())
+    }
+
+    /// Where two versions of a service run, its names move between two passes: when the new one
+    /// is ready.
+    fn share_names(&self) {
+        let stacks = self.stack_names(&self.desired, &[]);
+        for entry in self.apps.values().filter(|_| !stacks.is_empty()) {
+            entry.spawned.desired.send_if_modified(|current| {
+                let Some(current) = current else { return false };
+                let names = names_for(&current.spec, &stacks);
+                let moved = names != current.names;
+                current.names = names;
+                moved
+            });
+        }
+    }
+
     fn spawn_app(
         &mut self,
         id: String,
         address: Ipv4Addr,
-        desired: Option<&DesiredInstance>,
+        handoff: Option<AppDesired>,
+        rules: Option<AppRules>,
         observed: Vec<ObservedWorkload>,
     ) {
-        let retiring = desired.is_none();
-        let rules = desired.and_then(|d| app_rules(d, address));
-        let handoff =
-            desired.map(|d| AppDesired { generation: d.generation, run: d.desired, spec: Arc::new(d.spec.clone()) });
+        let retiring = handoff.is_none();
         let spawned = app_instance::spawn(self.app_ctx.clone(), id.clone(), address, handoff, observed);
         if !retiring {
             let handle = crate::app::WakeHandle { view: spawned.view.clone(), wake: spawned.wake.clone() };
@@ -1623,20 +1670,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
     ) {
         // Refused without an accepted spec, and not asked to stop: what runs is left alone.
         let rejected: HashSet<&str> = desired.rejected.iter().filter(|r| !r.stopped).map(|r| r.id.as_str()).collect();
+        let stacks = self.stack_names(desired, &new_apps);
         for (id, entry) in &mut self.apps {
             match desired.instances.iter().find(|d| &d.id == id && d.spec.is_app()) {
                 Some(d) if !entry.retiring => {
                     entry.rules = app_rules(d, entry.address);
+                    let names = names_for(&d.spec, &stacks);
                     entry.spawned.desired.send_if_modified(|current| {
-                        let same = current
-                            .as_ref()
-                            .is_some_and(|c| c.generation == d.generation && c.run == d.desired && *c.spec == d.spec);
+                        let same = current.as_ref().is_some_and(|c| {
+                            c.generation == d.generation && c.run == d.desired && *c.spec == d.spec && c.names == names
+                        });
                         if !same {
-                            *current = Some(AppDesired {
-                                generation: d.generation,
-                                run: d.desired,
-                                spec: Arc::new(d.spec.clone()),
-                            });
+                            *current = Some(app_desired(d, names));
                         }
                         !same
                     });
@@ -1660,7 +1705,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 self.app_waiting.insert(id, "waiting for the firewall rules".to_owned());
                 continue;
             }
-            self.spawn_app(id, address, Some(d), observed);
+            let handoff = app_desired(d, names_for(&d.spec, &stacks));
+            self.spawn_app(id, address, Some(handoff), app_rules(d, address), observed);
         }
         for (id, observed) in app_by_instance {
             if rejected.contains(id.as_str()) || self.apps.contains_key(&id) || observed.is_empty() {
@@ -1668,7 +1714,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             }
             let address = observed.iter().find_map(|w| w.address).unwrap_or(Ipv4Addr::UNSPECIFIED);
             tracing::info!(instance = %id, "retiring app instance that is no longer desired");
-            self.spawn_app(id, address, None, observed);
+            self.spawn_app(id, address, None, None, observed);
         }
     }
 
@@ -1677,7 +1723,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let gone: Vec<String> = self
             .apps
             .iter()
-            .filter(|(_, e)| e.spawned.task.is_finished() || e.spawned.view.borrow().phase == crate::app::Phase::Gone)
+            .filter(|(_, e)| e.spawned.task.is_finished() || e.spawned.view.borrow().phase == Phase::Gone)
             .map(|(id, _)| id.clone())
             .collect();
         for id in &gone {

@@ -26,6 +26,7 @@ pub mod instance;
 pub mod pressure;
 pub mod probe;
 pub mod spec;
+pub mod stack;
 pub mod volumes;
 
 use std::net::Ipv4Addr;
@@ -43,6 +44,8 @@ pub struct AppDesired {
     pub generation: u64,
     pub run: RunState,
     pub spec: Arc<ContainerSpec>,
+    /// The names of its stack.
+    pub names: Arc<stack::Names>,
 }
 
 /// Where an instance is in its life. Drives the wake API.

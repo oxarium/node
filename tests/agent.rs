@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -920,6 +921,80 @@ async fn files_of_an_app_are_sealed_on_disk_and_come_back_offline() {
     let agent = start_agent(&config, &runtime, &network);
     eventually("the app runs with its file again", WAIT, || (runtime.running().len() == 1).then(written).flatten())
         .await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
+/// The instances of a stack have the names of all of it in their hosts files. A name that two versions of a service
+/// have leads to the one that is ready, and an agent that restarts leaves all of it as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stack_finds_its_own_by_name() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let id = |n: u8| format!("0193ffff-0000-7000-8000-0000000003{n:02}");
+    let member = |n: u8, stack: &str, name: &str| {
+        let stack = json!({ "id": stack, "names": [name, format!("app_{name}")] });
+        app_instance(&id(n), 1, json!({ "stack": stack, "hosts": { "cache": "10.90.0.3" } }))
+    };
+    let all = vec![member(1, "one", "web"), member(2, "one", "db"), member(3, "two", "db"), member(4, "one", "cache")];
+    cp.set_instances(&node, all.clone());
+    let address = |n: u8| {
+        let reported = reported_instance(&cp, &node, &id(n)).filter(|i| i["state"] == "running")?;
+        reported["address"].as_str().map(str::to_owned)
+    };
+    let [web, db, other, cache] =
+        eventually("all of them run", WAIT, || Some([address(1)?, address(2)?, address(3)?, address(4)?])).await;
+    let file = |n: u8| config.run_dir.join(format!("instances/i-{}-g1/hosts", id(n)));
+    let hosts = |n: u8| {
+        let text = std::fs::read_to_string(file(n)).unwrap_or_default();
+        let lines = text.lines().filter_map(|line| line.split_once('\t'));
+        lines.map(|(ip, name)| (name.to_owned(), ip.to_owned())).collect::<HashMap<_, _>>()
+    };
+    let router = "10.90.0.3".to_owned();
+    for n in [1, 2] {
+        let names = hosts(n);
+        for (name, address) in
+            [("web", &web), ("app_web", &web), ("db", &db), ("app_db", &db), ("cache", &router), ("app_cache", &cache)]
+        {
+            assert_eq!(names.get(name), Some(address), "{name} in {names:?}");
+        }
+    }
+    let names = hosts(3);
+    assert_eq!((names.get("db"), names.get("web")), (Some(&other), None), "a stack of its own: {names:?}");
+    let stacks = |rules: InstanceRules| rules.apps.into_iter().filter_map(|a| a.stack).collect::<Vec<_>>();
+    assert_eq!(network.rules().map(stacks).map(|s| s.len()), Some(4));
+
+    // A new version of the database is there, and not ready: nothing listens on its port.
+    let mut next = member(5, "one", "db");
+    next["spec"]["ports"] = json!([{ "name": "main", "container_port": 5432, "protocol": "tcp" }]);
+    let both = |next: &Value| all.iter().cloned().chain([next.clone()]).collect::<Vec<_>>();
+    cp.set_instances(&node, both(&next));
+    eventually("the new version starts", WAIT, || {
+        reported_instance(&cp, &node, &id(5)).filter(|i| i["state"] == "starting" && i["address"].is_string())
+    })
+    .await;
+    assert_eq!(hosts(1).get("db"), Some(&db));
+    // Without a port it is ready once it runs.
+    next["generation"] = json!(2);
+    next["spec"]["ports"] = json!([]);
+    cp.set_instances(&node, both(&next));
+    let new = eventually("the new version is ready", WAIT, || address(5)).await;
+    eventually("the name moves in place", WAIT, || (hosts(1).get("db") == Some(&new)).then_some(())).await;
+    assert_eq!(hosts(2).get("db"), Some(&db), "its own name leads to itself");
+
+    let before = [1, 2, 3, 4].map(|n| (hosts(n), std::fs::metadata(file(n)).and_then(|m| m.modified()).ok()));
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+    let reports = cp.node(&node).map_or(0, |n| n.reports);
+    let agent = start_agent(&config, &runtime, &network);
+    eventually("reports after the restart", WAIT, || cp.node(&node).filter(|n| n.reports > reports + 1)).await;
+    let after = [1, 2, 3, 4].map(|n| (hosts(n), std::fs::metadata(file(n)).and_then(|m| m.modified()).ok()));
+    assert_eq!(after, before);
+    assert!(runtime.running().iter().all(|c| c.starts == 1), "no app was started again");
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 

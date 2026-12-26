@@ -2,7 +2,8 @@
 //! (`identity: "data"`, `egress_to`) reaches the listed destinations and nothing else (no
 //! internet, no DNS, no other instance, no `control`, none of the agent's own ports), only the
 //! nodes reach it, and only it reaches the DB router's `data` listener (contract "Data API
-//! service").
+//! service"). And the instances of a stack reach each other on every port, and no other
+//! instance reaches them (contract "Containers of a compose file").
 //!
 //! The node, its instances, another node and the internet are network namespaces wired as the
 //! agent wires them (bridge `oxarium-br0`, overlay interface `oxarium0`); the ruleset is the
@@ -17,7 +18,7 @@ use std::net::Ipv4Addr;
 use std::process::{Child, Command, Stdio};
 
 use oxarium_node::network::firewall::{Policy, ruleset};
-use oxarium_node::network::{InstanceRules, RestrictedRules};
+use oxarium_node::network::{AppRules, InstanceRules, RestrictedRules};
 use oxarium_node::validate::{EgressTarget, HostInterface, HostPort, Ipv4Net};
 
 const NODE: &str = "oxafw-node";
@@ -272,6 +273,22 @@ fn policy() -> Policy {
     }
 }
 
+fn load(policy: &Policy) {
+    let mut nft = ok(
+        Command::new("ip")
+            .args(["netns", "exec", NODE, "nft", "-f", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+        "nft",
+    );
+    if let Some(mut stdin) = nft.stdin.take() {
+        ok(stdin.write_all(ruleset(policy).as_bytes()), "nft stdin");
+    }
+    let out = ok(nft.wait_with_output(), "nft");
+    assert!(out.status.success(), "nft: {}", String::from_utf8_lossy(&out.stderr));
+}
+
 fn expect(lab: &Lab, ns: &str, cases: &[(&str, &str, bool, &str)]) -> Vec<String> {
     let checks: Vec<(&str, &str)> = cases.iter().map(|(from, to, _, _)| (*from, *to)).collect();
     let got = lab.probe(ns, &checks);
@@ -304,20 +321,7 @@ fn a_data_instance_reaches_what_it_lists_and_nothing_else() {
     );
     assert!(wrong.is_empty(), "the lab itself is wired wrong:\n{}", wrong.join("\n"));
 
-    let mut nft = ok(
-        Command::new("ip")
-            .args(["netns", "exec", NODE, "nft", "-f", "-"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn(),
-        "nft",
-    );
-    if let Some(mut stdin) = nft.stdin.take() {
-        ok(stdin.write_all(ruleset(&policy()).as_bytes()), "nft stdin");
-    }
-    let out = ok(nft.wait_with_output(), "nft");
-    assert!(out.status.success(), "nft: {}", String::from_utf8_lossy(&out.stderr));
-
+    load(&policy());
     let d = "10.96.7.20";
     let mut wrong = expect(
         &lab,
@@ -371,4 +375,58 @@ fn a_data_instance_reaches_what_it_lists_and_nothing_else() {
         &[("203.0.113.2", "tcp:10.90.0.7:7433", false, "the data listener from the internet")],
     ));
     assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy()));
+}
+
+#[test]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+fn a_stack_reaches_its_own_on_every_port_and_nothing_else_does() {
+    let mut lab = Lab::build();
+    // Two of one stack, one of another in the same group, and one of another group.
+    let (web, db, neighbour, stranger) = ("10.96.7.20", "10.96.7.21", "10.96.7.22", "10.96.7.23");
+    for address in [neighbour, stranger] {
+        ip(OTHER, &format!("addr add {address}/24 dev eth0"));
+    }
+    let to = |address: &str, proto: &str| format!("{proto}:{address}:6379");
+    for (ns, addresses) in [(DATA, vec![web]), (OTHER, vec![db, neighbour, stranger])] {
+        let ports: Vec<String> = addresses.iter().flat_map(|a| [to(a, "tcp"), to(a, "udp")]).collect();
+        lab.listen(ns, &ports.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    let wrong = |open: &dyn Fn(&str, &str) -> bool| {
+        let mut wrong = Vec::new();
+        for (ns, pairs) in [
+            (DATA, [(web, db), (web, neighbour), (web, stranger)]),
+            (OTHER, [(db, web), (neighbour, web), (stranger, web)]),
+        ] {
+            let mut cases = Vec::new();
+            for (from, address) in pairs {
+                for proto in ["tcp", "udp"] {
+                    cases.push((from, to(address, proto), open(from, address)));
+                }
+            }
+            let cases: Vec<_> = cases.iter().map(|(from, to, open)| (*from, to.as_str(), *open, "")).collect();
+            wrong.extend(expect(&lab, ns, &cases));
+        }
+        wrong.join("\n")
+    };
+    assert_eq!(wrong(&|_, _| true), "", "the lab itself is wired wrong");
+
+    let app = |address: &str, group: &str, stack: &str| AppRules {
+        address: ok(address.parse(), address),
+        tcp_ports: vec![6379],
+        udp_ports: vec![],
+        group: group.to_owned(),
+        stack: Some(stack.to_owned()),
+        ingress_from: vec![],
+        egress_routers: vec![],
+    };
+    let mut policy = policy();
+    policy.rules.restricted.clear();
+    policy.rules.apps =
+        vec![app(web, "a", "one"), app(db, "a", "one"), app(neighbour, "a", "two"), app(stranger, "b", "one")];
+    load(&policy);
+    let of_stack = |address: &str| address == web || address == db;
+    assert_eq!(wrong(&|from, to| of_stack(from) && of_stack(to)), "", "ruleset:\n{}", ruleset(&policy));
+    let mut rest = expect(&lab, DATA, &[(web, "tcp:203.0.113.2:443", true, "the internet, as before")]);
+    rest.extend(expect(&lab, PEER, &[("10.90.0.3", "tcp:10.96.7.21:6379", false, "a stack from another node")]));
+    assert!(rest.is_empty(), "{}", rest.join("\n"));
 }
