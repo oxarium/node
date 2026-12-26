@@ -345,7 +345,9 @@ async fn a_backup_goes_on_while_the_agent_restarts() {
         (now["done_bytes"].as_u64()? > 0).then(|| now.clone())
     };
     let point = eventually("it is on its way", WAIT, on_its_way).await;
-    assert_eq!(point["phase"], json!("reading"), "{point}");
+    // Also in the middle of a file: one may take an hour.
+    let is_in_it = point["done_bytes"].as_u64().is_some_and(|done| done < 200 * MIB as u64);
+    assert!(point["phase"] == "reading" && is_in_it, "{point}");
     w.stop().await;
     assert_eq!(w.runtime.helpers(), [format!("disks-{id}")]);
     w.start();

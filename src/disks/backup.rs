@@ -869,6 +869,7 @@ impl Look<'_, '_> {
                     let hash = sha256(self.buffer);
                     block = self.to.put(self.packs, self.buffer, hash, &mut self.waiting)?;
                     self.waiting += keep_to(self.pace, self.buffer.len());
+                    self.progress.reached(self.count.bytes + place + length);
                     self.reading += since.elapsed();
                 }
                 entry.push(&mut self.out, self.packs, place, block)?;
@@ -934,6 +935,7 @@ impl Look<'_, '_> {
         };
         let (to, out, read, waiting) = (&mut self.to, &mut self.out, &mut self.read, &mut self.waiting);
         let (until, pace) = (self.until, self.pace);
+        let (progress, before) = (self.progress, self.count.bytes);
         let mut each = |at, now: Now<'_>| {
             if until.is_some_and(|until| Instant::now() >= until) {
                 return Err(Error::Late);
@@ -953,6 +955,7 @@ impl Look<'_, '_> {
             };
             *read += length as u64;
             *waiting += keep_to(pace, length);
+            progress.reached(before + at + length as u64);
             entry.push(out, packs, at, block)
         };
         let size = file::read(&file, size, in_place, &mut next, self.buffer, &mut each)?;
