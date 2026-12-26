@@ -468,6 +468,8 @@ struct Actor<R, N> {
     /// Asked to sleep now by the memory-pressure rule.
     sleep_now: Arc<Notify>,
     wake_requested: bool,
+    /// This agent found an unfinished copy running ([`Actor::unfinished_copy`]).
+    copy_left: bool,
     /// Woken for maintenance: sleep again as soon as nobody is connected.
     sleep_soon: bool,
     files_dirty: bool,
@@ -619,6 +621,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         idle_since: None,
         sleep_now: Arc::new(Notify::new()),
         wake_requested: false,
+        copy_left: false,
         sleep_soon: false,
         files_dirty: true,
         check_task: false,
@@ -969,6 +972,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         self.container = Some(Current { id: current.container_id.clone(), hash });
         match current.task.as_ref().map(|t| (t.status, t.pid)) {
+            Some((TaskStatus::Running | TaskStatus::Paused, _)) if self.unfinished_copy() => {
+                self.copy_left = true;
+                self.set(Phase::Pending, None);
+            }
             Some((TaskStatus::Running | TaskStatus::Paused, pid)) => {
                 tracing::info!(instance = %self.id, container = %current.container_id, "adopted running postgres");
                 self.started_at = crate::metrics::process_start_time(pid);
@@ -981,6 +988,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             _ if self.persisted.stopped => self.set(Phase::Stopped, None),
             _ => self.set(Phase::Pending, None),
         }
+    }
+
+    /// A copy that is to be checked or downloaded, and has no report of it yet.
+    fn unfinished_copy(&self) -> bool {
+        let report = &self.persisted.report;
+        self.desired.as_ref().is_some_and(|d| match d.spec.dumping() {
+            Some(_) => report.dump.is_none(),
+            None => d.spec.verifying() && report.verification.is_none(),
+        })
     }
 
     async fn step(&mut self) {
@@ -1018,6 +1034,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         }
         self.follow_backup_storage(&d).await;
+        // The agent before this one ended before a copy had its report. The server starts again, so
+        // that everything has the order of a first start: it reads its files, the restore ends, the
+        // network goes, then comes the first statement. A copy that still fetches its backup has all
+        // that ahead of it, and goes on.
+        if std::mem::take(&mut self.copy_left)
+            && self.layout.as_ref().is_some_and(Layout::initialized)
+            && let Some(c) = &mut self.container
+        {
+            tracing::info!(instance = %self.id, "a copy without a report: starting it again");
+            c.hash.clear();
+        }
         // Settings, resources or image changed: a new container.
         if let Some(c) = self.container.clone()
             && c.hash != restart_hash(&d.spec)
@@ -1388,6 +1415,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if !trust_status && let Err(e) = self.finish_recovery(&c.id, d).await {
             self.boost = None;
             self.fail(e);
+            return;
+        }
+        // A copy that is checked or downloaded needed the network for the backup only.
+        if d.spec.verifying()
+            && let Err(e) = self.ctx.network.cut(&c.id, self.address).await
+        {
+            self.boost = None;
+            self.fail(format!("cannot take the network away: {e}"));
             return;
         }
         if replaying && let Some(boost) = &mut self.boost {
