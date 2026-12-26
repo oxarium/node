@@ -109,6 +109,8 @@ pub struct AppDatabase {
     pub extensions: Vec<Extension>,
     /// No login and no sessions; the database stays.
     pub locked: bool,
+    /// From this size on it takes no writes, and the others go on. `None`: as large as the volume.
+    pub limit_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -417,6 +419,8 @@ struct RawApp {
     extensions: Vec<String>,
     #[serde(default)]
     locked: bool,
+    #[serde(default)]
+    limit_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -971,12 +975,16 @@ fn parse_apps(raw: Vec<RawApp>) -> Result<Vec<AppDatabase>, ValidationError> {
         if extensions.contains(&Extension::PgStatStatements) {
             return Err(invalid(format!("apps[{i}]: pg_stat_statements is not for one app of several")));
         }
+        if a.limit_bytes.is_some_and(|l| !(MIN_QUOTA_BYTES..=MAX_QUOTA_BYTES).contains(&l)) {
+            return Err(invalid(format!("apps[{i}].limit_bytes must be between 64 MiB and 64 TiB")));
+        }
         out.push(AppDatabase {
             name: a.name,
             verifier: Secret::new(a.verifier),
             connections,
             extensions,
             locked: a.locked,
+            limit_bytes: a.limit_bytes,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1289,14 +1297,16 @@ pub mod tests {
         let mut second = app("a_00000001");
         second["extensions"] = json!(["vector", "citext", "vector"]);
         second["locked"] = json!(true);
+        second["limit_bytes"] = json!(67_108_864);
         let spec = parse_postgres_spec(&apps_sample(json!([app("a_7hq2m4xk"), second.clone()])))
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.kind, DbKind::Apps);
         let Some(apps) = spec.apps.as_deref() else { panic!("no apps") };
         assert_eq!(apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a_00000001", "a_7hq2m4xk"], "sorted");
-        assert_eq!((apps[0].connections, apps[0].locked), (30, true));
+        assert_eq!((apps[0].connections, apps[0].locked, apps[0].limit_bytes), (30, true, Some(67_108_864)));
         assert_eq!(apps[0].extensions, [Extension::Vector, Extension::Citext]);
-        assert_eq!((apps[1].locked, apps[1].extensions.len()), (false, 0), "both may be left out");
+        let left_out = (apps[1].locked, apps[1].extensions.len(), apps[1].limit_bytes);
+        assert_eq!(left_out, (false, 0, None), "all three may be left out");
         assert_eq!(spec.secrets().iter().filter(|s| **s == VERIFIER).count(), 5, "three roles and two apps");
         assert!(!format!("{spec:?}").contains(VERIFIER));
 
@@ -1322,6 +1332,8 @@ pub mod tests {
             changed("connections", json!(0)),
             changed("connections", json!(1001)),
             changed("connections", json!(-1)),
+            changed("limit_bytes", json!(1_048_576)),
+            changed("limit_bytes", json!(-1)),
             changed("extensions", json!(["postgres_fdw"])),
             changed("extensions", json!(["pg_stat_statements"])),
             changed("database", json!("main")),

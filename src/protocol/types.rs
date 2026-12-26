@@ -361,6 +361,10 @@ pub struct AppDatabaseReport {
     /// `ready`, `locked` (nobody gets in, everything stays) or `failed` (tried again).
     pub state: String,
     pub bytes_used: Option<u64>,
+    /// It is as large as it may be (`limit_bytes`) and takes no writes. Of an instance without room
+    /// the instance says so (`over_quota`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over_limit: bool,
     /// One sentence without values, for `failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -568,13 +572,15 @@ mod tests {
     fn an_apps_size_is_no_reason_for_a_report_and_its_state_is() {
         let json = serde_json::to_value(PostgresReport::default()).unwrap_or_default();
         assert!(json.get("apps").is_none(), "for the kind apps only: {json}");
-        let report = |state: &str, bytes_used: Option<u64>| {
-            let app = AppDatabaseReport { name: "a_7hq2m4xk".into(), state: state.into(), bytes_used, message: None };
+        let report = |state: &str, bytes_used: Option<u64>, over_limit: bool| {
+            let (name, state) = ("a_7hq2m4xk".into(), state.into());
+            let app = AppDatabaseReport { name, state, bytes_used, over_limit, message: None };
             PostgresReport { apps: Some(vec![app]), ..PostgresReport::default() }
         };
-        let old = report("ready", None);
-        assert!(!old.notable_change(&report("ready", Some(8_000_000))));
-        assert!(old.notable_change(&report("locked", None)));
+        let old = report("ready", None, false);
+        assert!(!old.notable_change(&report("ready", Some(8_000_000), false)));
+        assert!(old.notable_change(&report("ready", Some(8_000_000), true)), "it takes no writes any more");
+        assert!(old.notable_change(&report("locked", None, false)));
         assert!(PostgresReport::default().notable_change(&old));
         let json = serde_json::to_value(&old).unwrap_or_default();
         assert_eq!(json["apps"], serde_json::json!([{ "name": "a_7hq2m4xk", "state": "ready", "bytes_used": null }]));

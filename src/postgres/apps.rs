@@ -215,11 +215,12 @@ fn end_old_transactions(oldest: &str) -> String {
 /// Another one with anything the spec says about the apps.
 pub(super) fn hash(apps: &[AppDatabase]) -> String {
     let mut h = Sha256::new();
-    h.update(b"apps-v1\0");
+    h.update(b"apps-v2\0");
     for app in apps {
         let extensions: Vec<&str> = app.extensions.iter().map(|e| e.as_str()).collect();
-        let (connections, locked) = (app.connections, app.locked);
-        h.update(format!("{} {connections} {locked} {} {}\0", app.name, extensions.join(","), app.verifier.expose()));
+        let (connections, locked, limit) = (app.connections, app.locked, app.limit_bytes.unwrap_or(0));
+        let (extensions, verifier) = (extensions.join(","), app.verifier.expose());
+        h.update(format!("{} {connections} {locked} {limit} {extensions} {verifier}\0", app.name));
     }
     data_encoding::HEXLOWER.encode(&h.finalize()[..16])
 }
@@ -290,8 +291,12 @@ pub(super) async fn converge(
     for name in names {
         let is = found.get(name).unwrap_or(&nothing);
         let wanted = apps.iter().find(|a| a.name == name && !a.locked);
+        let bytes_used = is.database.as_ref().and_then(|d| d.bytes);
+        let over_limit = wanted.and_then(|a| a.limit_bytes).zip(bytes_used).is_some_and(|(limit, used)| used >= limit);
+        let read_only = full || over_limit;
+        let created = &mut pass.created;
         let result = match wanted {
-            Some(app) => open(&mut admin, socket, app, is, full, extensions, &mut pass.created).await.map(|()| READY),
+            Some(app) => open(&mut admin, socket, app, is, read_only, extensions, created).await.map(|()| READY),
             None => lock(&mut admin, name, is).await.map(|()| LOCKED),
         };
         let (state, message) = match result {
@@ -299,8 +304,8 @@ pub(super) async fn converge(
             Err(Trouble::One(message)) => (FAILED, Some(message)),
             Err(Trouble::All(e)) => return Err(e),
         };
-        let bytes_used = is.database.as_ref().and_then(|d| d.bytes);
-        pass.apps.push(AppDatabaseReport { name: name.to_owned(), state: state.to_owned(), bytes_used, message });
+        let (name, state) = (name.to_owned(), state.to_owned());
+        pass.apps.push(AppDatabaseReport { name, state, bytes_used, over_limit, message });
     }
     extensions.retain(|name, _| found.contains_key(name) || apps.iter().any(|a| &a.name == name));
     let ended = admin.query_one(&end_old_transactions(OLDEST_TRANSACTION), SQL_TIMEOUT).await?;
@@ -480,6 +485,7 @@ mod tests {
             connections: 30,
             extensions: Vec::new(),
             locked: false,
+            limit_bytes: None,
         }
     }
 
@@ -517,6 +523,7 @@ mod tests {
             AppDatabase { connections: 31, ..one.clone() },
             AppDatabase { extensions: vec![Extension::Vector], ..one.clone() },
             AppDatabase { locked: true, ..one.clone() },
+            AppDatabase { limit_bytes: Some(1), ..one.clone() },
         ];
         let mut all: Vec<String> = changed.iter().map(|a| hash(std::slice::from_ref(a))).collect();
         all.extend([hash(&[]), hash(std::slice::from_ref(&one)), hash(&[one.clone(), changed[0].clone()])]);
@@ -858,6 +865,35 @@ mod tests {
             assert!(during.query("SELECT 1", T).await.is_err(), "it would never write again");
             ok(&mut pg.session(ONE).await.unwrap(), "INSERT INTO room VALUES (2)").await;
             ok(&mut pg.session(TWO).await.unwrap(), "CREATE TABLE room (x int)").await;
+        }
+
+        #[tokio::test]
+        async fn an_app_over_its_share_stops_writing_alone() {
+            let Some(pg) = Server::start().await else { return };
+            let apps = [pg.app(ONE, "one").await, pg.app(TWO, "two").await];
+            let small = [AppDatabase { limit_bytes: Some(1_000_000), ..apps[0].clone() }, apps[1].clone()];
+            let large = [AppDatabase { limit_bytes: Some(1 << 40), ..apps[0].clone() }, apps[1].clone()];
+            let over = |pass: &Pass| pass.apps.iter().map(|a| a.over_limit).collect::<Vec<_>>();
+            assert_eq!(over(&pg.pass(&large).await), [false, false]);
+            let mut before = pg.session(ONE).await.unwrap();
+            ok(&mut before, "CREATE TABLE room (x int)").await;
+            let mut other = pg.session(TWO).await.unwrap();
+            ok(&mut other, "CREATE TABLE room (x int)").await;
+
+            let pass = pg.pass(&small).await;
+            assert_eq!((states(&pass), over(&pass)), (vec![(ONE, READY), (TWO, READY)], vec![true, false]));
+            assert!(before.query("SELECT 1", T).await.is_err(), "it could still write");
+            let mut during = pg.session(ONE).await.unwrap();
+            assert_eq!(refused(&mut during, "INSERT INTO room VALUES (1)").await, "25006");
+            pg.pass(&small).await;
+            ok(&mut during, "SELECT x FROM room").await;
+            ok(&mut other, "INSERT INTO room VALUES (1)").await;
+            // How one makes room again.
+            ok(&mut during, "BEGIN READ WRITE; TRUNCATE room; COMMIT").await;
+
+            assert_eq!(over(&pg.pass(&large).await), [false, false]);
+            ok(&mut pg.session(ONE).await.unwrap(), "INSERT INTO room VALUES (1)").await;
+            ok(&mut other, "INSERT INTO room VALUES (2)").await;
         }
 
         /// An app's role is a stranger with a password, and the owner of one database.
