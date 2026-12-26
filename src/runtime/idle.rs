@@ -38,8 +38,8 @@ use tokio::time::Instant;
 
 use super::containerd::start_time;
 use super::{
-    CreateRequest, Created, ExecOutput, ExecRequest, Helper, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError,
-    TaskStatus,
+    CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, NotStarted, ObservedWorkload, ProcessId,
+    Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskStatus,
 };
 use crate::validate::{ImageRef, Sandbox};
 
@@ -361,6 +361,58 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
     }
 }
 
+/// containerd has a part in each of them, and stays awake for as long as one is waited for.
+impl<R: RuntimeDriver + Processes, U: Unit> Processes for Idle<R, U> {
+    async fn task_mark(&self, container_id: &str) -> Result<Option<String>, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.task_mark(container_id).await
+    }
+
+    fn task_ends(&self, container_id: &str, mark: &str) -> bool {
+        self.inner.task_ends(container_id, mark)
+    }
+
+    async fn make_process(&self, id: &ProcessId, process: &ExecProcess) -> Result<(), StartError> {
+        let _busy = self.change().await.map_err(away)?;
+        self.inner.make_process(id, process).await
+    }
+
+    async fn start_process(&self, id: &ProcessId, program: &str, until: Instant) -> Result<(), StartError> {
+        let _busy = self.change().await.map_err(away)?;
+        self.inner.start_process(id, program, until).await
+    }
+
+    async fn process_state(&self, id: &ProcessId) -> Result<Option<TaskStatus>, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.process_state(id).await
+    }
+
+    async fn wait_process(&self, id: &ProcessId) -> Result<u32, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.wait_process(id).await
+    }
+
+    async fn signal_process(&self, id: &ProcessId, signal: u32) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.signal_process(id, signal).await
+    }
+
+    async fn close_stdin(&self, id: &ProcessId) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.close_stdin(id).await
+    }
+
+    async fn forget_process(&self, id: &ProcessId) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.forget_process(id).await
+    }
+}
+
+/// containerd did not wake for a process, which did not start then.
+fn away(e: RuntimeError) -> StartError {
+    StartError::new(NotStarted::Failed, e.to_string())
+}
+
 impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
     fn sandbox_available(&self, sandbox: Sandbox) -> bool {
         self.inner.sandbox_available(sandbox)
@@ -637,6 +689,38 @@ mod tests {
         }
     }
 
+    impl Processes for Fake {
+        async fn task_mark(&self, _id: &str) -> Result<Option<String>, RuntimeError> {
+            self.check().map(|()| None)
+        }
+        fn task_ends(&self, _id: &str, _mark: &str) -> bool {
+            false
+        }
+        async fn make_process(&self, _id: &ProcessId, _process: &ExecProcess) -> Result<(), StartError> {
+            self.check().map_err(away)
+        }
+        async fn start_process(&self, _id: &ProcessId, _program: &str, _until: Instant) -> Result<(), StartError> {
+            self.check().map_err(away)
+        }
+        async fn process_state(&self, _id: &ProcessId) -> Result<Option<TaskStatus>, RuntimeError> {
+            self.check().map(|()| None)
+        }
+        async fn wait_process(&self, _id: &ProcessId) -> Result<u32, RuntimeError> {
+            self.check()?;
+            tokio::time::sleep(self.exec_for).await;
+            self.check().map(|()| 0)
+        }
+        async fn signal_process(&self, _id: &ProcessId, _signal: u32) -> Result<(), RuntimeError> {
+            self.check()
+        }
+        async fn close_stdin(&self, _id: &ProcessId) -> Result<(), RuntimeError> {
+            self.check()
+        }
+        async fn forget_process(&self, _id: &ProcessId) -> Result<(), RuntimeError> {
+            self.check()
+        }
+    }
+
     impl RuntimeDriver for Fake {
         fn sandbox_available(&self, _sandbox: Sandbox) -> bool {
             true
@@ -851,6 +935,10 @@ mod tests {
         assert!(s.idle.exec(ID, request).await.is_ok());
         assert_eq!(s.idle.counts().1, 0);
         until("stopped", || s.idle.counts().1 == 1).await;
+        // The same for a command that somebody waits for.
+        let id = ProcessId { container_id: ID.into(), exec_id: "1".into() };
+        assert_eq!(s.idle.wait_process(&id).await, Ok(0));
+        assert_eq!(s.idle.counts(), (1, 1));
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::image::ProcessConfig;
 use crate::runtime::{BindMount, CreateRequest, ExecRequest, Helper, RuntimeError, VolumeMount, WorkloadNetwork};
+use crate::secret::Secret;
 use crate::validate::ServiceIdentity;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -506,6 +507,17 @@ pub fn own_process(spec: &[u8], args: &[String]) -> Result<Value, serde_json::Er
     Ok(process)
 }
 
+/// As [`own_process`], with variables beside those of the container, or in their place.
+pub fn process_with(spec: &[u8], args: &[String], env: &[(String, Secret)]) -> Result<Value, serde_json::Error> {
+    let mut process = own_process(spec, args)?;
+    let mut all = process["env"].as_array().cloned().unwrap_or_default();
+    let name = |entry: &Value| entry.as_str().and_then(|entry| Some(entry.split_once('=')?.0.to_owned()));
+    all.retain(|entry| name(entry).is_none_or(|name| !env.iter().any(|(other, _)| *other == name)));
+    all.extend(env.iter().map(|(name, value)| json!(format!("{name}={}", value.expose()))));
+    process["env"] = Value::Array(all);
+    Ok(process)
+}
+
 /// OCI `Process` of an exec inside a running container: same hardening as
 /// the init process (no capabilities, `noNewPrivileges`).
 pub fn exec_process(request: &ExecRequest) -> Value {
@@ -530,6 +542,24 @@ mod tests {
     use super::*;
     use crate::runtime::WorkloadKey;
     use crate::validate::{ContainerSpec, NetworkMode, Resources, Sandbox};
+
+    #[test]
+    fn a_command_has_what_the_container_has_and_its_own_variables() {
+        let own = json!({ "process": {
+            "terminal": false, "user": { "uid": 33, "gid": 33, "additionalGids": [4242] }, "cwd": "/srv",
+            "args": ["/entry.sh"], "env": ["PATH=/usr/bin", "WORD=its own", "WORDS=stay", "FLAG"],
+            "capabilities": { "bounding": ["CAP_CHOWN"] }, "noNewPrivileges": true, "oomScoreAdj": 100
+        }, "root": { "path": "rootfs" } });
+        let env = [("WORD", "of the command"), ("NEW", "a=b")];
+        let env = env.map(|(name, value)| (name.to_owned(), Secret::new(value.to_owned())));
+        let args = ["sh".to_owned(), "-c".to_owned()];
+        let made = process_with(own.to_string().as_bytes(), &args, &env).unwrap_or_else(|e| panic!("{e}"));
+        let mut expected = own["process"].clone();
+        expected["args"] = json!(args);
+        expected["env"] = json!(["PATH=/usr/bin", "WORDS=stay", "FLAG", "WORD=of the command", "NEW=a=b"]);
+        assert_eq!(made, expected);
+        assert!(process_with(b"{}", &args, &env).is_err());
+    }
 
     fn image() -> ProcessConfig {
         ProcessConfig {

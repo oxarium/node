@@ -17,6 +17,7 @@ mod api;
 mod channel;
 mod direct;
 pub mod image;
+mod processes;
 mod rootfs;
 pub mod spec;
 
@@ -57,6 +58,7 @@ use super::{
     RuntimeError, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
 use crate::app::container::{self, Container};
+use crate::named::Named;
 use crate::storage::tree;
 use crate::validate::{ImageRef, Sandbox};
 
@@ -126,6 +128,8 @@ pub struct Containerd {
     helpers: Option<Direct>,
     /// Held while volumes are filled: a node copies for one container at a time.
     fills: tokio::sync::Mutex<()>,
+    ending: processes::Ending,
+    starts: Named<tokio::sync::Mutex<()>>,
 }
 
 fn status(e: tonic::Status) -> RuntimeError {
@@ -236,7 +240,15 @@ impl Containerd {
         let helpers = Direct::find_runc(&config.shim_search_path)
             .map(|runc| Direct::new(runc, launcher, &config.run_dir.join("helpers")));
         rootfs::clear_views(&config.run_dir.join("views"));
-        Ok(Self { channel, config, direct, helpers, fills: Default::default() })
+        Ok(Self {
+            channel,
+            config,
+            direct,
+            helpers,
+            fills: Default::default(),
+            ending: Default::default(),
+            starts: Default::default(),
+        })
     }
 
     fn containers(&self) -> containers::containers_client::ContainersClient<UdsChannel> {
@@ -675,7 +687,11 @@ impl Containerd {
         )
         .await?;
         let start = tasks::StartRequest { container_id: container_id.to_owned(), exec_id: exec_id.to_owned() };
-        if let Err(e) = with_timeout(CALL_TIMEOUT, self.tasks().start(start)).await {
+        let started = {
+            let _turn = self.turn_to_start(container_id).await;
+            with_timeout(CALL_TIMEOUT, self.tasks().start(start)).await
+        };
+        if let Err(e) = started {
             self.delete_exec(container_id, exec_id).await;
             return Err(e);
         }
@@ -1166,6 +1182,7 @@ impl RuntimeDriver for Containerd {
         // Unknown is a task whose shim did not answer in time (a sandbox that
         // does not answer holds `runsc state`): it may well live, so it is ended.
         if !matches!(task.status, TaskStatus::Stopped { .. }) {
+            let _ends = self.ending.begin(container_id);
             // A signal through the runtime, within the grace time as a whole: a
             // sandbox that is asked and does not answer gets no longer than that.
             let left = timeout.saturating_sub(began.elapsed());
@@ -1189,7 +1206,10 @@ impl RuntimeDriver for Containerd {
 
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
         match self.task(container_id).await? {
-            Some(task) if !matches!(task.status, TaskStatus::Stopped { .. }) => self.kill_now(container_id).await,
+            Some(task) if !matches!(task.status, TaskStatus::Stopped { .. }) => {
+                let _ends = self.ending.begin(container_id);
+                self.kill_now(container_id).await
+            }
             _ => Ok(()),
         }
     }

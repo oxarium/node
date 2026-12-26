@@ -48,6 +48,8 @@ impl UdsChannel {
                 .map_err(|_| "timed out connecting to containerd")??;
         let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
         builder.max_frame_size(Some(1 << 20)).initial_stream_window_size(Some(1 << 20));
+        // An error comes in a header. That of a command which cannot start repeats the whole command.
+        builder.max_header_list_size(1 << 17);
         let (sender, connection) = builder.handshake(TokioIo::new(stream)).await?;
         tokio::spawn(async move {
             if let Err(e) = connection.await {

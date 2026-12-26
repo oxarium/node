@@ -9,6 +9,7 @@
 
 pub mod containerd;
 pub mod idle;
+mod process;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -21,6 +22,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 
+pub use self::process::{ExecProcess, NotStarted, ProcessId, Processes, StartError};
 use crate::secret::Secret;
 use crate::validate::{ContainerSpec, ImageRef, Sandbox};
 

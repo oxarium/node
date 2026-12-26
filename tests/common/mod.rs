@@ -5,20 +5,28 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use nix::fcntl::OFlag;
+use nix::sys::signal::{Signal, kill, killpg};
+use nix::unistd::Pid;
 use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
-    BindMount, CreateRequest, Created, ExecOutput, ExecRequest, Helper, MountedVolume, ObservedApp, ObservedWorkload,
-    PullAuth, RuntimeDriver, RuntimeError, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
+    BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, MountedVolume, NotStarted,
+    ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskState,
+    TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -91,6 +99,87 @@ pub struct FakeRuntime {
     pub cgroup_root: Mutex<Option<PathBuf>>,
     /// The agent's own programs that run beside it.
     helpers: Mutex<BTreeMap<String, Child>>,
+    commands: Mutex<Commands>,
+}
+
+/// The processes beside the first one of a container ([`Processes`]). They are real, on this
+/// machine, and have the pipes that the agent has made.
+#[derive(Default)]
+struct Commands {
+    known: BTreeMap<(String, String), Beside>,
+    /// The ids of all that were started, in order.
+    started: Vec<String>,
+    missing: HashSet<String>,
+    silent: Option<Silent>,
+}
+
+/// Where the runtime does not answer any more: the agent ends before it hears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Silent {
+    BeforeStart,
+    AfterStart,
+    BeforeForget,
+}
+
+struct Beside {
+    what: ExecProcess,
+    child: Option<Child>,
+    /// The shim's own ends of the pipes. It stays when the agent goes.
+    held: Vec<File>,
+    stdin: Option<File>,
+    ended: Option<u32>,
+}
+
+impl Beside {
+    fn start(&mut self) -> io::Result<()> {
+        let end = |path: &Path, read: bool| OpenOptions::new().read(read).write(!read).open(path);
+        for path in [&self.what.stdout, &self.what.stderr] {
+            // Fails when nobody reads; the shim would wait, and so would the test.
+            OpenOptions::new().write(true).custom_flags(OFlag::O_NONBLOCK.bits()).open(path)?;
+        }
+        let mut command = Command::new(&self.what.args[0]);
+        command.args(&self.what.args[1..]).env_clear().env("PATH", "/usr/bin:/bin").process_group(0);
+        command.envs(self.what.env.iter().map(|(name, value)| (name, value.expose())));
+        command.stdin(Stdio::null());
+        if let Some(path) = &self.what.stdin {
+            // With both ends in one hand, neither of the others has to wait.
+            let _both = OpenOptions::new().read(true).write(true).open(path)?;
+            command.stdin(end(path, true)?);
+            self.stdin = Some(end(path, false)?);
+        }
+        let (stdout, stderr) = (end(&self.what.stdout, false)?, end(&self.what.stderr, false)?);
+        self.held = vec![end(&self.what.stdout, true)?, end(&self.what.stderr, true)?];
+        self.child = Some(command.stdout(stdout).stderr(stderr).spawn()?);
+        Ok(())
+    }
+
+    fn status(&mut self) -> TaskStatus {
+        let Some(child) = &mut self.child else { return TaskStatus::Created };
+        if self.ended.is_none()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            let signal = || 128 + status.signal().unwrap_or_default();
+            self.ended = u32::try_from(status.code().unwrap_or_else(signal)).ok();
+            (self.held, self.stdin) = (Vec::new(), None);
+        }
+        self.ended.map_or(TaskStatus::Running, |exit_code| TaskStatus::Stopped { exit_code })
+    }
+
+    fn pid(&self) -> Option<Pid> {
+        Some(Pid::from_raw(i32::try_from(self.child.as_ref()?.id()).ok()?))
+    }
+}
+
+/// Its children with it.
+impl Drop for Beside {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid() {
+            let _ = killpg(pid, Signal::SIGKILL);
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.wait();
+        }
+    }
 }
 
 impl FakeRuntime {
@@ -98,6 +187,49 @@ impl FakeRuntime {
         match self.state.lock() {
             Ok(mut s) => f(&mut s),
             Err(p) => f(&mut p.into_inner()),
+        }
+    }
+
+    fn commands(&self) -> MutexGuard<'_, Commands> {
+        self.commands.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn command<T>(&self, id: &ProcessId, f: impl FnOnce(&mut Beside) -> T) -> Option<T> {
+        self.commands().known.get_mut(&(id.container_id.clone(), id.exec_id.clone())).map(f)
+    }
+
+    /// The ids of the commands that were started, in order.
+    pub fn started_commands(&self) -> Vec<String> {
+        self.commands().started.clone()
+    }
+
+    /// The ids of the commands that were not forgotten yet.
+    pub fn known_commands(&self) -> Vec<String> {
+        self.commands().known.keys().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// No container has these programs.
+    pub fn without(&self, programs: &[&str]) {
+        self.commands().missing = programs.iter().map(|&name| name.to_owned()).collect();
+    }
+
+    /// `None`: it answers again.
+    pub fn silence(&self, at: Option<Silent>) {
+        self.commands().silent = at;
+    }
+
+    async fn unless(&self, silent: Silent) {
+        if self.commands().silent == Some(silent) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// The task of a container ends, and all that ran beside it.
+    fn end_commands(&self, container_id: &str) {
+        for (_, beside) in self.commands().known.iter().filter(|((container, _), _)| container == container_id) {
+            if let Some(pid) = beside.pid() {
+                let _ = killpg(pid, Signal::SIGKILL);
+            }
         }
     }
 
@@ -266,6 +398,7 @@ impl FakeRuntime {
             }
             s.exit_tx.clone()
         });
+        self.end_commands(container_id);
         if let Some(tx) = tx {
             let _ = tx.try_send(());
         }
@@ -360,6 +493,7 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn delete_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+        self.commands().known.retain(|(container, _), _| container != container_id);
         self.with(|s| {
             if let Some(c) = s.containers.get_mut(container_id) {
                 c.task = None;
@@ -428,7 +562,9 @@ impl RuntimeDriver for FakeRuntime {
                 s.stops.push(container_id.to_owned());
             }
             Ok(())
-        })
+        })?;
+        self.commands().known.retain(|(container, _), _| container != container_id);
+        Ok(())
     }
 
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
@@ -445,6 +581,7 @@ impl RuntimeDriver for FakeRuntime {
                 s.removed.insert(c.key.instance_id, (step(), timeout));
             }
         });
+        self.commands().known.retain(|(container, _), _| container != container_id);
         Ok(())
     }
 
@@ -517,6 +654,92 @@ impl RuntimeDriver for FakeRuntime {
         let (tx, rx) = mpsc::channel(1);
         self.with(|s| s.exit_tx = Some(tx));
         Some(rx)
+    }
+}
+
+impl Processes for FakeRuntime {
+    async fn task_mark(&self, container_id: &str) -> Result<Option<String>, RuntimeError> {
+        let task = self.with(|s| s.containers.get(container_id)?.task.clone());
+        Ok(task.filter(|task| task.status == TaskStatus::Running).map(|task| task.pid.to_string()))
+    }
+
+    fn task_ends(&self, container_id: &str, mark: &str) -> bool {
+        let runs = |task: &TaskState| task.status == TaskStatus::Running && task.pid.to_string() == mark;
+        !self.with(|s| s.containers.get(container_id).and_then(|c| c.task.as_ref()).is_some_and(runs))
+    }
+
+    async fn make_process(&self, id: &ProcessId, process: &ExecProcess) -> Result<(), StartError> {
+        if !self.task_running(&id.container_id) {
+            return Err(StartError::new(NotStarted::NotRunning, "no running task"));
+        }
+        let key = (id.container_id.clone(), id.exec_id.clone());
+        let mut commands = self.commands();
+        if commands.known.contains_key(&key) {
+            return Err(StartError::new(NotStarted::Unknown, "already exists"));
+        }
+        let beside = Beside { what: process.clone(), child: None, held: Vec::new(), stdin: None, ended: None };
+        commands.known.insert(key, beside);
+        Ok(())
+    }
+
+    async fn start_process(
+        &self,
+        id: &ProcessId,
+        program: &str,
+        _until: tokio::time::Instant,
+    ) -> Result<(), StartError> {
+        self.unless(Silent::BeforeStart).await;
+        if self.commands().missing.contains(program) {
+            return Err(StartError::new(NotStarted::NoProgram, format!("{program}: not found")));
+        }
+        let started = self.command(id, Beside::start);
+        let started = started.ok_or_else(|| StartError::new(NotStarted::NotRunning, "no such process"))?;
+        started.map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                StartError::new(NotStarted::NoProgram, e.to_string())
+            }
+            _ => StartError::new(NotStarted::Failed, e.to_string()),
+        })?;
+        self.commands().started.push(id.exec_id.clone());
+        self.unless(Silent::AfterStart).await;
+        Ok(())
+    }
+
+    async fn process_state(&self, id: &ProcessId) -> Result<Option<TaskStatus>, RuntimeError> {
+        Ok(self.command(id, Beside::status))
+    }
+
+    async fn wait_process(&self, id: &ProcessId) -> Result<u32, RuntimeError> {
+        loop {
+            match self.command(id, Beside::status) {
+                Some(TaskStatus::Stopped { exit_code }) => return Ok(exit_code),
+                Some(TaskStatus::Running) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Some(_) => return Err(RuntimeError::Other("it did not run".into())),
+                None => return Err(RuntimeError::NotFound(id.exec_id.clone())),
+            }
+        }
+    }
+
+    async fn signal_process(&self, id: &ProcessId, signal: u32) -> Result<(), RuntimeError> {
+        let signal = i32::try_from(signal).ok().and_then(|n| Signal::try_from(n).ok());
+        let sent = self.command(id, |beside| match beside.status() {
+            TaskStatus::Running => kill(beside.pid()?, signal).ok(),
+            _ => None,
+        });
+        sent.flatten().ok_or_else(|| RuntimeError::NotFound(id.exec_id.clone()))
+    }
+
+    async fn close_stdin(&self, id: &ProcessId) -> Result<(), RuntimeError> {
+        self.command(id, |beside| beside.stdin = None).ok_or_else(|| RuntimeError::NotFound(id.exec_id.clone()))
+    }
+
+    async fn forget_process(&self, id: &ProcessId) -> Result<(), RuntimeError> {
+        self.unless(Silent::BeforeForget).await;
+        if self.command(id, Beside::status) == Some(TaskStatus::Running) {
+            return Err(RuntimeError::Other("it runs".into()));
+        }
+        self.commands().known.remove(&(id.container_id.clone(), id.exec_id.clone()));
+        Ok(())
     }
 }
 
@@ -690,6 +913,36 @@ pub fn captured_logs() -> String {
     LOGS.get()
         .map(|b| String::from_utf8_lossy(&b.lock().unwrap_or_else(PoisonError::into_inner)).into_owned())
         .unwrap_or_default()
+}
+
+/// A runtime with one thread, as the agent's program has it, for an agent that ends as a process
+/// that is killed: in the middle of whatever it does.
+pub struct Mortal {
+    pub handle: tokio::runtime::Handle,
+    lives: Option<(oneshot::Sender<()>, std::thread::JoinHandle<()>)>,
+}
+
+impl Mortal {
+    pub fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let runtime = runtime.unwrap_or_else(|e| panic!("a runtime: {e}"));
+        let handle = runtime.handle().clone();
+        let (kill, killed) = oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = runtime.block_on(killed);
+            runtime.shutdown_timeout(Duration::from_secs(20));
+        });
+        Self { handle, lives: Some((kill, thread)) }
+    }
+}
+
+impl Drop for Mortal {
+    fn drop(&mut self) {
+        if let Some((kill, thread)) = self.lives.take() {
+            drop(kill);
+            let _ = tokio::task::block_in_place(|| thread.join());
+        }
+    }
 }
 
 /// Polls `check` every 50 ms until it returns `Some` or `timeout` passes.
