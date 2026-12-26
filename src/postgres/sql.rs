@@ -503,9 +503,11 @@ pub const VERIFY_TABLES: &str = "SELECT count(*) FROM pg_class c JOIN pg_namespa
      WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
        AND n.nspname NOT LIKE 'pg\\_toast%'";
 
-/// The 5 largest tables, quoted by the server.
-pub const VERIFY_LARGEST: &str = "SELECT format('%I.%I', n.nspname, c.relname), n.nspname || '.' || c.relname \
-     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+/// The 5 largest tables: schema and name quoted by the server, both as they are, and the quoted
+/// owner unless that is a superuser.
+pub const VERIFY_LARGEST: &str = "SELECT quote_ident(n.nspname), quote_ident(c.relname), n.nspname || '.' || c.relname, \
+     CASE WHEN NOT r.rolsuper THEN quote_ident(r.rolname) END \
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_roles r ON r.oid = c.relowner \
      WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
        AND n.nspname NOT LIKE 'pg\\_toast%' \
      ORDER BY pg_relation_size(c.oid) DESC, c.oid LIMIT 5";

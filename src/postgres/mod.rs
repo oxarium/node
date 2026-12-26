@@ -11,7 +11,8 @@
 //! tasks through its registry.
 //!
 //! Modules: [`spec`] (validation), [`sql`] and [`files`] (what is written),
-//! [`wire`] (the protocol client), [`walg`] (backup tool commands).
+//! [`wire`] (the protocol client), [`walg`] (backup tool commands),
+//! [`verify`] (the checks of a restored copy).
 
 pub mod data_api;
 pub mod files;
@@ -21,6 +22,7 @@ pub mod sql;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub mod testserver;
+pub mod verify;
 pub mod walg;
 pub mod wire;
 

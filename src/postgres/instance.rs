@@ -36,14 +36,13 @@ use tokio::time::Instant;
 use super::files::{self, Layout};
 use super::spec::{BackupMode, InitSpec, PostgresSpec};
 use super::wire::{PgConn, PgError};
-use super::{OpResult, PgDesired, PgOp, PgView, Phase, data_api, sql, walg};
+use super::{OpResult, PgDesired, PgOp, PgView, Phase, data_api, sql, verify, walg};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
 use crate::protocol::types::{
     BackupReport, CRASH_LOOP_EXITS, DataApiReport, DumpReport, ExitRecord, OOM_ACTIVITY_MAX, OomActivity, OomReport,
-    PostgresReport, RETENTION_ERROR_MAX, TableRows, VERIFY_ERROR_MAX, VERIFY_TABLE_NAME_MAX, VERIFY_TABLES_MAX,
-    VerificationReport,
+    PostgresReport, RETENTION_ERROR_MAX, VERIFY_ERROR_MAX, VerificationReport,
 };
 use crate::reconciler::support;
 use crate::runtime::{
@@ -337,33 +336,8 @@ pub(super) fn parse_activity(rows: Vec<super::wire::Row>) -> Vec<OomActivity> {
         .collect()
 }
 
-/// Fills `report`; an error ends the checks (the verification failed).
-async fn verify_checks(c: &mut PgConn, report: &mut VerificationReport) -> Result<(), String> {
-    let num = |v: Option<String>| v.and_then(|v| v.parse::<u64>().ok());
-    c.query(sql::VERIFY_STATEMENT_TIMEOUT, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
-    report.tables = num(c.query_one(sql::VERIFY_TABLES, SQL_TIMEOUT).await.map_err(|e| format!("tables: {e}"))?);
-    report.size_bytes = num(c.query_one(sql::VERIFY_SIZE, SQL_TIMEOUT).await.map_err(|e| format!("size: {e}"))?);
-    let largest = c.query(sql::VERIFY_LARGEST, SQL_TIMEOUT).await.map_err(|e| format!("largest tables: {e}"))?;
-    for row in largest.into_iter().take(VERIFY_TABLES_MAX) {
-        let mut cells = row.into_iter();
-        let (Some(quoted), Some(mut name)) = (cells.next().flatten(), cells.next().flatten()) else { continue };
-        truncate(&mut name, VERIFY_TABLE_NAME_MAX);
-        // `quoted` comes from the server's format('%I.%I').
-        let counted = c.query_one(&format!("SELECT count(*) FROM {quoted}"), SQL_TIMEOUT).await;
-        let rows = num(counted.map_err(|e| format!("count of {name}: {e}"))?).unwrap_or(0);
-        report.rows.push(TableRows { table: name, rows });
-    }
-    let failures = num(c.query_one(sql::VERIFY_CHECKSUMS, SQL_TIMEOUT).await.map_err(|e| format!("checksums: {e}"))?);
-    report.checksum_failures = failures;
-    match failures {
-        Some(0) => Ok(()),
-        Some(n) => Err(format!("{n} data pages failed their checksum")),
-        None => Err("checksum failures unreadable".into()),
-    }
-}
-
 /// Cuts `s` to at most `max` bytes on a character boundary.
-fn truncate(s: &mut String, max: usize) {
+pub(super) fn truncate(s: &mut String, max: usize) {
     while s.len() > max {
         s.pop();
     }
@@ -1206,9 +1180,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             .write(&layout.conf("postgresql.conf"), &files::postgresql_conf(&d.spec, self.address), 0o644, None)
             .map_err(io)?;
         changed |= layout
-            .write(&layout.conf("pg_hba.conf"), &files::pg_hba(&allow, &allow, locked), 0o644, None)
+            .write(&layout.conf("pg_hba.conf"), &files::pg_hba(&d.spec, &allow, &allow, locked), 0o644, None)
             .map_err(io)?;
-        changed |= layout.write(&layout.conf("pg_ident.conf"), files::PG_IDENT, 0o644, None).map_err(io)?;
+        changed |= layout.write(&layout.conf("pg_ident.conf"), &files::pg_ident(&d.spec), 0o644, None).map_err(io)?;
         layout
             .write(
                 &layout.conf("bootstrap.env"),
@@ -1672,13 +1646,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             rows: Vec::new(),
             error: None,
         };
-        let outcome = match self.connect("main").await {
-            Ok(mut c) => {
-                let r = verify_checks(&mut c, &mut report).await;
-                c.close().await;
-                r
-            }
-            Err(e) => Err(format!("cannot connect to the restored database main: {e}")),
+        let outcome = match self.layout.as_ref().map(Layout::socket) {
+            Some(socket) => verify::check(&socket, &mut report).await,
+            None => Err("no volume".into()),
         };
         match outcome {
             Ok(()) => report.result = "passed".into(),
