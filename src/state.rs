@@ -11,6 +11,7 @@
 //! | `wireguard.key` | 0600 | WireGuard private key (base64) |
 //! | `desired.json` | 0600 | last accepted desired state (raw JSON; what apps' files hold is sealed) |
 //! | `operations.json` | 0600 | operation ids already run (at-most-once) |
+//! | `commands.json` | 0600 | ids of the commands in containers, and how far each is ([`crate::exec`]) |
 //! | `runtime.json` | 0600 | per-instance restart counters |
 //! | `addresses.json` | 0600 | the instances' addresses, those left a moment ago too |
 //! | `status.json` | 0600 | last report, for `oxarium-node status` |
@@ -103,6 +104,9 @@ impl StateDir {
     pub fn operations_path(&self) -> PathBuf {
         self.path("operations.json")
     }
+    pub fn commands_path(&self) -> PathBuf {
+        self.path("commands.json")
+    }
     pub fn runtime_path(&self) -> PathBuf {
         self.path("runtime.json")
     }
@@ -165,6 +169,7 @@ impl StateDir {
             self.node_path(),
             self.desired_path(),
             self.operations_path(),
+            self.commands_path(),
             self.runtime_path(),
             self.addresses_path(),
         ] {
