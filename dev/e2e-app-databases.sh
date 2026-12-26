@@ -278,7 +278,7 @@ wait_for "overlay between the nodes" 90 nx node2 ping -c1 -W2 "${OVERLAY[db]}"
 ON_DB[router]=$(jq -cn --arg id "$ROUTER" --arg image "$ROUTER_IMAGE" '["10.96.0.0/12", "10.90.0.0/16"] as $fleet |
   { id: $id, generation: 1, kind: "container", desired_state: "running",
     spec: { image: $image, command: null, args: null, sandbox: "runc", identity: "db-router", network: "host", ports: [],
-            env: { OXARIUM_ROUTER_PG_ALLOW: ($fleet | join(",")), OXARIUM_ROUTER_MEMORY_BYTES: "268435456" },
+            env: { OXARIUM_ROUTER_PG_ALLOW: ($fleet | join(",")), OXARIUM_ROUTER_MEMORY_BYTES: "268435456", OXARIUM_ROUTER_LOG: "debug" },
             resources: { cpu_millis: 500, memory_bytes: 268435456 },
             health: { http_path: "/healthz", port: 9432, interval_s: 10, timeout_s: 2, failure_threshold: 3 },
             host_ports: [ { port: 5432, interface: "overlay", allow_from: $fleet }, { port: 7432, interface: "advertise", allow_from: [] },
@@ -340,7 +340,7 @@ echo "  that client waited $((SECONDS - from)) s"
 pass "2: 45 of 45 read their own; no app opens another's database, by its name, its login or past the router"
 
 # ---------------------------------------------------------------------------
-say "3. six apps open at once what they open in real life, and what that weighs"
+say "3. six apps open at once what they open in real life; what that weighs, and what it does when they rest"
 # The most that each opens, from its source: n8n 2, Umami 10, NocoDB 10 and its worker 10, Directus 10,
 # Docmost 10, Mattermost 100. None of them closes one that it has.
 declare -A OPENS=([one]=2 [umami]=10 [two]=10 [two-b]=10 [vectors]=10 [docs]=10 [many]=100)
@@ -354,86 +354,168 @@ for i in one two umami vectors docs many; do
       EXECUTE format($t$INSERT INTO t%s (a, d) SELECT md5(n::text), n FROM generate_series(1, 200) n$t$, i);
     END LOOP; END $$' || fail "the tables of $i"
 done
-# What a session does as an app uses it: prepared statements, a join and an insert on 20 tables.
+# What the router asks at each rest is about the app's code: umami gets more of it than most apps have.
+# shellcheck disable=SC2016
+as_app umami 'CREATE SCHEMA big; DO $$ BEGIN FOR i IN 1..300 LOOP
+    EXECUTE format($t$CREATE TABLE big.t%s (id bigserial PRIMARY KEY, a text NOT NULL DEFAULT gen_random_uuid()::text, b timestamptz DEFAULT now(),
+      c jsonb DEFAULT jsonb_build_object($j$a$j$, 1), d int DEFAULT 7 CHECK (d > 0), e numeric(10, 2) DEFAULT 0)$t$, i);
+    CONTINUE WHEN i > 100;
+    EXECUTE format($t$CREATE VIEW big.v%s AS SELECT x.id, x.a, coalesce(y.e, 0) AS e, lower(z.a) AS z
+      FROM big.t%1$s x LEFT JOIN big.t%1$s y ON y.d = x.d LEFT JOIN mine m ON m.who = x.a LEFT JOIN big.t%1$s z ON z.id = x.id$t$, i);
+    EXECUTE format($t$CREATE FUNCTION big.f%s(a int) RETURNS int LANGUAGE plpgsql AS $f$
+      DECLARE n int; BEGIN SELECT count(*) INTO n FROM big.t%1$s WHERE d = a; IF n > 5 THEN RETURN n; END IF; RETURN a + n; END $f$ $t$, i);
+  END LOOP; END $$' || fail "the large schema"
+# What a session does as an app uses it: statements that its driver prepares, a join and an insert on 20 tables.
 work() {
   local i
   for i in $(seq 20); do
-    echo "PREPARE p$i (bigint) AS SELECT * FROM t$i WHERE id = \$1; EXECUTE p$i (5);"
+    echo "SELECT * FROM t$i WHERE id = \$1 \\parse p$i"
+    echo "\\bind_named p$i 5 \\g"
     echo "SELECT count(*) FROM t$i JOIN t$((i + 20)) USING (d) WHERE t$i.a > 'a';"
     echo "INSERT INTO t$i (a, d) VALUES ('x', 1);"
   done
   echo "SELECT 'worked';"
 }
-WORK=$(work)
-# So many sessions of an app: open and idle, then after the work, then ended by a file each.
-sessions() { # instance count
+AGAIN="\\timing on
+\\bind_named p7 5 \\g
+\\timing off
+SELECT 'again ' || count(*) FROM pg_prepared_statements WHERE NOT from_sql;"
+# So many sessions of an instance. Each says the first text at once, and the next ones as the files /tmp/<name>-1, -2 … appear.
+sessions() { # instance count name text...
+  local i=$1 n=$2 name=$3
+  shift 3
   # shellcheck disable=SC2016
-  inside "$1" env "N=$2" "WHO=${SAYS[${OF[$1]}]}" "WORK=$WORK" bash -c '
+  inside "$i" env "WHO=${SAYS[${OF[$i]}]}" bash -c '
+    n=$1 name=$2; shift 2
     export PGPASSWORD=$WHO
-    until_there() { until [ -e "$1" ]; do sleep 2; done; }
-    for i in $(seq "$N"); do
-      { echo "SELECT 1;"; until_there /tmp/work; echo "$WORK"; until_there /tmp/end; echo "SELECT 4711;"; } |
-        psql -XAtq "host=db.oxarium.internal user=$WHO dbname=$WHO sslmode=disable" &
-    done; wait'
+    say() {
+      local k=0 text
+      for text in "$@"; do
+        [ "$k" = 0 ] || until [ -e "/tmp/$name-$k" ]; do sleep 1; done
+        printf "%s\n" "$text"; k=$((k + 1))
+      done
+    }
+    for _ in $(seq "$n"); do
+      say "$@" | stdbuf -oL psql -XAtq "host=db.oxarium.internal user=$WHO dbname=$WHO sslmode=disable" &
+    done; wait' sessions "$n" "$name" "$@"
 }
-say_so() { for i in "${!OPENS[@]}"; do inside "$i" touch "$1" || fail "$i"; done; }
-open_and() { [ "$(root_sql "$PG_VOL" main "SELECT count(*) FROM pg_stat_activity WHERE usename ~ '^a_' AND state = 'idle' AND query LIKE '%$1%'")" = "$all" ]; }
+go() { local i; for i in "${@:2}"; do inside "$i" touch "/tmp/$1" || fail "$i"; done; }
+all_said() { [ "$(cat "$work"/open-* | grep -cx "$1")" = "$all" ]; }
+said() { [ "$(grep -cx "$2" "$work/$1")" = "$3" ]; }
+connected() { root_sql "$PG_VOL" main "SELECT count(*) FROM pg_stat_activity WHERE usename ~ '^a_'"; }
+none() { [ "$(connected)" = 0 ]; }
 # The cgroup of Postgres in MiB: the processes' own memory, what they share, the kernel's (page tables).
 weigh() {
   nx db cat "/sys/fs/cgroup/oxarium/$(cid db "$PG")/memory.stat" |
     awk '{ v[$1] = $2 / 1048576 } END { printf "%d %d %d", v["anon"], v["shmem"], v["kernel"] }'
 }
-none() { [ "$(root_sql "$PG_VOL" main "SELECT count(*) FROM pg_stat_activity WHERE usename ~ '^a_'")" = 0 ]; }
 # The router keeps a connection that nobody uses for a minute.
 wait_for "no session left" 100 none
 read -r own0 shared0 kernel0 <<<"$(weigh)"
-for i in "${!OPENS[@]}"; do sessions "$i" "${OPENS[$i]}" >"$work/open-$i" 2>&1 & done
-wait_for "$all sessions" 60 open_and "SELECT 1"
-read -r own1 shared1 kernel1 <<<"$(weigh)"
-say_so /tmp/work
-wait_for "their work" 90 open_and "worked"
-read -r own2 shared2 kernel2 <<<"$(weigh)"
-line() { echo "  $1: own $2, shared $3, kernel $4 MiB; $((($2 + $3 + $4 - own0 - shared0 - kernel0) * 1024 / all)) KiB more for each session"; }
-echo "Postgres with 40 tables in each of six databases, max_connections 300:"
-echo "  no session: own $own0, shared $shared0, kernel $kernel0 MiB"
-line "$all open and idle" "$own1" "$shared1" "$kernel1"
-line "$all after work on 40 tables, idle" "$own2" "$shared2" "$kernel2"
-refused "a connection above the 100" 'too many connections' as_app many "SELECT 1"
+for i in "${!OPENS[@]}"; do
+  sessions "$i" "${OPENS[$i]}" all "SELECT 'opened';" "$(work)" "$AGAIN" "SELECT 4711;" >"$work/open-$i" 2>&1 &
+done
+wait_for "$all sessions" 60 all_said opened
+n1=$(connected); read -r own1 shared1 kernel1 <<<"$(weigh)"
+go all-1 "${!OPENS[@]}"
+wait_for "their work" 90 all_said worked
+n2=$(connected); read -r own2 shared2 kernel2 <<<"$(weigh)"
+# And three that rest for themselves, with 0, 20 and 100 statements of a driver's.
+prepare() { for i in $(seq "$1"); do echo "SELECT * FROM t$((i % 40 + 1)) WHERE id = \$1 AND $i > 0 \\parse s$i"; done; echo "SELECT 'opened';"; }
+ONCE="\\timing on
+SELECT 1;
+SELECT 1;
+\\timing off
+SELECT 'went on';"
+for n in 0 20 100; do sessions docs 1 "rest$n" "$(prepare "$n")" "$ONCE" "$ONCE" "SELECT 4711;" >"$work/rest$n" 2>&1 & done
+from=$SECONDS
+wait_for "no connection left under the open sessions" 150 none
+rested=$((SECONDS - from))
+read -r own3 shared3 kernel3 <<<"$(weigh)"
+line() { # what connections own shared kernel
+  local more=$(($3 + $4 + $5 - own0 - shared0 - kernel0))
+  echo "  $1: $2 connections, own $3, shared $4, kernel $5 MiB$([ "$2" = 0 ] || echo "; $((more * 1024 / $2)) KiB more for each")"
+}
+echo "Postgres with 40 tables in each of six databases, max_connections 300, and $all sessions of apps:"
+line "before" 0 "$own0" "$shared0" "$kernel0"
+line "open and idle" "$n1" "$own1" "$shared1" "$kernel1"
+line "after work on 40 tables" "$n2" "$own2" "$shared2" "$kernel2"
+line "$rested s later, all of them open" 0 "$own3" "$shared3" "$kernel3"
+[ $(((own3 - own0) * 5)) -le $((own2 - own0)) ] || fail "the sessions rest, and their memory is not back"
+refused "a connection above the 100, while those rest" 'too many connections for role' as_app many "SELECT 1"
 own one && own umami || fail "the others are held up"
-say_so /tmp/end
-for i in "${!OPENS[@]}"; do wait_for "the sessions of $i ended" 60 bash -c "[ \$(grep -cx 4711 '$work/open-$i') = ${OPENS[$i]} ]"; done
+took() { awk '$1 == "Time:" { print $2 }' "$@"; }
+once() { # number of the time, what it finds
+  for n in 0 20 100; do go "rest$n-$1" docs; wait_for "the session with $n statements" 20 said "rest$n" 'went on' "$1"; done
+  echo "  a session goes on, $2 (ms, its first statement and the next one):$(for n in 0 20 100; do
+    printf ' with %s statements %s;' "$n" "$(took "$work/rest$n" | tail -n2 | xargs)"; done)"
+}
+once 1 "on a new connection"
+sleep 14
+once 2 "on one that somebody gave back"
+go all-2 "${!OPENS[@]}"
+wait_for "all $all with their 20 statements" 60 all_said 'again 20'
+echo "  all $all go on at once (ms): $(took "$work"/open-* | sort -n | awk '{ v[NR] = $1 } END { print "half within " v[int((NR + 1) / 2)] ", the last " v[NR] }')"
+go all-3 "${!OPENS[@]}"
+for n in 0 20 100; do go "rest$n-3" docs; done
+for i in "${!OPENS[@]}"; do wait_for "the sessions of $i ended" 60 said "open-$i" 4711 "${OPENS[$i]}"; done
 wait
 [ "$(nx db cat "/sys/fs/cgroup/oxarium/$(cid db "$PG")/memory.events" | awk '$1 == "oom_kill" { print $2 }')" = 0 ] || fail "Postgres ran out of memory"
-pass "3: $all sessions of six apps at once, 100 of them of one app, whose next one is refused with Postgres's own words; the others served"
+# How long the router's question took, from the app's last word to the answer of what it leaves.
+sleep 6
+router_log >"$work/router"
+for a in $APPS; do for n in 0 20 100; do
+  jq -Rr --arg r "${NAME[$a]}" --argjson n "$n" 'fromjson? | .fields // . | select(.message == "a session rests" and .role == $r and .statements == $n) | .took_us' "$work/router" |
+    sort -n | awk -v a="$a" -v n="$n" '{ v[NR] = $1 } END { if (NR) printf "  %s, %d statements: %d rests, the look took %.1f ms in the middle, %.1f at most\n", a, n, NR, v[int((NR + 1) / 2)] / 1000, v[NR] / 1000 }'
+done; done
+as_app umami "DROP SCHEMA big CASCADE" >/dev/null 2>&1 || fail "the large schema stays"
+pass "3: $all sessions of six apps at once; quiet for a while they hold no connection and no memory, and each goes on with its 20 statements; session 101 of an app is refused"
 
 # ---------------------------------------------------------------------------
 say "4. the instance sleeps, and all apps come at once"
 ON_DB[pg]=$(pg_json "$PG" "$PG_DB" "$PG_VOL" 2 "$APPS" '.spec.sleep_after_s = 10'); push db
+# One session stays open under it, with a setting and a statement.
+sessions vectors 1 sleeper "SET work_mem = '5MB';
+SELECT 40 + \$1::int \\parse answer
+SELECT 'opened';" "\\bind_named answer 2 \\g
+SHOW work_mem;" >"$work/sleeper" 2>&1 & sleeper=$!
+wait_for "the open session" 20 said sleeper opened 1
 wait_for "Postgres sleeping" 180 state_is db "$PG" sleeping
 from=$(now_ms)
-for i in $FIRST; do (own "$i" && echo $(($(now_ms) - from)) >"$work/woke-$i") & done
-wait
+woken=(); for i in $FIRST; do (own "$i" && echo $(($(now_ms) - from)) >"$work/woke-$i") & woken+=("$!"); done
+go sleeper-1 vectors
+wait "${woken[@]}" "$sleeper" || true
+[ "$(xargs <"$work/sleeper")" = "opened 42 5MB" ] || fail "the open session after the sleep: $(cat "$work/sleeper")"
 for i in $FIRST; do [ -s "$work/woke-$i" ] || fail "$i did not get in after the sleep"; done
 echo "answered after (ms, psql in the container included):$(for i in $FIRST; do printf ' %s=%s' "$i" "$(cat "$work/woke-$i")"; done)"
 ON_DB[pg]=$(pg_json "$PG" "$PG_DB" "$PG_VOL" 3 "$APPS"); push db
 wait_for "Postgres awake" 60 state_is db "$PG" running
-pass "4: seven instances of six apps woke it together, each read its own"
+pass "4: seven instances of six apps woke it together, each read its own; a session that was open all the time went on with its setting and its statement"
 
 # ---------------------------------------------------------------------------
 say "5. the agents of both nodes are replaced while the apps work"
 PG_PID=$(pid db "$PG"); ROUTER_PID=$(pid db "$ROUTER")
 for i in one umami; do (as_app "$i" "SELECT pg_sleep(25); SELECT who FROM mine" >"$work/long-$i" 2>&1) & done
+# Settings of an app's own, which Postgres shows nowhere: by a text, and by a function that no text tells of.
+# shellcheck disable=SC2016
+as_app docs 'CREATE FUNCTION enter(t text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN set_config($a$app.tenant$a$, t, false); END $$' || fail "a function"
+sessions umami 1 tenant "SET app.tenant = '5'; SELECT 'opened ' || count(*) FROM pg_settings WHERE name = 'app.tenant';" "SHOW app.tenant;" >"$work/tenant" 2>&1 &
+sessions docs 1 tenant "SELECT 'opened ' || enter('6');" "SHOW app.tenant;" >"$work/entered" 2>&1 &
 sleep 3
 (end=$((SECONDS + 20)); while [ "$SECONDS" -lt "$end" ]; do for i in $FIRST; do if own "$i"; then echo ok; else echo no; fi; done; done >"$work/steady" 2>&1) &
 for n in db node2; do nx "$n" pkill -TERM -x oxarium-node; done
+sleep 22
+go tenant-1 umami docs
 wait
+[ "$(xargs <"$work/tenant")" = "opened 0 5" ] && [ "$(xargs <"$work/entered")" = "opened 6 6" ] ||
+  fail "an app's own setting after 22 quiet seconds: $(cat "$work/tenant" "$work/entered")"
 ok=$(grep -cx ok "$work/steady" || true); no=$(grep -cvx ok "$work/steady" || true)
 echo "short sessions during the change: $ok served, $no lines that are not ok"
 [ "$no" = 0 ] && [ "$ok" -ge 12 ] || { sort "$work/steady" | uniq -c | head -10; fail "an app was not served during the change"; }
 for i in one umami; do [ "$(tail -n1 "$work/long-$i")" = "$i" ] || fail "the open session of $i ended: $(cat "$work/long-$i")"; done
 wait_for "the databases reported again" 60 all_ready "$PG"
 [ "$(pid db "$PG")" = "$PG_PID" ] && [ "$(pid db "$ROUTER")" = "$ROUTER_PID" ] || fail "Postgres or the router started again"
-pass "5: $ok of $ok short sessions served and two open ones kept over the change; Postgres and the router kept their processes"
+pass "5: $ok of $ok short sessions served and two open ones kept over the change; Postgres and the router kept their processes; settings of an app's own were still there after 22 quiet seconds"
 
 # ---------------------------------------------------------------------------
 say "6. a deployment: the new instance is faster than its route"
