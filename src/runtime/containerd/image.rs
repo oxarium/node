@@ -128,6 +128,46 @@ fn digests<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D:
     deserializer.deserialize_seq(Digests)
 }
 
+/// What an image may bring itself for its process: as much as the environment from the console may be.
+const MAX_PROCESS_BYTES: usize = 256 * 1024;
+
+/// A text of an environment or a command as the kernel counts it: with its end, and its place in the list.
+fn cost(text: &str) -> usize {
+    text.len() + 9
+}
+
+/// A list of texts. One that is too large by itself ([`ProcessConfig::check_size`]) is not held to its end.
+fn texts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<String>>, D::Error> {
+    struct Texts;
+
+    impl<'de> Visitor<'de> for Texts {
+        type Value = Option<Vec<String>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of texts")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let (mut texts, mut bytes) = (Vec::new(), 0);
+            while let Some(text) = entries.next_element::<String>()? {
+                bytes += cost(&text);
+                texts.push(text);
+                if bytes > MAX_PROCESS_BYTES {
+                    while entries.next_element::<IgnoredAny>()?.is_some() {}
+                    break;
+                }
+            }
+            Ok(Some(texts))
+        }
+    }
+
+    deserializer.deserialize_any(Texts)
+}
+
 /// The start of `text`, for an error message.
 pub(super) fn start(text: &str) -> String {
     text.chars().take(200).collect()
@@ -142,11 +182,11 @@ fn unreadable(what: &str, e: &serde_json::Error) -> String {
 pub struct ProcessConfig {
     #[serde(rename = "User", default)]
     pub user: Option<String>,
-    #[serde(rename = "Env", default)]
+    #[serde(rename = "Env", default, deserialize_with = "texts")]
     pub env: Option<Vec<String>>,
-    #[serde(rename = "Entrypoint", default)]
+    #[serde(rename = "Entrypoint", default, deserialize_with = "texts")]
     pub entrypoint: Option<Vec<String>>,
-    #[serde(rename = "Cmd", default)]
+    #[serde(rename = "Cmd", default, deserialize_with = "texts")]
     pub cmd: Option<Vec<String>>,
     #[serde(rename = "WorkingDir", default)]
     pub working_dir: Option<String>,
@@ -166,6 +206,21 @@ pub struct ImageConfig {
     pub config: Option<ProcessConfig>,
     #[serde(default)]
     rootfs: RootFs,
+}
+
+impl ProcessConfig {
+    /// Refuses an image that brings more for its process than a container may get. All of it goes into the
+    /// container's spec, which containerd holds and hands out with every answer about the container.
+    pub fn check_size(&self) -> Result<(), String> {
+        let lists = [&self.env, &self.entrypoint, &self.cmd].into_iter().flatten().flatten();
+        let texts = [&self.user, &self.working_dir, &self.stop_signal].into_iter().flatten();
+        if lists.chain(texts).map(|text| cost(text)).sum::<usize>() > MAX_PROCESS_BYTES {
+            return Err("image_env_too_large: what the image brings itself (its environment, entrypoint and command) \
+                        is larger than 256 KiB in total"
+                .to_owned());
+        }
+        Ok(())
+    }
 }
 
 impl ImageConfig {
@@ -391,6 +446,31 @@ mod tests {
             stop_signal: None,
         };
         assert_eq!(config.process(), expected);
+    }
+
+    #[test]
+    fn what_an_image_brings_for_its_process_has_a_limit() {
+        let parsed = |config: serde_json::Value| {
+            let bytes = serde_json::to_vec(&serde_json::json!({ "config": config })).unwrap_or_default();
+            ImageConfig::parse(&bytes).unwrap_or_else(|e| panic!("{e}")).process()
+        };
+        let env = |bytes: usize| vec![format!("A={}", "x".repeat(bytes - 2 - 9))];
+        assert_eq!(parsed(serde_json::json!({ "Env": env(MAX_PROCESS_BYTES) })).check_size(), Ok(()));
+        assert!(parsed(serde_json::json!({ "Env": env(MAX_PROCESS_BYTES + 1) })).check_size().is_err());
+        // All of it together.
+        let third = MAX_PROCESS_BYTES / 3;
+        let all = |more: usize| {
+            let config = serde_json::json!({ "Env": env(third), "Entrypoint": env(third), "Cmd": env(third + more) });
+            parsed(config).check_size()
+        };
+        assert_eq!(all(0), Ok(()));
+        assert!(all(2).is_err_and(|e| e.starts_with("image_env_too_large: ")));
+        assert!(parsed(serde_json::json!({ "WorkingDir": "/".repeat(MAX_PROCESS_BYTES) })).check_size().is_err());
+        // What is refused is not held.
+        let many = parsed(serde_json::json!({ "Cmd": vec![""; 1 << 20] }));
+        assert!(many.check_size().is_err());
+        assert_eq!(many.cmd.map(|cmd| cmd.len()), Some(MAX_PROCESS_BYTES / 9 + 1));
+        assert_eq!(ProcessConfig::default().check_size(), Ok(()));
     }
 
     #[test]

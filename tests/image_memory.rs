@@ -91,6 +91,15 @@ fn an_images_metadata_takes_about_its_length() {
         assert_eq!(layers.is_ok(), before.contains("history"), "{layers:?}");
         held(&format!("a configuration full of {one}"), &blob, kib);
     }
+    // What the image brings for its process: more than a container may get is refused, and not held to its end.
+    for list in ["Env", "Entrypoint", "Cmd"] {
+        for one in [r#""""#, r#""A=b""#] {
+            let blob = filled(&format!(r#"{{"config":{{"{list}":["#), one, "]}}");
+            let (config, kib) = most(|| ImageConfig::parse(&blob));
+            assert!(ok(config, list).process().check_size().is_err());
+            held(&format!("a configuration with {list} full of {one}"), &blob, kib);
+        }
+    }
     // That this would be seen: the first of them, read as any JSON.
     let blob = filled(&format!(r#"{named}"layers":["#), r#"{"":0}"#, "]}");
     let (_, kib) = most(|| serde_json::from_slice::<serde_json::Value>(&blob).is_ok());
