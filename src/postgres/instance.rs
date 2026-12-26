@@ -1372,6 +1372,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.fail(e);
             return;
         }
+        // A copy that is checked or downloaded needed the network for the backup only.
+        if d.spec.verifying()
+            && let Err(e) = self.ctx.network.cut(&c.id, self.address).await
+        {
+            self.boost = None;
+            self.fail(format!("cannot take the network away: {e}"));
+            return;
+        }
         if replaying && let Some(boost) = &mut self.boost {
             boost.settle(START_SETTLE);
         }

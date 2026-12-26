@@ -499,6 +499,13 @@ impl NetworkDriver for FakeNetwork {
         Ok(())
     }
 
+    async fn cut(&self, container_id: &str, _address: Ipv4Addr) -> Result<(), NetError> {
+        if let Ok(mut g) = self.attached.lock() {
+            g.remove(container_id);
+        }
+        Ok(())
+    }
+
     async fn set_rules(&self, rules: &InstanceRules) -> Result<(), NetError> {
         if let Ok(mut g) = self.rules.lock() {
             *g = Some(rules.clone());
