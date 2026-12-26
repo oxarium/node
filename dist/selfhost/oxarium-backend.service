@@ -31,8 +31,10 @@ OOMScoreAdjust=-300
 MemoryLow=48M
 # What an attack may make it use at the most, and some MiB to spare. Requests of strangers with long heads and bodies,
 # long answers that nobody takes, long bodies that come slowly, sign-ups, and passwords that are hashed, all at the same
-# moment (oxarium/backend, tests/bodies.rs): 359 MiB on four cores, 350 on two. In normal use it stays under 100.
-MemoryMax=416M
+# moment (oxarium/backend, tests/bodies.rs): 359 MiB on four cores, 350 on two. To that comes what the kernel keeps of
+# bodies that nobody reads yet, and that grows with the server's memory (net.ipv4.tcp_mem): 45 MiB of 1 GB, 180 of 4. So
+# the limit is a part of it: 430 MiB of 1 GB. In normal use it stays under 100.
+MemoryMax=45%
 TasksMax=256
 LimitNOFILE=65536
 UMask=0077
