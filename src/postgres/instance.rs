@@ -984,7 +984,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.next_tick = Instant::now() + Duration::from_secs(1);
                 self.files_dirty = true;
             }
-            _ if self.persisted.sleeping => self.set(Phase::Sleeping, None),
+            _ if self.persisted.sleeping => {
+                // Not only with its next turn, up to a day from now: the agent before may be one
+                // that said nothing.
+                if !self.backup_needed_while_sleeping() {
+                    self.persisted.report.backup_unchanged_at = Some(OffsetDateTime::now_utc());
+                }
+                self.set(Phase::Sleeping, None);
+            }
             _ if self.persisted.stopped => self.set(Phase::Stopped, None),
             _ => self.set(Phase::Pending, None),
         }
