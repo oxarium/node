@@ -20,6 +20,10 @@ x-dataplane-env: &dataplane-env
   OXARIUM_NODE_LOG_LEVEL: ${OXARIUM_NODE_LOG_LEVEL:-info}
   OXARIUM_NODE_INSECURE_REGISTRIES: oxarium-registry:5000
   OXARIUM_NODE_INSTANCE_HOSTS: oxarium-s3=${OXARIUM_S3_ADDRESS:-127.0.0.1}
+  # Log chunks: the fake control plane's admin listener stands in for the
+  # bucket (plain HTTP); chunks close after 5 s instead of 60.
+  OXARIUM_NODE_INSECURE_UPLOAD_HOSTS: fakecp:8491
+  OXARIUM_NODE_LOG_CHUNK_SECONDS: "5"
 
 x-dataplane-node: &dataplane-node
   image: oxarium-nodes/node:dev
@@ -40,6 +44,7 @@ services:
       - --host=fakecp
       - --report-interval=5
       - --service-cert-ttl=${FAKECP_SERVICE_CERT_TTL:-86400}
+      - --upload-base=http://fakecp:8491
 
   node1:
     networks: [oxarium-fleet, oxarium_default]

@@ -420,14 +420,18 @@ n1=$(connected); read -r own1 shared1 kernel1 <<<"$(weigh)"
 go all-1 "${!OPENS[@]}"
 wait_for "their work" 90 all_said worked
 n2=$(connected); read -r own2 shared2 kernel2 <<<"$(weigh)"
-# And three that rest for themselves, with 0, 20 and 100 statements of a driver's.
+# And three of each of two apps that go on one after the other, with 0, 20 and 100 statements of a driver's: umami's database
+# has the large schema.
 prepare() { for i in $(seq "$1"); do echo "SELECT * FROM t$((i % 40 + 1)) WHERE id = \$1 AND $i > 0 \\parse s$i"; done; echo "SELECT 'opened';"; }
 ONCE="\\timing on
 SELECT 1;
 SELECT 1;
 \\timing off
 SELECT 'went on';"
-for n in 0 20 100; do sessions docs 1 "rest$n" "$(prepare "$n")" "$ONCE" "$ONCE" "SELECT 4711;" >"$work/rest$n" 2>&1 & done
+ALONE="docs umami"
+for a in $ALONE; do for n in 0 20 100; do
+  sessions "$a" 1 "rest-$a-$n" "$(prepare "$n")" "$ONCE" "$ONCE" "SELECT 4711;" >"$work/rest-$a-$n" 2>&1 &
+done; done
 from=$SECONDS
 wait_for "no connection left under the open sessions" 150 none
 rested=$((SECONDS - from))
@@ -446,9 +450,15 @@ refused "a connection above the 100, while those rest" 'too many connections for
 own one && own umami || fail "the others are held up"
 took() { awk '$1 == "Time:" { print $2 }' "$@"; }
 once() { # number of the time, what it finds
-  for n in 0 20 100; do go "rest$n-$1" docs; wait_for "the session with $n statements" 20 said "rest$n" 'went on' "$1"; done
-  echo "  a session goes on, $2 (ms, its first statement and the next one):$(for n in 0 20 100; do
-    printf ' with %s statements %s;' "$n" "$(took "$work/rest$n" | tail -n2 | xargs)"; done)"
+  local a n
+  for a in $ALONE; do
+    for n in 0 20 100; do
+      go "rest-$a-$n-$1" "$a"
+      wait_for "the session of $a with $n statements" 20 said "rest-$a-$n" 'went on' "$1"
+    done
+    echo "  a session of $a goes on, $2 (ms, its first statement and the next one):$(for n in 0 20 100; do
+      printf ' with %s statements %s;' "$n" "$(took "$work/rest-$a-$n" | tail -n2 | xargs)"; done)"
+  done
 }
 once 1 "on a new connection"
 sleep 14
@@ -457,16 +467,17 @@ go all-2 "${!OPENS[@]}"
 wait_for "all $all with their 20 statements" 60 all_said 'again 20'
 echo "  all $all go on at once (ms): $(took "$work"/open-* | sort -n | awk '{ v[NR] = $1 } END { print "half within " v[int((NR + 1) / 2)] ", the last " v[NR] }')"
 go all-3 "${!OPENS[@]}"
-for n in 0 20 100; do go "rest$n-3" docs; done
+for a in $ALONE; do for n in 0 20 100; do go "rest-$a-$n-3" "$a"; done; done
 for i in "${!OPENS[@]}"; do wait_for "the sessions of $i ended" 60 said "open-$i" 4711 "${OPENS[$i]}"; done
 wait
 [ "$(nx db cat "/sys/fs/cgroup/oxarium/$(cid db "$PG")/memory.events" | awk '$1 == "oom_kill" { print $2 }')" = 0 ] || fail "Postgres ran out of memory"
 # How long the router's question took, from the app's last word to the answer of what it leaves.
-sleep 6
+sleep 12
 router_log >"$work/router"
+[ "$(grep -c 'a session rests' "$work/router")" -ge "$all" ] || fail "the log of the router is not whole"
 for a in $APPS; do for n in 0 20 100; do
   jq -Rr --arg r "${NAME[$a]}" --argjson n "$n" 'fromjson? | .fields // . | select(.message == "a session rests" and .role == $r and .statements == $n) | .took_us' "$work/router" |
-    sort -n | awk -v a="$a" -v n="$n" '{ v[NR] = $1 } END { if (NR) printf "  %s, %d statements: %d rests, the look took %.1f ms in the middle, %.1f at most\n", a, n, NR, v[int((NR + 1) / 2)] / 1000, v[NR] / 1000 }'
+    sort -n | awk -v a="$a" -v n="$n" '{ v[NR] = $1 } END { if (NR) printf "  %s, %d statements: %d rests, the look took %.1f ms at least, %.1f in the middle, %.1f at most\n", a, n, NR, v[1] / 1000, v[int((NR + 1) / 2)] / 1000, v[NR] / 1000 }'
 done; done
 as_app umami "DROP SCHEMA big CASCADE" >/dev/null 2>&1 || fail "the large schema stays"
 pass "3: $all sessions of six apps at once; quiet for a while they hold no connection and no memory, and each goes on with its 20 statements; session 101 of an app is refused"
@@ -652,7 +663,7 @@ pass "11: many was locked with its data kept, then dropped by name; the others s
 say "12. no secret in a log or a report"
 for n in db node2; do docker logs "oxarium-nodes-$n-1" >>"$work/logs" 2>&1; node_json "${NODE[$n]}" | jq -c .last_report >>"$work/logs"; done
 router_log >"$work/router"
-[ -s "$work/router" ] || fail "no log of the router"
+[ "$(grep -c 'a session rests' "$work/router")" -ge "$all" ] || fail "the log of the router is not whole"
 cat "$work/router" >>"$work/logs"
 for a in $APPS; do
   for secret in $(jq -r '.verifier, .client_key, .scram.stored_key, .scram.server_key' <<<"${ROLE_KEYS[$a]}") $(jq -r '.client_key, .scram.stored_key' <<<"${CLIENT_KEYS[$a]}"); do
