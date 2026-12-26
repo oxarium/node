@@ -1404,6 +1404,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     Err("unsupported_operation".to_owned())
                 }
                 OperationKind::Invalid(message) => Err(format!("invalid_operation: {message}")),
+                OperationKind::Disks(_) => Err("unsupported_operation".to_owned()),
                 _ if expired => Err("deadline_exceeded".to_owned()),
                 OperationKind::InstanceRestart { instance_id } if self.apps.contains_key(instance_id) => {
                     match self.dispatch_app(&op.id, instance_id, AppOp::Restart) {

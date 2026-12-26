@@ -20,6 +20,11 @@ fn main() -> ExitCode {
         }
     };
     match command {
+        Command::Disks => {
+            // What it says goes to the agent's log.
+            let _ = oxarium_node::telemetry::init(oxarium_node::telemetry::LogFormat::Pretty, "warn,oxarium_node=info");
+            oxarium_node::disks::program::main()
+        }
         Command::Help => {
             print!("{}", cli::USAGE);
             ExitCode::SUCCESS

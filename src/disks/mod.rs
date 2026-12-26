@@ -8,6 +8,8 @@
 //! - [`look`], [`file`], [`attributes`]: the disks, name by name, and what is in a file.
 //! - [`old`]: a list that a look goes along with.
 //! - [`backup`], [`clean`], [`restore`]: what a set is for.
+//! - [`program`]: all of that as a program of its own, which does what an [`order`] says, at its
+//!   [`pace`], with a set in a [`bucket`].
 //!
 //! What it holds in memory does not grow with the disks: lists are read and written name by name, and
 //! only packs have their names kept.
@@ -18,13 +20,17 @@ use std::str::FromStr;
 
 mod attributes;
 pub mod backup;
+pub mod bucket;
 pub mod clean;
 mod file;
 pub mod list;
 mod look;
 pub mod object;
 mod old;
+pub mod order;
+pub mod pace;
 mod packs;
+pub mod program;
 pub mod restore;
 pub mod set;
 pub mod store;

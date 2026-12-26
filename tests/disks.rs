@@ -18,6 +18,7 @@ use nix::unistd::{Pid, geteuid};
 use oxarium_node::disks::backup::{self, App};
 use oxarium_node::disks::clean::{self, Keep};
 use oxarium_node::disks::object::Key;
+use oxarium_node::disks::pace::Progress;
 use oxarium_node::disks::restore;
 use oxarium_node::disks::set::Set;
 use oxarium_node::disks::store::{Body, Store};
@@ -285,6 +286,15 @@ fn id(seconds: u64, n: u64) -> Id {
     text.parse().unwrap_or_else(|()| panic!("{text} is no id"))
 }
 
+/// Nobody looks at how far they are.
+fn bring_back(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path) -> Result<restore::Restored, Error> {
+    restore::run(set, id, disks, work, &Progress::default())
+}
+
+fn check(set: &Set<'_>, id: Option<Id>, work: &Path) -> Result<restore::Found, Error> {
+    restore::check(set, id, work, &Progress::default())
+}
+
 /// An app with its disks, and the storage for its backups.
 struct World {
     dir: PathBuf,
@@ -332,6 +342,8 @@ impl World {
             key: &self.key,
             work: &self.work(),
             reserve: 0,
+            pace: None,
+            progress: &Progress::default(),
         };
         backup::run(&order, &self.shelf, app)
     }
@@ -351,7 +363,7 @@ impl World {
         let names: Vec<_> = self.disks.iter().map(|disk| disk.name.as_str()).collect();
         let new = disks(there.path(), &names);
         let id = id.parse().unwrap_or_else(|()| panic!("{id} is no id"));
-        ok(restore::run(&self.set(), Some(id), &new, &there.path().join("work")), "a restore");
+        ok(bring_back(&self.set(), Some(id), &new, &there.path().join("work")), "a restore");
         for (disk, expected) in new.iter().zip(expected) {
             let differ = differences(expected, &tree(&disk.path));
             assert!(differ.is_empty(), "{id}, {}: {}", disk.name, differ.join("\n"));
@@ -455,7 +467,7 @@ fn whatever_is_on_a_disk_comes_back() {
     assert_eq!(counts, [("./uploads", 5000, 0, 0), ("data", 18, 4, 1), ("empty", 0, 0, 0)]);
     assert_eq!(w.trees(), expected, "reading has changed something");
     w.compare(&done.id, &expected);
-    let found = ok(restore::check(&w.set(), None, &w.work()), "a check");
+    let found = ok(check(&w.set(), None, &w.work()), "a check");
     assert_eq!((found.id, found.damaged), (done.id, vec![]));
     make_removable(&w.dir);
 }
@@ -634,7 +646,7 @@ fn many_days_of_changes_come_back_each() {
     for (id, trees) in &had {
         w.compare(id, trees);
     }
-    let found = ok(restore::check(&w.set(), None, &w.work()), "a check");
+    let found = ok(check(&w.set(), None, &w.work()), "a check");
     assert!(found.damaged.is_empty(), "{:?}", found.damaged);
     println!("{} backups in {} bytes, {most} at the most", had.len(), w.shelf.bytes());
     // Nothing is left that no backup needs.
@@ -752,13 +764,11 @@ fn an_app_that_cannot_wait_has_a_backup_that_says_so() {
         });
         let done = ok(done, "a backup");
         assert_eq!((done.whole, app.stops), (false, 3));
-        let there = ok(
-            restore::check(&w.set(), Some(done.id.parse().unwrap_or_else(|()| panic!("no id"))), &w.work()),
-            "a check",
-        );
+        let there =
+            ok(check(&w.set(), Some(done.id.parse().unwrap_or_else(|()| panic!("no id"))), &w.work()), "a check");
         assert!(there.damaged.is_empty(), "{:?}", there.damaged);
         // Whoever asks for the newest one gets the newest whole one.
-        let there = ok(restore::check(&w.set(), None, &w.work()), "a check");
+        let there = ok(check(&w.set(), None, &w.work()), "a check");
         assert_eq!(there.id, whole.id);
         // It does not push out a whole one, however old that is.
         w.now += 400 * DAY;
@@ -855,7 +865,7 @@ fn files_that_belong_together_fit_each_other() {
             assert!(done.whole);
             let there = ok(tempfile::tempdir(), "a directory");
             let new = disks(there.path(), &["data"]);
-            ok(restore::run(&w.set(), None, &new, &there.path().join("work")), "a restore");
+            ok(bring_back(&w.set(), None, &new, &there.path().join("work")), "a restore");
             fit += usize::from(in_step(&new[0].path));
             w.now += DAY;
         }
@@ -1111,7 +1121,7 @@ fn killed_at_any_moment_it_goes_on() {
         w.compare(&done.id, &w.trees());
         w.now += DAY / 2;
         ok(clean::run(&w.set(), Keep { days: 3, weeks: 1 }, w.now as i64), "deleting");
-        let found = ok(restore::check(&w.set(), None, &w.work()), "a check");
+        let found = ok(check(&w.set(), None, &w.work()), "a check");
         assert!(found.damaged.is_empty(), "{:?}", found.damaged);
     }
     println!("{killed} were killed, {done} were done before that");
@@ -1147,7 +1157,7 @@ fn one_changed_byte_anywhere_is_found() {
             found_in(&w, &name, "gone");
         }
         ok(fs::write(&path, &good), "an object");
-        let found = ok(restore::check(&w.set(), None, &w.dir.join("check")), "a check");
+        let found = ok(check(&w.set(), None, &w.dir.join("check")), "a check");
         assert!(found.damaged.is_empty(), "{:?}", found.damaged);
     }
 }
@@ -1155,7 +1165,7 @@ fn one_changed_byte_anywhere_is_found() {
 fn found_in(w: &World, name: &str, what: &str) {
     // Without a list from before.
     let _ = fs::remove_file(w.dir.join("check/list"));
-    match restore::check(&w.set(), None, &w.dir.join("check")) {
+    match check(&w.set(), None, &w.dir.join("check")) {
         Ok(found) => {
             assert!(!found.damaged.is_empty(), "{name}, {what}: nothing was found");
             assert!(found.damaged.iter().all(|(object, _)| object == name), "{name}, {what}: {:?}", found.damaged);
@@ -1221,13 +1231,13 @@ fn a_restore_fills_empty_disks_only_and_those_that_were_asked_for() {
     let there = ok(tempfile::tempdir(), "a directory");
     let work = there.path().join("work");
     let new = disks(there.path(), &["uploads", "not in the backup"]);
-    let done = ok(restore::run(&w.set(), None, &new, &work), "a restore");
+    let done = ok(bring_back(&w.set(), None, &new, &work), "a restore");
     assert_eq!(done.summary.id, first.id);
     assert_eq!(tree(&new[0].path), tree(&w.disks[1].path));
     assert!(ok(fs::read_dir(&new[1].path), "a disk").next().is_none());
 
     let code = |set: &Set<'_>, id: Option<Id>, disks: &[Disk]| {
-        restore::run(set, id, disks, &work).map(|_| ()).map_err(|e| e.code())
+        bring_back(set, id, disks, &work).map(|_| ()).map_err(|e| e.code())
     };
     assert_eq!(code(&w.set(), None, &new), Err("not_empty"));
     assert_eq!(code(&w.set(), Some(id(BEGIN, 999)), &new[1..]), Err("no_backup"));
@@ -1247,7 +1257,7 @@ fn a_backup_after_a_restore_sends_nothing() {
     w.now += DAY;
     w.backup();
     let new = disks(&w.dir.join("restored"), &["data"]);
-    ok(restore::run(&w.set(), first.id.parse().ok(), &new, &w.work()), "a restore");
+    ok(bring_back(&w.set(), first.id.parse().ok(), &new, &w.work()), "a restore");
     w.disks = new;
     w.now += DAY;
     let stored = w.shelf.stored.load(SeqCst);
@@ -1272,6 +1282,8 @@ fn the_reserve_of_the_server_is_left_alone() {
         key: &w.key,
         work: &w.work(),
         reserve: u64::MAX,
+        pace: None,
+        progress: &Progress::default(),
     };
     let error = backup::run(&order, &w.shelf, &mut Nobody::default()).map(|_| ()).map_err(|e| e.code());
     assert_eq!(error, Err("no_room"));
@@ -1351,14 +1363,14 @@ fn two_hundred_thousand_files() {
         }
     }
     let since = Instant::now();
-    let done = ok(restore::check(&w.set(), None, &w.work()), "a check");
+    let done = ok(check(&w.set(), None, &w.work()), "a check");
     assert!(done.damaged.is_empty() && done.blocks >= 190_000, "{done:?}");
     println!("the check took {:.1} s", since.elapsed().as_secs_f64());
     w.now += 9 * DAY;
     let last = w.backup();
     let new = disks(&w.dir.join("new"), &["data"]);
     let since = Instant::now();
-    ok(restore::run(&w.set(), last.id.parse().ok(), &new, &w.work()), "a restore");
+    ok(bring_back(&w.set(), last.id.parse().ok(), &new, &w.work()), "a restore");
     println!("the restore took {:.1} s", since.elapsed().as_secs_f64());
     let differ = differences(&w.trees()[0], &tree(&new[0].path));
     assert!(differ.is_empty(), "{}", differ.join("\n"));
@@ -1483,7 +1495,7 @@ fn stored_backups_come_back() {
     assert_eq!(ids.len(), 2);
     for id in ids {
         let new = disks(&there.path().join(id.to_string()), &["data", "uploads"]);
-        let done = ok(restore::run(&set, Some(id), &new, &there.path().join("work")), "a restore");
+        let done = ok(bring_back(&set, Some(id), &new, &there.path().join("work")), "a restore");
         assert_eq!((done.summary.id, done.left_out), (id.to_string(), 0));
         let mut found = BTreeMap::new();
         for disk in &new {
@@ -1513,7 +1525,7 @@ fn stored_backups_come_back() {
         }
         let differ = differences(&wanted, &found);
         assert!(differ.is_empty(), "{id}: {}", differ.join("\n"));
-        let found = ok(restore::check(&set, Some(id), &there.path().join("work")), "a check");
+        let found = ok(check(&set, Some(id), &there.path().join("work")), "a check");
         assert!(found.damaged.is_empty(), "{:?}", found.damaged);
     }
 }

@@ -18,6 +18,7 @@ use super::file::sha256;
 use super::list::{self, Block, Checked, DISK, Is, Node, Tree};
 use super::look::{self, DIRECTORY};
 use super::object::{self, Opener, SALT};
+use super::pace::{Phase, Progress};
 use super::set::Set;
 use super::summary::Summary;
 use super::{Disk, Error, Id, attributes};
@@ -191,11 +192,17 @@ pub struct Found {
 }
 
 /// Reads and opens every block of a backup, and writes nothing.
-pub fn check(set: &Set<'_>, id: Option<Id>, work: &Path) -> Result<Found, Error> {
+pub fn check(set: &Set<'_>, id: Option<Id>, work: &Path, progress: &Progress) -> Result<Found, Error> {
+    progress.begin(Phase::Checking, 0);
     let summary = find(set, id)?;
+    progress.begin(Phase::Checking, summary.packs.iter().map(|pack| pack.used).sum());
     let mut entries = open(set, &summary, work)?;
     let mut fetch = Fetch::new(set);
     let damaged = Mutex::new(Vec::new());
+    let good = |piece: &Piece, _: &[u8]| {
+        progress.add(piece.block.sealed.into());
+        Ok(())
+    };
     let wrong = |e| match e {
         Error::Damaged { object, place } => {
             if let Ok(mut damaged) = damaged.lock()
@@ -219,11 +226,11 @@ pub fn check(set: &Set<'_>, id: Option<Id>, work: &Path) -> Result<Found, Error>
         };
         for block in blocks {
             if fetch.add(Piece { block, file: 0, at: 0 }) {
-                fetch.all(&|_, _| Ok(()), &wrong)?;
+                fetch.all(&good, &wrong)?;
             }
         }
     }
-    fetch.all(&|_, _| Ok(()), &wrong)?;
+    fetch.all(&good, &wrong)?;
     let mut damaged = damaged.into_inner().unwrap_or_default();
     damaged.sort_unstable();
     Ok(Found { id: summary.id, blocks: fetch.blocks, bytes_read: fetch.read.into_inner(), damaged })
@@ -238,8 +245,10 @@ pub struct Restored {
 }
 
 /// Fills these disks, which are empty, from a backup. One that the backup does not have stays empty.
-pub fn run(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path) -> Result<Restored, Error> {
+pub fn run(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path, progress: &Progress) -> Result<Restored, Error> {
+    progress.begin(Phase::Restoring, 0);
     let summary = find(set, id)?;
+    progress.begin(Phase::Restoring, summary.bytes);
     let mut entries = open(set, &summary, work)?;
     let mut roots = Vec::new();
     for disk in disks {
@@ -250,7 +259,8 @@ pub fn run(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path) -> Result
         roots.push((disk, OwnedFd::from(File::open(&disk.path).map_err(broken)?)));
     }
     let (open, files, links) = (Vec::new(), Vec::new(), Vec::new());
-    let mut restore = Restore { fetch: Fetch::new(set), open, skipped: 0, files, at: 0, links, left_out: 0 };
+    let fetch = Fetch::new(set);
+    let mut restore = Restore { fetch, progress, open, skipped: 0, files, at: 0, links, left_out: 0 };
     while let Some(is) = entries.entry().map_err(|e| list::error(&summary.list.name, e))? {
         match is {
             Is::Pack(pack) => restore.fetch.packs.push(pack),
@@ -270,6 +280,7 @@ pub fn run(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path) -> Result
 
 struct Restore<'a> {
     fetch: Fetch<'a>,
+    progress: &'a Progress,
     /// The open directories of a tree, and what they are to become.
     open: Vec<(OwnedFd, Node)>,
     /// How many directories are open in a tree that nobody asked for.
@@ -403,8 +414,9 @@ impl Restore<'_> {
 
     /// Fetches and writes what the files wait for. `more`: there may be more for the last one.
     fn write(&mut self, more: bool) -> Result<(), Error> {
-        let files = &self.files;
+        let (files, progress) = (&self.files, self.progress);
         let put = |piece: &Piece, content: &[u8]| {
+            progress.add(content.len() as u64);
             files[piece.file].0.write_all_at(content, piece.at).map_err(|e| Error::disk("writing a file", e))
         };
         self.fetch.all(&put, &Err)?;

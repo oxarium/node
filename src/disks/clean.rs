@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::packs::Name;
 use super::set::{LISTS, Set};
 use super::summary::{self, Summary};
@@ -12,7 +14,8 @@ const DAY: i64 = 86_400;
 const AT_ONCE: usize = 3;
 
 /// How long backups are kept.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Keep {
     /// Every backup of the last days.
     pub days: u32,

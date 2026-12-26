@@ -23,6 +23,7 @@ use super::list::{self, BLOCKS, Block, Blocks, DISK, End, Entries, Is, Node, Out
 use super::look::{self, DIRECTORY, FILE, MAX_DEPTH, Names};
 use super::object::{self, Key};
 use super::old::{Old, Was};
+use super::pace::{Pace, Phase, Progress};
 use super::packs::{self, Packs};
 use super::set::{Inventory, LISTS, Set};
 use super::store::{Body, Store};
@@ -59,6 +60,9 @@ pub struct Order<'a> {
     pub work: &'a Path,
     /// This much stays free there.
     pub reserve: u64,
+    /// How fast the disks are read while the app runs.
+    pub pace: Option<&'a Pace>,
+    pub progress: &'a Progress,
 }
 
 /// Who writes to the disks.
@@ -172,6 +176,7 @@ struct Still {
 impl Run<'_> {
     fn all(&mut self, app: &mut dyn App, last: Option<(Summary, File)>) -> Result<Summary, Error> {
         let (last, list) = last.map_or((None, None), |(summary, list)| (Some(summary), Some(list)));
+        self.order.progress.begin(Phase::Reading, last.as_ref().map_or(0, |last| last.bytes));
         let leftovers = self.leftovers()?;
         let mut olds = Vec::new();
         for path in &leftovers {
@@ -210,11 +215,13 @@ impl Run<'_> {
             let aside = Aside { file: BufWriter::new(self.work("aside")?) };
             // Without a name it goes with this run, however that ends.
             fs::remove_file(self.order.work.join("aside")).map_err(|e| Error::disk("the content put aside", e))?;
+            self.order.progress.phase(Phase::StandingStill);
             let stopped = Stopped::new(app)?;
             let (moment, since) = (OffsetDateTime::now_utc(), Instant::now());
             let still = Still { until: stopped.until, aside };
             let (list, looked) = self.keeping(draft, still)?;
             let stood_still = stopped.go_on()?;
+            self.order.progress.phase(Phase::Reading);
             draft = match looked {
                 Some(looked) if stood_still => return self.store(looked, moment, true, since.elapsed()),
                 _ => list,
@@ -313,7 +320,10 @@ impl Run<'_> {
             compared,
             packs: &mut self.packs,
             to: still.map_or(To::Packs(&mut self.writer), |still| To::Aside(still.aside)),
-            putting: Duration::ZERO,
+            waiting: Duration::ZERO,
+            // While the app stands still nothing waits.
+            pace: self.order.pace.filter(|_| until.is_none()),
+            progress: self.order.progress,
             until,
             began: began.duration_since(UNIX_EPOCH).unwrap_or_default(),
             out: Out::new(BufWriter::with_capacity(256 << 10, file)),
@@ -336,8 +346,8 @@ impl Run<'_> {
             }
             Err(e) => return Err(e),
         };
-        let Look { out, to, changed, differs, read, reading, putting, .. } = look;
-        let reading = reading.saturating_sub(putting);
+        let Look { out, to, changed, differs, read, reading, waiting, .. } = look;
+        let reading = reading.saturating_sub(waiting);
         let aside = match to {
             To::Packs(_) => None,
             To::Aside(aside) => Some(aside.file.into_inner().map_err(|e| broken(e.into_error()))?.file),
@@ -391,6 +401,8 @@ impl Run<'_> {
         let mut out = Out::new(sealed.map_err(broken)?);
         let mut aside = draft.aside.map(BufReader::new);
         if let Some(aside) = &mut aside {
+            let length = aside.stream_position().map_err(broken)?;
+            self.order.progress.begin(Phase::Sending, length);
             aside.rewind().map_err(broken)?;
         }
         let mut entries = Entries::new(BufReader::with_capacity(256 << 10, draft.file));
@@ -415,6 +427,7 @@ impl Run<'_> {
                     (None, Some(aside)) => {
                         self.buffer.resize(block.length as usize, 0);
                         aside.read_exact(&mut self.buffer).map_err(broken)?;
+                        self.order.progress.add(u64::from(block.length));
                         let hash = std::mem::take(&mut block.sha256);
                         *block =
                             Block { skipped: block.skipped, ..self.writer.put(&mut self.packs, &self.buffer, hash)? };
@@ -567,9 +580,12 @@ struct Look<'r, 'a> {
     changed: bool,
     differs: bool,
     read: u64,
-    /// How long that took, with the time for `putting` new content where it belongs.
+    /// How long that took, with the time for putting new content where it belongs and for keeping to
+    /// the pace: that is `waiting`.
     reading: Duration,
-    putting: Duration,
+    waiting: Duration,
+    pace: Option<&'r Pace>,
+    progress: &'r Progress,
     count: End,
     left_out: u64,
     /// The numbers of files with several names, by their inodes.
@@ -662,6 +678,7 @@ impl Look<'_, '_> {
         let mut open = vec![Names::of(root).map_err(broken)?];
         while let Some(names) = open.last_mut() {
             self.in_time()?;
+            self.progress.reached(self.count.bytes);
             let Some((name, found)) = names.next().map_err(broken)? else {
                 open.pop();
                 for old in &mut self.olds {
@@ -838,7 +855,8 @@ impl Look<'_, '_> {
                         continue;
                     }
                     let hash = sha256(self.buffer);
-                    block = self.to.put(self.packs, self.buffer, hash, &mut self.putting)?;
+                    block = self.to.put(self.packs, self.buffer, hash, &mut self.waiting)?;
+                    self.waiting += keep_to(self.pace, self.buffer.len());
                     self.reading += since.elapsed();
                 }
                 entry.push(&mut self.out, self.packs, place, block)?;
@@ -902,25 +920,27 @@ impl Look<'_, '_> {
                 }
             }
         };
-        let (to, out, read, putting) = (&mut self.to, &mut self.out, &mut self.read, &mut self.putting);
-        let until = self.until;
+        let (to, out, read, waiting) = (&mut self.to, &mut self.out, &mut self.read, &mut self.waiting);
+        let (until, pace) = (self.until, self.pace);
         let mut each = |at, now: Now<'_>| {
             if until.is_some_and(|until| Instant::now() >= until) {
                 return Err(Error::Late);
             }
             let packs = &mut packs.borrow_mut();
             has += 1;
-            let (block, content) = match now {
-                Now::Same(block, content) if block.pack > 0 => (block, content),
-                Now::Same(block, content) => (to.put(packs, content, block.sha256, putting)?, content),
-                Now::New(content, sha256) => {
-                    *read += content.len() as u64;
-                    let block = to.put(packs, content, sha256, putting)?;
-                    return entry.push(out, packs, at, block);
+            let (block, length) = match now {
+                Now::Same(block, content) if block.pack > 0 => {
+                    kept += 1;
+                    (block, content.len())
                 }
+                Now::Same(block, content) => {
+                    kept += 1;
+                    (to.put(packs, content, block.sha256, waiting)?, content.len())
+                }
+                Now::New(content, sha256) => (to.put(packs, content, sha256, waiting)?, content.len()),
             };
-            kept += 1;
-            *read += content.len() as u64;
+            *read += length as u64;
+            *waiting += keep_to(pace, length);
             entry.push(out, packs, at, block)
         };
         let size = file::read(&file, size, in_place, &mut next, self.buffer, &mut each)?;
@@ -931,6 +951,15 @@ impl Look<'_, '_> {
         self.differs = true;
         Ok(true)
     }
+}
+
+/// Waits until so many bytes may have been read. Returns how long that was.
+fn keep_to(pace: Option<&Pace>, bytes: usize) -> Duration {
+    let wait = pace.map_or(Duration::ZERO, |pace| pace.wait(bytes));
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+    wait
 }
 
 /// A directory on the same file system as the top of its disk.
