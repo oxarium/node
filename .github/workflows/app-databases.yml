@@ -1,0 +1,52 @@
+name: app databases
+# One Postgres for all apps of a workspace, on real nodes with the real router
+# (dev/e2e-app-databases.sh).
+on:
+  push:
+    branches: ["ci/apps-postgres"]
+  workflow_dispatch:
+    inputs:
+      router_ref:
+        description: Branch or commit of oxarium/router
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-databases-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  e2e:
+    name: Five apps on one Postgres
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: node
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: oxarium/router
+          ref: ${{ inputs.router_ref || 'ci/apps-postgres' }}
+          path: router
+      - name: Toolchain (pinned) and musl
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
+          rustup default "$RUST_VERSION"
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          sudo modprobe wireguard
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            node
+            router
+      - run: git -C router log -1 --format='router %h %s'
+      - name: Five apps on one Postgres
+        run: ROUTER_DIR=../router dev/e2e-app-databases.sh
+        working-directory: node
