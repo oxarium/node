@@ -89,7 +89,10 @@ state_is() { [ "$(inst "$1" "$2" | jq -r .state)" = "$3" ]; }
 gone() { [ -z "$(inst "$1" "$2")" ] && [ -z "$(cid "$1" "$2")" ]; }
 cid() { nx "$1" ctr -n oxarium containers ls -q | grep "^i-$2-g" | tail -n1 || true; }
 pid() { nx "$1" ctr -n oxarium tasks ls | awk -v c="i-$2-g" 'index($1, c) == 1 && $3 == "RUNNING" { print $2 }'; }
-router_log() { nx db sh -c "cat /var/log/oxarium-node/i-$ROUTER-g1.std*.log"; }
+# What the router wrote: the agent collects it, so it is with the control plane or in the agent's spool.
+router_log() {
+  { api "$ADMIN/admin/logs/lines/$ROUTER" | jq -c '.[]'; nx db cat "/var/lib/oxarium-node/logs/spool/$ROUTER.ndjson" 2>/dev/null || true; } | jq -r .line
+}
 
 # The keys of a password, as Postgres and the routes want them.
 keys() {
@@ -504,13 +507,14 @@ pass "11: many was locked with its data kept, then dropped by name; the others s
 # ---------------------------------------------------------------------------
 say "12. no secret in a log or a report"
 for n in db node2; do docker logs "oxarium-nodes-$n-1" >>"$work/logs" 2>&1; node_json "${NODE[$n]}" | jq -c .last_report >>"$work/logs"; done
-router_log >>"$work/logs"
+router_log >"$work/router"
+[ -s "$work/router" ] || fail "no log of the router"
+cat "$work/router" >>"$work/logs"
 for a in $APPS; do
   for secret in $(jq -r '.verifier, .client_key, .scram.stored_key, .scram.server_key' <<<"${ROLE_KEYS[$a]}") $(jq -r '.client_key, .scram.stored_key' <<<"${CLIENT_KEYS[$a]}"); do
     if grep -qF -- "$secret" "$work/logs"; then fail "a secret of $a is in a log or a report"; fi
   done
 done
-[ -s "$work/logs" ] || fail "no logs"
-echo "router: $(router_log | jq -Rr 'fromjson? | [.level, .message] | join(" ")' | sort | uniq -c | sort -rn | head -12)"
-pass "12: no verifier and no key in $(wc -c <"$work/logs") bytes of agents' and router's logs and reports"
+echo "router: $(jq -Rr 'fromjson? | [.level, .fields.message // .message] | join(" ")' "$work/router" | sort | uniq -c | sort -rn | head -12)"
+pass "12: no verifier and no key in $(wc -c <"$work/logs") bytes of logs and reports, $(wc -l <"$work/router") lines of the router with them"
 summary
