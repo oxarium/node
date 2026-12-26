@@ -363,6 +363,39 @@ async fn an_app_that_does_not_run_as_root_can_read_its_etc_files() {
     until(&s, "gone", |v| v.phase == Phase::Gone).await;
 }
 
+/// `/run` is empty after a restart of the server: the files of a spec are written before every start.
+#[tokio::test]
+async fn files_of_the_spec_are_there_at_every_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::plain();
+    let files = json!([
+        { "path": "/etc/app.conf", "content": "a2V5ID0gMQo=", "mode": "0400" },
+        { "path": "/entry.sh", "content": "IyEvYmluL3NoCg==", "mode": "0555" }
+    ]);
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 23), 1, &spec(json!({ "files": files })));
+    let cid = container_id(&running(&s).await);
+    let instance = w.ctx.run_dir.join("instances").join(&cid);
+    let there = || {
+        let file = |n: &str| {
+            let path = instance.join("files").join(n);
+            let mode = std::fs::metadata(&path).ok()?.permissions().mode() & 0o777;
+            Some((std::fs::read_to_string(&path).ok()?, mode))
+        };
+        Some([file("0")?, file("1")?])
+    };
+    // In the order of their paths.
+    let expected = [("#!/bin/sh\n".to_owned(), 0o555), ("key = 1\n".to_owned(), 0o400)];
+    assert_eq!(there(), Some(expected.clone()));
+
+    std::fs::remove_dir_all(&instance).unwrap_or_else(|e| panic!("{e}"));
+    w.exit(&cid, 1);
+    until(&s, "started again", |v| v.restarts == 1 && v.phase == Phase::Running).await;
+    assert_eq!(there(), Some(expected));
+    s.desired.send_replace(None);
+    until(&s, "gone", |v| v.phase == Phase::Gone).await;
+    assert!(!instance.exists());
+}
+
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];

@@ -2,6 +2,7 @@
 
 pub mod daemon;
 pub mod join;
+pub mod kept;
 pub mod status;
 
 use std::fmt;

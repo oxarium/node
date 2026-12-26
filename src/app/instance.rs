@@ -203,6 +203,8 @@ struct Current {
     id: String,
     hash: String,
     generation: u64,
+    /// The uid and gid it runs as.
+    user: (u32, u32),
 }
 
 struct Actor<R, N> {
@@ -631,6 +633,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             id: current.container_id.clone(),
             hash: current.spec_hash.clone(),
             generation: current.key.generation,
+            user: current.user.unwrap_or_default(),
         });
         let now = Instant::now();
         match current.task.as_ref().map(|t| (t.status, t.pid)) {
@@ -923,8 +926,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         tracing::info!(instance = %self.id, generation = d.generation, address = %self.address, image = %d.spec.image, "creating app instance");
         match self.ctx.runtime.create(&request).await {
-            Ok(_) => {
-                self.container = Some(Current { id: container_id, hash, generation: d.generation });
+            Ok(created) => {
+                let user = (created.uid, created.gid);
+                self.container = Some(Current { id: container_id, hash, generation: d.generation, user });
                 true
             }
             Err(e) => {
@@ -986,6 +990,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         if let Err(e) = self.prepare(app, &c.id).await {
             self.fail_setup(e);
+            return false;
+        }
+        let dir = support::etc_dir(&self.ctx.run_dir, &c.id);
+        if let Err(e) = files::write_contents(&dir, &app.container.files, c.user) {
+            self.fail_setup(format!("cannot write the files of the spec: {e}"));
             return false;
         }
         let began = Instant::now();

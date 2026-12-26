@@ -320,7 +320,17 @@ pub fn build(
         options.extend(t.bytes.map(|bytes| format!("size={bytes}")));
         mounts.push(json!({ "destination": t.path, "type": "tmpfs", "source": "tmpfs", "options": options }));
     }
-    if !request.volumes.is_empty() || !tmpfs.is_empty() {
+    let files = own.map(|c| c.files.as_slice()).unwrap_or_default();
+    for (n, file) in files.iter().enumerate() {
+        mounts.push(json!({
+            "destination": file.path,
+            "type": "bind",
+            "source": crate::app::files::content_path(&request.etc_dir, n).to_string_lossy(),
+            // One of them may be the program itself.
+            "options": ["rbind", "nosuid", "nodev", "ro"]
+        }));
+    }
+    if !(request.volumes.is_empty() && tmpfs.is_empty() && files.is_empty()) {
         // One that lies in another one comes after it.
         mounts.sort_by(|a, b| a["destination"].as_str().cmp(&b["destination"].as_str()));
     }

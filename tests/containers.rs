@@ -5,7 +5,8 @@
 //!   restarts finds the container;
 //! - an image that runs as a user of its own writes into a new volume;
 //! - the user, the groups, the host name, the directory, the memory file systems and the signal
-//!   that a compose file gives are what the container has.
+//!   that a compose file gives are what the container has;
+//! - files that come with the spec are the container's user's to read and nobody's to change.
 //!
 //! Needs root, cgroup v2, a containerd at `$OXA_TEST_CONTAINERD_SOCKET` whose PATH has runsc and
 //! its shim (`$OXA_TEST_SHIM_DIR`), the plugins in `$OXA_TEST_CNI_DIR`, and nft; ignored by
@@ -361,5 +362,36 @@ async fn a_container_has_what_its_compose_file_says() {
     node.set(vec![]);
     node.until("it was asked to end", 20, || said().ends_with("asked\n").then_some(())).await;
     println!("ended after {} ms", began.elapsed().as_millis());
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn files_of_the_spec_are_in_the_container_and_nowhere_else() {
+    let node = Node::start().await;
+    let script = "#!/bin/sh\n\
+                  { cat /etc/app/secret; stat -c '%a %u' /etc/app/secret\n\
+                  cat /out/inside; echo changed > /out/inside || echo refused; } > /out/said 2>/dev/null\n\
+                  touch /out/ready\n\
+                  while :; do sleep 60 & wait; done\n";
+    let file = |path: &str, content: &str, mode: &str| json!({ "path": path, "content": data_encoding::BASE64.encode(content.as_bytes()), "mode": mode });
+    let fields = json!({
+        // One of them is the program itself, another one lies in a volume.
+        "command": ["/entry.sh"],
+        "user": "www-data",
+        "files": [
+            file("/entry.sh", script, "0555"),
+            file("/etc/app/secret", "for its user\n", "0400"),
+            file("/out/inside", "in a volume\n", "0644")
+        ],
+        "volumes": [volume(1, "/out")]
+    });
+    node.set(vec![app(1, 1, BUSYBOX, &fields)]);
+    node.running(1, 1, 120).await;
+    let out = node.data(1);
+    node.until("the script's answers", 30, || out.join("ready").exists().then_some(())).await;
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
+    assert_eq!(read("said"), "for its user\n400 33\nin a volume\nrefused\n");
+    assert_eq!(read("inside"), "", "the volume has the place, not what is mounted there");
     node.end().await;
 }

@@ -916,6 +916,7 @@ dependencies = [
  "prost",
  "prost-types",
  "rcgen",
+ "ring",
  "rtnetlink",
  "rustls",
  "rustls-pki-types",

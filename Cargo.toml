@@ -91,6 +91,8 @@ webpki-roots = "1.0.12"
 sha2 = { version = "0.11.3", default-features = false }
 data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.4.4", default-features = false }
+# The one that rustls brings.
+ring = { version = "0.17.14", default-features = false }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc"] }
 

@@ -565,6 +565,7 @@ pub mod tests {
             "shm_bytes",
             "tmpfs",
             "volumes",
+            "files",
         ] {
             nulls[key] = json!(null);
         }

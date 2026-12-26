@@ -9,7 +9,7 @@
 //! | `node.crt` | 0600 | client certificate (24 h) |
 //! | `ca.crt` | 0600 | fleet CA (pinned at join) |
 //! | `wireguard.key` | 0600 | WireGuard private key (base64) |
-//! | `desired.json` | 0600 | last accepted desired state (raw JSON) |
+//! | `desired.json` | 0600 | last accepted desired state (raw JSON; what apps' files hold is sealed) |
 //! | `operations.json` | 0600 | operation ids already run (at-most-once) |
 //! | `runtime.json` | 0600 | per-instance restart counters |
 //! | `status.json` | 0600 | last report, for `oxarium-node status` |

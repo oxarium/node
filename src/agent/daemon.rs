@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::AgentError;
+use super::kept::Kept;
 use super::status::{self, LocalStatus};
 use crate::backoff::Backoff;
 use crate::config::Config;
@@ -42,7 +43,7 @@ use crate::logs::{LogSettings, LogSink};
 use crate::metrics::UsageSampler;
 use crate::network::NetworkDriver;
 use crate::network::host::HostNetwork;
-use crate::protocol::client::{LONG_POLL_WAIT_S, MAX_STATE};
+use crate::protocol::client::LONG_POLL_WAIT_S;
 use crate::protocol::types::{Report, ServiceCertificateResponse, WireguardReport};
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
 use crate::reconciler::identity::CertificateIssuer;
@@ -58,8 +59,6 @@ use crate::wake::Registry;
 
 const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
-/// The state as it is kept may be longer than it came: a refused entry is in it as it was accepted before.
-const MAX_DESIRED_BYTES: u64 = 2 * MAX_STATE as u64;
 const VOLUME_USAGE_INTERVAL: Duration = Duration::from_secs(60);
 /// Chunk ids in one report.
 const MAX_CONFIRMED_CHUNKS: usize = 256;
@@ -357,7 +356,8 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
     });
 
     // Cached desired state: converge immediately, even offline.
-    let cached = load_cached_desired(&state, wg_public);
+    let kept = Kept::new(state.clone(), key.pem()).map_err(state_err("node key"))?;
+    let cached = load_cached_desired(&kept, wg_public);
     if let Some(d) = &cached {
         tracing::info!(generation = d.generation, instances = d.instances.len(), "using cached desired state");
     }
@@ -442,7 +442,7 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
 
     let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
-        tokio::spawn(poll_loop(shared.clone(), state.clone(), desired_tx, wg_public)),
+        tokio::spawn(poll_loop(shared.clone(), kept, desired_tx, wg_public)),
         tokio::spawn(report_loop(
             shared.clone(),
             status_rx.clone(),
@@ -500,8 +500,8 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
     Ok(Exit::Fenced)
 }
 
-fn load_cached_desired(state: &StateDir, wg_public: [u8; 32]) -> Option<Arc<DesiredState>> {
-    let bytes = match state.read_limited(&state.desired_path(), MAX_DESIRED_BYTES) {
+fn load_cached_desired(kept: &Kept, wg_public: [u8; 32]) -> Option<Arc<DesiredState>> {
+    let bytes = match kept.read() {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
@@ -520,7 +520,7 @@ fn load_cached_desired(state: &StateDir, wg_public: [u8; 32]) -> Option<Arc<Desi
 
 async fn poll_loop(
     shared: Arc<Shared>,
-    state: StateDir,
+    on_disk: Kept,
     desired_tx: watch::Sender<Option<Arc<DesiredState>>>,
     wg_public: [u8; 32],
 ) {
@@ -528,13 +528,13 @@ async fn poll_loop(
     let mut since = 0u64;
     let mut backoff = Backoff::control_plane();
     // The document last run, as kept on disk: a refused entry goes on with its accepted one.
-    let mut kept = state.read_limited(&state.desired_path(), MAX_DESIRED_BYTES).ok();
+    let mut kept = on_disk.read().ok();
     loop {
         let client = shared.client();
         match client.desired(since, LONG_POLL_WAIT_S).await {
             Ok(Some(body)) => match validate::carry_accepted(&body, kept.as_deref(), Some(wg_public)) {
                 Ok((document, desired)) => {
-                    if let Err(e) = crate::state::write_atomic(&state.desired_path(), &document) {
+                    if let Err(e) = on_disk.write(&document) {
                         tracing::warn!(error = %e, "cannot cache the desired state");
                     }
                     kept = Some(document);

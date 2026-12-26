@@ -864,6 +864,65 @@ async fn a_state_of_more_than_a_mebibyte_is_taken_and_kept() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
+/// What the files of an app hold is on the disk only sealed, and there again when a server starts without its
+/// console.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_of_an_app_are_sealed_on_disk_and_come_back_offline() {
+    const CONTENT: &str = "password = leaktest-in-a-file";
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let id = "0193ffff-0000-7000-8000-000000000201";
+    let encoded = data_encoding::BASE64.encode(CONTENT.as_bytes());
+    let files = json!([{ "path": "/etc/app.conf", "content": encoded, "mode": "0400" }]);
+    let refused = json!([{ "path": "/etc/app.conf", "content": "leaktest-in-a-file, not base64" }]);
+    cp.set_instances(
+        &node,
+        vec![
+            app_instance(id, 1, json!({ "files": files })),
+            app_instance("0193ffff-0000-7000-8000-000000000202", 1, json!({ "files": refused })),
+        ],
+    );
+    let file = config.run_dir.join(format!("instances/i-{id}-g1/files/0"));
+    let written = || std::fs::read_to_string(&file).ok().filter(|text| text == CONTENT).map(drop);
+    eventually("the app runs with its file", WAIT, || {
+        reported_instance(&cp, &node, id).filter(|i| i["state"] == "running").and(written())
+    })
+    .await;
+    assert_eq!(mode(&file), 0o400);
+    eventually("the other one is refused", WAIT, || {
+        reported_instance(&cp, &node, "0193ffff-0000-7000-8000-000000000202").filter(|i| i["state"] == "failed")
+    })
+    .await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+
+    let report = cp.node(&node).and_then(|n| n.last_report).map(|r| r.to_string()).unwrap_or_default();
+    let mut texts = vec![("logs".to_owned(), common::captured_logs()), ("report".to_owned(), report)];
+    for dir in [&config.state_dir, &config.log_dir] {
+        for entry in walk(dir) {
+            let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap_or_default()).into_owned();
+            texts.push((entry.to_string_lossy().into_owned(), text));
+        }
+    }
+    assert!(texts.iter().any(|(name, text)| name.ends_with("desired.json") && text.contains("/etc/app.conf")));
+    for (name, text) in &texts {
+        assert!(!text.contains("leaktest-in-a-file") && !text.contains(&encoded), "{name} tells what the file holds");
+    }
+
+    cp.shutdown().await;
+    std::fs::remove_dir_all(&config.run_dir).unwrap_or_else(|e| panic!("{e}"));
+    let runtime = Arc::new(FakeRuntime::default());
+    let agent = start_agent(&config, &runtime, &network);
+    eventually("the app runs with its file again", WAIT, || (runtime.running().len() == 1).then(written).flatten())
+        .await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_instances_report_run_prune_and_keep_their_secrets() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));

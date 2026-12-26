@@ -4,17 +4,24 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use data_encoding::BASE64;
 use nix::sys::signal::Signal;
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use super::spec::put;
+use crate::secret::Secret;
 use crate::validate::{ValidationError, parse_uuid};
 
 const MAX_VOLUMES: usize = 32;
 const MAX_TMPFS: usize = 16;
 const MAX_TMPFS_BYTES: u64 = 1 << 40;
 const MAX_GROUPS: usize = 32;
+const MAX_FILES: usize = 64;
+/// All of a container's together.
+const MAX_FILES_BYTES: usize = 512 * 1024;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_NAME_BYTES: usize = 255;
 
@@ -40,6 +47,22 @@ pub struct Tmpfs {
     pub bytes: Option<u64>,
 }
 
+/// A file that comes with the spec. What it holds is a secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub path: String,
+    pub mode: u32,
+    /// In base64, as it came.
+    content: Secret,
+}
+
+impl File {
+    pub fn bytes(&self) -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let bytes = BASE64.decode(self.content.expose().as_bytes());
+        bytes.map(Zeroizing::new).map_err(|e| std::io::Error::other(e.to_string()))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Container {
     /// `None`: its id.
@@ -53,9 +76,10 @@ pub struct Container {
     pub stop_signal: Option<u32>,
     /// What `/dev/shm` holds at most.
     pub shm_bytes: Option<u64>,
-    /// These and the volumes each by `path`, which no two of them share.
+    /// These, the volumes and the files each by `path`, which no two of all of them share.
     pub tmpfs: Vec<Tmpfs>,
     pub volumes: Vec<Volume>,
+    pub files: Vec<File>,
 }
 
 /// The fields as they arrive.
@@ -69,6 +93,8 @@ pub struct RawContainer {
     pub shm_bytes: Option<u64>,
     pub tmpfs: Option<Vec<RawTmpfs>>,
     pub volumes: Option<Vec<RawVolume>>,
+    /// Read by hand, so that no parser error can quote a content.
+    pub files: Option<Value>,
 }
 
 impl RawContainer {
@@ -81,6 +107,7 @@ impl RawContainer {
             || self.shm_bytes.is_some()
             || self.tmpfs.is_some()
             || self.volumes.is_some()
+            || self.files.is_some()
     }
 }
 
@@ -182,6 +209,46 @@ fn no_more<T>(field: &str, list: Option<Vec<T>>, max: usize) -> Result<Vec<T>, V
     if list.len() > max { Err(invalid(format!("{field} has more than {max} entries"))) } else { Ok(list) }
 }
 
+/// `[{ "path", "content", "mode"? }]`. Errors tell a path, never a content.
+fn parse_files(value: &Value, places: &mut Places) -> Result<Vec<File>, ValidationError> {
+    let entries = value.as_array().ok_or_else(|| invalid("files must be a list"))?;
+    if entries.len() > MAX_FILES {
+        return Err(invalid(format!("files has more than {MAX_FILES} entries")));
+    }
+    let mut total = 0;
+    let mut files = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let shape = || invalid(format!("files[{i}] must be {{ \"path\", \"content\", \"mode\"? }}, all of them text"));
+        let object = entry.as_object().ok_or_else(shape)?;
+        if object.keys().any(|key| !matches!(key.as_str(), "path" | "content" | "mode")) {
+            return Err(shape());
+        }
+        let text = |key: &str| match object.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value.as_str().map(Some).ok_or_else(shape),
+        };
+        let (Some(path), Some(content)) = (text("path")?, text("content")?) else { return Err(shape()) };
+        let path = places.take(&format!("files[{i}].path"), path)?;
+        let mode = match text("mode")? {
+            None => 0o444,
+            Some(mode) => u32::from_str_radix(mode, 8)
+                .ok()
+                .filter(|mode| *mode <= 0o777)
+                .ok_or_else(|| invalid(format!("files[{i}].mode must be octal, 0 to 0777")))?,
+        };
+        let content = Secret::new(content.to_owned());
+        let file = File { path, mode, content };
+        let bytes = file.bytes().map_err(|_| invalid(format!("files[{i}].content must be base64")))?;
+        total += bytes.len();
+        if total > MAX_FILES_BYTES {
+            return Err(invalid(format!("files hold more than {} KiB together", MAX_FILES_BYTES / 1024)));
+        }
+        files.push(file);
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
 impl Container {
     pub fn parse(raw: RawContainer) -> Result<Self, ValidationError> {
         const ACCOUNT: &str = "1-64 characters of [A-Za-z0-9._-]";
@@ -217,6 +284,7 @@ impl Container {
                 copy: v.copy.unwrap_or(true),
             });
         }
+        let files = raw.files.as_ref().map(|files| parse_files(files, &mut places)).transpose()?.unwrap_or_default();
         tmpfs.sort_by(|a, b| a.path.cmp(&b.path));
         volumes.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Self {
@@ -236,6 +304,7 @@ impl Container {
             shm_bytes: checked(raw.shm_bytes, size, "shm_bytes must be between 1 and 1 TiB")?,
             tmpfs,
             volumes,
+            files,
         })
     }
 
@@ -269,6 +338,11 @@ impl Container {
         for v in &self.volumes {
             let access = if v.read_only { "ro" } else { "rw" };
             for part in ["volume", &v.id, &v.path, access, if v.copy { "copy" } else { "" }] {
+                put(h, part.as_bytes());
+            }
+        }
+        for f in &self.files {
+            for part in ["file", &f.path, &format!("{:o}", f.mode), f.content.expose()] {
                 put(h, part.as_bytes());
             }
         }
@@ -325,10 +399,16 @@ mod tests {
             ("stop_signal", json!("SIGQUIT")),
             ("shm_bytes", json!(268_435_456)),
             ("tmpfs", json!([{ "path": "/tmp" }, { "path": "/run/x/", "bytes": 4096 }])),
+            ("files", json!([{ "path": "/b", "content": "aGk=" }, { "path": "/a", "content": "", "mode": "0500" }])),
         ] {
             v[key] = value;
         }
         let text = |text: &str| Some(text.to_owned());
+        let file = |path: &str, mode, content: &str| File {
+            path: path.to_owned(),
+            mode,
+            content: Secret::new(content.to_owned()),
+        };
         assert_eq!(
             container(&parse(&v)),
             &Container {
@@ -343,8 +423,11 @@ mod tests {
                     Tmpfs { path: "/tmp".to_owned(), bytes: None },
                 ],
                 volumes: vec![],
+                files: vec![file("/a", 0o500, ""), file("/b", 0o444, "aGk=")],
             }
         );
+        let hi = container(&parse(&v)).files[1].bytes().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(hi.as_slice(), b"hi");
         assert_eq!(container(&parse(&with("working_dir", json!("/")))).working_dir.as_deref(), Some("/"));
     }
 
@@ -377,6 +460,26 @@ mod tests {
         ];
         for (key, value) in cases {
             assert!(parse_container_spec(&with(key, value.clone())).is_err(), "{key}: {value}");
+        }
+        for (files, why) in [
+            (json!({ "path": "/a", "content": "bGVhaw==" }), "must be a list"),
+            (json!(["bGVhaw=="]), "all of them text"),
+            (json!([{ "path": "/a" }]), "all of them text"),
+            (json!([{ "path": "/a", "content": 5 }]), "all of them text"),
+            (json!([{ "path": "/a", "content": "bGVhaw==", "uid": "0" }]), "all of them text"),
+            (json!([{ "path": "/a", "content": "bGVhaw" }]), "must be base64"),
+            (json!([{ "path": "/a", "content": "bGVhaw==", "mode": "0888" }]), "must be octal"),
+            (json!([{ "path": "/a", "content": "bGVhaw==", "mode": "4755" }]), "must be octal"),
+            (json!([{ "path": "/etc/hosts", "content": "bGVhaw==" }]), "container's own"),
+            (json!([{ "path": "/a", "content": "" }, { "path": "/a/", "content": "" }]), "something else"),
+            (json!([{ "path": "/a", "content": "QUFB".repeat(180_000) }]), "512 KiB"),
+            (
+                json!((0..65).map(|i| json!({ "path": format!("/f{i}"), "content": "" })).collect::<Vec<_>>()),
+                "64 entries",
+            ),
+        ] {
+            let e = parse_container_spec(&with("files", files)).err().map(|e| e.0).unwrap_or_default();
+            assert!(e.contains(why) && !e.contains("bGVhaw"), "{e}");
         }
         let mut both = with("tmpfs", json!([{ "path": "/data" }]));
         both["volumes"] = json!([{ "id": ID, "path": "/data" }]);
@@ -448,6 +551,9 @@ mod tests {
             ("shm_bytes", json!(2)),
             ("tmpfs", json!([{ "path": "/data" }])),
             ("tmpfs", json!([{ "path": "/data", "bytes": 1 }])),
+            ("files", json!([{ "path": "/data", "content": "" }])),
+            ("files", json!([{ "path": "/data", "content": "aGk=" }])),
+            ("files", json!([{ "path": "/data", "content": "aGk=", "mode": "0400" }])),
         ] {
             let hash = run_hash(&parse(&with(key, value.clone())));
             assert!(!seen.contains(&hash), "{key}: {value}");

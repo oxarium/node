@@ -1,14 +1,19 @@
-//! The `/etc` files of an app instance. `resolv.conf` and `hostname` are
-//! written like every instance's; the hosts file also carries the `hosts`
-//! of the spec and is rewritten **in place** when they change: the file is
-//! bind-mounted into the running container as a single file, so a
-//! replacement by rename would never be seen there.
+//! The files that an app's container gets from the server. `resolv.conf`
+//! and `hostname` are written like every instance's; the hosts file also
+//! carries the `hosts` of the spec and is rewritten **in place** when they
+//! change: the file is bind-mounted into the running container as a single
+//! file, so a replacement by rename would never be seen there. And the
+//! `files` of the spec, whose content is a secret: they are in the agent's
+//! run directory (`/run`, a tmpfs) and nowhere else on the server in clear.
 
 use std::collections::BTreeMap;
+use std::fs::Permissions;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown};
+use std::path::{Path, PathBuf};
+
+use super::container::File;
 
 /// Readable by every user of the container: many images run as another user than root, and
 /// without these files such an app finds neither its database nor any name.
@@ -78,6 +83,32 @@ pub fn write_etc_files(
     write_if_changed(&dir.join("resolv.conf"), resolv.as_bytes())?;
     write_if_changed(&dir.join("hostname"), format!("{hostname}\n").as_bytes())?;
     write_if_changed(&dir.join("hosts"), render_hosts(hostname, address, extra_hosts, hosts).as_bytes())
+}
+
+/// Where the `n`th file of the spec is, in the instance's directory `dir`.
+pub fn content_path(dir: &Path, n: usize) -> PathBuf {
+    dir.join("files").join(n.to_string())
+}
+
+/// Writes the files of the spec for the container's user. Before every start, when nothing of the
+/// container runs: after a restart of the server they are gone.
+pub fn write_contents(dir: &Path, files: &[File], (uid, gid): (u32, u32)) -> io::Result<()> {
+    match std::fs::remove_dir_all(dir.join("files")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("files"))?;
+    for (n, file) in files.iter().enumerate() {
+        let path = content_path(dir, n);
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        out.write_all(&file.bytes()?)?;
+        fchown(&out, Some(uid), Some(gid))?;
+        out.set_permissions(Permissions::from_mode(file.mode))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
