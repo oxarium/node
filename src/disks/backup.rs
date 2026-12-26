@@ -1,5 +1,6 @@
 //! A backup (app-backups.md, "One moment, not a smear"): passes over the disks while the app runs, a
-//! last look while it stands still, and then everything into its place in the storage.
+//! last look while it stands still, the app's databases as they were then, and everything into its
+//! place in the storage.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,8 +18,10 @@ use nix::sys::stat::{FileStat, SFlag, fstat};
 use nix::unistd::syncfs;
 use time::OffsetDateTime;
 
+use super::cut::Cutter;
+use super::dump::{self, Dump, Known, Stream};
 use super::file::{self, Now, sha256};
-use super::list::{self, BLOCKS, Block, Blocks, DISK, End, Entries, Is, Node, Out, Takes, Tree, Up};
+use super::list::{self, BLOCKS, Block, Blocks, DISK, End, Entries, Is, Node, Out, POSTGRES, Takes, Tree, Up};
 use super::look::{self, DIRECTORY, FILE, MAX_DEPTH, Names};
 use super::object::{self, Key};
 use super::old::{Old, Was};
@@ -28,7 +31,7 @@ use super::room::Room;
 use super::set::{Inventory, LISTS, Set};
 use super::store::{Body, Store};
 use super::summary::{self, Object, Summary, TreeSummary};
-use super::{Disk, Error, Id, attributes};
+use super::{Database, Disk, Error, Id, attributes};
 
 /// Passes while the app runs, at most, before it is stopped for the last look.
 const PASSES: usize = 4;
@@ -53,6 +56,7 @@ pub struct Order<'a> {
     pub deployment_id: Option<&'a str>,
     pub agent: &'a str,
     pub disks: &'a [Disk],
+    pub databases: &'a [Database],
     /// The backup that the disks came from, when it was not the last one.
     pub based_on: Option<Id>,
     pub key: &'a Key,
@@ -65,7 +69,7 @@ pub struct Order<'a> {
     pub progress: &'a Progress,
 }
 
-/// Who writes to the disks.
+/// Who writes to the disks and to the databases.
 pub trait App {
     /// It does not wait but ends, and has things that it writes only then. So it ends for every backup,
     /// also when nobody was seen to write.
@@ -73,11 +77,21 @@ pub trait App {
         false
     }
 
-    /// Nobody writes from now on. Until when, at most.
+    /// Nobody writes from now on. Until when, at most. The databases are kept in mind as they are now.
     fn stand_still(&mut self) -> io::Result<Instant>;
 
     /// It may write again. `false`: it did so before it was told.
     fn go_on(&mut self) -> io::Result<bool>;
+
+    /// A database as it was when the app stood still for the last time. Asked for one after the other.
+    fn dump(&mut self, name: &str) -> Result<Stream, Error> {
+        Err(Error::database(name, "there is nobody who could read it"))
+    }
+
+    /// The stream had an end. An error: that was not everything.
+    fn dumped(&mut self, name: &str) -> Result<(), Error> {
+        Err(Error::database(name, "nobody knows whether that was everything"))
+    }
 }
 
 /// Makes a backup. What it could send before an error is there for the next one to go on with.
@@ -85,25 +99,34 @@ pub fn run(order: &Order<'_>, store: &dyn Store, app: &mut dyn App) -> Result<Su
     fs::create_dir_all(order.work).map_err(|e| Error::disk("the folder for the work", e))?;
     let mut disks: Vec<&Disk> = order.disks.iter().collect();
     disks.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let mut databases: Vec<&Database> = order.databases.iter().collect();
+    databases.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let twice = disks.windows(2).any(|two| two[0].name == two[1].name)
+        || databases.windows(2).any(|two| two[0].name == two[1].name);
     let set = Set { store, key: order.key };
     let there = set.inventory()?;
     let begun = there.packs.iter().any(|(name, _)| name.backup == order.id) || there.lists.contains(&order.id);
-    if begun || there.summaries.contains(&order.id) || disks.windows(2).any(|two| two[0].name == two[1].name) {
-        // Every object is written once, and a list has every disk once.
+    if begun || there.summaries.contains(&order.id) || twice {
+        // Every object is written once, and a list has every disk and every database once.
         return Err(Error::disk("a backup or a disk that was named twice", io::ErrorKind::AlreadyExists.into()));
     }
     let mut packs = Packs::default();
     there.packs.iter().for_each(|(name, bytes)| packs.found(*name, *bytes));
-    let mut last = last(&set, &there, order)?;
+    let (mut last, mut known) = (last(&set, &there, order)?, Known::default());
     if let Some((summary, _)) = &mut last {
         spare(&mut packs, summary);
+        if !databases.is_empty() && summary.trees.iter().any(|tree| tree.kind == POSTGRES) {
+            let list = File::open(order.work.join("list")).map_err(|e| Error::disk("the last list", e))?;
+            known = Known::of(list, order.key, &summary.list.name, &mut packs)?;
+        }
         // There may be many of them.
         summary.packs = Vec::new();
     }
     std::thread::scope(|scope| {
         let writer = packs::Writer::new(order.key, order.id, store, scope);
-        let started = OffsetDateTime::now_utc();
-        let mut run = Run { order, disks, set, packs, writer, started, drafts: 0, buffer: Vec::new() };
+        let (started, buffer) = (OffsetDateTime::now_utc(), Vec::new());
+        let mut run =
+            Run { order, disks, databases, known, set, packs, writer, started, stood: started, drafts: 0, buffer };
         run.all(app, last)
     })
 }
@@ -145,12 +168,16 @@ fn spare(packs: &mut Packs, last: &Summary) {
 
 struct Run<'a> {
     order: &'a Order<'a>,
-    /// By name.
+    /// Both by name.
     disks: Vec<&'a Disk>,
+    databases: Vec<&'a Database>,
+    known: Known,
     set: Set<'a>,
     packs: Packs,
     writer: packs::Writer<'a>,
     started: OffsetDateTime,
+    /// When the app stood still for the last time.
+    stood: OffsetDateTime,
     drafts: usize,
     buffer: Vec<u8>,
 }
@@ -171,6 +198,13 @@ struct Draft {
     trees: Vec<TreeSummary>,
     /// Content that is not in a pack yet, in the order of the list.
     aside: Option<File>,
+}
+
+/// The databases, all read, but not in a list yet.
+struct Dumps {
+    /// Entries with the blocks of all of them, one after the other.
+    file: File,
+    all: Vec<(TreeSummary, Dump)>,
 }
 
 /// While the app stands still.
@@ -196,13 +230,18 @@ impl Run<'_> {
         for path in leftovers {
             fs::remove_file(path).map_err(|e| Error::disk("a draft", e))?;
         }
+        // Nobody can see from outside whether a database has changed.
+        let always = app.ends() || !self.databases.is_empty();
         let mut quiet = !draft.changed;
-        if quiet && !app.ends() {
+        if quiet && !always {
             // Nobody wrote anything since the last backup.
             let moment = draft.moment;
             return match last {
-                Some(last) if !draft.differs => self.same_again(&last, moment),
-                _ => self.store(draft, moment, true, Duration::ZERO),
+                // A database in its list would be of that time.
+                Some(last) if !draft.differs && last.trees.iter().all(|tree| tree.kind == DISK) => {
+                    self.same_again(&last, moment)
+                }
+                _ => self.store(app, draft, moment, true, Duration::ZERO),
             };
         }
         for _ in 0..TRIES {
@@ -213,10 +252,10 @@ impl Run<'_> {
                 }
                 draft = self.along(draft, None)?.ok_or(Error::Late)?;
                 quiet = !draft.changed;
-                if quiet && !app.ends() {
+                if quiet && !always {
                     // Nobody wrote anything since this look began.
                     let moment = draft.moment;
-                    return self.store(draft, moment, true, Duration::ZERO);
+                    return self.store(app, draft, moment, true, Duration::ZERO);
                 }
                 if draft.reading < SOON || draft.read >= before {
                     break;
@@ -229,19 +268,66 @@ impl Run<'_> {
             self.order.progress.phase(Phase::StandingStill);
             let stopped = Stopped::new(app)?;
             let (moment, since) = (OffsetDateTime::now_utc(), Instant::now());
+            self.stood = moment;
             let still = Still { until: stopped.until, aside };
             let (list, looked) = self.keeping(draft, still)?;
             let stood_still = stopped.go_on()?;
             self.order.progress.phase(Phase::Reading);
             draft = match looked {
-                Some(looked) if stood_still => return self.store(looked, moment, true, since.elapsed()),
+                Some(looked) if stood_still => {
+                    // Without a disk nobody had to wait.
+                    let still = if self.disks.is_empty() { Duration::ZERO } else { since.elapsed() };
+                    return self.store(app, looked, moment, true, still);
+                }
                 _ => list,
             };
             quiet = false;
         }
-        // It writes more than can be read while it waits. What the last pass has seen is the backup.
+        // It writes more than can be read while it waits. What the last pass has seen is the backup, and
+        // the databases are of the last time that it waited.
         let moment = draft.moment;
-        self.store(draft, moment, false, Duration::ZERO)
+        self.store(app, draft, moment, false, Duration::ZERO)
+    }
+
+    /// Reads the databases, one after the other.
+    fn dumps(&mut self, app: &mut dyn App) -> Result<Dumps, Error> {
+        let broken = |e| Error::disk("a draft", e);
+        let mut out = Out::new(BufWriter::new(self.work("dumps")?));
+        // Without a name it goes with this run, however that ends.
+        fs::remove_file(self.order.work.join("dumps")).map_err(broken)?;
+        let mut all = Vec::with_capacity(self.databases.len());
+        for database in self.databases.clone() {
+            let name = &database.name;
+            let Stream { about, mut content } = app.dump(name)?;
+            let mut to = dump::To { known: &self.known, packs: &mut self.packs, writer: &mut self.writer };
+            let text = serde_json::to_vec(&about).map_err(|e| broken(e.into()))?;
+            let size = text.len() as u64;
+            let blocks = vec![to.put(&text)?];
+            let about_it = Node { size, blocks, ..dump::node(dump::ABOUT, list::Kind::File, self.stood) };
+            let cutter = Cutter::new(self.order.key, about.bytes).map_err(broken)?;
+            let (pace, progress) = (self.order.pace, self.order.progress);
+            let mut each = |bytes| {
+                keep_to(pace, bytes);
+                progress.add(bytes as u64);
+            };
+            let (length, entries) = dump::read(&mut content, cutter, &mut to, &mut out, &mut each)?;
+            drop(content);
+            app.dumped(name)?;
+            let (kind, volume_id) = (POSTGRES.to_owned(), database.database.clone());
+            let tree = TreeSummary {
+                kind,
+                name: name.clone(),
+                volume_id,
+                files: 2,
+                bytes: size + length,
+                disk_bytes: about.bytes,
+                ..TreeSummary::default()
+            };
+            all.push((tree, Dump { about: about_it, length, entries }));
+        }
+        let mut file = out.to.into_inner().map_err(|e| broken(e.into_error()))?.file;
+        file.rewind().map_err(broken)?;
+        Ok(Dumps { file, all })
     }
 
     /// What runs before this one have left, the newest first.
@@ -404,8 +490,55 @@ impl Run<'_> {
         Ok(summary)
     }
 
-    /// Puts what lies aside into packs, stores the list, and then says that the backup is there.
-    fn store(&mut self, draft: Draft, moment: OffsetDateTime, whole: bool, still: Duration) -> Result<Summary, Error> {
+    /// Writes the databases into a list, after the disks. What is in them is added to `end`.
+    fn place<T: Takes>(&mut self, out: &mut Out<T>, dumps: Dumps, end: &mut End) -> Result<(), Error> {
+        let broken = |e| Error::disk("the list", e);
+        let mut entries = Entries::new(BufReader::new(dumps.file));
+        let mut numbers = Vec::new();
+        for (tree, Dump { mut about, length, entries: mut left }) in dumps.all {
+            let root = Some(dump::node("", list::Kind::Directory, self.stood));
+            out.write(Is::Tree(Tree { kind: tree.kind, name: tree.name, volume_id: tree.volume_id, root }))
+                .map_err(broken)?;
+            about.blocks.iter().for_each(|block| self.packs.use_block(block));
+            out.number(&self.packs, &mut about.blocks).map_err(broken)?;
+            out.write(Is::Node(about)).map_err(broken)?;
+            let dump = Node { size: length, ..dump::node(dump::DUMP, list::Kind::File, self.stood) };
+            out.write(Is::Node(dump)).map_err(broken)?;
+            while left > 0 {
+                match entries.entry().map_err(broken)? {
+                    Some(Is::Pack(pack)) => numbers.push(self.packs.number(&pack)?),
+                    Some(Is::Blocks(mut more)) => {
+                        for block in &mut more.blocks {
+                            let own = (block.pack as usize).checked_sub(1).and_then(|own| numbers.get(own)).copied();
+                            block.pack = own.filter(|pack| *pack > 0).ok_or_else(|| broken(nowhere()))?;
+                            self.packs.use_block(block);
+                        }
+                        out.number(&self.packs, &mut more.blocks).map_err(broken)?;
+                        out.write(Is::Blocks(more)).map_err(broken)?;
+                        left -= 1;
+                    }
+                    _ => return Err(broken(list::wrong("the blocks of a database"))),
+                }
+            }
+            out.write(Is::Up(Up {})).map_err(broken)?;
+            end.files += tree.files;
+            end.bytes += tree.bytes;
+        }
+        Ok(())
+    }
+
+    /// Reads the databases, puts what lies aside into packs, stores the list, and then says that the
+    /// backup is there.
+    fn store(
+        &mut self,
+        app: &mut dyn App,
+        mut draft: Draft,
+        moment: OffsetDateTime,
+        whole: bool,
+        still: Duration,
+    ) -> Result<Summary, Error> {
+        // First of all: their server keeps them as they were for as long as that takes.
+        let dumps = if self.databases.is_empty() { None } else { Some(self.dumps(app)?) };
         let broken = |e| Error::disk("the list", e);
         let name = format!("{LISTS}{}", self.order.id);
         // Not over the last one: whoever goes on after an interruption needs that.
@@ -430,7 +563,7 @@ impl Run<'_> {
                 Is::Blocks(more) => &mut more.blocks,
                 Is::End(all) => {
                     end = *all;
-                    &mut none
+                    break;
                 }
                 _ => &mut none,
             };
@@ -448,13 +581,18 @@ impl Run<'_> {
                     (None, None) => {}
                 }
                 if block.pack == 0 {
-                    return Err(broken(list::wrong("a block that lies nowhere")));
+                    return Err(broken(nowhere()));
                 }
                 self.packs.use_block(block);
             }
             out.number(&self.packs, blocks).map_err(broken)?;
             out.write(is).map_err(broken)?;
         }
+        if let Some(dumps) = dumps {
+            draft.trees.extend(dumps.all.iter().map(|(tree, _)| tree.clone()));
+            self.place(&mut out, dumps, &mut end)?;
+        }
+        out.write(Is::End(end)).map_err(broken)?;
         self.writer.finish(&mut self.packs)?;
         let (to, bytes) = out.to.finish().map_err(broken)?;
         let list = to.into_inner().map_err(|e| broken(e.into_error()))?.file;
@@ -483,6 +621,10 @@ impl Run<'_> {
         let summary = self.summary(of, moment, still);
         self.end(summary)
     }
+}
+
+fn nowhere() -> io::Error {
+    list::wrong("a block that lies nowhere")
 }
 
 /// The app, standing still. Whatever happens, it goes on.

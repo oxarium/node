@@ -1,0 +1,59 @@
+# Only on branches for trying things out: the lints and the tests of the part that is being written, side by
+# side.
+name: try
+on:
+  push:
+    branches: ["try/**"]
+permissions:
+  contents: read
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  part:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clippy
+            run: cargo fmt --all --check; cargo clippy --locked -p oxarium-node --all-targets -- -D warnings
+          - name: disks
+            run: |
+              cargo test --locked --lib disks
+              cargo test --locked --test disks_program -- --nocapture
+              cargo test --locked --test disks -- --nocapture
+          - name: postgres
+            postgres: true
+            run: |
+              cargo test --locked --lib postgres::
+              cargo test --locked --lib app::
+          - name: agent
+            postgres: true
+            run: |
+              cargo test --locked --test disks_agent
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+              cargo test --locked --test disks_agent -- --ignored --test-threads=1 --nocapture
+              cargo test --locked --test agent -- --ignored --test-threads=1 a_copy_
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy && rustup default 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.name }}
+      - name: PostgreSQL 18 (binaries only, no cluster)
+        if: matrix.postgres
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg /etc/postgresql-common/createcluster.d
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/no-main.conf >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql-18
+          echo "OXA_TEST_PG_BIN=/usr/lib/postgresql/18/bin" >> "$GITHUB_ENV"
+          echo "OXA_TEST_PG_REQUIRED=1" >> "$GITHUB_ENV"
+      - run: ${{ matrix.run }}

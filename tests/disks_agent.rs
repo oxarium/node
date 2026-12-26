@@ -1,19 +1,23 @@
-//! The backups of the apps' disks by the whole agent: the control plane asks, the agent's own program
-//! does the work against a bucket, and the app runs on. In memory: the runtime, whose containers do
-//! nothing, and which runs the program without one.
+//! The backups of the apps' disks and databases by the whole agent: the control plane asks, the agent's
+//! own program does the work against a bucket, and the app runs on. In memory: the runtime, whose
+//! containers do nothing, and which runs the program without one.
 
 #[path = "common/bucket.rs"]
 mod bucket;
+#[path = "common/cluster.rs"]
+mod cluster;
 mod common;
 
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 use bucket::{Fault, KEY, SECRET, Shop, lock, noise, ok, params};
+use cluster::Cluster;
 use common::{FakeNetwork, FakeRuntime, eventually};
 use oxarium_fakecp::{Handle, Options};
 use oxarium_node::agent::daemon::run_with;
@@ -32,7 +36,7 @@ const MIB: usize = 1 << 20;
 
 /// A server with an agent, its control plane, and the bucket for the backups.
 struct World {
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
     cp: Handle,
     config: Config,
     node: String,
@@ -111,7 +115,7 @@ impl World {
         *lock(&runtime.cgroup_root) = Some(server.join("cgroup"));
         let shop = Arc::new(Shop::default());
         let at = shop.open();
-        let mut world = Self { _temp: temp, cp, config, node, runtime, shop, at, agent: None };
+        let mut world = Self { temp, cp, config, node, runtime, shop, at, agent: None };
         world.start();
         world
     }
@@ -144,7 +148,12 @@ impl World {
 
     /// The app runs with these volumes. Its cgroup says that it stands still, whenever it is asked.
     async fn runs(&self, generation: u64, volumes: &[String]) -> PathBuf {
-        self.cp.set_instances(&self.node, vec![app(generation, volumes)]);
+        self.runs_beside(Vec::new(), generation, volumes).await
+    }
+
+    async fn runs_beside(&self, mut others: Vec<Value>, generation: u64, volumes: &[String]) -> PathBuf {
+        others.push(app(generation, volumes));
+        self.cp.set_instances(&self.node, others);
         let name = format!("i-{APP}-g{generation}");
         eventually("the app runs", WAIT, || self.runtime.task_running(&name).then_some(())).await;
         for volume in volumes {
@@ -208,7 +217,7 @@ impl World {
     }
 }
 
-/// What the app does: it writes a number to one file and then to the other, again and again, unless its
+/// What the app does: it writes a number to one place and then to the other, again and again, unless its
 /// cgroup is frozen. So the first is at most one ahead, at any moment.
 struct Counts {
     enough: Arc<AtomicBool>,
@@ -216,7 +225,12 @@ struct Counts {
 }
 
 impl Counts {
+    /// Both places are files.
     fn begin(cgroup: &Path, files: [PathBuf; 2]) -> Self {
+        Self::write(cgroup, move |place, n| ok(fs::write(&files[place], n.to_string()), "a file"))
+    }
+
+    fn write(cgroup: &Path, to: impl Fn(usize, u64) + Send + 'static) -> Self {
         let enough = Arc::new(AtomicBool::new(false));
         let (told, cgroup) = (enough.clone(), cgroup.to_owned());
         let say = move |frozen: u8| {
@@ -231,7 +245,7 @@ impl Counts {
             let mut n = 0;
             while !told.load(SeqCst) {
                 n += 1;
-                for file in &files {
+                for place in 0..2 {
                     if is_frozen() {
                         say(1);
                         while is_frozen() {
@@ -239,7 +253,7 @@ impl Counts {
                         }
                         say(0);
                     }
-                    ok(fs::write(file, n.to_string()), "a file");
+                    to(place, n);
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -391,6 +405,172 @@ async fn a_check_goes_on_beside_a_backup() {
     let goes_on = w.report()["disks"].as_array().is_some_and(|disks| disks.iter().any(|d| d["operation_id"] == long));
     assert!(goes_on, "the backup is not over: {}", w.report());
     assert_eq!(w.ended(&long).await["state"], "succeeded");
+    w.stop().await;
+}
+
+const POSTGRES: &str = "0193ffff-0000-7000-8000-000000000302";
+const ONE: &str = "a_aaaaaaa1";
+const TWO: &str = "a_bbbbbbb2";
+
+/// The Postgres that apps share, with these databases.
+fn shared(generation: u64, names: &[&str]) -> Value {
+    let key = "YS1zdG9yZWQta2V5LW9mLTMyLWJ5dGVzLW9mLXRlc3Q=";
+    let verifier = format!("SCRAM-SHA-256$4096:YS1zYWx0LWZvci10ZXN0cw==${key}:{key}");
+    let role = |name: &&str| json!({ "name": name, "verifier": verifier });
+    let database = |name: &&str| json!({ "name": name, "verifier": verifier, "connections": 20 });
+    let roles: Value = ["app", "migration", "readonly"].iter().map(role).collect();
+    let apps: Value = names.iter().map(database).collect();
+    json!({
+        "id": POSTGRES,
+        "workload_id": "0193aaaa-0000-7000-8000-000000000002",
+        "generation": generation,
+        "kind": "postgres",
+        "desired_state": "running",
+        "spec": {
+            "database_id": "0193aaaa-bbbb-7ccc-8ddd-000000000003",
+            "ref": "k3x9p2m7q4r8tz",
+            "kind": "apps",
+            "image": "oxarium-registry:5000/oxarium/postgres:18.7-1",
+            "resources": { "cpu_millis": 500, "memory_bytes": 268435456 },
+            "volume": { "id": volume(90), "quota_bytes": 2147483648_u64 },
+            "statement_timeout_ms": 30000,
+            "roles": roles,
+            "apps": apps,
+            "init": { "mode": "new" }
+        }
+    })
+}
+
+fn database(name: &str) -> Value {
+    json!([{ "name": "db", "instance_id": POSTGRES, "database": name }])
+}
+
+/// Its server, and the app beside it with one volume. `rows`: how many of about a KiB it begins with.
+async fn with_a_database(w: &World, rows: u32) -> (Arc<Cluster>, PathBuf) {
+    // The server is somebody else, who has to get to its socket and makes a directory of its own.
+    for dir in [w.temp.path(), &w.config.disk_path, &w.config.storage_dir] {
+        ok(fs::create_dir_all(dir), "a directory");
+        ok(fs::set_permissions(dir, fs::Permissions::from_mode(0o755)), "a directory");
+    }
+    ok(fs::set_permissions(w.temp.path(), fs::Permissions::from_mode(0o777)), "a directory");
+    let place = w.config.storage_dir.join(volume(90));
+    let server = Arc::new(Cluster::start(w.temp.path(), &place));
+    server.is_ready(&place);
+    let volumes = [volume(1)];
+    let cgroup = w.runs_beside(vec![shared(1, &[ONE])], 1, &volumes).await;
+    let is_there = "SELECT count(*) FROM pg_roles WHERE rolname = 'a_aaaaaaa1' AND rolcanlogin";
+    eventually("the app has its database", WAIT, || (server.ask("template1", is_there) == "1").then_some(())).await;
+    let fill = format!(
+        "SET ROLE {ONE}; CREATE TABLE counted (n bigint); INSERT INTO counted VALUES (0); \
+         CREATE TABLE rows AS SELECT n, (SELECT string_agg(md5(random()::text || n || m), '') \
+             FROM generate_series(1, 32) m) AS text FROM generate_series(1, {rows}) n"
+    );
+    server.ask(ONE, &fill);
+    (server, cgroup)
+}
+
+/// One moment for all that an app has: what it wrote to a file and what it wrote to its database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root and PostgreSQL 18 (OXA_TEST_PG_BIN)"]
+async fn an_apps_database_is_saved_and_comes_back_with_its_disks() {
+    let mut w = World::new().await;
+    let (server, cgroup) = with_a_database(&w, 2000).await;
+    let (file, there) = (w.data(&volume(1)).join("n"), server.clone());
+    let counts = Counts::write(&cgroup, move |place, n| {
+        if place == 0 {
+            ok(fs::write(&file, n.to_string()), "a file");
+        } else {
+            there.ask(ONE, &format!("SET ROLE {ONE}; UPDATE counted SET n = {n}"));
+        }
+    });
+    let mut both = backup(51, &disks(&[("files", volume(1))]));
+    both["databases"] = database(ONE);
+    let saved = w.done(51, "disks.backup", both.clone()).await;
+    let last = counts.end();
+    assert_eq!(saved["whole"], json!(true), "{saved}");
+    let trees = saved["trees"].as_array().into_iter().flatten();
+    let trees: Value = trees.map(|tree| json!([tree["kind"], tree["name"], tree["volume_id"]])).collect();
+    assert_eq!(trees, json!([["disk", "files", volume(1)], ["postgres", "db", ONE]]));
+    assert_eq!(saved["backups"][0]["databases"], json!(["db"]), "{saved}");
+    assert!(w.runtime.known_commands().is_empty(), "{:?}", w.runtime.known_commands());
+
+    let mut gone = backup(52, &disks(&[]));
+    gone["databases"] = database("a_nobody00");
+    let refused = w.refused(52, "disks.backup", gone).await;
+    assert_eq!(refused, "database: the database db: its server does not have it");
+
+    // Its new database is made while the restore already waits for it.
+    let of = json!({ "newest": true, "disks": disks(&[("files", volume(2))]), "databases": database(TWO) });
+    let id = w.ask(53, "disks.restore", of);
+    eventually("it has begun", WAIT, || w.runtime.helpers().first().cloned()).await;
+    w.cp.set_instances(&w.node, vec![shared(2, &[ONE, TWO]), app(1, &[volume(1)])]);
+    let restored = w.ended(&id).await;
+    assert_eq!(
+        (&restored["state"], &restored["result"]["databases"]),
+        (&json!("succeeded"), &json!(["db"])),
+        "{restored}"
+    );
+    let first = number(&w.data(&volume(2)).join("n"));
+    let then: u64 = ok(server.ask(TWO, "SELECT n FROM counted").parse(), "a number");
+    assert!((then..=then + 1).contains(&first) && first > 0 && first <= last, "{first} and {then} of {last}");
+    let rows = "SELECT count(*) || md5(string_agg(text, '' ORDER BY n)) FROM rows";
+    assert_eq!(server.ask(TWO, rows), server.ask(ONE, rows));
+    assert_eq!(server.ask(TWO, "SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname = 'public'"), TWO);
+    assert!(w.runtime.known_commands().is_empty(), "{:?}", w.runtime.known_commands());
+    assert_eq!(w.names("run/disks"), Vec::<String>::new());
+
+    let again = json!({ "newest": true, "databases": database(TWO) });
+    let refused = w.refused(54, "disks.restore", again).await;
+    assert_eq!(refused, "database: the database db: the new database holds something already");
+    w.stop().await;
+}
+
+/// Its programs go on beside the server, and the next agent answers for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root and PostgreSQL 18 (OXA_TEST_PG_BIN)"]
+async fn a_database_goes_on_its_way_while_the_agent_restarts() {
+    let mut w = World::new().await;
+    // Some seconds, at the pace that a backup keeps.
+    let (server, _) = with_a_database(&w, 200_000).await;
+    let on_its_way = |w: &World, id: &str| {
+        let report = w.report();
+        let now = report["disks"].as_array()?.iter().find(|disks| disks["operation_id"] == id)?;
+        (now["done_bytes"].as_u64()? > 5 << 20).then_some(())
+    };
+    let id = w.ask(
+        61,
+        "disks.backup",
+        json!({ "backup_id": "0193f5a0-1c2d-7e3f-8a4b-000000000061", "why": "night",
+        "databases": database(ONE), "keep": { "days": 40_000, "weeks": 4 } }),
+    );
+    eventually("a dump is on its way", WAIT, || on_its_way(&w, &id)).await;
+    w.stop().await;
+    assert_eq!(w.runtime.known_commands(), [format!("dump-{id}-0")]);
+    w.start();
+    let saved = w.ended(&id).await;
+    assert_eq!((&saved["state"], &saved["result"]["whole"]), (&json!("succeeded"), &json!(true)), "{saved}");
+
+    let restore = |n: u8| json!({ "newest": true, "databases": database(if n == 62 { TWO } else { "a_ccccccc3" }) });
+    w.cp.set_instances(&w.node, vec![shared(2, &[ONE, TWO, "a_ccccccc3"]), app(1, &[volume(1)])]);
+    let id = w.ask(62, "disks.restore", restore(62));
+    eventually("a restore is on its way", WAIT, || on_its_way(&w, &id)).await;
+    w.stop().await;
+    w.start();
+    let restored = w.ended(&id).await;
+    assert_eq!(restored["state"], "succeeded", "{restored}");
+    let rows = "SELECT count(*) || md5(string_agg(text, '' ORDER BY n)) FROM rows";
+    assert_eq!(server.ask(TWO, rows), server.ask(ONE, rows));
+
+    // The one who writes into the pipe is killed: what reads there does not wait for ever.
+    let id = w.ask(63, "disks.restore", restore(63));
+    eventually("another is on its way", WAIT, || on_its_way(&w, &id)).await;
+    w.runtime.kill_helper(&format!("disks-{id}"));
+    let killed = w.ended(&id).await;
+    assert_eq!(
+        (&killed["state"], &killed["message"]),
+        (&json!("failed"), &json!("interrupted: its program ended too early"))
+    );
+    assert!(w.runtime.known_commands().is_empty(), "{:?}", w.runtime.known_commands());
     w.stop().await;
 }
 

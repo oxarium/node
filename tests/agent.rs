@@ -7,17 +7,18 @@
 //! `instance.run`, `image.prune`), and that Postgres and app secrets never
 //! reach logs, reports or the local status.
 
+#[path = "common/cluster.rs"]
+mod cluster;
 mod common;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt, chown};
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
+use cluster::Cluster;
 use common::{FakeNetwork, FakeRuntime, eventually};
 use oxarium_fakecp::{Handle, Options};
 use oxarium_node::agent::AgentError;
@@ -682,62 +683,16 @@ async fn a_database_stays_in_the_rules_until_it_is_gone() {
     }
 }
 
-/// The user of the image, who owns what is in a volume.
-const PG_UID: u32 = 999;
 /// A copy waits a minute for its turn on a busy machine.
 const COPY_WAIT: Duration = Duration::from_secs(100);
 
-/// The server of a copy, run by the test: the containers of [`FakeRuntime`] run nothing.
-struct CopyServer {
-    child: Child,
-    bin: PathBuf,
-    socket_dir: PathBuf,
-}
+/// The server of a copy.
+struct CopyServer(Cluster);
 
-impl Drop for CopyServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[allow(clippy::unwrap_used)]
 impl CopyServer {
-    /// A cluster whose one table in `main` takes three seconds to count, with its socket in `volume`
-    /// and the marks that the image's entry script and the server leave there.
+    /// Its one table in `main` takes three seconds to count.
     fn start(tmp: &Path, volume: &Path) -> Self {
-        let bin = PathBuf::from(std::env::var_os("OXA_TEST_PG_BIN").unwrap());
-        let data = tmp.join("cluster");
-        // `initdb` looks up its user, the server does not.
-        let mut initdb = Command::new("runuser");
-        initdb.current_dir("/").args(["-u", "postgres", "--"]).arg(bin.join("initdb"));
-        initdb.args(["-U", "postgres", "--auth=trust", "--no-sync", "-E", "UTF8", "--locale=C", "-D"]).arg(&data);
-        assert!(initdb.stdout(Stdio::null()).status().unwrap().success());
-        assert!(
-            Command::new("chown").arg("-R").arg(format!("{PG_UID}:{PG_UID}")).arg(&data).status().unwrap().success()
-        );
-        for dir in ["", "pg", "pg/data", "pg/run", "pg/state"] {
-            let dir = volume.join(dir);
-            std::fs::DirBuilder::new().recursive(true).mode(0o755).create(&dir).unwrap();
-            chown(&dir, Some(PG_UID), Some(PG_UID)).unwrap();
-        }
-        let socket_dir = volume.join("pg/run");
-        let mut server = Command::new(bin.join("postgres"));
-        server.arg("-D").arg(&data).arg("-k").arg(&socket_dir).args(["-c", "listen_addresses=", "-c", "fsync=off"]);
-        let child = server
-            .current_dir("/")
-            .uid(PG_UID)
-            .gid(PG_UID)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let server = Self { child, bin, socket_dir };
-        let began = SystemTime::now();
-        while server.ask("template1", "SELECT 1") != "1" {
-            assert!(began.elapsed().unwrap() < WAIT, "the server does not answer");
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        let server = Cluster::start(tmp, volume);
         server.ask("template1", "CREATE DATABASE main");
         server.ask(
             "main",
@@ -746,23 +701,14 @@ impl CopyServer {
              CREATE OR REPLACE FUNCTION slow() RETURNS boolean LANGUAGE plpgsql IMMUTABLE \
              AS 'BEGIN PERFORM pg_sleep(3); RETURN true; END'",
         );
-        std::fs::write(volume.join("pg/state/initialized"), "").unwrap();
-        let pid_file = std::fs::File::create(volume.join("pg/data/postmaster.pid")).unwrap();
-        std::io::Write::write_all(&mut &pid_file, b"1\n\n\n\n\n\n\nready\n").unwrap();
-        pid_file.set_modified(SystemTime::now() + Duration::from_secs(3600)).unwrap();
-        server
-    }
-
-    fn ask(&self, database: &str, sql: &str) -> String {
-        let mut psql = Command::new(self.bin.join("psql"));
-        psql.arg("-h").arg(&self.socket_dir).args(["-U", "postgres", "-d", database, "-XAtqc", sql]);
-        String::from_utf8(psql.stderr(Stdio::null()).output().unwrap().stdout).unwrap().trim().to_owned()
+        server.is_ready(volume);
+        Self(server)
     }
 
     /// Whether somebody counts its rows right now.
     fn counts(&self) -> Option<()> {
         let sql = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'oxarium_reader' AND state = 'active'";
-        (self.ask("template1", sql) == "1").then_some(())
+        (self.0.ask("template1", sql) == "1").then_some(())
     }
 }
 
@@ -822,7 +768,8 @@ async fn a_copy_is_checked_until_it_has_a_report_and_not_again() {
     assert!(network.attached().is_empty(), "it is checked with a network");
     let first_start = started();
     first.shutdown_background();
-    server.ask("template1", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'oxarium_reader'");
+    let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'oxarium_reader'";
+    server.0.ask("template1", end);
     eventually("nobody counts", COPY_WAIT, || server.counts().is_none().then_some(())).await;
     assert_eq!(checked(), None);
 

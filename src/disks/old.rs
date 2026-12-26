@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 
 use super::Error;
-use super::list::{self, Block, Entries, Is, Kind, Node};
+use super::list::{self, Block, DISK, Entries, Is, Kind, Node};
 use super::object::{Key, Reader};
 use super::packs::Packs;
 
@@ -201,9 +201,10 @@ impl Old {
         self.close(packs)
     }
 
-    /// The look is through with everything. Whether trees were left that nobody asked for.
+    /// The look is through with everything. Whether disks were left that nobody asked for. What comes
+    /// after them is not looked at.
     pub fn end(&mut self) {
-        if matches!(self.next, Some(Is::Tree(_))) {
+        if matches!(&self.next, Some(Is::Tree(tree)) if tree.kind == DISK) {
             self.gone += 1;
         }
     }

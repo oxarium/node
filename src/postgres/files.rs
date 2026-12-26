@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
 
+use super::dump::ROLE as DUMPS;
 use super::spec::{BackupMode, BackupSpec, BackupStorage, DbKind, InitSpec, PostgresSpec, RestoreTarget};
 use super::verify::READER;
 use crate::state::write_atomic_owned;
@@ -299,7 +300,9 @@ pub fn archive_timeout_s(spec: &PostgresSpec) -> u32 {
 /// socket too.
 ///
 /// In an instance of the kind `apps` an app's role gets into the database of
-/// its own name and into no other, whatever an owner may have granted.
+/// its own name and into no other, whatever an owner may have granted. Over the
+/// socket the programs get in that save these databases and bring them back
+/// ([`super::dump`]).
 pub fn pg_hba(spec: &PostgresSpec, allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
     let mut out = String::from(
         "# Managed by oxarium-node. Changes are overwritten.\n\
@@ -307,6 +310,10 @@ pub fn pg_hba(spec: &PostgresSpec, allow: &[Ipv4Net], routers: &[Ipv4Net], locke
     );
     if spec.verifying() {
         let _ = writeln!(out, "local all {READER} peer map=oxarium");
+    }
+    if spec.kind == DbKind::Apps {
+        let _ = writeln!(out, "local all {DUMPS} peer map=oxarium");
+        out.push_str("local sameuser /^a_[a-z0-9]{8}$ peer map=oxarium\n");
     }
     out.push_str(
         "local all all reject\n\
@@ -347,11 +354,17 @@ pub fn pg_hba(spec: &PostgresSpec, allow: &[Ipv4Net], routers: &[Ipv4Net], locke
 }
 
 /// Peer map: the agent (root) and WAL-G (postgres) log in as `postgres`,
-/// and the agent as the reader of a copy that is checked.
+/// and the agent as the reader of a copy that is checked. The agent and
+/// `pg_dump` log in as the role that reads the apps' databases, and
+/// `pg_restore` as an app's.
 pub fn pg_ident(spec: &PostgresSpec) -> String {
     let mut out = String::from("# Managed by oxarium-node.\noxarium root postgres\noxarium postgres postgres\n");
     if spec.verifying() {
         let _ = writeln!(out, "oxarium root {READER}");
+    }
+    if spec.kind == DbKind::Apps {
+        let _ = writeln!(out, "oxarium root {DUMPS}\noxarium postgres {DUMPS}");
+        out.push_str("oxarium postgres /^a_[a-z0-9]{8}$\n");
     }
     out
 }
@@ -697,6 +710,23 @@ mod tests {
         assert!(hba.contains("local all oxarium_reader peer map=oxarium\nlocal all all reject\n"), "{hba}");
         assert!(!hba.lines().any(|l| l.starts_with("host") && l.contains(READER)), "over the socket only");
         assert!(ident.ends_with("\noxarium root oxarium_reader\n"), "{ident}");
+    }
+
+    #[test]
+    fn dumps_are_made_over_the_socket_of_an_apps_instance() {
+        let files = |v: &serde_json::Value| {
+            let spec = parse_postgres_spec(v).unwrap_or_else(|e| panic!("{e}"));
+            (pg_hba(&spec, &[], &["10.96.0.1/32".parse().unwrap_or_else(|e| panic!("{e}"))], false), pg_ident(&spec))
+        };
+        let (hba, ident) = files(&sample());
+        assert!(!hba.contains(DUMPS) && !ident.contains(DUMPS) && !ident.contains("a_"));
+        let (hba, ident) = files(&apps_sample(serde_json::json!([])));
+        let rules = "local all postgres peer map=oxarium\nlocal all oxarium_dump peer map=oxarium\n\
+             local sameuser /^a_[a-z0-9]{8}$ peer map=oxarium\nlocal all all reject\n";
+        assert!(hba.contains(rules), "{hba}");
+        assert!(!hba.lines().any(|l| l.starts_with("host") && l.contains(DUMPS)), "over the socket only");
+        let who = "\noxarium root oxarium_dump\noxarium postgres oxarium_dump\noxarium postgres /^a_[a-z0-9]{8}$\n";
+        assert!(ident.ends_with(who), "{ident}");
     }
 
     #[test]
