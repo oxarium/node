@@ -39,17 +39,18 @@ impl Ahead {
         self.in_flight
     }
 
-    /// The image whose turn it is. One that has left the list is forgotten, its failures too: when
-    /// it comes back, somebody asks for it again.
+    /// The image whose turn it is; on a disk that is `full` only one that a release waits for. An
+    /// image that has left the list is forgotten, its failures too: when it comes back, somebody
+    /// asks for it again.
     pub fn next<'a>(&mut self, list: &'a [Prefetch], full: bool, now: Instant) -> Option<&'a Prefetch> {
         let listed: HashSet<&ImageRef> = list.iter().map(|p| &p.image).collect();
         self.held.retain(|image, _| listed.contains(image));
         self.failed.retain(|image, _| listed.contains(image));
         self.full = full;
-        if self.in_flight || full {
+        if self.in_flight {
             return None;
         }
-        list.iter().find(|p| {
+        list.iter().filter(|p| p.awaited || !full).find(|p| {
             self.held.get(&p.image) != Some(&true) && self.failed.get(&p.image).is_none_or(|f| f.again <= now)
         })
     }
@@ -103,7 +104,7 @@ impl Ahead {
             let state = match failure {
                 Some(_) => PrefetchState::Failed,
                 None if self.held.contains_key(&p.image) => PrefetchState::Held,
-                None if self.full => PrefetchState::NotNow,
+                None if self.full && !p.awaited => PrefetchState::NotNow,
                 None => return None,
             };
             Some(PrefetchReport {
@@ -123,7 +124,7 @@ mod tests {
 
     fn list(names: &[&str]) -> Vec<Prefetch> {
         let image = |name: &&str| match format!("registry:5000/acme/{name}:1").parse() {
-            Ok(image) => Prefetch { image, postgres: false, pull: None },
+            Ok(image) => Prefetch { image, postgres: false, awaited: false, pull: None },
             Err(_) => panic!("image reference"),
         };
         names.iter().map(image).collect()
@@ -186,13 +187,16 @@ mod tests {
     }
 
     #[test]
-    fn a_full_disk_fetches_nothing_and_says_so() {
-        let (list, now, mut ahead) = (list(&["web", "db"]), Instant::now(), Ahead::default());
+    fn a_full_disk_takes_only_what_a_release_waits_for() {
+        let (mut list, now, mut ahead) = (list(&["web", "db"]), Instant::now(), Ahead::default());
         ahead.ended(list[1].image.clone(), Ok(()), now);
         assert_eq!(ahead.next(&list, true, now), None);
         assert_eq!(said(&ahead, &list), ["web=not_now", "db=held"]);
         assert_eq!(ahead.next(&list, false, now), Some(&list[0]), "there is room again");
         assert_eq!(said(&ahead, &list), ["db=held"]);
+        list[0].awaited = true;
+        assert_eq!(ahead.next(&list, true, now), Some(&list[0]));
+        assert_eq!(said(&ahead, &list), ["db=held"], "on its way");
     }
 
     #[test]

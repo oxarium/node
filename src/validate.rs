@@ -1144,6 +1144,8 @@ pub struct Prefetch {
     pub image: ImageRef,
     /// `postgres` (kept through GC even when the disk is high) or an app.
     pub postgres: bool,
+    /// A release waits for it: fetched however busy or full the server is, and kept.
+    pub awaited: bool,
     pub pull: Option<crate::app::spec::ImagePull>,
 }
 
@@ -1162,7 +1164,8 @@ fn parse_prefetch(value: &serde_json::Value) -> Option<Prefetch> {
         .get("image_pull")
         .and_then(|p| crate::app::spec::parse_image_pull(p).ok())
         .filter(|p| p.registry == image.registry());
-    Some(Prefetch { image, postgres, pull })
+    let awaited = value.get("awaited").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    Some(Prefetch { image, postgres, awaited, pull })
 }
 
 /// `log_tails[]`: a subscriber is following this instance's output.
@@ -2173,11 +2176,11 @@ mod tests {
         let pg = parse_prefetch(
             &serde_json::json!({ "image": "registry:5000/oxarium/postgres:18.7-1", "kind": "postgres" }),
         );
-        assert!(pg.is_some_and(|p| p.postgres && p.pull.is_none()));
+        assert!(pg.is_some_and(|p| p.postgres && !p.awaited && p.pull.is_none()));
         let app = parse_prefetch(&serde_json::json!({
-            "image": "registry.example/acme/web@sha256:".to_owned() + &"ab".repeat(32), "kind": "app",
+            "image": "registry.example/acme/web@sha256:".to_owned() + &"ab".repeat(32), "kind": "app", "awaited": true,
             "image_pull": { "registry": "registry.example", "token": "t0k" } }));
-        assert!(app.is_some_and(|p| !p.postgres && p.pull.is_some()));
+        assert!(app.is_some_and(|p| !p.postgres && p.awaited && p.pull.is_some()));
         let elsewhere = parse_prefetch(&serde_json::json!({
             "image": "registry.example/acme/web:1", "kind": "app",
             "image_pull": { "registry": "evil.example", "token": "t0k" } }));

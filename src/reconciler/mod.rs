@@ -1325,12 +1325,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         }
     }
 
-    /// Pulls the first listed image the node does not hold, in the node's
-    /// background turn (#38), one at a time, never on a full disk.
+    /// Pulls the first listed image the node does not hold, one at a time; in the node's background
+    /// turn (#38) and never on a full disk, unless a release waits for it.
     fn prefetch(&mut self, desired: &DesiredState, disk: f64) {
         let full = disk >= self.settings.prefetch_disk_max;
         let Some(next) = self.ahead.next(&desired.prefetch, full, Instant::now()) else { return };
-        let Ok(permit) = self.app_ctx.budget.try_background(false) else { return };
+        let permit = match self.app_ctx.budget.try_background(false) {
+            Ok(permit) => Some(permit),
+            // Somebody looks at a release that does not go on until this one is here.
+            Err(_) if next.awaited => None,
+            Err(_) => return,
+        };
         self.ahead.started();
         let puller = self.app_ctx.puller.clone();
         let events = self.events_tx.clone();
@@ -2342,9 +2347,10 @@ fn disk_share(path: &std::path::Path) -> f64 {
 }
 
 /// Prefetched images image GC keeps: all of them under 80 % disk, above it
-/// only `postgres` ones (a restore needs them; apps can pull again).
+/// only `postgres` ones (a restore needs them; apps can pull again) and what a release waits for.
 fn prefetch_keep(list: &[crate::validate::Prefetch], disk: f64) -> Vec<String> {
-    list.iter().filter(|p| p.postgres || disk < PREFETCH_KEEP_DISK_MAX).map(|p| p.image.as_str().to_owned()).collect()
+    let kept = |p: &&crate::validate::Prefetch| p.postgres || p.awaited || disk < PREFETCH_KEEP_DISK_MAX;
+    list.iter().filter(kept).map(|p| p.image.as_str().to_owned()).collect()
 }
 
 /// The Postgres image a node keeps through image GC: the one it runs now, or
@@ -2376,14 +2382,18 @@ mod tests {
     #[test]
     fn prefetched_images_are_kept_by_disk_use() {
         use crate::validate::Prefetch;
-        let (Ok(pg), Ok(web)) = ("registry:5000/oxarium/postgres:18.7-1".parse(), "registry:5000/acme/web:1".parse())
-        else {
-            panic!("image refs")
+        let entry = |image: &str, postgres, awaited| match image.parse() {
+            Ok(image) => Prefetch { image, postgres, awaited, pull: None },
+            Err(_) => panic!("image reference"),
         };
-        let list =
-            [Prefetch { image: pg, postgres: true, pull: None }, Prefetch { image: web, postgres: false, pull: None }];
+        let mut list = [
+            entry("registry:5000/oxarium/postgres:18.7-1", true, false),
+            entry("registry:5000/acme/web:1", false, false),
+        ];
         assert_eq!(super::prefetch_keep(&list, 0.5).len(), 2);
         let high = super::prefetch_keep(&list, 0.85);
         assert_eq!(high, ["registry:5000/oxarium/postgres:18.7-1"], "above 80 %: only Postgres");
+        list[1].awaited = true;
+        assert_eq!(super::prefetch_keep(&list, 0.95).len(), 2, "and what a release waits for");
     }
 }
