@@ -877,8 +877,9 @@ async fn a_copy_goes_on_with_its_backup_under_the_next_agent() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
-/// A database that sleeps with nothing new in it leaves its turn for a base backup out, and nobody is
-/// to miss it: the report says up to when the last one holds everything, and so does the next agent's.
+/// A database that sleeps with nothing new in it leaves its turns for a base backup out, and nobody is
+/// to miss one: the report says up to when the last one held everything. At once, whatever the agent
+/// before said; again with every turn; and still when it is awake and has another agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root"]
 #[allow(clippy::unwrap_used)]
@@ -892,33 +893,38 @@ async fn a_backup_that_is_left_out_is_told() {
     let (container, _) = eventually("its container runs", COPY_WAIT, started).await;
     first.shutdown_background();
 
-    // As an agent leaves a database that sleeps, with its next backup due.
+    // As an agent that told nobody leaves a database that sleeps, shortly before its next turn.
     runtime.crash(&container, 0);
     let path = config.state_dir.join("postgres").join(format!("{id}.json"));
     let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(state["report"].is_object() && state.get("xid_at_sleep").is_some(), "{state}");
     state["sleeping"] = json!(true);
-    (state["last_backup_at"], state["next_backup_at"]) = (json!("2026-12-01T03:10:42Z"), json!("2026-12-02T03:20:00Z"));
+    let rfc3339 = time::format_description::well_known::Rfc3339;
+    let turn = time::OffsetDateTime::now_utc() + Duration::from_secs(10);
+    (state["last_backup_at"], state["next_backup_at"]) =
+        (json!("2026-12-01T03:10:42Z"), json!(turn.format(&rfc3339).unwrap()));
     (state["xid_at_backup"], state["xid_at_sleep"]) = (json!("742"), json!("742"));
     std::fs::write(&path, state.to_string()).unwrap();
 
     let told = || {
-        let instance = reported_instance(&cp, &node, id).filter(|i| i["state"] == "sleeping")?;
-        Some(instance["postgres"]["backup_unchanged_at"].as_str()?.to_owned())
+        let instance = reported_instance(&cp, &node, id)?;
+        let at = time::OffsetDateTime::parse(instance["postgres"]["backup_unchanged_at"].as_str()?, &rfc3339).unwrap();
+        Some((instance["state"].as_str()?.to_owned(), at))
     };
-    let began = time::OffsetDateTime::now_utc();
     let agent = start_agent(&config, &runtime, &network);
-    let until = eventually("it says so", COPY_WAIT, told).await;
-    let at = time::OffsetDateTime::parse(&until, &time::format_description::well_known::Rfc3339).unwrap();
-    assert!(at >= began && at <= time::OffsetDateTime::now_utc(), "{until}");
+    let (state, at_once) = eventually("it says so at once", COPY_WAIT, told).await;
+    assert!(state == "sleeping" && at_once < turn, "{state} {at_once}");
+    let (state, last) = eventually("and with its turn", COPY_WAIT, || told().filter(|(_, at)| *at != at_once)).await;
+    assert!(state == "sleeping" && last > at_once, "{state} {last}");
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+    assert_eq!(runtime.container(id).map(|(_, c)| c.starts), Some(1), "it was woken");
 
+    runtime.revive(&container);
     let reports = cp.node(&node).map_or(0, |n| n.reports);
     let agent = start_agent(&config, &runtime, &network);
     eventually("the next agent reports", COPY_WAIT, || cp.node(&node).filter(|n| n.reports > reports + 2)).await;
-    assert_eq!(told(), Some(until), "once a day, and not lost with the agent");
+    assert_eq!(told().map(|(_, at)| at), Some(last), "awake: nobody knows more than the state on the disk");
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
-    assert_eq!(runtime.container(id).map(|(_, c)| c.starts), Some(1), "it was woken");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
