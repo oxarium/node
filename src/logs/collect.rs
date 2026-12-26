@@ -184,6 +184,15 @@ impl Instance {
         self.push(id, kind.as_str(), text, wall_ns, tail);
     }
 
+    /// No line waits any more.
+    fn written(&mut self) {
+        self.pending_lines = 0;
+        if self.pending.capacity() > 64 * 1024 {
+            self.pending = Vec::new();
+        }
+        self.pending.clear();
+    }
+
     fn idle(&self) -> bool {
         self.pending.is_empty() && self.opened.is_none() && self.window_dropped == 0
     }
@@ -248,9 +257,8 @@ struct Spools<'a> {
 }
 
 impl Spools<'_> {
-    /// Reads the next piece of an instance's file, at most `budget` bytes, and keeps it: its lines go to the spool,
-    /// then their place in the file is given back. An agent that is killed between two pieces goes on with the second;
-    /// between these two calls, it would read the piece once more: rather twice than not at all.
+    /// Reads the next piece of an instance's file, at most `budget` bytes, and keeps it. An agent that ends between two
+    /// pieces goes on with the second.
     fn piece(
         &mut self,
         inst: &mut Instance,
@@ -276,16 +284,39 @@ impl Spools<'_> {
             if more && inst.pending.len() < PIECE {
                 continue;
             }
-            self.write(id, inst);
-            stream.tail.release();
+            self.keep(id, inst, &mut stream.tail);
             return read.map(|outcome| ReadOutcome { bytes, backlog: outcome.backlog });
         }
     }
 
-    /// Appends an instance's lines to its spool, and closes it when it is as long as a chunk may be.
+    /// Writes an instance's lines to its spool, then gives their place in the file back: killed between these two, the
+    /// agent reads them once more, rather than never. On a full disk the place may be the room that they need, so they
+    /// are tried again.
+    fn keep(&mut self, id: &str, inst: &mut Instance, tail: &mut FileTail) {
+        let full = self.append(id, inst).is_err();
+        tail.release();
+        if full {
+            self.write(id, inst);
+        }
+    }
+
+    /// Writes an instance's lines to its spool. What a full or broken disk does not take is gone, and counted.
     fn write(&mut self, id: &str, inst: &mut Instance) {
+        if let Err(e) = self.append(id, inst) {
+            inst.dropped += inst.pending_lines;
+            inst.written();
+            if !*self.warned {
+                *self.warned = true;
+                tracing::warn!(error = %e, "cannot write the log spool; instance output is being dropped");
+            }
+        }
+    }
+
+    /// Appends an instance's lines to its spool, and closes it when it is as long as a chunk may be. After an error
+    /// they still wait, and the spool is as it was; one that cannot be cut back starts over, and its lines are counted.
+    fn append(&self, id: &str, inst: &mut Instance) -> io::Result<()> {
         if inst.pending.is_empty() {
-            return;
+            return Ok(());
         }
         let path = self.dir.join(spool_name(id));
         let mut as_before = true;
@@ -296,34 +327,20 @@ impl Spools<'_> {
                 spool.write_all(&inst.pending).inspect_err(|_| as_before = spool.set_len(length).is_ok())
             });
         inst.opened.get_or_insert(self.now);
-        match written {
-            Ok(()) => {
-                inst.spool_bytes += inst.pending.len() as u64;
-                inst.lines += inst.pending_lines;
-            }
-            Err(e) => {
-                // A full or broken disk: the lines are gone, and counted.
-                inst.dropped += inst.pending_lines;
-                if !as_before {
-                    inst.dropped += inst.lines;
-                    inst.lines = 0;
-                    inst.spool_bytes = 0;
-                    let _ = std::fs::remove_file(&path);
-                }
-                if !*self.warned {
-                    *self.warned = true;
-                    tracing::warn!(error = %e, "cannot write the log spool; instance output is being dropped");
-                }
-            }
+        if !as_before {
+            inst.dropped += inst.lines;
+            inst.lines = 0;
+            inst.spool_bytes = 0;
+            let _ = std::fs::remove_file(&path);
         }
-        inst.pending.clear();
-        inst.pending_lines = 0;
-        if inst.pending.capacity() > 64 * 1024 {
-            inst.pending = Vec::new();
-        }
+        written?;
+        inst.spool_bytes += inst.pending.len() as u64;
+        inst.lines += inst.pending_lines;
+        inst.written();
         if inst.spool_bytes >= MAX_SPOOL_BYTES {
             self.close(id, inst);
         }
+        Ok(())
     }
 
     /// Closes an instance's spool into a chunk.
@@ -435,8 +452,9 @@ impl Collector {
     }
 
     /// One pass: read what is new piece by piece, append it to the spools
-    /// with the agent's own events, close the chunks that are due. Lines of the instances in
-    /// `tails` are also appended to `tail_out` (with their instance id).
+    /// with the agent's own events, close the chunks that are due. Lines of
+    /// the instances in `tails` are also appended to `tail_out` (with their
+    /// instance id).
     pub fn tick(
         &mut self,
         now: Instant,
@@ -513,8 +531,7 @@ impl Collector {
                 stream.quiet = 0;
                 let (id, kind) = (stream.instance.as_str(), stream.kind);
                 stream.tail.flush_partial(|line, _| inst.output(id, kind, line, wall_ns, tail.as_deref_mut()));
-                spools.write(id, inst);
-                stream.tail.release();
+                spools.keep(id, inst, &mut stream.tail);
             }
             if last {
                 finished.push(name.clone());
@@ -802,20 +819,59 @@ mod tests {
         assert_eq!(chunks.iter().map(|(meta, _)| meta.dropped_lines).sum::<u64>(), 0);
     }
 
+    /// Whether this is the process of `test` in which no file grows past eight blocks: a write ends in its middle
+    /// there, as on a full disk. Runs that process otherwise.
+    fn on_a_full_disk(test: &str) -> bool {
+        if std::env::var_os("OXA_TEST_FULL_DISK").is_some() {
+            return true;
+        }
+        let this = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        let run = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$@\"", "sh"])
+            .arg(this)
+            .args(["--exact", &format!("logs::collect::tests::{test}"), "--test-threads=1"])
+            .env("OXA_TEST_FULL_DISK", "1")
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&run.stderr));
+        false
+    }
+
     #[test]
-    fn lines_that_a_full_disk_refuses_are_counted() {
+    fn what_a_full_disk_does_not_take_is_counted() {
+        if !on_a_full_disk("what_a_full_disk_does_not_take_is_counted") {
+            return;
+        }
         let mut f = fixture(Duration::from_secs(60));
-        f.append(&name(A, 1, STDOUT_SUFFIX), b"one\ntwo\n");
-        std::os::unix::fs::symlink("/dev/full", f.spool.join(spool_name(A))).unwrap_or_else(|e| panic!("{e}"));
+        let file = name(A, 1, STDOUT_SUFFIX);
+        f.append(&file, &b"kept\n".repeat(10));
         f.tick_at(0, &[], &[]);
-        // There is room again.
-        f.append(&name(A, 1, STDOUT_SUFFIX), b"three\n");
+        // Lines that need twice the room there is.
+        f.append(&file, &b"gone\n".repeat(100));
         f.tick_at(1, &[], &[]);
+        assert_eq!(std::fs::metadata(f.spool.join(spool_name(A))).map(|m| m.len()).ok(), Some(10 * 72));
+        f.append(&file, b"kept too\n");
+        f.tick_at(2, &[], &[]);
         f.tick_at(61, &[], &[]);
         let chunks = f.chunk_lines();
         assert_eq!(chunks.len(), 1);
-        assert_eq!((chunks[0].0.lines, chunks[0].0.dropped_lines), (1, 2));
-        assert_eq!(chunks[0].1[0]["line"], "three");
+        assert_eq!((chunks[0].0.lines, chunks[0].0.dropped_lines), (11, 100));
+        let kept: Vec<&str> = chunks[0].1.iter().map(|l| l["line"].as_str().unwrap_or("")).collect();
+        assert_eq!(kept, [vec!["kept"; 10], vec!["kept too"]].concat());
+    }
+
+    #[test]
+    fn lines_are_written_once_their_place_has_made_room() {
+        let mut f = fixture(Duration::from_secs(60));
+        f.append(&name(A, 1, STDOUT_SUFFIX), b"one\ntwo\n");
+        // The first write finds no room, the second does.
+        std::os::unix::fs::symlink("/dev/full", f.spool.join(spool_name(A))).unwrap_or_else(|e| panic!("{e}"));
+        f.tick_at(0, &[], &[]);
+        f.tick_at(61, &[], &[]);
+        let chunks = f.chunk_lines();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((chunks[0].0.lines, chunks[0].0.dropped_lines), (2, 0));
     }
 
     #[test]

@@ -54,7 +54,9 @@ fn four_instances_that_print_empty_lines_take_little() {
     }
     let more = kib("VmHWM:").saturating_sub(before);
     let (chunks, bytes, _) = store.stats();
-    eprintln!("{more} KiB more than {before}, {chunks} chunks of {bytes} bytes on the disk");
+    // Past the harness, which keeps the output of a test that passes: the run says the number.
+    let said = format!("four_instances: {more} KiB more than {before}, {chunks} chunks of {bytes} bytes on the disk");
+    writeln!(std::io::stderr(), "{said}").unwrap_or_else(|e| panic!("{e}"));
     assert!(chunks >= 4, "the lines were kept");
     assert!(more < 40 << 10, "{more} KiB more than {before}");
 }
