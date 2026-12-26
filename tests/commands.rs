@@ -358,10 +358,15 @@ async fn eight_commands_run_in_one_instance() {
     let refused = |n: &u8| world.cp.node(&world.node).is_some_and(|node| node.operation_results.contains_key(&id(*n)));
     let refused = eventually("one is refused", WAIT, || (1..=9).find(refused)).await;
     assert_eq!(world.word(refused).await, "too_many");
+    let reports = || world.cp.node(&world.node).map_or(0, |node| node.reports);
+    let (before, since) = (reports(), Instant::now());
     ok(fs::write(world.file("go"), ""));
     for n in (1..=9).filter(|n| *n != refused) {
         assert_eq!(result(&world.end(n).await), ended(0, "begun\ndone\n"));
     }
+    // They ended together and are told together, at most ten times a second.
+    let (told, took) = (reports() - before, since.elapsed());
+    assert!(u128::from(told) <= 2 + took.as_millis() / 100, "{told} reports in {took:?}");
     world.ask(&[shell(10, "echo free", json!({}))]);
     assert_eq!(result(&world.end(10).await), ended(0, "free\n"));
 }

@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use super::journal::{End, How, Word};
 use super::order::Order;
-use super::output::Folder;
+use super::output::{Folder, KEPT};
 use crate::protocol::types::{OperationReport, OperationState};
 use crate::validate::DesiredState;
 
@@ -21,6 +21,8 @@ use crate::validate::DesiredState;
 const MAX_PER_INSTANCE: usize = 8;
 /// as many on the server.
 const MAX_OPEN: usize = 32;
+/// So much of what they wrote is in one report: as much as a single one may have written.
+const ROOM: usize = 2 * KEPT;
 /// An older desired state may still list one that this agent has told the end of.
 const REMEMBERED: Duration = Duration::from_secs(600);
 
@@ -168,8 +170,8 @@ impl Table {
         ids
     }
 
-    /// What the next report says of them. One of them at most comes with what it wrote; the others
-    /// that wait with theirs are still `running`.
+    /// What the next report says of them. Who has ended comes with what it wrote; for whom there is no
+    /// room is still `running`.
     pub fn reports(&self) -> Vec<OperationReport> {
         let running = |id: &str| OperationReport {
             id: id.to_owned(),
@@ -177,7 +179,7 @@ impl Table {
             message: None,
             result: json!({}),
         };
-        let mut with_output = None;
+        let mut with_output = Vec::new();
         let mut reports = Vec::new();
         for (id, entry) in &self.state().entries {
             if entry.told && !entry.listed {
@@ -185,16 +187,21 @@ impl Table {
             }
             reports.push(match entry.ended {
                 Some((end, _)) if entry.output => {
-                    with_output.get_or_insert((reports.len(), end));
+                    with_output.push((reports.len(), end));
                     running(id)
                 }
                 Some((end, _)) => ended(id, end, None),
                 None => running(id),
             });
         }
-        if let Some((at, end)) = with_output {
+        let mut room = ROOM;
+        for (at, end) in with_output {
             let id = reports[at].id.clone();
-            reports[at] = ended(&id, end, Some(&self.folder(&id)));
+            let folder = self.folder(&id);
+            if let Some(left) = room.checked_sub(folder.size()) {
+                room = left;
+                reports[at] = ended(&id, end, Some(&folder));
+            }
         }
         reports
     }
@@ -288,29 +295,40 @@ mod tests {
     }
 
     #[test]
-    fn at_most_one_command_of_a_report_comes_with_what_it_wrote() {
+    fn the_commands_of_a_report_share_the_room_of_one() {
         let dir = ok(tempfile::tempdir());
         let table = Table::new(dir.path());
-        for id in ["a", "b", "c"] {
-            with_output(&table, id, id);
+        let long = "x".repeat(KEPT);
+        for (id, text) in [("a", long.as_str()), ("b", "b"), ("c", long.as_str()), ("d", "d"), ("e", "e")] {
+            with_output(&table, id, text);
         }
         table.end("a", exit(3));
         table.end("b", End { how: How::Failed(Word::TimedOut), cut: true });
-        let whole = |code: Value, text: &[u8], cut: bool| json!({ "exit_code": code, "stdout": BASE64.encode(text), "stderr": "", "truncated": cut });
+        table.end("c", exit(0));
+        table.end("d", exit(0));
+        let whole = |code: Value, text: &str, cut: bool| json!({ "exit_code": code, "stdout": BASE64.encode(text.as_bytes()), "stderr": "", "truncated": cut });
         let running = |id: &str| (id.to_owned(), "running", None, json!({}));
-        let first = ("a".to_owned(), "succeeded", None, whole(json!(3), b"a", false));
-        assert_eq!(told(&table), [first, running("b"), running("c")]);
-        // It is told until the control plane has it, and then by its code alone.
+        let ended = |id: &str, result: Value| (id.to_owned(), "succeeded", None, result);
+        let word = Some("timed_out".to_owned());
+        let failed = |result: Value| ("b".to_owned(), "failed", word.clone(), result);
+        let expected = [
+            ended("a", whole(json!(3), &long, false)),
+            failed(whole(Value::Null, "b", true)),
+            running("c"),
+            ended("d", whole(json!(0), "d", false)),
+            running("e"),
+        ];
+        assert_eq!(told(&table), expected);
+        // They are told until the control plane has them, and then by their codes alone.
         let reports = table.reports();
         assert!(table.folder("a").exists());
         table.accepted(&reports);
-        assert!(!table.folder("a").exists() && table.folder("b").exists());
-        let first = ("a".to_owned(), "succeeded", None, json!({ "exit_code": 3 }));
-        let word = Some("timed_out".to_owned());
-        let second = ("b".to_owned(), "failed", word.clone(), whole(Value::Null, b"b", true));
-        assert_eq!(told(&table), [first.clone(), second, running("c")]);
+        assert_eq!(["a", "b", "c", "d"].map(|id| table.folder(id).exists()), [false, false, true, false]);
+        let code = |id: &str, code: u32| ended(id, json!({ "exit_code": code }));
+        let third = ended("c", whole(json!(0), &long, false));
+        assert_eq!(told(&table), [code("a", 3), failed(json!({})), third, code("d", 0), running("e")]);
         table.accepted(&table.reports());
-        assert_eq!(told(&table), [first, ("b".to_owned(), "failed", word, json!({})), running("c")]);
+        assert_eq!(told(&table), [code("a", 3), failed(json!({})), code("c", 0), code("d", 0), running("e")]);
     }
 
     #[test]

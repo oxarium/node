@@ -97,6 +97,13 @@ impl Folder {
         self.0.join("stderr")
     }
 
+    /// How long [`Self::kept`] is.
+    pub fn size(&self) -> usize {
+        let length = |path: PathBuf| fs::metadata(path).map_or(0, |file| file.len());
+        let of = |pipe: PathBuf| Tail::paths(&pipe).map(length).iter().sum::<u64>().min(KEPT as u64);
+        usize::try_from(of(self.stdout()) + of(self.stderr())).unwrap_or(usize::MAX)
+    }
+
     pub fn kept(&self) -> io::Result<Kept> {
         let (stdout, more_out) = Tail::read(&self.stdout())?;
         let (stderr, more_err) = Tail::read(&self.stderr())?;

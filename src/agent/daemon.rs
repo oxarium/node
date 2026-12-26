@@ -63,6 +63,9 @@ use crate::wake::Registry;
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
+/// Somebody waits for the end of a command. Those that end within this time are told together, and the
+/// control plane takes ten reports a second.
+const END_DEBOUNCE: Duration = Duration::from_millis(100);
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const VOLUME_USAGE_INTERVAL: Duration = Duration::from_secs(60);
 /// Chunk ids in one report.
@@ -626,6 +629,12 @@ struct Accepts {
     commands: Arc<Table>,
 }
 
+/// Now, or `pause` after `last`.
+fn after(last: Option<Instant>, pause: Duration) -> Instant {
+    let now = Instant::now();
+    last.map_or(now, |last| now.max(last + pause))
+}
+
 async fn report_loop<N: NetworkDriver>(
     shared: Arc<Shared>,
     mut status_rx: watch::Receiver<NodeStatus>,
@@ -648,15 +657,13 @@ async fn report_loop<N: NetworkDriver>(
                     return;
                 }
                 if !failing {
-                    let earliest = last_attempt.map_or_else(Instant::now, |t| t + REPORT_DEBOUNCE);
-                    next = next.min(earliest.max(Instant::now()));
+                    next = next.min(after(last_attempt, REPORT_DEBOUNCE));
                 }
                 continue;
             }
-            // Somebody waits for the answer of a command.
             () = accepts.commands.changed() => {
                 if !failing {
-                    next = Instant::now();
+                    next = next.min(after(last_attempt, END_DEBOUNCE));
                 }
                 continue;
             }
