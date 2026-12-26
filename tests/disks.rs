@@ -1145,7 +1145,8 @@ fn found_in(w: &World, name: &str, what: &str) {
 #[test]
 fn what_came_wrongly_is_asked_for_once_more() {
     let mut w = World::new(&["data"]);
-    fill(&w, 51, 6);
+    // Two packs, and more than one request for the first of them.
+    fill(&w, 51, 20);
     let done = w.backup();
     let (work, trees) = (w.dir.join("check"), w.trees());
     let mut answers = 0;
