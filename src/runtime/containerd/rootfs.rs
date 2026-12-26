@@ -7,8 +7,10 @@
 
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use nix::libc::{O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK};
 use nix::mount::{MntFlags, MsFlags};
 
 use super::api::containerd::types::Mount;
@@ -61,7 +63,8 @@ fn mount_view(mounts: &[Mount], target: &Path) -> io::Result<()> {
 }
 
 /// Reads a regular file below `root` without following symlinks in any
-/// component.
+/// component. Anything else there is not waited for: the open of a pipe
+/// would last until somebody writes to it.
 fn read_confined(root: &Path, relative: &[&str]) -> io::Result<Option<String>> {
     let mut path = root.to_path_buf();
     for component in relative {
@@ -75,7 +78,7 @@ fn read_confined(root: &Path, relative: &[&str]) -> io::Result<Option<String>> {
             Err(e) => return Err(e),
         }
     }
-    let file = fs::File::open(&path)?;
+    let file = fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK).open(&path)?;
     if !file.metadata()?.is_file() {
         return Ok(None);
     }
@@ -112,5 +115,17 @@ mod tests {
         assert!(read_confined(root, &["etc", "passwd"]).is_err());
         assert_eq!(read_confined(root, &["etc", "group"]).ok().flatten().as_deref(), Some("staff:x:50:\n"));
         assert_eq!(read_confined(root, &["etc", "shadow"]).ok().flatten(), None);
+    }
+
+    #[test]
+    fn a_pipe_is_not_waited_for() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let root = tmp.path().to_owned();
+        fs::create_dir(root.join("etc")).unwrap_or_else(|e| panic!("{e}"));
+        let mode = nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR;
+        nix::unistd::mkfifo(&root.join("etc/passwd"), mode).unwrap_or_else(|e| panic!("{e}"));
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer.send(read_confined(&root, &["etc", "passwd"]).ok()));
+        assert_eq!(answered.recv_timeout(std::time::Duration::from_secs(10)), Ok(Some(None)));
     }
 }
