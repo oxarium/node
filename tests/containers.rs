@@ -68,6 +68,8 @@ const N8N: &str = "docker.io/n8nio/n8n:latest@sha256:159f0a34add1ebc16dfc788997f
 const BUSYBOX: &str =
     "docker.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028";
 /// One program and nothing beside it.
+const WHOAMI: &str =
+    "docker.io/traefik/whoami:v1.11@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab";
 const MIB: u64 = 1 << 20;
 
 fn ok<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> T {
@@ -1358,4 +1360,40 @@ async fn all_that_the_two_write_arrives_however_slow_the_other_is() {
     }
     node.nowhere(&[VALUE, TYPED]);
     node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn an_app_without_a_shell_that_sleeps_wakes_and_says_so() {
+    let node = Node::start().await;
+    let fields = |sandbox: &str| json!({ "sandbox": sandbox, "ports": tcp(80), "sleep_after_s": 10 });
+    node.set(SANDBOXES.map(|(n, sandbox)| app(n, 1, WHOAMI, &fields(sandbox))).to_vec());
+    for (n, _) in SANDBOXES {
+        node.running(n, 1, 120).await;
+    }
+    for (n, sandbox) in SANDBOXES {
+        println!("== {sandbox}");
+        let at = |k: u16| 200 + 100 * u16::from(n) + k;
+        let sleeps = || self::sleeps(&node, n);
+        node.until("it sleeps", 60, sleeps).await;
+        let began = Instant::now();
+        let mut client = node.client(streamed(at(1), n, Value::Null, &terminal(80, 24))).await;
+        assert_eq!(client.end().await, Some(json!({ "exit_code": null, "problem": "no_shell" })));
+        println!("{sandbox}: awake, and without a shell, after {} ms", began.elapsed().as_millis());
+        assert_eq!(node.code(at(1)).await, json!("no_shell"));
+        // What it has can be run, and it does not sleep meanwhile: 12 s without a visitor.
+        let mut client = node.client(streamed(at(2), n, json!(["/whoami", "-port", "8080"]), &json!({}))).await;
+        client.sees("Starting up on port 8080").await;
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert!(sleeps().is_none(), "it went to sleep under a command");
+        drop(client);
+        assert_eq!(node.code(at(2)).await, json!(129));
+        node.until("it sleeps again", 60, sleeps).await;
+    }
+    node.end().await;
+}
+
+fn sleeps(node: &Node, n: u8) -> Option<()> {
+    let state = node.reported("instances", &id("aaaa", n))?["state"].clone();
+    (state == "sleeping").then_some(())
 }
