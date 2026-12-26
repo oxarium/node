@@ -12,7 +12,9 @@
 //! - a service that may come to an end is started again until it has, and then by no agent;
 //! - the services of a stack talk to each other by name, and no other stack does;
 //! - the disks of an app that writes all the time are saved as they were at one moment, by a program
-//!   that has them and little else of the node, and come back on others.
+//!   that has them and little else of the node, and come back on others;
+//! - a command that a person asks for runs as the container's own program does, under runc and gVisor,
+//!   once at most whenever the agent is killed, and what is secret in it stays in memory.
 //!
 //! Needs root, cgroup v2, a containerd at `$OXA_TEST_CONTAINERD_SOCKET` whose PATH has runsc and
 //! its shim (`$OXA_TEST_SHIM_DIR`, with runc), the plugins in `$OXA_TEST_CNI_DIR`, nft, and the
@@ -26,12 +28,17 @@ mod common;
 #[path = "common/look.rs"]
 mod look;
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::Mortal;
+use data_encoding::BASE64;
 use oxarium_fakecp::{Handle, Options};
 use oxarium_node::agent::AgentError;
 use oxarium_node::agent::daemon::{Exit, run_with};
@@ -44,6 +51,8 @@ use oxarium_node::runtime::RuntimeDriver;
 use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
 use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -111,10 +120,24 @@ struct Node {
     network: Arc<HostNetwork>,
     agent: Agent,
     _dir: tempfile::TempDir,
+    _log: Log,
 }
 
-fn start_agent(config: &Config) -> (Arc<Containerd>, Arc<HostNetwork>, Agent) {
-    let runtime = ok(
+/// Prints what the agent said last when a test breaks off.
+struct Log;
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log = common::captured_logs();
+            let tail: Vec<&str> = log.lines().rev().take(120).collect();
+            println!("== agent\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+        }
+    }
+}
+
+fn containerd(config: &Config) -> Containerd {
+    ok(
         Containerd::new(ContainerdConfig {
             socket: config.containerd_socket.clone(),
             namespace: config.containerd_namespace.clone(),
@@ -129,7 +152,11 @@ fn start_agent(config: &Config) -> (Arc<Containerd>, Arc<HostNetwork>, Agent) {
             program: setting("OXA_TEST_PROGRAM", "/usr/local/bin/oxarium-node"),
         }),
         "containerd",
-    );
+    )
+}
+
+fn start_agent(config: &Config) -> (Arc<Containerd>, Arc<HostNetwork>, Agent) {
+    let runtime = containerd(config);
     let state = ok(StateDir::open(&config.state_dir), "state");
     let key = ok(state.read_limited(&state.wireguard_key_path(), 4096), "WireGuard key");
     let key = ok(WireguardKey::from_base64(String::from_utf8_lossy(&key).trim()), "WireGuard key");
@@ -166,6 +193,12 @@ impl Node {
         for sub in [&config.log_dir, &config.run_dir] {
             ok(std::fs::create_dir_all(sub), "directory");
         }
+        // Of a test that broke off. This one would take them for its own.
+        let runtime = containerd(&config);
+        for left in ok(runtime.list().await, "list") {
+            println!("{} was left", left.container_id);
+            ok(runtime.remove(&left.container_id, Duration::from_secs(5)).await, "remove");
+        }
         let options = Options { state_path: Some(at("cp.json")), report_interval_seconds: 1, ..Default::default() };
         let cp = ok(oxarium_fakecp::start(options).await, "fake control plane");
         let args = JoinArgs {
@@ -176,7 +209,7 @@ impl Node {
         let id = ok(join(&config, args).await, "join").node_id;
         let (runtime, network, agent) = start_agent(&config);
         assert!(runtime.sandbox_available(oxarium_node::validate::Sandbox::Gvisor), "no runsc shim");
-        Self { cp, id, config, runtime, network, agent, _dir: dir }
+        Self { cp, id, config, runtime, network, agent, _dir: dir, _log: Log }
     }
 
     /// The agent ends and another one takes over what it left.
@@ -218,9 +251,6 @@ impl Node {
                 for entry in std::fs::read_dir(&self.config.log_dir).into_iter().flatten().flatten() {
                     println!("== {}\n{}", entry.file_name().to_string_lossy(), last_lines(&entry.path(), 40));
                 }
-                let log = common::captured_logs();
-                let tail: Vec<&str> = log.lines().rev().take(60).collect();
-                println!("== agent\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
                 panic!("{what}: not within {seconds} s; reported: {report:#}");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -399,7 +429,7 @@ async fn files_of_the_spec_are_in_the_container_and_nowhere_else() {
                   cat /out/inside; echo changed > /out/inside || echo refused; } > /out/said 2>/dev/null\n\
                   touch /out/ready\n\
                   while :; do sleep 60 & wait; done\n";
-    let file = |path: &str, content: &str, mode: &str| json!({ "path": path, "content": data_encoding::BASE64.encode(content.as_bytes()), "mode": mode });
+    let file = |path: &str, content: &str, mode: &str| json!({ "path": path, "content": BASE64.encode(content.as_bytes()), "mode": mode });
     let fields = json!({
         // One of them is the program itself, another one lies in a volume.
         "command": ["/entry.sh"],
@@ -518,7 +548,7 @@ async fn services_of_a_stack_talk_by_name_and_another_stack_gets_nothing() {
     let node = Node::start().await;
     let stack = |n: u8, name: &str| json!({ "id": id("eeee", n), "names": [name] });
     let server = |n: u8, text: &str| {
-        let content = data_encoding::BASE64.encode(text.as_bytes());
+        let content = BASE64.encode(text.as_bytes());
         let fields = json!({
             "command": ["httpd", "-f", "-p", "9000", "-h", "/www"],
             "files": [{ "path": "/www/index.html", "content": content }],
@@ -685,5 +715,387 @@ async fn the_disks_of_an_app_that_writes_are_saved_as_of_one_moment() {
     node.until("it goes on", 60, || (number(1, "n") != known).then_some(())).await;
     let checked = node.ended(40, "disks.check", ask(json!({ "newest": true }))).await;
     assert_eq!(checked["result"]["damaged"], json!([]), "{checked}");
+    node.end().await;
+}
+
+/// The id of the `n`th command of a test.
+fn asked(n: u16) -> String {
+    format!("0193dddd-0000-7000-8000-00000000{n:04x}")
+}
+
+impl Node {
+    /// The agent is killed, and the next one takes over at once. Only the first of all is asked to end.
+    async fn kill(&mut self, own: &mut Option<Mortal>) {
+        let (stop, _) = oneshot::channel();
+        let nobody = Agent { stop, task: tokio::spawn(async { Ok(Exit::Shutdown) }) };
+        let before = std::mem::replace(&mut self.agent, nobody);
+        match own.take() {
+            Some(own) => drop(own),
+            None => {
+                let _ = before.stop.send(());
+                let _ = before.task.await;
+            }
+        }
+        let next = Mortal::start();
+        let entered = next.handle.enter();
+        (self.runtime, self.network, self.agent) = start_agent(&self.config);
+        drop(entered);
+        *own = Some(next);
+    }
+
+    fn ask(&self, commands: Vec<Value>) {
+        self.cp.set_operations(&self.id, commands);
+    }
+
+    /// The first end of a command that was told: its exit code or the word for it, and what it wrote.
+    async fn answer(&self, command: u16) -> (Value, String, String) {
+        let id = asked(command);
+        let told = || self.cp.node(&self.id)?.operation_results.get(&id).cloned();
+        let end = self.until(&format!("the end of command {command}"), 60, told).await;
+        let text = |name: &str| {
+            let bytes = BASE64.decode(end["result"][name].as_str().unwrap_or_default().as_bytes());
+            String::from_utf8_lossy(&ok(bytes, "base64")).into_owned()
+        };
+        let how = if end["state"] == "succeeded" { &end["result"]["exit_code"] } else { &end["message"] };
+        (how.clone(), text("stdout"), text("stderr"))
+    }
+
+    /// Whether it was told that a part of what the command wrote is missing.
+    fn cut(&self, command: u16) -> bool {
+        let told = self.cp.node(&self.id).and_then(|node| node.operation_results.get(&asked(command)).cloned());
+        told.is_some_and(|told| told["result"]["truncated"] == true)
+    }
+
+    fn out(&self, n: u8, name: &str) -> String {
+        std::fs::read_to_string(self.data(n).join(name)).unwrap_or_default()
+    }
+
+    /// How often this line stands in a file of instance `n`.
+    fn times(&self, n: u8, name: &str, line: &str) -> usize {
+        self.out(n, name).lines().filter(|found| *found == line).count()
+    }
+
+    /// No file that the agent, the shims or containerd may have written has one of these in it.
+    fn nowhere(&self, secrets: &[&str]) {
+        let of_containerd = |name: &str| self.config.containerd_socket.with_file_name(name);
+        let mut paths =
+            vec![PathBuf::from("/run"), "/tmp".into(), of_containerd("state"), of_containerd("containerd.log")];
+        paths.extend([self.config.log_dir.clone(), self.config.state_dir.clone(), self.config.run_dir.clone()]);
+        let mut looked = 0;
+        while let Some(path) = paths.pop() {
+            let Ok(file) = std::fs::symlink_metadata(&path) else { continue };
+            if file.is_dir() {
+                paths.extend(std::fs::read_dir(&path).into_iter().flatten().flatten().map(|entry| entry.path()));
+            // The fake control plane keeps what it asks for.
+            } else if file.is_file() && file.len() < 64 * MIB && path.file_stem().is_none_or(|name| name != "cp") {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let content = String::from_utf8_lossy(&bytes);
+                looked += 1;
+                for secret in secrets {
+                    assert!(!content.contains(secret), "{secret} is in {}", path.display());
+                }
+            }
+        }
+        println!("looked into {looked} files");
+        let log = common::captured_logs();
+        assert!(!secrets.iter().any(|secret| log.contains(secret)), "the agent's log");
+    }
+}
+
+/// The same app under runc and under gVisor: it waits, and has a volume at `/out`.
+const SANDBOXES: [(u8, &str); 2] = [(1, "runc"), (2, "gvisor")];
+
+fn waits(n: u8, generation: u64, sandbox: &str) -> Value {
+    let fields = json!({
+        "command": ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 60 & wait; done"],
+        "sandbox": sandbox,
+        "env": { "OWN": format!("generation {generation}") },
+        "user": "www-data",
+        "working_dir": "/srv",
+        "resources": { "cpu_millis": 2000, "memory_bytes": 256 * MIB },
+        "stop_grace_s": 1,
+        "volumes": [volume(n, "/out")]
+    });
+    app(n, generation, BUSYBOX, &fields)
+}
+
+async fn both_wait() -> Node {
+    let node = Node::start().await;
+    node.set(SANDBOXES.map(|(n, sandbox)| waits(n, 1, sandbox)).to_vec());
+    for (n, _) in SANDBOXES {
+        node.running(n, 1, 120).await;
+    }
+    node
+}
+
+/// A command in the container of instance `n`, as the control plane lists it at first.
+fn command(nth: u16, n: u8, words: &[&str], more: &Value) -> Value {
+    let mut params = json!({ "instance_id": id("aaaa", n), "command": words, "env": {}, "stdin": null,
+                             "terminal": null, "timeout_s": 60, "stream": false });
+    if let (Some(params), Some(more)) = (params.as_object_mut(), more.as_object()) {
+        params.extend(more.clone());
+    }
+    let deadline = ok((OffsetDateTime::now_utc() + Duration::from_secs(30)).format(&Rfc3339), "a time");
+    json!({ "id": asked(nth), "kind": "instance.exec", "params": params, "deadline": deadline })
+}
+
+fn shell(nth: u16, n: u8, script: &str, more: &Value) -> Value {
+    command(nth, n, &["sh", "-c", script], more)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn a_command_runs_as_the_containers_own_program_does() {
+    const VALUE: &str = "leaktest-of-a-variable";
+    const INPUT: &str = "leaktest-of-an-input";
+    let node = both_wait().await;
+    let secret = json!({ "env": { "WORD": VALUE }, "stdin": BASE64.encode(INPUT.as_bytes()) });
+    let plain = json!({});
+    for (n, sandbox) in SANDBOXES {
+        println!("== {sandbox}");
+        let at = |k: u16| 100 * u16::from(n) + k;
+        let pid = node.pid(n).await;
+        // It says what is secret only when it was looked for.
+        let script = "id -u; pwd; echo $OWN; read=$(cat); touch /out/read; until [ -e /out/go ]; do sleep 0.1; done\n\
+                      echo $read; echo $WORD >&2; exit 3";
+        let input = json!({ "command": null, "stdin": BASE64.encode(b"echo a shell; exit 4") });
+        node.ask(vec![
+            shell(at(1), n, script, &secret),
+            command(at(2), n, &["no-such-program", "a word"], &secret),
+            command(at(3), n, &["/etc/passwd"], &secret),
+            command(at(4), n, &[], &input),
+            shell(at(5), n, "sleep 300 & echo done", &plain),
+            shell(at(6), n, "trap '' TERM; echo begun; while :; do sleep 1; done", &json!({ "timeout_s": 2 })),
+            command(at(7), n, &["yes", "a line without end"], &json!({ "timeout_s": 2 })),
+            shell(at(8), n, "echo begun; kill -9 $$", &plain),
+        ]);
+        let said = |how: Value, stdout: &str| (how, stdout.to_owned(), String::new());
+        assert_eq!(node.answer(at(2)).await, said(json!("not_found"), ""));
+        assert_eq!(node.answer(at(3)).await, said(json!("not_found"), ""));
+        assert_eq!(node.answer(at(4)).await, said(json!(4), "a shell\n"));
+        assert_eq!(node.answer(at(5)).await, said(json!(0), "done\n"));
+        assert_eq!(node.answer(at(8)).await, said(json!(137), "begun\n"));
+        assert_eq!(node.answer(at(6)).await, said(json!("timed_out"), "begun\n"));
+        let (how, stdout, _) = node.answer(at(7)).await;
+        assert_eq!((how, stdout.len()), (json!("timed_out"), 64 * 1024));
+        let read = node.data(n).join("read");
+        node.until("the first one has read", 10, || read.exists().then_some(())).await;
+        node.nowhere(&[VALUE, INPUT]);
+        ok(std::fs::write(node.data(n).join("go"), ""), "go");
+        let stdout = format!("33\n/srv\ngeneration 1\n{INPUT}\n");
+        assert_eq!(node.answer(at(1)).await, (json!(3), stdout, format!("{VALUE}\n")));
+
+        // Each says why it did not start itself, however many there are at once.
+        let one = |k: u16| match k % 2 {
+            0 => command(at(k), n, &[&format!("no-such-program-{k}")], &plain),
+            _ => command(at(k), n, &[], &input),
+        };
+        node.ask((10..18).map(one).collect());
+        for k in 10..18 {
+            let expected = if k % 2 == 0 { said(json!("not_found"), "") } else { said(json!(4), "a shell\n") };
+            assert_eq!(node.answer(at(k)).await, expected, "command {k}");
+        }
+
+        // A child that writes without end after its command has ended.
+        node.ask(vec![shell(at(9), n, "yes a line of a child & sleep 1; echo ended >&2", &plain)]);
+        let (how, stdout, stderr) = node.answer(at(9)).await;
+        assert_eq!((how, stdout.len(), stderr.as_str()), (json!(0), 64 * 1024, "ended\n"));
+
+        let mut took = Vec::new();
+        for k in 20..30 {
+            let began = Instant::now();
+            node.ask(vec![command(at(k), n, &["true"], &plain)]);
+            let id = asked(at(k));
+            while !node.cp.node(&node.id).is_some_and(|node| node.operation_results.contains_key(&id)) {
+                assert!(began.elapsed() < Duration::from_secs(10), "no answer");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            took.push(began.elapsed().as_millis());
+        }
+        took.sort_unstable();
+        println!("{sandbox}: from asking for `true` to its answer: {took:?} ms");
+        assert_eq!((node.pid(n).await, pid.is_some()), (pid, true), "the app went on");
+    }
+    let folders = node.config.run_dir.join("commands");
+    let left = || std::fs::read_dir(&folders).map_or(0, Iterator::count);
+    node.until("nothing is left of what they wrote", 30, || (left() == 0).then_some(())).await;
+    node.nowhere(&[VALUE, INPUT]);
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn a_command_runs_once_whenever_the_agent_is_killed() {
+    const VALUE: &str = "leaktest-of-a-crash";
+    let mut node = both_wait().await;
+    let secret = json!({ "env": { "WORD": VALUE }, "stdin": BASE64.encode(VALUE.as_bytes()) });
+    let mut own = None;
+    node.kill(&mut own).await;
+    for (n, _) in SANDBOXES {
+        node.running(n, 1, 30).await;
+    }
+    let mut ends = BTreeMap::new();
+    let mut told = Vec::new();
+    for k in 0..40u16 {
+        let ((n, sandbox), after) = (SANDBOXES[usize::from(k % 2)], u64::from(k / 2) * 20);
+        let script = format!("[ $(cat) = $WORD ] && echo {k}. >> /out/ran; sleep 0.2; echo done");
+        node.ask(vec![shell(k, n, &script, &secret)]);
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        node.kill(&mut own).await;
+        let (how, stdout, _) = node.answer(k).await;
+        println!("{sandbox}, killed after {after} ms: {how}, {stdout:?}");
+        // The agent that was killed may have read it, and then it says that something is missing.
+        assert!(how != json!(0) || stdout == "done\n" || node.cut(k), "command {k}");
+        *ends.entry(how.to_string()).or_insert(0) += 1;
+        told.push((k, n, how));
+    }
+    println!("{ends:?}");
+    // Looked at when all is over: what was said not to have run did not run later either.
+    for (k, n, how) in told {
+        let ran = node.times(n, "ran", &format!("{k}."));
+        match how.as_str() {
+            None => assert_eq!((&how, ran), (&json!(0), 1), "command {k}"),
+            Some("not_started") => assert_eq!(ran, 0, "command {k} ran, and nobody says so"),
+            Some("unknown_end") => assert!(ran <= 1, "command {k} ran {ran} times"),
+            Some(word) => panic!("command {k}: {word}"),
+        }
+    }
+    node.nowhere(&[VALUE]);
+    // The last of them hands over to one that ends as asked.
+    node.restart().await;
+    drop(own);
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn a_command_ends_with_its_container_and_not_with_containerd() {
+    let node = both_wait().await;
+    let plain = json!({});
+    let long = |k: u16, n: u8, end: &str| shell(k, n, &format!("echo begun >> /out/{k}; echo begun; {end}"), &plain);
+    let begun = async |k: u16, n: u8| {
+        let wrote = || (node.out(n, &k.to_string()) == "begun\n").then_some(());
+        node.until("it runs", 30, wrote).await;
+    };
+    let ended = || (json!("container_ended"), "begun\n".to_owned(), String::new());
+
+    // containerd ends and comes again, as when an update brings another one.
+    node.ask(vec![long(1, 1, "sleep 6; echo done"), long(2, 2, "sleep 6; echo done")]);
+    let mut pids = Vec::new();
+    for (n, _) in SANDBOXES {
+        begun(n.into(), n).await;
+        pids.push(node.pid(n).await);
+    }
+    restart_containerd(&node.config.containerd_socket).await;
+    for ((n, sandbox), before) in SANDBOXES.into_iter().zip(pids) {
+        assert_eq!(node.answer(n.into()).await, (json!(0), "begun\ndone\n".to_owned(), String::new()), "{sandbox}");
+        let pid = node.pid(n).await;
+        assert!(pid.is_some() && pid == before, "{sandbox}: the app went on");
+    }
+
+    // Their containers are replaced, while others come.
+    node.ask(vec![long(3, 1, "exec sleep 300"), long(4, 2, "exec sleep 300")]);
+    begun(3, 1).await;
+    begun(4, 2).await;
+    node.set(SANDBOXES.map(|(n, sandbox)| waits(n, 2, sandbox)).to_vec());
+    for k in 10..40u16 {
+        let (n, sandbox) = SANDBOXES[usize::from(k % 2)];
+        node.ask(vec![shell(k, n, &format!("echo {k}. >> /out/then; echo $OWN"), &plain)]);
+        let (how, stdout, _) = node.answer(k).await;
+        let ran = node.times(n, "then", &format!("{k}."));
+        println!("{sandbox}, being replaced: {how}, ran {ran} times, {stdout:?}");
+        match how.as_str() {
+            None => assert_eq!((&how, ran), (&json!(0), 1)),
+            Some("not_started" | "not_running") => assert_eq!(ran, 0),
+            Some("container_ended" | "unknown_end") => assert!(ran <= 1),
+            Some(word) => panic!("{word}"),
+        }
+    }
+    for (n, sandbox) in SANDBOXES {
+        assert_eq!(node.answer(2 + u16::from(n)).await, ended(), "{sandbox}");
+        node.running(n, 2, 60).await;
+    }
+
+    // It takes all the memory that its app may have, and the app with it.
+    let greedy = "exec dd if=/dev/zero of=/dev/null bs=512M count=1";
+    node.ask(vec![long(5, 1, greedy), long(6, 2, greedy)]);
+    for (n, sandbox) in SANDBOXES {
+        let (how, stdout, _) = node.answer(4 + u16::from(n)).await;
+        assert_eq!((how, stdout), (ended().0, ended().1), "{sandbox}");
+        node.running(n, 2, 60).await;
+    }
+    node.end().await;
+}
+
+/// Ends the containerd of this socket and starts it again as it was started.
+async fn restart_containerd(socket: &Path) {
+    let program = socket.with_file_name("bin").join("containerd");
+    let is_it = |of: &PathBuf| std::fs::read_link(of.join("exe")).is_ok_and(|exe| exe == program);
+    let found = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|entry| entry.path()).find(is_it);
+    let Some(of) = found else { panic!("no {}", program.display()) };
+    let words = |name: &str| {
+        let text = String::from_utf8_lossy(&ok(std::fs::read(of.join(name)), name)).into_owned();
+        text.split('\0').filter(|word| !word.is_empty()).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let (args, env) = (words("cmdline"), words("environ"));
+    let began = Instant::now();
+    let pid = of.file_name().unwrap_or_default();
+    ok(Command::new("kill").arg(pid).status(), "kill");
+    while of.exists() {
+        assert!(began.elapsed() < Duration::from_secs(20), "containerd does not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let log = || std::fs::OpenOptions::new().append(true).open(socket.with_file_name("containerd.log"));
+    let mut next = Command::new(&program);
+    next.args(&args[1..]).env_clear().envs(env.iter().filter_map(|entry| entry.split_once('=')));
+    // It stays when this program ends, as the one before it did.
+    next.stdin(Stdio::null()).stdout(ok(log(), "log")).stderr(ok(log(), "log")).process_group(0);
+    let mut next = ok(next.spawn(), "containerd");
+    std::thread::spawn(move || next.wait());
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        assert!(began.elapsed() < Duration::from_secs(20), "containerd does not come again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("containerd was away for {} ms", began.elapsed().as_millis());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn a_command_does_not_begin_while_its_app_stands_still_for_a_backup() {
+    let node = both_wait().await;
+    let shop = Arc::new(bucket::Shop::default());
+    let (at, plain) = (shop.open(), json!({}));
+    let mut asked = 0;
+    for (n, sandbox) in SANDBOXES {
+        ok(std::fs::write(node.data(n).join("film"), bucket::noise(n.into(), 100 * MIB as usize)), "a file");
+        for nth in 1..=3 {
+            let mut params = bucket::params(at, &id("5e75", n));
+            params["backup_id"] = json!(id("bbbb", 10 * n + nth));
+            params["why"] = json!("night");
+            params["disks"] = json!([{ "name": "out", "volume_id": id("cccc", n) }]);
+            params["stop_app"] = json!(false);
+            params["keep"] = json!({ "days": 40_000, "weeks": 4 });
+            let backup = id("dada", 10 * n + nth);
+            let listed = json!({ "id": backup, "kind": "disks.backup", "params": params });
+            let saved = || node.cp.node(&node.id)?.operation_results.get(&backup).cloned();
+            let before = asked;
+            let saved = loop {
+                let these = asked..asked + 4;
+                asked += 4;
+                let commands = these.clone().map(|k| shell(k, n, "echo ran", &plain));
+                node.ask(commands.chain([listed.clone()]).collect());
+                for k in these {
+                    assert_eq!(node.answer(k).await, (json!(0), "ran\n".to_owned(), String::new()), "{sandbox}");
+                }
+                if let Some(saved) = saved() {
+                    break saved;
+                }
+            };
+            assert_eq!(saved["result"]["whole"], json!(true), "{saved}");
+            let still = &saved["result"]["stood_still_ms"];
+            println!("{sandbox}: {} commands during a backup that stood still for {still} ms", asked - before);
+        }
+    }
+    assert!(!common::captured_logs().contains("StandsStill"), "one was asked for in that moment");
     node.end().await;
 }
