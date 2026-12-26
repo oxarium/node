@@ -29,7 +29,10 @@ KillMode=mixed
 OOMScoreAdjust=-300
 # Guaranteed before any workload (fleet-protocol.md).
 MemoryLow=48M
-MemoryMax=256M
+# What an attack may make it use at the most, and some MiB to spare. Requests of strangers with long heads and bodies,
+# long answers that nobody takes, long bodies that come slowly, sign-ups, and passwords that are hashed, all at the same
+# moment (oxarium/backend, tests/bodies.rs): 359 MiB on four cores, 350 on two. In normal use it stays under 100.
+MemoryMax=416M
 TasksMax=256
 LimitNOFILE=65536
 UMask=0077
