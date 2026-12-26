@@ -30,6 +30,7 @@
 //!   loops need one owner per instance. Plain containers (system
 //!   workloads) stay on the path above.
 
+pub mod addresses;
 pub mod identity;
 pub mod operations;
 pub mod support;
@@ -46,6 +47,7 @@ use time::OffsetDateTime;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use self::addresses::{Addresses, NoAddress};
 use self::identity::{CertificateIssuer, Identities};
 use self::operations::OperationLog;
 use crate::app::container::{Stack, Volume};
@@ -397,6 +399,7 @@ pub struct Reconciler<R, N> {
     /// Containers of older generations that are being removed.
     retiring: HashSet<String>,
     persisted: BTreeMap<String, PersistedInstance>,
+    addresses: Addresses,
     pulls: HashMap<ImageRef, PullState>,
     applied_network: Option<NetworkConfig>,
     network_error: Option<String>,
@@ -504,6 +507,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 BTreeMap::new()
             }
         };
+        let addresses = Addresses::load(&state, Instant::now());
         let desired = desired_rx.borrow().clone().unwrap_or_else(|| Arc::new(DesiredState::empty()));
         let (events_tx, events_rx) = mpsc::channel(256);
         Ok(Self {
@@ -520,6 +524,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             trackers: BTreeMap::new(),
             retiring: HashSet::new(),
             persisted,
+            addresses,
             pulls: HashMap::new(),
             applied_network: None,
             network_error: None,
@@ -643,6 +648,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             {
                 wake = wake.min(at);
             }
+        }
+        if let Some(at) = self.addresses.next_free() {
+            wake = wake.min(at);
         }
         wake.max(Instant::now() + Duration::from_millis(50))
     }
@@ -769,20 +777,21 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         }
 
         // Addresses in use (labels of every owned container, instance tasks).
-        let mut used: HashSet<Ipv4Addr> = by_instance
+        let mut used: HashMap<Ipv4Addr, &str> = by_instance
             .values()
             .chain(pg_by_instance.values())
             .chain(app_by_instance.values())
             .flatten()
-            .filter_map(|w| w.address)
+            .filter_map(|w| Some((w.address?, w.key.instance_id.as_str())))
             .collect();
-        used.extend(self.pg.values().map(|e| e.address));
-        used.extend(self.apps.values().map(|e| e.address));
+        used.extend(self.pg.iter().map(|(id, e)| (e.address, id.as_str())));
+        used.extend(self.apps.iter().map(|(id, e)| (e.address, id.as_str())));
+        self.addresses.observe(&used, Instant::now());
 
         // Postgres and app addresses first: the firewall rules must cover
         // them before anything starts listening.
-        let new_pg = self.allocate_postgres(&desired, &mut pg_by_instance, &mut used);
-        let new_apps = self.allocate_apps(&desired, &mut app_by_instance, &mut used);
+        let new_pg = self.allocate_postgres(&desired, &mut pg_by_instance);
+        let new_apps = self.allocate_apps(&desired, &mut app_by_instance);
         let rules_ok = self.apply_rules(&desired, &new_pg, &pg_by_instance, &new_apps, &by_instance).await;
 
         // Listed instances.
@@ -801,7 +810,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 // The app task of this id is still cleaning up.
                 continue;
             }
-            self.converge(d, workloads, &mut used).await;
+            self.converge(d, workloads).await;
         }
         // Refused and never accepted here (a refused entry with an accepted one is carried in
         // `instances`): it starts nothing, and what runs under its id (an agent restarted without
@@ -849,6 +858,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         self.housekeeping(&desired).await;
         self.observed_generation = desired.generation;
         self.publish();
+        self.addresses.save(&self.state).await;
     }
 
     async fn apply_network(&mut self, desired: &DesiredState) {
@@ -879,6 +889,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         }
     }
 
+    /// Why an instance has no address before the node's subnet is known.
+    fn no_network(&self) -> String {
+        match &self.network_error {
+            Some(e) => format!("waiting for the node network: {e}"),
+            None => "waiting for the node network configuration".to_owned(),
+        }
+    }
+
     fn restarts_of(&self, id: &str, generation: u64) -> u32 {
         self.persisted.get(id).filter(|p| p.generation == generation).map_or(0, |p| p.restarts)
     }
@@ -896,7 +914,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         self.save_persisted();
     }
 
-    async fn converge(&mut self, d: &DesiredInstance, workloads: Vec<ObservedWorkload>, used: &mut HashSet<Ipv4Addr>) {
+    async fn converge(&mut self, d: &DesiredInstance, workloads: Vec<ObservedWorkload>) {
         let restarts = self.restarts_of(&d.id, d.generation);
         let tracker = self.trackers.entry(d.id.clone()).or_insert_with(|| Tracker::new(d.generation, restarts));
         if tracker.generation != d.generation {
@@ -936,7 +954,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         match current {
             Some(c) if c.is_running() => self.converge_running(d, &c),
             Some(c) => self.converge_not_running(d, &c).await,
-            None => self.converge_absent(d, used).await,
+            None => self.converge_absent(d).await,
         }
 
         // Make-before-break: older generations go once the new one has run for a moment.
@@ -1084,7 +1102,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         }
     }
 
-    async fn converge_absent(&mut self, d: &DesiredInstance, used: &mut HashSet<Ipv4Addr>) {
+    async fn converge_absent(&mut self, d: &DesiredInstance) {
         let Some(t) = self.trackers.get_mut(&d.id) else { return };
         if t.permanent || t.waiting() {
             return;
@@ -1125,18 +1143,23 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             (WorkloadNetwork::Host, None)
         } else {
             let Some(subnet) = self.applied_network.as_ref().map(|n| n.instance_subnet) else {
-                let message = match &self.network_error {
-                    Some(e) => format!("waiting for the node network: {e}"),
-                    None => "waiting for the node network configuration".to_owned(),
-                };
-                t.set(InstanceState::Pending, Some(message));
+                let message = self.no_network();
+                if let Some(t) = self.trackers.get_mut(&d.id) {
+                    t.set(InstanceState::Pending, Some(message));
+                }
                 return;
             };
-            let Some(address) = support::allocate_address(&subnet, used) else {
-                t.fail(format!("no free address in {subnet}"), false);
-                return;
+            let address = match self.addresses.allocate(&subnet, &d.id) {
+                Ok(address) => address,
+                Err(e @ NoAddress::Resting(_)) => {
+                    t.set(InstanceState::Pending, Some(e.to_string()));
+                    return;
+                }
+                Err(e) => {
+                    t.fail(e.to_string(), false);
+                    return;
+                }
             };
-            used.insert(address);
             t.set(InstanceState::Starting, None);
             t.address = Some(address);
             if let Err(e) = self.network.attach(&container_id, address).await {
@@ -1427,6 +1450,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                         None => continue,
                     }
                 }
+                OperationKind::PostgresAppDatabaseDelete { instance_id, name } => {
+                    match self.dispatch_postgres(&op.id, instance_id, PgOp::AppDatabaseDelete(name.clone())) {
+                        Some(result) => result,
+                        None => continue,
+                    }
+                }
                 OperationKind::VolumeDelete { volume_id } => {
                     let app = |d: &DesiredInstance| app_volumes(d).any(|v| v.id == *volume_id);
                     let attached = desired.postgres.iter().any(|p| p.spec.volume.id == *volume_id)
@@ -1575,7 +1604,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         &mut self,
         desired: &DesiredState,
         app_by_instance: &mut HashMap<String, Vec<ObservedWorkload>>,
-        used: &mut HashSet<Ipv4Addr>,
     ) -> Vec<(String, Ipv4Addr, Vec<ObservedWorkload>)> {
         self.reap_apps();
         self.app_waiting.clear();
@@ -1589,21 +1617,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 continue;
             }
             let observed = app_by_instance.remove(&d.id).unwrap_or_default();
-            let address = match observed.iter().find_map(|w| w.address) {
-                Some(a) => Some(a),
-                None => subnet.and_then(|s| support::allocate_address(&s, used)),
+            let address = match (observed.iter().find_map(|w| w.address), subnet) {
+                (Some(a), _) => Ok(a),
+                (None, Some(s)) => self.addresses.allocate(&s, &d.id).map_err(|e| e.to_string()),
+                (None, None) => Err(self.no_network()),
             };
-            let Some(address) = address else {
-                let message = match (subnet, &self.network_error) {
-                    (Some(s), _) => format!("no free address in {s}"),
-                    (None, Some(e)) => format!("waiting for the node network: {e}"),
-                    (None, None) => "waiting for the node network configuration".to_owned(),
-                };
-                self.app_waiting.insert(d.id.clone(), message);
-                app_by_instance.insert(d.id.clone(), observed);
-                continue;
+            let address = match address {
+                Ok(a) => a,
+                Err(message) => {
+                    self.app_waiting.insert(d.id.clone(), message);
+                    app_by_instance.insert(d.id.clone(), observed);
+                    continue;
+                }
             };
-            used.insert(address);
             out.push((d.id.clone(), address, observed));
         }
         out
@@ -1716,6 +1742,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             tracing::info!(instance = %id, "retiring app instance that is no longer desired");
             self.spawn_app(id, address, None, None, observed);
         }
+        let addresses = self.apps.iter().filter(|(_, e)| !e.address.is_unspecified());
+        self.registry.set_app_addresses(addresses.map(|(id, e)| (id.clone(), e.address)).collect());
     }
 
     /// Drops app tasks that finished retiring. Returns whether any did.
@@ -1727,6 +1755,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &gone {
+            self.registry.remove_app_address(id);
             if let Some(e) = self.apps.remove(id)
                 && !e.retiring
             {
@@ -1742,7 +1771,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         &mut self,
         desired: &DesiredState,
         pg_by_instance: &mut HashMap<String, Vec<ObservedWorkload>>,
-        used: &mut HashSet<Ipv4Addr>,
     ) -> Vec<(String, Ipv4Addr, Vec<ObservedWorkload>)> {
         self.reap_postgres();
         self.pg_waiting.clear();
@@ -1753,21 +1781,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 continue;
             }
             let observed = pg_by_instance.remove(&p.id).unwrap_or_default();
-            let address = match observed.iter().find_map(|w| w.address) {
-                Some(a) => Some(a),
-                None => subnet.and_then(|s| support::allocate_address(&s, used)),
+            let address = match (observed.iter().find_map(|w| w.address), subnet) {
+                (Some(a), _) => Ok(a),
+                (None, Some(s)) => self.addresses.allocate(&s, &p.id).map_err(|e| e.to_string()),
+                (None, None) => Err(self.no_network()),
             };
-            let Some(address) = address else {
-                let message = match (subnet, &self.network_error) {
-                    (Some(s), _) => format!("no free address in {s}"),
-                    (None, Some(e)) => format!("waiting for the node network: {e}"),
-                    (None, None) => "waiting for the node network configuration".to_owned(),
-                };
-                self.pg_waiting.insert(p.id.clone(), message);
-                pg_by_instance.insert(p.id.clone(), observed);
-                continue;
+            let address = match address {
+                Ok(a) => a,
+                Err(message) => {
+                    self.pg_waiting.insert(p.id.clone(), message);
+                    pg_by_instance.insert(p.id.clone(), observed);
+                    continue;
+                }
             };
-            used.insert(address);
             out.push((p.id.clone(), address, observed));
         }
         out

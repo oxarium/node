@@ -19,7 +19,7 @@ use time::OffsetDateTime;
 use crate::app::container::{RawContainer, RawStack, RawTmpfs, RawVolume};
 use crate::app::spec::{AppSpec, RawAppFields, RawIsolation, RawSchedule, RawService, parse_app_fields};
 use crate::identity;
-use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec};
+use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec, valid_app_name};
 use crate::protocol::types::RawDesiredState;
 
 pub const MAX_INSTANCES: usize = 1000;
@@ -1073,6 +1073,11 @@ pub enum OperationKind {
         instance_id: String,
         extension: Extension,
     },
+    /// Drops the database and the role of one app, by name.
+    PostgresAppDatabaseDelete {
+        instance_id: String,
+        name: String,
+    },
     VolumeDelete {
         volume_id: String,
     },
@@ -1551,6 +1556,16 @@ pub fn parse_operation_kind(kind: &str, params: &serde_json::Value) -> Operation
                 (_, None) => OperationKind::Invalid("params.name must be an allowed extension".to_owned()),
             }
         }
+        "postgres.app_database.delete" => {
+            let name = params.get("name").and_then(|v| v.as_str()).filter(|n| valid_app_name(n));
+            match (uuid_param(params, "instance_id", &["name"]), name) {
+                (Ok(instance_id), Some(name)) => {
+                    OperationKind::PostgresAppDatabaseDelete { instance_id, name: name.to_owned() }
+                }
+                (Err(e), _) => OperationKind::Invalid(e),
+                (_, None) => OperationKind::Invalid("params.name must match ^a_[a-z0-9]{8}$".to_owned()),
+            }
+        }
         "volume.delete" => match uuid_param(params, "volume_id", &[]) {
             Ok(volume_id) => OperationKind::VolumeDelete { volume_id },
             Err(e) => OperationKind::Invalid(e),
@@ -1928,6 +1943,10 @@ mod tests {
             { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000018", "kind": "postgres.system_migration",
               "params": { "instance_id": pg, "name": "../x", "sql": "SELECT 1" } },
             { "id": "0193aaaa-bbbb-7ccc-8ddd-000000000019", "kind": "postgres.backup", "params": { "instance_id": pg, "extra": 1 } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-00000000001a", "kind": "postgres.app_database.delete",
+              "params": { "instance_id": pg, "name": "a_7hq2m4xk" } },
+            { "id": "0193aaaa-bbbb-7ccc-8ddd-00000000001b", "kind": "postgres.app_database.delete",
+              "params": { "instance_id": pg, "name": "main" } },
         ]);
         let state = parse_desired_state(&doc(instances, network(), ops), None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(state.generation, 42);
@@ -1955,6 +1974,9 @@ mod tests {
         assert_eq!(kinds[7], &OperationKind::VolumeDelete { volume_id: pg.to_owned() });
         assert!(matches!(kinds[8], OperationKind::Invalid(_)));
         assert!(matches!(kinds[9], OperationKind::Invalid(_)));
+        let name = "a_7hq2m4xk".to_owned();
+        assert_eq!(kinds[10], &OperationKind::PostgresAppDatabaseDelete { instance_id: pg.to_owned(), name });
+        assert!(matches!(kinds[11], OperationKind::Invalid(_)), "only an app's");
     }
 
     #[test]

@@ -130,6 +130,10 @@ pub trait NetworkDriver: Send + Sync + 'static {
         address: Option<Ipv4Addr>,
     ) -> impl Future<Output = Result<(), NetError>> + Send;
 
+    /// Takes the network away from a container that runs on: `lo` is all that it has left. The next
+    /// [`Self::attach`] gives it back. Idempotent.
+    fn cut(&self, container_id: &str, address: Ipv4Addr) -> impl Future<Output = Result<(), NetError>> + Send;
+
     fn status(&self) -> impl Future<Output = MeshStatus> + Send;
 
     /// Converges the instance-dependent firewall rules. Must be applied

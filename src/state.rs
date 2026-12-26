@@ -12,6 +12,7 @@
 //! | `desired.json` | 0600 | last accepted desired state (raw JSON; what apps' files hold is sealed) |
 //! | `operations.json` | 0600 | operation ids already run (at-most-once) |
 //! | `runtime.json` | 0600 | per-instance restart counters |
+//! | `addresses.json` | 0600 | the instances' addresses, those left a moment ago too |
 //! | `status.json` | 0600 | last report, for `oxarium-node status` |
 //!
 //! Every write goes to a temporary file created with its final mode
@@ -105,6 +106,9 @@ impl StateDir {
     pub fn runtime_path(&self) -> PathBuf {
         self.path("runtime.json")
     }
+    pub fn addresses_path(&self) -> PathBuf {
+        self.path("addresses.json")
+    }
     pub fn status_path(&self) -> PathBuf {
         self.path("status.json")
     }
@@ -162,6 +166,7 @@ impl StateDir {
             self.desired_path(),
             self.operations_path(),
             self.runtime_path(),
+            self.addresses_path(),
         ] {
             if let Err(e) = shred_and_remove(&path)
                 && e.kind() != io::ErrorKind::NotFound

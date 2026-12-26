@@ -110,6 +110,13 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test --locked --test memory -- --ignored --exact a_full_page_cache_gives_way_and_nobody_is_killed
+      # Restored copies whose agent ends before they are checked or packed, with a real server: as
+      # root, since a volume belongs to the image's user (only this test binary runs under sudo).
+      - name: Copies under the next agent
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
+        run: cargo test --locked --test agent -- --ignored --test-threads=1 a_copy_
       # The firewall on a real kernel: a restarted agent leaves its rules in place until the
       # instances' rules are known, rules that another program deletes are back at once, and what a
       # Data API instance and the instances of a stack reach, seen from inside them (network

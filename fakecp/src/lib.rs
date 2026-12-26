@@ -27,6 +27,10 @@
 //! `GET /admin/logs/chunks`, `/admin/logs/lines/{instance}` and
 //! `/admin/logs/tail` show what arrived, `POST /admin/logs/storage`
 //! switches the bucket off and on.
+//!
+//! A real database router: `PUT /admin/router/routes` sets the snapshot that
+//! `GET /agent/v1/router/routes` serves to it, each time as a new generation;
+//! its reports are accepted and dropped.
 
 mod logs;
 pub mod pki;
@@ -174,6 +178,8 @@ struct Inner {
     options: Options,
     logs: logs::LogState,
     admin_addr: Mutex<Option<SocketAddr>>,
+    /// What the database routers are told; in memory only.
+    routes: watch::Sender<Value>,
 }
 
 impl Inner {
@@ -308,6 +314,10 @@ fn desired_doc(data: &Persisted, node: &Node) -> Value {
 /// Identity of the TLS peer (node id from its client certificate).
 #[derive(Clone)]
 struct Peer(Option<String>);
+
+/// Whether the TLS peer is a database router.
+#[derive(Clone, Copy)]
+struct DbRouter(bool);
 
 type AppState = Arc<Inner>;
 
@@ -582,6 +592,27 @@ async fn report(State(inner): State<AppState>, Extension(peer): Extension<Peer>,
     .into_response()
 }
 
+async fn router_routes(
+    State(inner): State<AppState>,
+    Extension(DbRouter(allowed)): Extension<DbRouter>,
+    Query(q): Query<DesiredQuery>,
+) -> Response {
+    if !allowed {
+        return problem(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let mut routes = inner.routes.subscribe();
+    let newer = routes.wait_for(|r| r["generation"].as_u64().is_some_and(|g| g > q.since));
+    let newer = tokio::time::timeout(Duration::from_secs(q.wait.unwrap_or(55).min(60)), newer).await;
+    match newer {
+        Ok(Ok(routes)) => Json(&*routes).into_response(),
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+async fn router_report(Extension(DbRouter(allowed)): Extension<DbRouter>) -> Response {
+    if allowed { StatusCode::NO_CONTENT.into_response() } else { problem(StatusCode::FORBIDDEN, "forbidden") }
+}
+
 // ---------------------------------------------------------------------------
 // Admin API (plain HTTP; for tests and the dev cluster only)
 
@@ -687,6 +718,19 @@ async fn admin_service_certificate(State(inner): State<AppState>, Json(req): Jso
             problem(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
         }
     }
+}
+
+async fn admin_router_routes(
+    State(inner): State<AppState>,
+    Json(mut routes): Json<serde_json::Map<String, Value>>,
+) -> Response {
+    let mut generation = 0;
+    inner.routes.send_modify(|current| {
+        generation = current["generation"].as_u64().unwrap_or(0) + 1;
+        routes.insert("generation".into(), json!(generation));
+        *current = Value::Object(routes);
+    });
+    Json(json!({ "generation": generation })).into_response()
 }
 
 async fn admin_revoke(State(inner): State<AppState>, Path(id): Path<String>) -> Response {
@@ -847,6 +891,8 @@ fn agent_router(inner: Arc<Inner>) -> Router {
         .route("/agent/v1/report", post(report))
         .route("/agent/v1/instances/{id}/certificate", post(instance_certificate))
         .route("/agent/v1/logs/chunks", post(logs::chunk_request))
+        .route("/agent/v1/router/routes", get(router_routes))
+        .route("/agent/v1/router/report", post(router_report))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         // Streamed: its own handler bounds what it buffers.
         .route("/agent/v1/logs/tail", post(logs::tail))
@@ -864,6 +910,7 @@ fn admin_router(inner: Arc<Inner>) -> Router {
         .route("/admin/nodes/{id}/revoke", post(admin_revoke))
         .route("/admin/service-certificates", post(admin_service_certificate))
         .route("/admin/nodes/{id}/log-tails", put(admin_log_tails))
+        .route("/admin/router/routes", put(admin_router_routes))
         .route("/admin/logs/chunks", get(logs::admin_chunks))
         .route("/admin/logs/lines/{instance}", get(logs::admin_lines))
         .route("/admin/logs/tail", get(logs::admin_tail))
@@ -908,6 +955,7 @@ pub async fn start(options: Options) -> Result<Handle, String> {
         options: options.clone(),
         logs: logs::LogState::default(),
         admin_addr: Mutex::new(None),
+        routes: watch::channel(Value::Null).0,
     });
     inner.save();
 
@@ -928,13 +976,10 @@ pub async fn start(options: Options) -> Result<Handle, String> {
                         let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else {
                             return;
                         };
-                        let peer = stream
-                            .get_ref()
-                            .1
-                            .peer_certificates()
-                            .and_then(|c| c.first())
-                            .and_then(|c| pki::node_id_from_cert(c.as_ref()));
-                        let service = TowerToHyperService::new(router.layer(Extension(Peer(peer))));
+                        let certificate = stream.get_ref().1.peer_certificates().and_then(|c| c.first());
+                        let peer = Peer(certificate.and_then(|c| pki::node_id_from_cert(c.as_ref())));
+                        let db_router = DbRouter(certificate.is_some_and(|c| pki::db_router_from_cert(c).is_some()));
+                        let service = TowerToHyperService::new(router.layer(Extension(peer)).layer(Extension(db_router)));
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(TokioIo::new(stream), service)
                             .await;

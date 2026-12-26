@@ -11,13 +11,20 @@
 //! tasks through its registry.
 //!
 //! Modules: [`spec`] (validation), [`sql`] and [`files`] (what is written),
-//! [`wire`] (the protocol client), [`walg`] (backup tool commands).
+//! [`apps`] (the databases of a workspace's apps), [`wire`] (the protocol
+//! client), [`walg`] (backup tool commands), [`verify`] (the checks of a
+//! restored copy).
 
+pub mod apps;
 pub mod data_api;
 pub mod files;
 pub mod instance;
 pub mod spec;
 pub mod sql;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub mod testserver;
+pub mod verify;
 pub mod walg;
 pub mod wire;
 
@@ -100,8 +107,13 @@ pub struct PgView {
 #[derive(Clone, Debug)]
 pub enum PgOp {
     Backup,
-    SystemMigration { name: String, sql: String },
+    SystemMigration {
+        name: String,
+        sql: String,
+    },
     ExtensionDrop(Extension),
+    /// Drops one app's database and role, by name.
+    AppDatabaseDelete(String),
 }
 
 pub type OpResult = Result<serde_json::Value, String>;

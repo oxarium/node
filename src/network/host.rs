@@ -139,6 +139,14 @@ impl HostNetwork {
         self.netns_dir.join(format!(".{container_id}.attached"))
     }
 
+    fn unmark(&self, container_id: &str) -> Result<(), NetError> {
+        match std::fs::remove_file(self.marker(container_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn subnet_config(&self, address: Ipv4Addr) -> Result<serde_json::Value, NetError> {
         let applied = self.applied.lock().await;
         let config =
@@ -342,11 +350,18 @@ impl NetworkDriver for HostNetwork {
             .await
             .map_err(|e| NetError(e.to_string()))?
             .map_err(|e| NetError(format!("cannot delete the network namespace: {e}")))?;
-        match std::fs::remove_file(self.marker(container_id)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
+        self.unmark(container_id)
+    }
+
+    async fn cut(&self, container_id: &str, address: Ipv4Addr) -> Result<(), NetError> {
+        let path = self.netns_path(container_id);
+        // The plugin says yes to a namespace that it does not find.
+        if !netns::is_pinned(&path) {
+            return Err(NetError("the network namespace is not there".into()));
         }
+        let config = self.subnet_config(address).await?;
+        self.cni.exec(cni::Command::Del, container_id, Some(&path), &config).await?;
+        self.unmark(container_id)
     }
 
     async fn set_rules(&self, rules: &InstanceRules) -> Result<(), NetError> {

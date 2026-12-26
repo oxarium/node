@@ -232,7 +232,7 @@ stack_up() {
     docker exec "$(cname s3)" sh -c "echo 's3.bucket.list' | weed shell" 2>/dev/null | grep -qw "$BUCKET" ||
       docker exec "$(cname s3)" sh -c "echo 's3.bucket.create -name $BUCKET' | weed shell" >/dev/null || fail "bucket $BUCKET"
   fi
-  ref=$(push_image oxarium-postgres:int oxarium/postgres:18.7-1) || fail "push of the Postgres image"
+  ref=$(push_image oxarium-postgres:int oxarium/postgres:18.7-2) || fail "push of the Postgres image"
   env_set INT_POSTGRES_IMAGE "registry:5000/$ref"
   ref=$(push_image "$ROUTER_IMAGE" oxarium/router:int) || fail "push of the router image"
   env_set INT_ROUTER_IMAGE "registry:5000/$ref"

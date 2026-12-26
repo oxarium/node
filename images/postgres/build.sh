@@ -6,7 +6,7 @@
 set -eu
 cd "$(dirname "$0")"
 REGISTRY="${1:-127.0.0.1:5490}"
-TAG="18.7-1"
+TAG="18.7-2"
 LOCAL="oxarium-postgres:$TAG"
 
 docker build --pull=false -t "$LOCAL" .

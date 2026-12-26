@@ -107,7 +107,8 @@ pub fn roles(spec: &PostgresSpec) -> String {
         DbKind::Project => {
             let _ = writeln!(out, "GRANT pg_read_all_data TO readonly;");
         }
-        DbKind::Workspace => {
+        // It would read every app's database as well.
+        DbKind::Workspace | DbKind::Apps => {
             // Only when granted: a plain REVOKE warns on every convergence.
             let _ = writeln!(
                 out,
@@ -498,14 +499,21 @@ pub fn drop_extension(ext: Extension) -> String {
 
 // ------------------------------------------------------------ verification
 
+/// The databases with a customer's data: `main`, and the apps' own in an instance of the kind `apps`
+/// (not one whose deletion did not end: nobody can open it).
+pub const VERIFY_DATABASES: &str = "SELECT datname FROM pg_database \
+     WHERE datname = 'main' OR (datname ~ '^a_[a-z0-9]{8}$' AND datconnlimit <> -2) ORDER BY datname <> 'main', datname";
+
 /// Tables of a restored database (fleet-protocol "Restore verification").
 pub const VERIFY_TABLES: &str = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
      WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
        AND n.nspname NOT LIKE 'pg\\_toast%'";
 
-/// The 5 largest tables, quoted by the server.
-pub const VERIFY_LARGEST: &str = "SELECT format('%I.%I', n.nspname, c.relname), n.nspname || '.' || c.relname \
-     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+/// The 5 largest tables of a database: schema and name quoted by the server, both as they are, the
+/// quoted owner unless that is a superuser, and the size.
+pub const VERIFY_LARGEST: &str = "SELECT quote_ident(n.nspname), quote_ident(c.relname), n.nspname || '.' || c.relname, \
+     CASE WHEN NOT r.rolsuper THEN quote_ident(r.rolname) END, pg_relation_size(c.oid) \
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_roles r ON r.oid = c.relowner \
      WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
        AND n.nspname NOT LIKE 'pg\\_toast%' \
      ORDER BY pg_relation_size(c.oid) DESC, c.oid LIMIT 5";

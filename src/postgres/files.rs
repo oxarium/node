@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
 
-use super::spec::{BackupMode, BackupSpec, BackupStorage, InitSpec, PostgresSpec, RestoreTarget};
+use super::spec::{BackupMode, BackupSpec, BackupStorage, DbKind, InitSpec, PostgresSpec, RestoreTarget};
+use super::verify::READER;
 use crate::state::write_atomic_owned;
 use crate::validate::Ipv4Net;
 
@@ -250,9 +251,17 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
     if let Some(max) = spec.resources.memory_max_bytes {
         let _ = writeln!(out, "effective_cache_size = '{}MB'", (max / 4 * 3) >> 20);
     }
+    if spec.kind == DbKind::Apps {
+        let _ = writeln!(out, "extension_control_path = '$system:{APP_EXTENSIONS}'");
+    }
     let _ = writeln!(out, "include_if_exists = '{MOUNT}/conf/restore.conf'");
     out
 }
+
+/// The extensions that Postgres trusts the owner of a database with and that projects do not get
+/// (DB-11: `uuid-ossp`, `hstore`, `unaccent` and the rest of contrib): apps written for any Postgres
+/// create them in their first migration. An image without the folder has none of them.
+pub const APP_EXTENSIONS: &str = "/usr/local/share/oxarium/apps";
 
 /// `archive_timeout` in seconds. PITR (paid) bounds the data a lost node
 /// takes with it to a minute; daily backups (free) restore to a base backup
@@ -273,11 +282,22 @@ pub fn archive_timeout_s(spec: &PostgresSpec) -> u32 {
 /// gateway a router on this node connects from). The role `platform`
 /// (Unified Auth, created by a system migration) is admitted only from
 /// them and refused from anywhere else, whatever `allow` holds.
-pub fn pg_hba(allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
+///
+/// A copy that is checked lets its reader ([`super::verify`]) in over the
+/// socket too.
+///
+/// In an instance of the kind `apps` an app's role gets into the database of
+/// its own name and into no other, whatever an owner may have granted.
+pub fn pg_hba(spec: &PostgresSpec, allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
     let mut out = String::from(
         "# Managed by oxarium-node. Changes are overwritten.\n\
-         local all postgres peer map=oxarium\n\
-         local all all reject\n\
+         local all postgres peer map=oxarium\n",
+    );
+    if spec.verifying() {
+        let _ = writeln!(out, "local all {READER} peer map=oxarium");
+    }
+    out.push_str(
+        "local all all reject\n\
          host all postgres 0.0.0.0/0 reject\n\
          host all postgres ::/0 reject\n",
     );
@@ -297,6 +317,14 @@ pub fn pg_hba(allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
     out.push_str(
         "host all authenticator,oxa_service 0.0.0.0/0 reject\nhost all authenticator,oxa_service ::/0 reject\n",
     );
+    if spec.kind == DbKind::Apps {
+        if !locked {
+            for net in routers {
+                let _ = writeln!(out, "host sameuser /^a_[a-z0-9]{{8}}$ {net} scram-sha-256");
+            }
+        }
+        out.push_str("host all /^a_[a-z0-9]{8}$ 0.0.0.0/0 reject\nhost all /^a_[a-z0-9]{8}$ ::/0 reject\n");
+    }
     if !locked {
         for net in allow {
             let _ = writeln!(out, "host main all {net} scram-sha-256");
@@ -306,8 +334,15 @@ pub fn pg_hba(allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
     out
 }
 
-/// Peer map: the agent (root) and WAL-G (postgres) log in as `postgres`.
-pub const PG_IDENT: &str = "# Managed by oxarium-node.\noxarium root postgres\noxarium postgres postgres\n";
+/// Peer map: the agent (root) and WAL-G (postgres) log in as `postgres`,
+/// and the agent as the reader of a copy that is checked.
+pub fn pg_ident(spec: &PostgresSpec) -> String {
+    let mut out = String::from("# Managed by oxarium-node.\noxarium root postgres\noxarium postgres postgres\n");
+    if spec.verifying() {
+        let _ = writeln!(out, "oxarium root {READER}");
+    }
+    out
+}
 
 /// Go runtime limits for WAL-G. It runs inside the database's memory limit
 /// (as `archive_command` and for base backups); on the free tier's 256 MiB
@@ -504,7 +539,7 @@ mod tests {
     }
 
     use crate::postgres::spec::parse_postgres_spec;
-    use crate::postgres::spec::tests::{ENC_KEY, S3_SECRET, sample};
+    use crate::postgres::spec::tests::{ENC_KEY, S3_SECRET, apps_sample, sample};
 
     #[test]
     fn the_planner_counts_on_three_quarters_of_the_limit() {
@@ -557,10 +592,10 @@ mod tests {
         assert!(conf.contains("archive_command = '/usr/local/bin/wal-g --config"), "paid unchanged");
         assert!(!conf.contains(S3_SECRET));
         let router: Ipv4Net = "10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"));
-        let hba = pg_hba(&[router], &[router], false);
+        let hba = pg_hba(&spec, &[router], &[router], false);
         assert!(hba.contains("host main all 10.90.0.3/32 scram-sha-256"));
         assert!(hba.find("host all postgres 0.0.0.0/0 reject") < hba.find("host main all"));
-        let locked = pg_hba(&[router], &[router], true);
+        let locked = pg_hba(&spec, &[router], &[router], true);
         assert!(!locked.contains("scram-sha-256"));
         assert!(locked.contains("host all platform 0.0.0.0/0 reject"));
     }
@@ -571,14 +606,61 @@ mod tests {
     fn hba_admits_the_data_api_logins_only_from_routers() {
         let router: Ipv4Net = "10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"));
         let app: Ipv4Net = "10.90.1.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
-        let hba = pg_hba(&[router, app], &[router], false);
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        let hba = pg_hba(&spec, &[router, app], &[router], false);
         assert!(hba.contains("host main authenticator,oxa_service 10.90.0.3/32 scram-sha-256"));
         assert!(!hba.contains("authenticator,oxa_service 10.90.1.0/24"));
         let reject = hba.find("host all authenticator,oxa_service 0.0.0.0/0 reject");
         let general = hba.find("host main all");
         assert!(reject.is_some() && general.is_some() && reject < general, "{hba}");
-        assert!(pg_hba(&[router], &[router], true).contains("host all authenticator,oxa_service 0.0.0.0/0 reject"));
-        assert!(!pg_hba(&[router], &[router], true).contains("host main authenticator"));
+        let locked = pg_hba(&spec, &[router], &[router], true);
+        assert!(locked.contains("host all authenticator,oxa_service 0.0.0.0/0 reject"));
+        assert!(!locked.contains("host main authenticator"));
+    }
+
+    /// The first matching line decides: an app's role into the database of its name, and nowhere else.
+    #[test]
+    fn hba_admits_an_app_to_its_own_database_only() {
+        let router: Ipv4Net = "10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"));
+        let hba = |v: serde_json::Value, locked: bool| {
+            let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+            pg_hba(&spec, &[router], &[router], locked)
+        };
+        let open = hba(apps_sample(serde_json::json!([])), false);
+        let own = open.find("host sameuser /^a_[a-z0-9]{8}$ 10.90.0.3/32 scram-sha-256");
+        let none = open.find("host all /^a_[a-z0-9]{8}$ 0.0.0.0/0 reject");
+        let main = open.find("host main all 10.90.0.3/32 scram-sha-256");
+        assert!(own.is_some() && own < none && none < main, "{open}");
+        let locked = hba(apps_sample(serde_json::json!([])), true);
+        assert!(!locked.contains("scram-sha-256") && locked.contains("host all /^a_[a-z0-9]{8}$ ::/0 reject"));
+        assert!(!hba(sample(), false).contains("a_["), "a project's file stays as it was");
+    }
+
+    #[test]
+    fn only_apps_get_the_rest_of_contrib() {
+        let conf = |v: serde_json::Value| {
+            let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+            postgresql_conf(&spec, Ipv4Addr::new(10, 96, 7, 12))
+        };
+        let line = "extension_control_path = '$system:/usr/local/share/oxarium/apps'\n";
+        assert!(conf(apps_sample(serde_json::json!([]))).contains(line));
+        assert!(!conf(sample()).contains("extension_control_path"));
+    }
+
+    #[test]
+    fn only_a_copy_that_is_checked_has_a_reader() {
+        let mut v = sample();
+        let files = |v: &serde_json::Value| {
+            let spec = parse_postgres_spec(v).unwrap_or_else(|e| panic!("{e}"));
+            (pg_hba(&spec, &[], &[], false), pg_ident(&spec))
+        };
+        let (hba, ident) = files(&v);
+        assert!(!hba.contains(READER) && !ident.contains(READER));
+        v["init"] = serde_json::json!({ "mode": "verify", "from_prefix": "databases/x/", "target": "latest" });
+        let (hba, ident) = files(&v);
+        assert!(hba.contains("local all oxarium_reader peer map=oxarium\nlocal all all reject\n"), "{hba}");
+        assert!(!hba.lines().any(|l| l.starts_with("host") && l.contains(READER)), "over the socket only");
+        assert!(ident.ends_with("\noxarium root oxarium_reader\n"), "{ident}");
     }
 
     #[test]
@@ -586,7 +668,8 @@ mod tests {
         let net = |s: &str| -> Ipv4Net { s.parse().unwrap_or_else(|e| panic!("{e}")) };
         let routers = [net("10.90.0.3/32"), net("10.96.0.1/32")];
         let allow = [net("10.90.0.3/32"), net("10.96.0.1/32"), net("10.90.0.0/16")];
-        let hba = pg_hba(&allow, &routers, false);
+        let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
+        let hba = pg_hba(&spec, &allow, &routers, false);
         let first_platform = |addr: &str| -> Option<String> {
             hba.lines()
                 .filter(|l| l.starts_with("host "))

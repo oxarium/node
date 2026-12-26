@@ -149,10 +149,19 @@ pub fn pem_to_der(pem: &str) -> PkiResult<Vec<u8>> {
 
 /// Node id from a client certificate (SAN `urn:oxarium:node:<id>`).
 pub fn node_id_from_cert(der: &[u8]) -> Option<String> {
+    id_from_cert(der, "urn:oxarium:node:")
+}
+
+/// Instance id from a database router's service certificate.
+pub fn db_router_from_cert(der: &[u8]) -> Option<String> {
+    id_from_cert(der, "urn:oxarium:service:db-router:")
+}
+
+fn id_from_cert(der: &[u8], kind: &str) -> Option<String> {
     let (_, cert) = X509Certificate::from_der(der).ok()?;
     let san = cert.subject_alternative_name().ok()??;
     san.value.general_names.iter().find_map(|name| match name {
-        x509_parser::extensions::GeneralName::URI(uri) => uri.strip_prefix("urn:oxarium:node:").map(str::to_owned),
+        x509_parser::extensions::GeneralName::URI(uri) => uri.strip_prefix(kind).map(str::to_owned),
         _ => None,
     })
 }
@@ -203,5 +212,19 @@ mod tests {
             profile(&service.unwrap_or_default()),
             (true, true, vec!["urn:oxarium:service:db-router:0193e3e3-0000-7000-8000-000000000002".to_owned()], 0)
         );
+    }
+
+    #[test]
+    fn a_certificate_is_a_nodes_or_a_database_routers() {
+        let id = "0193e3e3-0000-7000-8000-000000000001";
+        let Ok(ca) = Ca::generate() else { panic!("no CA") };
+        let ids = |cert: PkiResult<String>| {
+            let der = cert.and_then(|pem| pem_to_der(&pem)).unwrap_or_default();
+            (node_id_from_cert(&der), db_router_from_cert(&der))
+        };
+        let service = |identity: &str| ids(ca.service_cert(&csr(), identity, id, Duration::hours(1)));
+        assert_eq!(ids(ca.node_cert(&csr(), id, Duration::hours(1))), (Some(id.to_owned()), None));
+        assert_eq!(service("db-router"), (None, Some(id.to_owned())));
+        assert_eq!(service("http-router"), (None, None));
     }
 }
