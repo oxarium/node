@@ -35,16 +35,25 @@ RUN set -eux; \
     # Root-to-postgres switching is not needed (the container starts as
     # postgres): drop gosu, a static Go binary that is only attack surface.
     rm -f /usr/local/bin/gosu; \
-    install -d -m 0755 /usr/local/share/oxarium; \
+    install -d -m 0755 /usr/local/share/oxarium /usr/local/share/oxarium/apps/extension; \
     # Only the extensions of the contract can be created: tenants with
     # CREATE on their database could otherwise add other trusted ones.
+    # The others that Postgres trusts a database's owner with are put aside:
+    # apps written for any Postgres create them, and only an instance for
+    # apps looks there (extension_control_path, set by the agent).
     cd /usr/share/postgresql/18/extension; \
     for f in *.control; do \
-        case "$f" in \
-            plpgsql.control|vector.control|pg_stat_statements.control|pgcrypto.control|citext.control|pg_trgm.control) ;; \
+        name="${f%.control}"; \
+        case "$name" in \
+            plpgsql|vector|pg_stat_statements|pgcrypto|citext|pg_trgm) ;; \
+            btree_gin|btree_gist|cube|dict_int|fuzzystrmatch|hstore|intarray|isn|lo|ltree|seg|tablefunc|tcn|tsm_system_rows|tsm_system_time|unaccent|uuid-ossp) \
+                grep -qx 'trusted = true' "$f"; \
+                mv "$f" /usr/local/share/oxarium/apps/extension/; \
+                ln -s "$PWD/$name"--*.sql /usr/local/share/oxarium/apps/extension/ ;; \
             *) rm -f "$f" ;; \
         esac; \
-    done
+    done; \
+    [ "$(ls /usr/local/share/oxarium/apps/extension/*.control | wc -l)" = 17 ]
 
 ADD --checksum=sha256:${WALG_SHA256} --chmod=0755 \
     https://github.com/wal-g/wal-g/releases/download/${WALG_VERSION}/wal-g-pg-24.04-amd64 /usr/local/bin/wal-g

@@ -251,9 +251,17 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
     if let Some(max) = spec.resources.memory_max_bytes {
         let _ = writeln!(out, "effective_cache_size = '{}MB'", (max / 4 * 3) >> 20);
     }
+    if spec.kind == DbKind::Apps {
+        let _ = writeln!(out, "extension_control_path = '$system:{APP_EXTENSIONS}'");
+    }
     let _ = writeln!(out, "include_if_exists = '{MOUNT}/conf/restore.conf'");
     out
 }
+
+/// The extensions that Postgres trusts the owner of a database with and that projects do not get
+/// (DB-11: `uuid-ossp`, `hstore`, `unaccent` and the rest of contrib): apps written for any Postgres
+/// create them in their first migration. An image without the folder has none of them.
+pub const APP_EXTENSIONS: &str = "/usr/local/share/oxarium/apps";
 
 /// `archive_timeout` in seconds. PITR (paid) bounds the data a lost node
 /// takes with it to a minute; daily backups (free) restore to a base backup
@@ -626,6 +634,17 @@ mod tests {
         let locked = hba(apps_sample(serde_json::json!([])), true);
         assert!(!locked.contains("scram-sha-256") && locked.contains("host all /^a_[a-z0-9]{8}$ ::/0 reject"));
         assert!(!hba(sample(), false).contains("a_["), "a project's file stays as it was");
+    }
+
+    #[test]
+    fn only_apps_get_the_rest_of_contrib() {
+        let conf = |v: serde_json::Value| {
+            let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+            postgresql_conf(&spec, Ipv4Addr::new(10, 96, 7, 12))
+        };
+        let line = "extension_control_path = '$system:/usr/local/share/oxarium/apps'\n";
+        assert!(conf(apps_sample(serde_json::json!([]))).contains(line));
+        assert!(!conf(sample()).contains("extension_control_path"));
     }
 
     #[test]
