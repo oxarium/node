@@ -651,7 +651,9 @@ async fn the_disks_of_an_app_that_writes_are_saved_as_of_one_moment() {
             assert!(first <= number(1, "n"));
             assert_eq!(node.pid(1).await, pid, "it was not ended");
         } else {
-            assert_eq!(number(a, "last"), first, "what it wrote at its end");
+            // It may have counted once more, and ended before it wrote that to its disk.
+            let last = number(a, "last");
+            assert!((first..=first + 1).contains(&last), "at its end it wrote {last}, and the disk had {first}");
         }
     }
     let known = number(1, "n");
