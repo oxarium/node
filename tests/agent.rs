@@ -10,10 +10,12 @@
 mod common;
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt, chown};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use common::{FakeNetwork, FakeRuntime, eventually};
 use oxarium_fakecp::{Handle, Options};
@@ -677,6 +679,202 @@ async fn a_database_stays_in_the_rules_until_it_is_gone() {
         let without = network.first_rules(|r| r.postgres.iter().all(|p| p.address != address)).unwrap_or_default();
         assert!(removed < without, "{id}: gone at step {removed}, out of the rules at step {without}");
     }
+}
+
+/// The user of the image, who owns what is in a volume.
+const PG_UID: u32 = 999;
+/// A copy waits a minute for its turn on a busy machine.
+const COPY_WAIT: Duration = Duration::from_secs(100);
+
+/// The server of a copy, run by the test: the containers of [`FakeRuntime`] run nothing.
+struct CopyServer {
+    child: Child,
+    bin: PathBuf,
+    socket_dir: PathBuf,
+}
+
+impl Drop for CopyServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+impl CopyServer {
+    /// A cluster whose one table in `main` takes three seconds to count, with its socket in `volume`
+    /// and the marks that the image's entry script and the server leave there.
+    fn start(tmp: &Path, volume: &Path) -> Self {
+        let bin = PathBuf::from(std::env::var_os("OXA_TEST_PG_BIN").unwrap());
+        let data = tmp.join("cluster");
+        // `initdb` looks up its user, the server does not.
+        let mut initdb = Command::new("runuser");
+        initdb.current_dir("/").args(["-u", "postgres", "--"]).arg(bin.join("initdb"));
+        initdb.args(["-U", "postgres", "--auth=trust", "--no-sync", "-E", "UTF8", "--locale=C", "-D"]).arg(&data);
+        assert!(initdb.stdout(Stdio::null()).status().unwrap().success());
+        assert!(
+            Command::new("chown").arg("-R").arg(format!("{PG_UID}:{PG_UID}")).arg(&data).status().unwrap().success()
+        );
+        for dir in ["", "pg", "pg/data", "pg/run", "pg/state"] {
+            let dir = volume.join(dir);
+            std::fs::DirBuilder::new().recursive(true).mode(0o755).create(&dir).unwrap();
+            chown(&dir, Some(PG_UID), Some(PG_UID)).unwrap();
+        }
+        let socket_dir = volume.join("pg/run");
+        let mut server = Command::new(bin.join("postgres"));
+        server.arg("-D").arg(&data).arg("-k").arg(&socket_dir).args(["-c", "listen_addresses=", "-c", "fsync=off"]);
+        let child = server
+            .current_dir("/")
+            .uid(PG_UID)
+            .gid(PG_UID)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let server = Self { child, bin, socket_dir };
+        let began = SystemTime::now();
+        while server.ask("template1", "SELECT 1") != "1" {
+            assert!(began.elapsed().unwrap() < WAIT, "the server does not answer");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        server.ask("template1", "CREATE DATABASE main");
+        server.ask(
+            "main",
+            "CREATE FUNCTION slow() RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END'; \
+             CREATE TABLE counted AS SELECT generate_series(1, 5000) AS x; CREATE INDEX ON counted (x) WHERE slow(); \
+             CREATE OR REPLACE FUNCTION slow() RETURNS boolean LANGUAGE plpgsql IMMUTABLE \
+             AS 'BEGIN PERFORM pg_sleep(3); RETURN true; END'",
+        );
+        std::fs::write(volume.join("pg/state/initialized"), "").unwrap();
+        let pid_file = std::fs::File::create(volume.join("pg/data/postmaster.pid")).unwrap();
+        std::io::Write::write_all(&mut &pid_file, b"1\n\n\n\n\n\n\nready\n").unwrap();
+        pid_file.set_modified(SystemTime::now() + Duration::from_secs(3600)).unwrap();
+        server
+    }
+
+    fn ask(&self, database: &str, sql: &str) -> String {
+        let mut psql = Command::new(self.bin.join("psql"));
+        psql.arg("-h").arg(&self.socket_dir).args(["-U", "postgres", "-d", database, "-XAtqc", sql]);
+        String::from_utf8(psql.stderr(Stdio::null()).output().unwrap().stdout).unwrap().trim().to_owned()
+    }
+
+    /// Whether somebody counts its rows right now.
+    fn counts(&self) -> Option<()> {
+        let sql = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'oxarium_reader' AND state = 'active'";
+        (self.ask("template1", sql) == "1").then_some(())
+    }
+}
+
+/// An agent in a runtime of its own, which ends as a process does: in the middle of whatever it does.
+#[allow(clippy::unwrap_used)]
+fn start_mortal_agent(
+    config: &Config,
+    runtime: &Arc<FakeRuntime>,
+    network: &Arc<FakeNetwork>,
+) -> tokio::runtime::Runtime {
+    let own = tokio::runtime::Runtime::new().unwrap();
+    let entered = own.enter();
+    std::mem::forget(start_agent(config, runtime, network).stop);
+    drop(entered);
+    own
+}
+
+/// A node with a copy that is `init`: the control plane, the agent's configuration, the node, the
+/// copy and its volume.
+#[allow(clippy::unwrap_used)]
+async fn node_with_copy(tmp: &Path, init: Value) -> (Handle, Config, String, &'static str, PathBuf) {
+    // The server of the copy has to get to its volume.
+    std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let cp = control_plane(&tmp.join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = Config { storage_dir: tmp.join("volumes"), ..node_config(&tmp.join("n")) };
+    let node = join_node(&cp, &config).await;
+    let id = "0193eeee-0000-7000-8000-000000000021";
+    let verifier = "SCRAM-SHA-256$4096:YS1zYWx0LWZvci10ZXN0cw==$YS1zdG9yZWQta2V5LW9mLTMyLWJ5dGVzLW9mLXRlc3Q=:YS1zZXJ2ZXIta2V5LW9mLTMyLWJ5dGVzLW9mLXRlc3Q=";
+    let mut copy = database(id, verifier, "s3-secret", "YW4tZW5jcnlwdGlvbi1rZXktb2YtMzItYnl0ZXMteHk=");
+    copy["spec"]["init"] = init;
+    copy["spec"]["ingress_from"] = json!([]);
+    let volume = config.storage_dir.join(copy["spec"]["volume"]["id"].as_str().unwrap());
+    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(&volume).unwrap();
+    cp.set_instances(&node, vec![copy]);
+    (cp, config, node, id, volume)
+}
+
+/// A copy whose agent ends in the middle of its check: the next one starts its server again and
+/// checks it from the beginning, without a network. The one after that finds the report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root and PostgreSQL 18 (OXA_TEST_PG_BIN)"]
+async fn a_copy_is_checked_until_it_has_a_report_and_not_again() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let init = json!({ "mode": "verify", "from_prefix": "databases/x/", "target": "latest" });
+    let (cp, config, node, id, volume) = node_with_copy(tmp.path(), init).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let started = || runtime.container(id).and_then(|(_, c)| c.first_start);
+    let checked = || {
+        let report = reported_instance(&cp, &node, id)?["postgres"]["verification"].clone();
+        report.is_object().then_some(report)
+    };
+    let server = CopyServer::start(tmp.path(), &volume);
+
+    let first = start_mortal_agent(&config, &runtime, &network);
+    eventually("the first agent counts", COPY_WAIT, || server.counts()).await;
+    assert!(network.attached().is_empty(), "it is checked with a network");
+    let first_start = started();
+    first.shutdown_background();
+    server.ask("template1", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'oxarium_reader'");
+    eventually("nobody counts", COPY_WAIT, || server.counts().is_none().then_some(())).await;
+    assert_eq!(checked(), None);
+
+    let agent = start_agent(&config, &runtime, &network);
+    eventually("the second agent counts", COPY_WAIT, || server.counts()).await;
+    assert!(network.attached().is_empty(), "it is checked with a network");
+    let report = eventually("it reports", COPY_WAIT, checked).await;
+    assert_eq!(report["result"], "passed", "{report}");
+    assert_eq!(report["rows"][0], json!({ "table": "public.counted", "rows": 5000 }), "{report}");
+    let second_start = started();
+    assert!(second_start > first_start, "the server did not start again");
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+
+    let reports = cp.node(&node).map_or(0, |n| n.reports);
+    let agent = start_agent(&config, &runtime, &network);
+    eventually("the third agent reports", COPY_WAIT, || cp.node(&node).filter(|n| n.reports > reports + 2)).await;
+    assert_eq!((checked(), started()), (Some(report), second_start));
+    assert_eq!(server.counts(), None);
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
+/// A copy whose agent ends while it still fetches its backup goes on with it, and with its network:
+/// the next agent waits for the server, takes the network away and packs the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root and PostgreSQL 18 (OXA_TEST_PG_BIN)"]
+async fn a_copy_goes_on_with_its_backup_under_the_next_agent() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let dump = json!({ "upload_url": "https://storage.example.com/dump?sig=x", "max_bytes": 1_000_000 });
+    let init = json!({ "mode": "dump", "from_prefix": "databases/x/", "target": "latest", "dump": dump });
+    let (cp, config, node, id, volume) = node_with_copy(tmp.path(), init).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let started = || runtime.container(id).and_then(|(_, c)| c.first_start);
+
+    let first = start_mortal_agent(&config, &runtime, &network);
+    let first_start = eventually("its container runs", COPY_WAIT, started).await;
+    first.shutdown_background();
+
+    let reports = cp.node(&node).map_or(0, |n| n.reports);
+    let agent = start_agent(&config, &runtime, &network);
+    eventually("the second agent reports", COPY_WAIT, || cp.node(&node).filter(|n| n.reports > reports + 2)).await;
+    assert_eq!(network.attached().len(), 1, "it has no network to fetch from");
+    let _server = CopyServer::start(tmp.path(), &volume);
+    let report = eventually("it is packed", COPY_WAIT, || {
+        let report = reported_instance(&cp, &node, id)?["postgres"]["dump"].clone();
+        report.is_object().then_some(report)
+    })
+    .await;
+    // There is no `pg_dump` in a container that runs nothing.
+    assert!(report["error"].as_str().is_some_and(|e| e.starts_with("pg_dump: ")), "{report}");
+    assert_eq!(started(), Some(first_start), "the backup is fetched again");
+    assert!(network.attached().is_empty(), "it is packed with a network");
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
