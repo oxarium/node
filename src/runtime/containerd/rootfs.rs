@@ -8,13 +8,12 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use nix::libc::{O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK};
 use nix::mount::{MntFlags, MsFlags};
 
 use super::api::containerd::types::Mount;
+use crate::storage::tree;
 
 const MAX_FILE: u64 = 1024 * 1024;
 
@@ -63,34 +62,18 @@ fn mount_view(mounts: &[Mount], target: &Path) -> io::Result<()> {
     }
 }
 
-/// Reads a regular file below `root` without following symlinks in any
-/// component. Anything else there is not waited for: the open of a pipe
-/// would last until somebody writes to it.
-fn read_confined(root: &Path, relative: &[&str]) -> io::Result<Option<String>> {
-    let mut path = root.to_path_buf();
-    for component in relative {
-        path.push(component);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(io::Error::other(format!("{} is a symlink", relative.join("/"))));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        }
+/// The start of a file of the image, empty when it has none there.
+fn read_confined(root: &Path, path: &str) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    if let Some(file) = tree::open_file_in(tree::open_dir(root)?, Path::new(path))? {
+        file.take(MAX_FILE).read_to_end(&mut bytes)?;
     }
-    let file = fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK).open(&path)?;
-    if !file.metadata()?.is_file() {
-        return Ok(None);
-    }
-    let mut text = String::new();
-    file.take(MAX_FILE).read_to_string(&mut text)?;
-    Ok(Some(text))
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The image's `/etc/passwd` and `/etc/group`.
-pub fn read_user_db(root: &Path) -> io::Result<(Option<String>, Option<String>)> {
-    Ok((read_confined(root, &["etc", "passwd"])?, read_confined(root, &["etc", "group"])?))
+pub fn read_user_db(root: &Path) -> io::Result<(String, String)> {
+    Ok((read_confined(root, "etc/passwd")?, read_confined(root, "etc/group")?))
 }
 
 /// Mounts the view on `target` for as long as `read` takes.
@@ -122,15 +105,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confined_reads_refuse_symlinks() {
+    fn a_file_is_read_in_the_image_and_nowhere_else() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let root = tmp.path();
-        fs::create_dir(root.join("etc")).unwrap_or_else(|e| panic!("{e}"));
-        fs::write(root.join("etc/group"), "staff:x:50:\n").unwrap_or_else(|e| panic!("{e}"));
-        std::os::unix::fs::symlink("/etc/passwd", root.join("etc/passwd")).unwrap_or_else(|e| panic!("{e}"));
-        assert!(read_confined(root, &["etc", "passwd"]).is_err());
-        assert_eq!(read_confined(root, &["etc", "group"]).ok().flatten().as_deref(), Some("staff:x:50:\n"));
-        assert_eq!(read_confined(root, &["etc", "shadow"]).ok().flatten(), None);
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("etc")).unwrap_or_else(|e| panic!("{e}"));
+        fs::create_dir_all(root.join("store")).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(root.join("store/group"), "staff:x:50:\n").unwrap_or_else(|e| panic!("{e}"));
+        let outside = tmp.path().join("secret").to_string_lossy().into_owned();
+        fs::write(&outside, "of the server").unwrap_or_else(|e| panic!("{e}"));
+        for (link, to) in [
+            ("etc/group", "/store/group"),
+            ("etc/passwd", "/etc/passwd"),
+            ("etc/up", "../../secret"),
+            ("etc/away", outside.as_str()),
+        ] {
+            std::os::unix::fs::symlink(to, root.join(link)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let read = |path: &str| read_confined(&root, path).map_err(|e| e.kind());
+        assert_eq!(read("etc/group").as_deref(), Ok("staff:x:50:\n"));
+        assert!(read("etc/passwd").is_err(), "it leads to itself");
+        for path in ["etc/shadow", "etc/up", "etc/away", "etc"] {
+            assert_eq!(read(path).as_deref(), Ok(""), "{path}");
+        }
     }
 
     #[test]
@@ -141,7 +137,7 @@ mod tests {
         let mode = nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR;
         nix::unistd::mkfifo(&root.join("etc/passwd"), mode).unwrap_or_else(|e| panic!("{e}"));
         let (answer, answered) = std::sync::mpsc::channel();
-        std::thread::spawn(move || answer.send(read_confined(&root, &["etc", "passwd"]).ok()));
-        assert_eq!(answered.recv_timeout(std::time::Duration::from_secs(10)), Ok(Some(None)));
+        std::thread::spawn(move || answer.send(read_confined(&root, "etc/passwd").ok()));
+        assert_eq!(answered.recv_timeout(std::time::Duration::from_secs(10)), Ok(Some(String::new())));
     }
 }

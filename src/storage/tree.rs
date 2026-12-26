@@ -26,6 +26,8 @@ const MAX_DEPTH: usize = 256;
 /// As many symlinks as the kernel follows for one path.
 const MAX_LINKS: usize = 40;
 const DIRECTORY: OFlag = OFlag::O_RDONLY.union(OFlag::O_DIRECTORY).union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
+/// `O_NONBLOCK`: opening a pipe would wait for somebody to write into it.
+const FILE: OFlag = OFlag::O_RDONLY.union(OFlag::O_NONBLOCK).union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
 
 fn too_deep() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("directories are nested deeper than {MAX_DEPTH}"))
@@ -182,9 +184,7 @@ pub fn copy(from: &OwnedFd, to: &OwnedFd) -> io::Result<()> {
 }
 
 fn copy_file(from: &OwnedFd, to: &OwnedFd, name: &CStr) -> io::Result<()> {
-    // `O_NONBLOCK`: opening a pipe would wait for somebody to write into it.
-    let read = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-    let mut source = File::from(openat(from, name, read, Mode::empty())?);
+    let mut source = File::from(openat(from, name, FILE, Mode::empty())?);
     let stat = fstat(&source)?;
     if kind(&stat) != SFlag::S_IFREG {
         return Ok(());
@@ -206,10 +206,32 @@ fn components(path: &OsStr) -> Vec<OsString> {
         .collect()
 }
 
+/// Where a path leads to.
+enum Place {
+    Directory(OwnedFd),
+    /// Something else, by its name in the directory it lies in.
+    Other(OwnedFd, OsString),
+}
+
 /// Opens the directory that `path` leads to for a process whose root directory is `root`: symlinks
 /// are followed, and none leads out of the tree. For a tree that nobody changes meanwhile, as an
 /// image's. `None`: there is nothing.
 pub fn open_in(root: OwnedFd, path: &Path) -> io::Result<Option<OwnedFd>> {
+    match find(root, path)? {
+        None => Ok(None),
+        Some(Place::Directory(dir)) => Ok(Some(dir)),
+        Some(Place::Other(..)) => Err(Errno::ENOTDIR.into()),
+    }
+}
+
+/// [`open_in`] for a file, to read it. `None`: there is none, or something else.
+pub fn open_file_in(root: OwnedFd, path: &Path) -> io::Result<Option<File>> {
+    let Some(Place::Other(dir, name)) = find(root, path)? else { return Ok(None) };
+    let file = File::from(openat(&dir, name.as_os_str(), FILE, Mode::empty())?);
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+fn find(root: OwnedFd, path: &Path) -> io::Result<Option<Place>> {
     let mut left = components(path.as_os_str());
     let mut here = vec![root];
     let mut links = 0;
@@ -240,10 +262,11 @@ pub fn open_in(root: OwnedFd, path: &Path) -> io::Result<Option<OwnedFd>> {
                 let next = openat(dir, name.as_os_str(), DIRECTORY, Mode::empty())?;
                 here.push(next);
             }
+            _ if left.is_empty() => return Ok(here.pop().map(|dir| Place::Other(dir, name))),
             _ => return Err(Errno::ENOTDIR.into()),
         }
     }
-    Ok(here.pop())
+    Ok(here.pop().map(Place::Directory))
 }
 
 /// Deletes a file or an empty directory. `false`: a directory that holds something.

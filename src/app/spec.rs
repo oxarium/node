@@ -557,6 +557,13 @@ pub mod tests {
             "isolation",
             "hosts",
             "schedule",
+            "hostname",
+            "user",
+            "group_add",
+            "working_dir",
+            "stop_signal",
+            "shm_bytes",
+            "tmpfs",
             "volumes",
         ] {
             nulls[key] = json!(null);

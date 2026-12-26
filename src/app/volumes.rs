@@ -78,7 +78,7 @@ mod tests {
 
     fn container(read_only: bool) -> Container {
         let volume = Volume { id: ID.to_owned(), path: "/data".to_owned(), read_only, copy: true };
-        Container { volumes: vec![volume] }
+        Container { volumes: vec![volume], ..Default::default() }
     }
 
     fn other(service: Option<&str>, read_only: bool, status: Option<TaskStatus>) -> [ObservedWorkload; 1] {

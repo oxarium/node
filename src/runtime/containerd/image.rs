@@ -14,6 +14,8 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
+use super::spec::ProcessIdentity;
+
 pub const MEDIA_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub const MEDIA_DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 pub const MEDIA_OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -325,8 +327,77 @@ pub fn parse_user(user: Option<&str>) -> ImageUser {
     }
 }
 
-/// Looks a user (name or uid) up in `/etc/passwd` content: `(uid, gid)`.
-pub fn lookup_passwd(passwd: &str, user: &str) -> Option<(u32, u32)> {
+/// Whom a container runs as, before its image is asked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Whom {
+    /// As a service from a repository has it: a number without a group has the group of the
+    /// same number.
+    Plain(ImageUser),
+    /// `<user>[:<group>]` as Docker reads it, names or numbers, and groups besides. A user
+    /// without a group has the one of `/etc/passwd`, else 0, and those that `/etc/group` has it in.
+    AsDocker { user: String, groups: Vec<String> },
+}
+
+impl Whom {
+    /// Whether the image's `/etc/passwd` and `/etc/group` are needed to find it.
+    pub fn is_in_image(&self) -> bool {
+        !matches!(self, Self::Plain(ImageUser::Ids { .. }))
+    }
+
+    pub fn find(&self, passwd: &str, groups: &str) -> Result<ProcessIdentity, String> {
+        let unknown = |user: &str| format!("unknown_user: {:?} is not in the image's /etc/passwd", start(user));
+        let group_id = |group: &str| match group.parse::<u32>() {
+            Ok(gid) => Ok(gid),
+            Err(_) => lookup_group(groups, group).ok_or_else(|| format!("unknown_group: {:?}", start(group))),
+        };
+        match self {
+            Self::Plain(ImageUser::Ids { uid, gid }) => Ok(ProcessIdentity::new(*uid, gid.unwrap_or(*uid))),
+            Self::Plain(ImageUser::Named { user, group }) => {
+                let (_, uid, gid) = lookup_passwd(passwd, user).ok_or_else(|| unknown(user))?;
+                Ok(ProcessIdentity::new(uid, group.as_deref().map_or(Ok(gid), group_id)?))
+            }
+            Self::AsDocker { user, groups: further } => {
+                let (user, group) = match user.split_once(':') {
+                    Some((user, group)) => (user, Some(group)),
+                    None => (user.as_str(), None),
+                };
+                let user = if user.is_empty() { "0" } else { user };
+                let entry = lookup_passwd(passwd, user);
+                let (uid, gid) = match entry {
+                    Some((_, uid, gid)) => (uid, gid),
+                    None => (user.parse::<u32>().map_err(|_| unknown(user))?, 0),
+                };
+                let mut besides = match (entry, group) {
+                    (Some((name, ..)), None) => groups_of(groups, name),
+                    _ => Vec::new(),
+                };
+                for group in further {
+                    besides.push(group_id(group)?);
+                }
+                let gid = group.map_or(Ok(gid), group_id)?;
+                besides.sort_unstable();
+                besides.dedup();
+                besides.retain(|other| *other != gid);
+                Ok(ProcessIdentity { uid, gid, groups: besides })
+            }
+        }
+    }
+}
+
+/// The groups that list a user.
+fn groups_of(group: &str, user: &str) -> Vec<u32> {
+    // More than any image has; the kernel takes 65,536.
+    const MAX: usize = 1024;
+    let listed = |line: &str| {
+        let mut fields = line.split(':').skip(2);
+        let gid = fields.next()?.parse::<u32>().ok()?;
+        fields.next()?.split(',').any(|name| name.trim() == user).then_some(gid)
+    };
+    group.lines().filter_map(listed).take(MAX).collect()
+}
+
+/// Looks a user (name or uid) up in `/etc/passwd` content: `(name, uid, gid)`.
+pub fn lookup_passwd<'a>(passwd: &'a str, user: &str) -> Option<(&'a str, u32, u32)> {
     passwd.lines().find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
         if fields.len() < 4 || fields[0].starts_with('#') {
@@ -334,7 +405,7 @@ pub fn lookup_passwd(passwd: &str, user: &str) -> Option<(u32, u32)> {
         }
         let uid: u32 = fields[2].parse().ok()?;
         let gid: u32 = fields[3].parse().ok()?;
-        (fields[0] == user || fields[2] == user).then_some((uid, gid))
+        (fields[0] == user || fields[2] == user).then_some((fields[0], uid, gid))
     })
 }
 
@@ -500,8 +571,44 @@ mod tests {
         assert_eq!(parse_user(Some("1000:50")), ImageUser::Ids { uid: 1000, gid: Some(50) });
         assert_eq!(parse_user(Some("node")), ImageUser::Named { user: "node".into(), group: None });
         let passwd = "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000::/home/node:/bin/sh\n";
-        assert_eq!(lookup_passwd(passwd, "node"), Some((1000, 1000)));
+        assert_eq!(lookup_passwd(passwd, "node"), Some(("node", 1000, 1000)));
         assert_eq!(lookup_passwd(passwd, "nobody"), None);
         assert_eq!(lookup_group("staff:x:50:node\n", "staff"), Some(50));
+        for (user, uid, gid) in [("1000", 1000, 1000), ("0", 0, 0), ("1000:50", 1000, 50), ("node", 1000, 1000)] {
+            let found = Whom::Plain(parse_user(Some(user))).find(passwd, "staff:x:50:node\n");
+            assert_eq!(found, Ok(ProcessIdentity::new(uid, gid)), "{user}");
+        }
+    }
+
+    #[test]
+    fn an_app_has_the_user_that_docker_finds() {
+        let passwd = "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:50::/home/node:/bin/sh\n";
+        let groups = "root:x:0:root\nadm:x:4:root, node\nvideo:x:44:other,node\nstaff:x:50:\n";
+        let find = |user: &str, besides: &[&str]| {
+            let besides = besides.iter().map(|group| (*group).to_owned()).collect();
+            let found = Whom::AsDocker { user: user.to_owned(), groups: besides }.find(passwd, groups)?;
+            Ok::<_, String>((found.uid, found.gid, found.groups))
+        };
+        for (user, uid, gid, listed) in [
+            ("node", 1000, 50, vec![4, 44]),
+            ("1000", 1000, 50, vec![4, 44]),
+            ("node:adm", 1000, 4, vec![]),
+            ("node:7", 1000, 7, vec![]),
+            ("1234", 1234, 0, vec![]),
+            ("1234:staff", 1234, 50, vec![]),
+            ("", 0, 0, vec![4]),
+            (":50", 0, 50, vec![]),
+        ] {
+            assert_eq!(find(user, &[]), Ok((uid, gid, listed)), "{user}");
+        }
+        assert_eq!(find("1234", &["staff", "7", "0", "50"]), Ok((1234, 0, vec![7, 50])));
+        for (user, besides, error) in [
+            ("nobody", None, "unknown_user"),
+            ("node:none", None, "unknown_group"),
+            ("node", Some("none"), "unknown_group"),
+        ] {
+            let e = find(user, besides.as_slice()).err().unwrap_or_default();
+            assert!(e.starts_with(error), "{user}: {e}");
+        }
     }
 }

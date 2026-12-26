@@ -3,7 +3,9 @@
 //!
 //! - a database's volume outlives its container: a new version finds the data, and an agent that
 //!   restarts finds the container;
-//! - an image that runs as a user of its own writes into a new volume.
+//! - an image that runs as a user of its own writes into a new volume;
+//! - the user, the groups, the host name, the directory, the memory file systems and the signal
+//!   that a compose file gives are what the container has.
 //!
 //! Needs root, cgroup v2, a containerd at `$OXA_TEST_CONTAINERD_SOCKET` whose PATH has runsc and
 //! its shim (`$OXA_TEST_SHIM_DIR`), the plugins in `$OXA_TEST_CNI_DIR`, and nft; ignored by
@@ -38,6 +40,8 @@ const MARIADB: &str =
 const KUMA: &str =
     "docker.io/louislam/uptime-kuma:2@sha256:d4cc60d8f4f2b103425ae4206ddbb2f2cc8f01b3280c7b9f9b4f1a5dc9eb279e";
 const N8N: &str = "docker.io/n8nio/n8n:latest@sha256:159f0a34add1ebc16dfc788997f2c2d7efafc505527ce735564245520df7d7b4";
+const BUSYBOX: &str =
+    "docker.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028";
 const MIB: u64 = 1 << 20;
 
 fn ok<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> T {
@@ -321,5 +325,41 @@ async fn an_image_with_a_user_of_its_own_writes_into_a_new_volume() {
     assert_eq!(settings.uid(), 1000);
     assert_eq!(ok(std::fs::metadata(node.data(1)), "volume").uid(), 1000);
     assert!(node.data(2).join("upload").is_dir());
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn a_container_has_what_its_compose_file_says() {
+    let node = Node::start().await;
+    let script = "trap 'echo asked >> /out/said; exit 0' INT\n\
+                  { hostname; cat /etc/hostname; id -u; id -G; pwd\n\
+                  for dir in /dev/shm /run/own; do df -k $dir | tail -1 | awk '{ print $2 }'; done\n\
+                  stat -c %a /run/own; } > /out/said 2>&1\n\
+                  touch /out/ready\n\
+                  while :; do sleep 60 & wait; done";
+    let fields = json!({
+        "command": ["sh", "-c", script],
+        "hostname": "own.name",
+        "user": "www-data",
+        "group_add": ["4242", "root"],
+        "working_dir": "/srv/app",
+        "stop_signal": "SIGINT",
+        "shm_bytes": 256 * MIB,
+        "tmpfs": [{ "path": "/run/own", "bytes": 8 * MIB }],
+        "volumes": [volume(1, "/out")]
+    });
+    node.set(vec![app(1, 1, BUSYBOX, &fields)]);
+    node.running(1, 1, 120).await;
+    let out = node.data(1);
+    node.until("the script's answers", 30, || out.join("ready").exists().then_some(())).await;
+    let said = || std::fs::read_to_string(out.join("said")).unwrap_or_default();
+    let expected = "own.name\nown.name\n33\n33 0 4242\n/srv/app\n262144\n8192\n1777\n";
+    assert_eq!(said(), expected);
+    // Its shell alone is asked, and by its own signal: `sleep` would not end from it by itself.
+    let began = Instant::now();
+    node.set(vec![]);
+    node.until("it was asked to end", 20, || said().ends_with("asked\n").then_some(())).await;
+    println!("ended after {} ms", began.elapsed().as_millis());
     node.end().await;
 }

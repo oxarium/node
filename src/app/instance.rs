@@ -811,7 +811,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     fn write_files(&self, app: &AppSpec, container_id: &str) -> std::io::Result<bool> {
         files::write_etc_files(
             &support::etc_dir(&self.ctx.run_dir, container_id),
-            container_id,
+            app.container.hostname.as_deref().unwrap_or(container_id),
             self.address,
             &self.ctx.instance_dns,
             &self.ctx.extra_hosts,
@@ -910,7 +910,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 address: self.address,
                 netns_path: self.ctx.network.netns_path(&container_id),
             },
-            hostname: container_id.clone(),
+            hostname: app.container.hostname.clone().unwrap_or_else(|| container_id.clone()),
             etc_dir: support::etc_dir(&self.ctx.run_dir, &container_id),
             pids_limit,
             kind: WorkloadKind::App,

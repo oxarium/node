@@ -16,7 +16,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use crate::app::container::{RawContainer, RawVolume};
+use crate::app::container::{RawContainer, RawTmpfs, RawVolume};
 use crate::app::spec::{AppSpec, RawAppFields, RawIsolation, RawSchedule, RawService, parse_app_fields};
 use crate::identity;
 use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec};
@@ -26,7 +26,8 @@ pub const MAX_INSTANCES: usize = 1000;
 pub const MAX_OPERATIONS: usize = 1000;
 pub const MAX_PEERS: usize = 4096;
 const MAX_ARGS: usize = 256;
-const MAX_ARG_BYTES: usize = 4096;
+/// Compose files have whole scripts in one.
+const MAX_ARG_BYTES: usize = 64 * 1024;
 const MAX_ENV: usize = 512;
 const MAX_ENV_VALUE_BYTES: usize = 32 * 1024;
 const MAX_ENV_TOTAL_BYTES: usize = 256 * 1024;
@@ -584,6 +585,20 @@ struct RawContainerSpec {
     schedule: Option<RawSchedule>,
     // Containers of apps (crate::app::container).
     #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    group_add: Option<Vec<String>>,
+    #[serde(default)]
+    working_dir: Option<String>,
+    #[serde(default)]
+    stop_signal: Option<String>,
+    #[serde(default)]
+    shm_bytes: Option<u64>,
+    #[serde(default)]
+    tmpfs: Option<Vec<RawTmpfs>>,
+    #[serde(default)]
     volumes: Option<Vec<RawVolume>>,
 }
 
@@ -901,14 +916,23 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         isolation: raw.isolation,
         hosts: raw.hosts,
         schedule: raw.schedule,
-        container: RawContainer { volumes: raw.volumes },
+        container: RawContainer {
+            hostname: raw.hostname,
+            user: raw.user,
+            group_add: raw.group_add,
+            working_dir: raw.working_dir,
+            stop_signal: raw.stop_signal,
+            shm_bytes: raw.shm_bytes,
+            tmpfs: raw.tmpfs,
+            volumes: raw.volumes,
+        },
     };
     let app = if app_fields.any() || health_is_app {
         if network == NetworkMode::Host || identity.is_some() || egress_to.is_some() {
             return Err(invalid(
-                "app instance fields (image_pull, secret_env, restart, stop_grace_s, sleep_after_s, service, \
-                 isolation, hosts, schedule, health.start_timeout_s, volumes) need network: bridge, no identity \
-                 and no egress_to",
+                "the fields of an app instance (image_pull, secret_env, restart, stop_grace_s, sleep_after_s, \
+                 service, isolation, hosts, schedule, health.start_timeout_s and those of an app's container) need \
+                 network: bridge, no identity and no egress_to",
             ));
         }
         let app = parse_app_fields(app_fields, &env, image.registry())?;

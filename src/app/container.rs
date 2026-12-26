@@ -2,7 +2,9 @@
 //! (contract: `fleet-protocol.md` "Containers of apps").
 
 use std::collections::BTreeSet;
+use std::str::FromStr;
 
+use nix::sys::signal::Signal;
 use serde::Deserialize;
 use sha2::Sha256;
 
@@ -10,6 +12,9 @@ use super::spec::put;
 use crate::validate::{ValidationError, parse_uuid};
 
 const MAX_VOLUMES: usize = 32;
+const MAX_TMPFS: usize = 16;
+const MAX_TMPFS_BYTES: u64 = 1 << 40;
+const MAX_GROUPS: usize = 32;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_NAME_BYTES: usize = 255;
 
@@ -27,22 +32,64 @@ pub struct Volume {
     pub copy: bool,
 }
 
+/// A directory in memory. What is in it counts as memory of the container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tmpfs {
+    pub path: String,
+    /// `None`: as much as the container has.
+    pub bytes: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Container {
-    /// By `path`, which no two share.
+    /// `None`: its id.
+    pub hostname: Option<String>,
+    /// In place of the image's, as Docker reads it: `<user>[:<group>]`, names or numbers.
+    pub user: Option<String>,
+    /// Groups that the user is in besides, names or numbers.
+    pub groups: Vec<String>,
+    pub working_dir: Option<String>,
+    /// Asks its first process to end. `None`: SIGTERM to all of them.
+    pub stop_signal: Option<u32>,
+    /// What `/dev/shm` holds at most.
+    pub shm_bytes: Option<u64>,
+    /// These and the volumes each by `path`, which no two of them share.
+    pub tmpfs: Vec<Tmpfs>,
     pub volumes: Vec<Volume>,
 }
 
 /// The fields as they arrive.
 #[derive(Default)]
 pub struct RawContainer {
+    pub hostname: Option<String>,
+    pub user: Option<String>,
+    pub group_add: Option<Vec<String>>,
+    pub working_dir: Option<String>,
+    pub stop_signal: Option<String>,
+    pub shm_bytes: Option<u64>,
+    pub tmpfs: Option<Vec<RawTmpfs>>,
     pub volumes: Option<Vec<RawVolume>>,
 }
 
 impl RawContainer {
     pub fn any(&self) -> bool {
-        self.volumes.is_some()
+        self.hostname.is_some()
+            || self.user.is_some()
+            || self.group_add.is_some()
+            || self.working_dir.is_some()
+            || self.stop_signal.is_some()
+            || self.shm_bytes.is_some()
+            || self.tmpfs.is_some()
+            || self.volumes.is_some()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawTmpfs {
+    path: String,
+    #[serde(default)]
+    bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -56,43 +103,111 @@ pub struct RawVolume {
     copy: Option<bool>,
 }
 
+/// As much of a text as an error shows.
+fn shown(text: &str) -> String {
+    text.chars().take(64).collect()
+}
+
+/// The path without empty components and `.`: absolute, and as it reads (no `..`).
+fn absolute(field: &str, path: &str) -> Result<String, ValidationError> {
+    let names: Vec<&str> = path.split('/').filter(|name| !matches!(*name, "" | ".")).collect();
+    let valid = path.starts_with('/')
+        && path.len() <= MAX_PATH_BYTES
+        && !path.chars().any(char::is_control)
+        && names.iter().all(|name| *name != ".." && name.len() <= MAX_NAME_BYTES);
+    if !valid {
+        return Err(invalid(format!("{field}: {:?} must be an absolute path without \"..\"", shown(path))));
+    }
+    Ok(format!("/{}", names.join("/")))
+}
+
 /// The places in the container where something is mounted.
 #[derive(Default)]
 struct Places(BTreeSet<String>);
 
 impl Places {
-    /// Takes the place `path`: absolute, not `/` itself, free, and none that the agent or the
-    /// runtime mounts itself. Returns it without empty components and `.`.
+    /// Takes the place `path`: [`absolute`], free, and none that the agent or the runtime mounts
+    /// itself.
     fn take(&mut self, field: &str, path: &str) -> Result<String, ValidationError> {
-        let shown: String = path.chars().take(64).collect();
-        let names: Vec<&str> = path.split('/').filter(|name| !matches!(*name, "" | ".")).collect();
-        let valid = path.starts_with('/')
-            && path.len() <= MAX_PATH_BYTES
-            && !path.chars().any(char::is_control)
-            && names.iter().all(|name| *name != ".." && name.len() <= MAX_NAME_BYTES);
-        let (true, Some(top)) = (valid, names.first()) else {
-            return Err(invalid(format!("{field}: {shown:?} must be an absolute path below /, without \"..\"")));
-        };
-        let path = format!("/{}", names.join("/"));
-        if matches!(*top, "proc" | "sys" | "dev")
-            || matches!(path.as_str(), "/etc/hosts" | "/etc/hostname" | "/etc/resolv.conf")
-        {
-            return Err(invalid(format!("{field}: {shown:?} is the container's own")));
+        let place = absolute(field, path)?;
+        let own = matches!(place.split('/').nth(1), None | Some("" | "proc" | "sys" | "dev"))
+            || matches!(place.as_str(), "/etc/hosts" | "/etc/hostname" | "/etc/resolv.conf");
+        if own {
+            return Err(invalid(format!("{field}: {:?} is the container's own", shown(path))));
         }
-        if !self.0.insert(path.clone()) {
-            return Err(invalid(format!("{field}: something else is mounted at {shown:?}")));
+        if !self.0.insert(place.clone()) {
+            return Err(invalid(format!("{field}: something else is mounted at {:?}", shown(path))));
         }
-        Ok(path)
+        Ok(place)
     }
+}
+
+/// The name or the number of a user or a group.
+fn valid_account(name: &str) -> bool {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    (1..=64).contains(&name.len()) && name.bytes().all(valid)
+}
+
+fn valid_user(user: &str) -> bool {
+    let (user, group) = user.split_once(':').map_or((user, None), |(user, group)| (user, Some(group)));
+    valid_account(user) && group.is_none_or(valid_account)
+}
+
+fn valid_hostname(name: &str) -> bool {
+    valid_account(name) && name.len() <= 63
+}
+
+/// The number of a signal: `SIGINT`, `INT`, `2` or `SIGRTMIN+3`.
+pub fn signal(text: &str) -> Option<u32> {
+    let text = text.to_ascii_uppercase();
+    let name = text.strip_prefix("SIG").unwrap_or(&text);
+    let number = if let Some(after) = name.strip_prefix("RTMIN") {
+        let above = if after.is_empty() { 0 } else { after.strip_prefix('+')?.parse().ok()? };
+        34u8.checked_add(above)?
+    } else {
+        match name.parse::<u8>() {
+            Ok(number) => number,
+            Err(_) => u8::try_from(Signal::from_str(&format!("SIG{name}")).ok()? as i32).ok()?,
+        }
+    };
+    (1..=64).contains(&number).then_some(u32::from(number))
+}
+
+fn checked<T>(value: Option<T>, valid: impl Fn(&T) -> bool, must: &str) -> Result<Option<T>, ValidationError> {
+    if value.as_ref().is_none_or(valid) { Ok(value) } else { Err(invalid(must)) }
+}
+
+fn no_more<T>(field: &str, list: Option<Vec<T>>, max: usize) -> Result<Vec<T>, ValidationError> {
+    let list = list.unwrap_or_default();
+    if list.len() > max { Err(invalid(format!("{field} has more than {max} entries"))) } else { Ok(list) }
 }
 
 impl Container {
     pub fn parse(raw: RawContainer) -> Result<Self, ValidationError> {
-        let mut places = Places::default();
-        let raw_volumes = raw.volumes.unwrap_or_default();
-        if raw_volumes.len() > MAX_VOLUMES {
-            return Err(invalid(format!("volumes has more than {MAX_VOLUMES} entries")));
+        const ACCOUNT: &str = "1-64 characters of [A-Za-z0-9._-]";
+        let groups = no_more("group_add", raw.group_add, MAX_GROUPS)?;
+        if !groups.iter().all(|group| valid_account(group)) {
+            return Err(invalid(format!("group_add: a name or a number is {ACCOUNT}")));
         }
+        let stop_signal = match raw.stop_signal {
+            None => None,
+            Some(text) => {
+                let wrong = || invalid(format!("stop_signal: {:?} is no signal", shown(&text)));
+                Some(signal(&text).ok_or_else(wrong)?)
+            }
+        };
+        let size = |bytes: &u64| (1..=MAX_TMPFS_BYTES).contains(bytes);
+
+        let mut places = Places::default();
+        let raw_tmpfs = no_more("tmpfs", raw.tmpfs, MAX_TMPFS)?;
+        let mut tmpfs = Vec::with_capacity(raw_tmpfs.len());
+        for (i, t) in raw_tmpfs.into_iter().enumerate() {
+            tmpfs.push(Tmpfs {
+                path: places.take(&format!("tmpfs[{i}].path"), &t.path)?,
+                bytes: checked(t.bytes, size, "tmpfs: bytes must be between 1 and 1 TiB")?,
+            });
+        }
+        let raw_volumes = no_more("volumes", raw.volumes, MAX_VOLUMES)?;
         let mut volumes = Vec::with_capacity(raw_volumes.len());
         for (i, v) in raw_volumes.into_iter().enumerate() {
             volumes.push(Volume {
@@ -102,8 +217,26 @@ impl Container {
                 copy: v.copy.unwrap_or(true),
             });
         }
+        tmpfs.sort_by(|a, b| a.path.cmp(&b.path));
         volumes.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(Self { volumes })
+        Ok(Self {
+            hostname: checked(
+                raw.hostname,
+                |name| valid_hostname(name),
+                "hostname must be 1-63 characters of [A-Za-z0-9._-]",
+            )?,
+            user: checked(
+                raw.user,
+                |user| valid_user(user),
+                &format!("user must be <user>[:<group>], each {ACCOUNT}"),
+            )?,
+            groups,
+            working_dir: raw.working_dir.map(|dir| absolute("working_dir", &dir)).transpose()?,
+            stop_signal,
+            shm_bytes: checked(raw.shm_bytes, size, "shm_bytes must be between 1 and 1 TiB")?,
+            tmpfs,
+            volumes,
+        })
     }
 
     pub fn writes(&self) -> bool {
@@ -113,6 +246,26 @@ impl Container {
     /// Its part of [`super::spec::run_hash`]. Nothing of it: nothing is added, and a container
     /// that was made before these fields keeps its hash.
     pub fn hash_into(&self, h: &mut Sha256) {
+        for (field, value) in [("hostname", &self.hostname), ("user", &self.user), ("working_dir", &self.working_dir)] {
+            for part in value.iter().flat_map(|value| [field, value]) {
+                put(h, part.as_bytes());
+            }
+        }
+        for group in &self.groups {
+            put(h, b"group");
+            put(h, group.as_bytes());
+        }
+        for (field, value) in [("stop_signal", self.stop_signal.map(u64::from)), ("shm", self.shm_bytes)] {
+            if let Some(value) = value {
+                put(h, field.as_bytes());
+                put(h, &value.to_be_bytes());
+            }
+        }
+        for t in &self.tmpfs {
+            for part in [b"tmpfs".as_slice(), t.path.as_bytes(), &t.bytes.unwrap_or(0).to_be_bytes()] {
+                put(h, part);
+            }
+        }
         for v in &self.volumes {
             let access = if v.read_only { "ro" } else { "rw" };
             for part in ["volume", &v.id, &v.path, access, if v.copy { "copy" } else { "" }] {
@@ -162,6 +315,94 @@ mod tests {
     }
 
     #[test]
+    fn the_fields_of_a_compose_file_are_taken() {
+        let mut v = sample();
+        for (key, value) in [
+            ("hostname", json!("db_1.local")),
+            ("user", json!("1000:www-data")),
+            ("group_add", json!(["44", "video"])),
+            ("working_dir", json!("/srv//app/")),
+            ("stop_signal", json!("SIGQUIT")),
+            ("shm_bytes", json!(268_435_456)),
+            ("tmpfs", json!([{ "path": "/tmp" }, { "path": "/run/x/", "bytes": 4096 }])),
+        ] {
+            v[key] = value;
+        }
+        let text = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            container(&parse(&v)),
+            &Container {
+                hostname: text("db_1.local"),
+                user: text("1000:www-data"),
+                groups: vec!["44".to_owned(), "video".to_owned()],
+                working_dir: text("/srv/app"),
+                stop_signal: Some(3),
+                shm_bytes: Some(256 << 20),
+                tmpfs: vec![
+                    Tmpfs { path: "/run/x".to_owned(), bytes: Some(4096) },
+                    Tmpfs { path: "/tmp".to_owned(), bytes: None },
+                ],
+                volumes: vec![],
+            }
+        );
+        assert_eq!(container(&parse(&with("working_dir", json!("/")))).working_dir.as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn fields_that_mean_nothing_are_refused() {
+        let cases = [
+            ("hostname", json!("")),
+            ("hostname", json!("a b")),
+            ("hostname", json!("a\n10.0.0.1 b")),
+            ("hostname", json!("x".repeat(64))),
+            ("user", json!("")),
+            ("user", json!(":1000")),
+            ("user", json!("1000:")),
+            ("user", json!("a:b:c")),
+            ("user", json!(1000)),
+            ("group_add", json!(["a:b"])),
+            ("group_add", json!(vec!["1"; 33])),
+            ("working_dir", json!("srv")),
+            ("working_dir", json!("/srv/../etc")),
+            ("stop_signal", json!("SIGNOTHING")),
+            ("stop_signal", json!("0")),
+            ("stop_signal", json!("65")),
+            ("stop_signal", json!("SIGRTMIN+31")),
+            ("shm_bytes", json!(0)),
+            ("shm_bytes", json!(-1)),
+            ("tmpfs", json!([{ "path": "/tmp", "bytes": 0 }])),
+            ("tmpfs", json!([{ "path": "/dev/shm" }])),
+            ("tmpfs", json!([{ "path": "/tmp" }, { "path": "/tmp/." }])),
+            ("tmpfs", json!((0..17).map(|i| json!({ "path": format!("/t{i}") })).collect::<Vec<_>>())),
+        ];
+        for (key, value) in cases {
+            assert!(parse_container_spec(&with(key, value.clone())).is_err(), "{key}: {value}");
+        }
+        let mut both = with("tmpfs", json!([{ "path": "/data" }]));
+        both["volumes"] = json!([{ "id": ID, "path": "/data" }]);
+        assert!(parse_container_spec(&both).is_err(), "one place for two");
+    }
+
+    #[test]
+    fn signals_go_by_name_and_by_number() {
+        for (text, number) in [
+            ("SIGINT", 2),
+            ("int", 2),
+            ("2", 2),
+            ("SIGWINCH", 28),
+            ("KILL", 9),
+            ("SIGRTMIN", 34),
+            ("RTMIN+3", 37),
+            ("SIGRTMIN+30", 64),
+        ] {
+            assert_eq!(signal(text), Some(number), "{text}");
+        }
+        for text in ["", "SIG", "0", "-1", "65", "256", "RTMIN-1", "RTMIN+31", "RTMIN+", "RTMIN+255", "TERM "] {
+            assert_eq!(signal(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn places_that_cannot_be_mounted_are_refused() {
         let at = |path: &str| json!({ "id": ID, "path": path });
         let cases = [
@@ -199,6 +440,14 @@ mod tests {
             ("volumes", json!([{ "id": ID, "path": "/data", "read_only": true }])),
             ("volumes", json!([{ "id": ID, "path": "/data", "copy": false }])),
             ("volumes", json!([{ "id": ID, "path": "/data2" }])),
+            ("hostname", json!("app")),
+            ("user", json!("app")),
+            ("group_add", json!(["app"])),
+            ("working_dir", json!("/app")),
+            ("stop_signal", json!("INT")),
+            ("shm_bytes", json!(2)),
+            ("tmpfs", json!([{ "path": "/data" }])),
+            ("tmpfs", json!([{ "path": "/data", "bytes": 1 }])),
         ] {
             let hash = run_hash(&parse(&with(key, value.clone())));
             assert!(!seen.contains(&hash), "{key}: {value}");

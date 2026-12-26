@@ -14,15 +14,18 @@ use std::path::Path;
 /// without these files such an app finds neither its database nor any name.
 const MODE: u32 = 0o644;
 
-/// The hosts file: loopback, the instance's own name, static entries of
-/// the agent configuration (dev only), then the names of the spec.
+/// The hosts file: loopback, the instance's own name (one with a dot also by its first part,
+/// as Docker writes it), static entries of the agent configuration (dev only), then the names
+/// of the spec.
 pub fn render_hosts(
     hostname: &str,
     address: Ipv4Addr,
     extra_hosts: &[(String, Ipv4Addr)],
     hosts: &BTreeMap<String, Ipv4Addr>,
 ) -> String {
-    let mut out = format!("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{address}\t{hostname}\n");
+    let short = hostname.split_once('.').map(|(first, _)| format!(" {first}")).unwrap_or_default();
+    let mut out =
+        format!("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{address}\t{hostname}{short}\n");
     for (name, ip) in extra_hosts {
         // A name of the spec wins over a static entry.
         if !hosts.contains_key(name) {
@@ -103,6 +106,12 @@ mod tests {
             "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.96.7.5\ti-abc-g1\n\
              172.18.0.9\toxarium-s3\n10.90.0.4\tapi.internal\n10.90.0.3\tdb.oxarium.internal\n"
         );
+    }
+
+    #[test]
+    fn a_host_name_with_a_dot_is_found_by_its_first_part_too() {
+        let text = render_hosts("mail.example.com", Ipv4Addr::new(10, 96, 7, 5), &[], &BTreeMap::new());
+        assert!(text.ends_with("\n10.96.7.5\tmail.example.com mail\n"), "{text}");
     }
 
     #[test]

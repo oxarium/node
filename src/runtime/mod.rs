@@ -39,6 +39,8 @@ pub const LABEL_VOLUMES: &str = "oxarium.volumes";
 pub const LABEL_SERVICE: &str = "oxarium.service";
 /// Seconds that an app's container gets to end by itself.
 pub const LABEL_STOP_GRACE: &str = "oxarium.stop-grace";
+/// The signal that asks a container's first process to end. Without it all of them get SIGTERM.
+pub const LABEL_STOP_SIGNAL: &str = "oxarium.stop-signal";
 
 /// What a container runs (recorded as a label so an agent restart knows how
 /// to stop it: a Postgres server gets a clean shutdown, not SIGKILL).

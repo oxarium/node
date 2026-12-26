@@ -46,15 +46,15 @@ use self::api::containerd::types::Platform;
 use self::api::containerd::types::transfer::{ImageStore, OciRegistry, RegistryResolver, UnpackConfiguration};
 use self::api::containerd::v1::types::Status as ProcStatus;
 use self::channel::UdsChannel;
-use self::image::{ImageConfig, ImageUser, Resolved};
+use self::image::{ImageConfig, ImageUser, Resolved, Whom};
 
 /// The kernel's start time of a live process (`None` once it is gone).
 pub(crate) use self::direct::start_time;
 use super::{
     CreateRequest, Created, ExecOutput, ExecRequest, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE, LABEL_KIND,
-    LABEL_MANAGED, LABEL_SANDBOX, LABEL_SERVICE, LABEL_SPEC_HASH, LABEL_STOP_GRACE, LABEL_USER, LABEL_VOLUME,
-    LABEL_VOLUMES, MountedVolume, ObservedApp, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError, TaskState,
-    TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
+    LABEL_MANAGED, LABEL_SANDBOX, LABEL_SERVICE, LABEL_SPEC_HASH, LABEL_STOP_GRACE, LABEL_STOP_SIGNAL, LABEL_USER,
+    LABEL_VOLUME, LABEL_VOLUMES, MountedVolume, ObservedApp, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError,
+    TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
 use crate::storage::tree;
 use crate::validate::{ImageRef, Sandbox};
@@ -148,39 +148,13 @@ async fn with_timeout<T>(
 
 /// Finds the user that a container runs as, and fills its volumes. `root` has the image's files,
 /// when one of both needs them.
-fn settle(
-    root: Option<&Path>,
-    user: ImageUser,
-    volumes: &[VolumeMount],
-) -> Result<spec::ProcessIdentity, RuntimeError> {
-    let user = match user {
-        ImageUser::Ids { uid, gid } => {
-            spec::ProcessIdentity { uid, gid: gid.unwrap_or(if uid == 0 { 0 } else { uid }) }
-        }
-        ImageUser::Named { user, group } => {
-            let (passwd, groups) = root
-                .map(rootfs::read_user_db)
-                .transpose()
-                .map_err(|e| RuntimeError::Other(format!("cannot read the image's user database: {e}")))?
-                .unwrap_or_default();
-            let (uid, default_gid) =
-                passwd.as_deref().and_then(|p| image::lookup_passwd(p, &user)).ok_or_else(|| {
-                    let user = image::start(&user);
-                    RuntimeError::Invalid(format!("unknown_user: {user:?} is not in the image's /etc/passwd"))
-                })?;
-            let gid = match group {
-                None => default_gid,
-                Some(g) => match g.parse::<u32>() {
-                    Ok(gid) => gid,
-                    Err(_) => groups
-                        .as_deref()
-                        .and_then(|db| image::lookup_group(db, &g))
-                        .ok_or_else(|| RuntimeError::Invalid(format!("unknown_group: {:?}", image::start(&g))))?,
-                },
-            };
-            spec::ProcessIdentity { uid, gid }
-        }
+fn settle(root: Option<&Path>, user: &Whom, volumes: &[VolumeMount]) -> Result<spec::ProcessIdentity, RuntimeError> {
+    let (passwd, groups) = match root {
+        Some(root) if user.is_in_image() => rootfs::read_user_db(root)
+            .map_err(|e| RuntimeError::Other(format!("cannot read the image's user database: {e}")))?,
+        _ => Default::default(),
     };
+    let user = user.find(&passwd, &groups).map_err(RuntimeError::Invalid)?;
     for VolumeMount { directory, volume } in volumes {
         let has = match root {
             Some(root) if volume.copy => {
@@ -375,16 +349,21 @@ impl Containerd {
         lease: &str,
         id: &str,
     ) -> Result<spec::ProcessIdentity, RuntimeError> {
-        let user = match req.user {
-            Some((uid, gid)) => ImageUser::Ids { uid, gid: Some(gid) },
-            None => image::parse_user(config.user.as_deref()),
+        let own = req.spec.app.as_ref().map(|app| &app.container);
+        let user = match (req.user, own) {
+            (Some((uid, gid)), _) => Whom::Plain(ImageUser::Ids { uid, gid: Some(gid) }),
+            (None, Some(own)) if own.user.is_some() || !own.groups.is_empty() => Whom::AsDocker {
+                user: own.user.as_deref().or(config.user.as_deref()).unwrap_or_default().trim().to_owned(),
+                groups: own.groups.clone(),
+            },
+            _ => Whom::Plain(image::parse_user(config.user.as_deref())),
         };
         let volumes = req.volumes.clone();
-        if matches!(user, ImageUser::Ids { .. }) && volumes.is_empty() {
-            return settle(None, user, &volumes);
+        if !user.is_in_image() && volumes.is_empty() {
+            return settle(None, &user, &volumes);
         }
         let view = format!("oxarium-view-{id}");
-        let mounts = if matches!(user, ImageUser::Named { .. }) || volumes.iter().any(|v| v.volume.copy) {
+        let mounts = if user.is_in_image() || volumes.iter().any(|v| v.volume.copy) {
             Some(self.view(&view, chain_id, lease).await?)
         } else {
             None
@@ -393,9 +372,9 @@ impl Containerd {
         let turn = if volumes.is_empty() { None } else { Some(self.fills.lock().await) };
         let target = self.config.run_dir.join("views").join(id);
         let settled = tokio::task::spawn_blocking(move || match mounts {
-            Some(mounts) => rootfs::with_view(&mounts, &target, |root| settle(Some(root), user, &volumes))
+            Some(mounts) => rootfs::with_view(&mounts, &target, |root| settle(Some(root), &user, &volumes))
                 .unwrap_or_else(|e| Err(RuntimeError::Other(format!("cannot read the image's files: {e}")))),
-            None => settle(None, user, &volumes),
+            None => settle(None, &user, &volumes),
         })
         .await
         .map_err(|e| RuntimeError::Other(e.to_string()));
@@ -617,6 +596,23 @@ impl Containerd {
             Ok(response) => Ok(response.into_inner().process.map(|p| task_state(&p))),
             Err(RuntimeError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// The container's own signal goes to its first process, as Docker sends it: the others may
+    /// know nothing of it. Without one all of them get SIGTERM.
+    async fn ask_to_end(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let get = containers::GetContainerRequest { id: container_id.to_owned() };
+        let own = match with_timeout(CALL_TIMEOUT, self.containers().get(get)).await {
+            Ok(response) => {
+                let container = response.into_inner().container;
+                container.and_then(|c| c.labels.get(LABEL_STOP_SIGNAL)?.parse::<u32>().ok())
+            }
+            Err(_) => None,
+        };
+        match own {
+            Some(signal) => self.kill_process(container_id, "", signal, false).await,
+            None => self.kill(container_id, 15).await,
         }
     }
 
@@ -942,6 +938,7 @@ impl RuntimeDriver for Containerd {
             if let Some(app) = &req.spec.app {
                 labels.insert(LABEL_STOP_GRACE.to_owned(), app.stop_grace_s.to_string());
                 labels.extend(app.service.as_ref().map(|s| (LABEL_SERVICE.to_owned(), s.id.clone())));
+                labels.extend(app.container.stop_signal.map(|s| (LABEL_STOP_SIGNAL.to_owned(), s.to_string())));
             }
             if self.runs_direct(req) {
                 labels.insert(LABEL_RUNNER.to_owned(), "runc".to_owned());
@@ -1066,14 +1063,14 @@ impl RuntimeDriver for Containerd {
         // Unknown is a task whose shim did not answer in time (a sandbox that
         // does not answer holds `runsc state`): it may well live, so it is ended.
         if !matches!(task.status, TaskStatus::Stopped { .. }) {
-            // SIGTERM through the runtime, within the grace time as a whole: a
+            // A signal through the runtime, within the grace time as a whole: a
             // sandbox that is asked and does not answer gets no longer than that.
             let left = timeout.saturating_sub(began.elapsed());
             let exited = !left.is_zero() && {
-                match tokio::time::timeout(left, self.kill(container_id, 15)).await {
+                match tokio::time::timeout(left, self.ask_to_end(container_id)).await {
                     Ok(Ok(())) => self.wait_exit(container_id, timeout.saturating_sub(began.elapsed())).await,
                     Ok(Err(e)) => {
-                        tracing::info!(container = container_id, error = %e, "SIGTERM failed");
+                        tracing::info!(container = container_id, error = %e, "the signal to end failed");
                         false
                     }
                     Err(_) => false,

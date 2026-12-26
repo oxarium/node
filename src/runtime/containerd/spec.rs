@@ -217,9 +217,18 @@ fn faces_strangers(request: &CreateRequest) -> bool {
     request.kind == crate::runtime::WorkloadKind::Container && request.spec.identity.is_some()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub uid: u32,
     pub gid: u32,
+    /// Besides `gid`.
+    pub groups: Vec<u32>,
+}
+
+impl ProcessIdentity {
+    pub fn new(uid: u32, gid: u32) -> Self {
+        Self { uid, gid, groups: Vec::new() }
+    }
 }
 
 /// Whom the kernel ends first when the server runs out of memory (fleet-protocol.md "Fit on a
@@ -243,8 +252,13 @@ pub fn build(
     if args.is_empty() || args[0].is_empty() {
         return Err(RuntimeError::Invalid("no_command: the image has no entrypoint or cmd and none was given".into()));
     }
-    let cwd =
-        image.working_dir.clone().filter(|w| w.starts_with('/') && !w.contains('\0')).unwrap_or_else(|| "/".into());
+    let own = spec.app.as_ref().map(|app| &app.container);
+    let cwd = own
+        .and_then(|c| c.working_dir.clone())
+        .or_else(|| image.working_dir.clone().filter(|w| w.starts_with('/') && !w.contains('\0')))
+        .unwrap_or_else(|| "/".into());
+    let shm_size = own.and_then(|c| c.shm_bytes).map_or("size=65536k".to_owned(), |bytes| format!("size={bytes}"));
+    let groups: Vec<u32> = std::iter::once(user.gid).chain(user.groups.iter().copied()).collect();
     // A database's limit may be above its guarantee (`memory_max_bytes`); the guarantee
     // (`memory.low`) is written by the agent after the start (crate::cgroup::set_memory).
     let memory = spec.resources.memory_limit() + if faces_strangers(request) { socket_memory_bytes() } else { 0 };
@@ -265,7 +279,7 @@ pub fn build(
         json!({ "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] }),
         json!({ "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] }),
         json!({ "destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"] }),
-        json!({ "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"] }),
+        json!({ "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", shm_size] }),
         json!({ "destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue", "options": ["nosuid", "noexec", "nodev"] }),
         json!({ "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] }),
         json!({ "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"] }),
@@ -300,7 +314,13 @@ pub fn build(
             "options": ["rbind", "nosuid", "nodev", if volume.read_only { "ro" } else { "rw" }]
         }));
     }
-    if !request.volumes.is_empty() {
+    let tmpfs = own.map(|c| c.tmpfs.as_slice()).unwrap_or_default();
+    for t in tmpfs {
+        let mut options = vec!["nosuid".to_owned(), "nodev".to_owned(), "mode=1777".to_owned()];
+        options.extend(t.bytes.map(|bytes| format!("size={bytes}")));
+        mounts.push(json!({ "destination": t.path, "type": "tmpfs", "source": "tmpfs", "options": options }));
+    }
+    if !request.volumes.is_empty() || !tmpfs.is_empty() {
         // One that lies in another one comes after it.
         mounts.sort_by(|a, b| a["destination"].as_str().cmp(&b["destination"].as_str()));
     }
@@ -357,7 +377,7 @@ pub fn build(
         "annotations": annotations,
         "process": {
             "terminal": false,
-            "user": { "uid": user.uid, "gid": user.gid, "additionalGids": [user.gid] },
+            "user": { "uid": user.uid, "gid": user.gid, "additionalGids": groups },
             "args": args,
             "env": environment(image, &full_env(spec)),
             "cwd": cwd,
@@ -490,8 +510,8 @@ mod tests {
             volume: None,
             builder: None,
         };
-        let spec = build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
-            .unwrap_or_else(|e| panic!("{e}"));
+        let spec =
+            build(&request, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.pointer("/linux/resources/memory/limit"), Some(&json!(64u64 << 20)));
         assert_eq!(spec.pointer("/linux/resources/cpu/quota"), Some(&json!(25_000)));
         assert_eq!(spec.pointer("/linux/resources/pids/limit"), Some(&json!(4096)));
@@ -500,16 +520,15 @@ mod tests {
         let mut uncapped = request.spec.clone();
         uncapped.resources.cpu_max_millis = Some(0);
         let uncapped = CreateRequest { spec: uncapped, ..request.clone() };
-        let open = build(&uncapped, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
-            .unwrap_or_else(|e| panic!("{e}"));
+        let open =
+            build(&uncapped, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(open.pointer("/linux/resources/cpu/quota"), Some(&json!(-1)));
         assert_eq!(open.pointer("/linux/resources/cpu/period"), Some(&json!(CPU_PERIOD_US)));
         // A database's limit above its guarantee is the container's limit (no swap either).
         let mut roomy = request.spec.clone();
         roomy.resources.memory_max_bytes = Some(1 << 30);
         let roomy = CreateRequest { spec: roomy, ..request.clone() };
-        let big = build(&roomy, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
-            .unwrap_or_else(|e| panic!("{e}"));
+        let big = build(&roomy, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(big.pointer("/linux/resources/memory/limit"), Some(&json!(1u64 << 30)));
         assert_eq!(big.pointer("/linux/resources/memory/swap"), Some(&json!(1u64 << 30)));
         assert_eq!(spec.pointer("/process/noNewPrivileges"), Some(&json!(true)));
@@ -523,7 +542,7 @@ mod tests {
         }
         let empty = ProcessConfig::default();
         assert!(matches!(
-            build(&request, &empty, &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x"),
+            build(&request, &empty, &ProcessIdentity::new(0, 0), "/oxarium/x"),
             Err(RuntimeError::Invalid(_))
         ));
 
@@ -534,7 +553,7 @@ mod tests {
         let mut router = request.clone();
         router.network = WorkloadNetwork::Host;
         router.spec.identity = Some(ServiceIdentity::HttpRouter);
-        let built = build(&router, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
+        let built = build(&router, &image(), &ProcessIdentity::new(65532, 65532), "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));
         // A router's container has room for the kernel's socket buffers beside its own limit.
         assert!(socket_memory_bytes() > 0);
@@ -549,8 +568,8 @@ mod tests {
         let mut data = request.clone();
         data.locked_down = true;
         data.spec.identity = Some(ServiceIdentity::Data);
-        let built = build(&data, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
-            .unwrap_or_else(|e| panic!("{e}"));
+        let built =
+            build(&data, &image(), &ProcessIdentity::new(65532, 65532), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         let room = (64u64 << 20) + socket_memory_bytes();
         assert_eq!(built.pointer("/linux/resources/memory"), Some(&json!({ "limit": room, "swap": room })));
         assert_eq!(built.pointer("/process/capabilities/bounding"), Some(&json!([])));
@@ -564,7 +583,7 @@ mod tests {
             let mut other = router.clone();
             other.spec.identity = identity;
             other.kind = kind;
-            let built = build(&other, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
+            let built = build(&other, &image(), &ProcessIdentity::new(65532, 65532), "/oxarium/x")
                 .unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(built.pointer("/process/capabilities/ambient"), Some(&json!([])), "{identity:?} {kind:?}");
             assert_eq!(built.pointer("/process/capabilities/inheritable"), Some(&json!([])));
@@ -573,8 +592,8 @@ mod tests {
         // Host network: no network namespace and no (host-wide) net sysctls.
         let mut host = request.clone();
         host.network = WorkloadNetwork::Host;
-        let spec = build(&host, &image(), &ProcessIdentity { uid: 65532, gid: 65532 }, "/oxarium/x")
-            .unwrap_or_else(|e| panic!("{e}"));
+        let spec =
+            build(&host, &image(), &ProcessIdentity::new(65532, 65532), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         let namespaces = spec.pointer("/linux/namespaces").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         assert!(!namespaces.iter().any(|n| n["type"] == "network"));
         assert_eq!(spec.pointer("/linux/sysctl"), Some(&json!({})));
@@ -591,7 +610,7 @@ mod tests {
             destination: "/workspace".into(),
             read_only: false,
         });
-        let spec = build(&builder, &image(), &ProcessIdentity { uid: 1000, gid: 1000 }, "/oxarium/x")
+        let spec = build(&builder, &image(), &ProcessIdentity::new(1000, 1000), "/oxarium/x")
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.pointer("/linux/seccomp"), None);
         assert_eq!(spec.pointer("/process/noNewPrivileges"), Some(&json!(false)));
@@ -615,14 +634,13 @@ mod tests {
         let workspace = mounts.iter().find(|m| m["destination"] == "/workspace").cloned().unwrap_or_default();
         assert_eq!(workspace["options"], json!(["rbind", "nosuid", "nodev", "rw"]));
         // Every other container keeps the filter and has no `unified` keys.
-        let plain = build(&request, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x")
-            .unwrap_or_else(|e| panic!("{e}"));
+        let plain =
+            build(&request, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert!(plain.pointer("/linux/seccomp").is_some() && plain.pointer("/linux/resources/unified").is_none());
         // An app ends as a whole at an OOM.
         let mut app = request.clone();
         app.kind = crate::runtime::WorkloadKind::App;
-        let app =
-            build(&app, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
+        let app = build(&app, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(app.pointer("/linux/resources/unified"), Some(&json!({ "memory.oom.group": "1" })));
         assert_eq!(app.pointer("/process/oomScoreAdj"), Some(&json!(500)));
         assert_eq!(plain.pointer("/process/oomScoreAdj"), Some(&json!(500)));
@@ -635,8 +653,7 @@ mod tests {
                 volume: crate::app::container::Volume { id: "v".into(), path: path.into(), read_only, copy: true },
             });
         }
-        let spec =
-            build(&own, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
+        let spec = build(&own, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         let mounts = spec.pointer("/mounts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let at = |path: &str| mounts.iter().position(|m| m["destination"] == path).unwrap_or_else(|| panic!("{path}"));
         assert!(
@@ -645,6 +662,30 @@ mod tests {
         assert_eq!(mounts[at("/srv/data")]["source"], "/var/lib/oxarium-node/volumes/v/data");
         assert_eq!(mounts[at("/srv/data")]["options"], json!(["rbind", "nosuid", "nodev", "rw"]));
         assert_eq!(mounts[at("/etc")]["options"], json!(["rbind", "nosuid", "nodev", "ro"]));
+
+        // What else an app's container brings.
+        let mut own = request.clone();
+        let tmpfs = |path: &str, bytes| crate::app::container::Tmpfs { path: path.into(), bytes };
+        own.spec.app = Some(crate::app::spec::AppSpec {
+            container: crate::app::container::Container {
+                working_dir: Some("/srv".into()),
+                shm_bytes: Some(1 << 30),
+                tmpfs: vec![tmpfs("/run", Some(4096)), tmpfs("/tmp", None)],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let user = ProcessIdentity { uid: 1000, gid: 50, groups: vec![4, 44] };
+        let spec = build(&own, &image(), &user, "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec["process"]["cwd"], "/srv");
+        assert_eq!(spec["process"]["user"], json!({ "uid": 1000, "gid": 50, "additionalGids": [50, 4, 44] }));
+        let mounts = spec.pointer("/mounts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let options = |path: &str| {
+            mounts.iter().find(|m| m["destination"] == path).map(|m| m["options"].clone()).unwrap_or_default()
+        };
+        assert_eq!(options("/dev/shm"), json!(["nosuid", "noexec", "nodev", "mode=1777", "size=1073741824"]));
+        assert_eq!(options("/run"), json!(["nosuid", "nodev", "mode=1777", "size=4096"]));
+        assert_eq!(options("/tmp"), json!(["nosuid", "nodev", "mode=1777"]));
 
         // Locked down (Postgres): no capabilities, read-only root, volume mount.
         let mut pg = request;
@@ -655,8 +696,8 @@ mod tests {
             read_only: false,
         });
         pg.kind = crate::runtime::WorkloadKind::Postgres;
-        let spec = build(&pg, &image(), &ProcessIdentity { uid: 999, gid: 999 }, "/oxarium/x")
-            .unwrap_or_else(|e| panic!("{e}"));
+        let spec =
+            build(&pg, &image(), &ProcessIdentity::new(999, 999), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.pointer("/process/capabilities/effective"), Some(&json!([])));
         // Its limit is its own: only what has an identity gets room beside it.
         assert_eq!(spec.pointer("/linux/resources/memory/limit"), Some(&json!(64u64 << 20)));
