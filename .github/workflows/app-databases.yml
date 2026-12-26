@@ -23,7 +23,7 @@ env:
 
 jobs:
   e2e:
-    name: Five apps on one Postgres
+    name: Apps on one Postgres
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -47,6 +47,6 @@ jobs:
             node
             router
       - run: git -C router log -1 --format='router %h %s'
-      - name: Five apps on one Postgres
+      - name: Apps on one Postgres
         run: ROUTER_DIR=../router dev/e2e-app-databases.sh
         working-directory: node
