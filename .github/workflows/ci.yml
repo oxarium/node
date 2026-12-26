@@ -162,9 +162,16 @@ jobs:
           OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
           OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
         run: cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture
+      # The agent runs its own program in containers that have no library.
+      - name: The agent as servers have it
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
+          cargo build --locked --target x86_64-unknown-linux-musl --bin oxarium-node
       - name: Containers of apps
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_PROGRAM: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/debug/oxarium-node
           OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
           OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
           OXA_TEST_CNI_DIR: ${{ runner.temp }}/gvisor-runtime/cni

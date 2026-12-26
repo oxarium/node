@@ -9,17 +9,24 @@
 //! - files that come with the spec are the container's user's to read and nobody's to change;
 //! - a health command runs as the container does, and one that does not end, or prints without
 //!   end, costs the node nothing;
-//! - the services of a stack talk to each other by name, and no other stack does.
+//! - the services of a stack talk to each other by name, and no other stack does;
+//! - the disks of an app that writes all the time are saved as they were at one moment, by a program
+//!   that has them and little else of the node, and come back on others.
 //!
 //! Needs root, cgroup v2, a containerd at `$OXA_TEST_CONTAINERD_SOCKET` whose PATH has runsc and
-//! its shim (`$OXA_TEST_SHIM_DIR`), the plugins in `$OXA_TEST_CNI_DIR`, and nft; ignored by
-//! default. CI runs it as root (`.github/workflows/ci.yml`, "gVisor on a real kernel"). The tests
-//! share the node's bridge and firewall: one after the other.
+//! its shim (`$OXA_TEST_SHIM_DIR`, with runc), the plugins in `$OXA_TEST_CNI_DIR`, nft, and the
+//! agent as a program without libraries, `$OXA_TEST_PROGRAM`; ignored by default. CI runs it as
+//! root (`.github/workflows/ci.yml`, "gVisor on a real kernel"). The tests share the node's bridge
+//! and firewall: one after the other.
 
+#[path = "common/bucket.rs"]
+mod bucket;
 mod common;
+#[path = "common/look.rs"]
+mod look;
 
 use std::net::Ipv4Addr;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -118,7 +125,7 @@ fn start_agent(config: &Config) -> (Arc<Containerd>, Arc<HostNetwork>, Agent) {
             insecure_registries: Vec::new(),
             registry_hosts_dir: None,
             direct_runc: None,
-            program: "/nowhere".into(),
+            program: setting("OXA_TEST_PROGRAM", "/usr/local/bin/oxarium-node"),
         }),
         "containerd",
     );
@@ -234,11 +241,16 @@ impl Node {
         list.into_iter().find(|w| w.key.instance_id == id && w.is_running())?.task.map(|t| t.pid)
     }
 
-    /// Runs an operation and returns the message it failed with, if it did.
-    async fn operate(&self, n: u8, kind: &str, params: Value) -> Option<String> {
+    /// Runs an operation and returns what was reported of its end.
+    async fn ended(&self, n: u8, kind: &str, params: Value) -> Value {
         let id = id("dddd", n);
         self.cp.set_operations(&self.id, vec![json!({ "id": id, "kind": kind, "params": params })]);
-        let done = self.until(kind, 60, || self.reported("operations", &id).filter(|o| o["state"] != "running")).await;
+        self.until(kind, 60, || self.reported("operations", &id).filter(|o| o["state"] != "running")).await
+    }
+
+    /// Runs an operation and returns the message it failed with, if it did.
+    async fn operate(&self, n: u8, kind: &str, params: Value) -> Option<String> {
+        let done = self.ended(n, kind, params).await;
         (done["state"] != "succeeded").then(|| done["message"].as_str().unwrap_or_default().to_owned())
     }
 
@@ -530,5 +542,121 @@ async fn services_of_a_stack_talk_by_name_and_another_stack_gets_nothing() {
     node.until("an answer of the new version", 60, || says(2, "four")).await;
     assert!(pids.0.is_some() && pids.1.is_some());
     assert_eq!((node.pid(2).await, node.pid(3).await), pids);
+    node.end().await;
+}
+
+/// A few entries that a program without all of root's rights could not bring back.
+fn things_of_others(dir: &Path) {
+    let file = dir.join("file");
+    ok(std::fs::create_dir(dir), "a directory");
+    ok(std::fs::write(&file, "of somebody"), "a file");
+    let note = rustix::fs::setxattr(&file, "user.note", b"kept", rustix::fs::XattrFlags::empty());
+    ok(note, "an attribute");
+    ok(std::fs::hard_link(&file, dir.join("same file")), "a name");
+    ok(symlink("/nowhere", dir.join("link")), "a link");
+    ok(nix::unistd::mkfifo(&dir.join("pipe"), nix::sys::stat::Mode::S_IRUSR), "a pipe");
+    ok(std::os::unix::fs::lchown(dir.join("link"), Some(33), Some(33)), "an owner");
+    ok(chown(&file, Some(1000), Some(1001)), "an owner");
+    ok(std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o6750)), "a mode");
+    ok(chown(dir, Some(999), Some(999)), "an owner");
+    ok(std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o2700)), "a mode");
+}
+
+/// What the program of an operation has of the node.
+async fn is_shut_in(node: &Node, operation: u8) {
+    let cgroup = Path::new("/sys/fs/cgroup/oxarium").join(format!("disks-{}", id("dddd", operation)));
+    let read = |path: PathBuf| String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
+    let of = |file: &str| read(cgroup.join(file)).trim().to_owned();
+    let program = || {
+        let of = Path::new("/proc").join(of("cgroup.procs").lines().next()?);
+        read(of.join("cmdline")).starts_with("/oxarium-node\0disks").then_some(of)
+    };
+    let program = node.until("its program", 30, program).await;
+    let (status, mounts) = (read(program.join("status")), read(program.join("mountinfo")));
+    for (name, value) in
+        [("CapEff", "000000000000001f"), ("CapBnd", "000000000000001f"), ("Seccomp", "2"), ("NoNewPrivs", "1")]
+    {
+        let found = status.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')).map(str::trim);
+        assert_eq!(found, Some(value), "{name} of\n{status}");
+    }
+    assert_eq!((read(program.join("oom_score_adj")).trim(), of("pids.max").as_str()), ("1000", "64"));
+    let memory: u64 = of("memory.max").parse().unwrap_or_default();
+    assert!(memory >= 128 * MIB, "{memory}");
+    for line in mounts.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let (at, options) = (fields[4], fields[5]);
+        let writable = options.split(',').any(|option| option == "rw");
+        let is_its =
+            ["/disks/0", "/disks/1", "/work", "/agent", "/oxarium-node", "/etc/resolv.conf", "/etc/hosts", "/dev", "/"];
+        assert!(is_its.contains(&at) || at.starts_with("/proc"), "{line}");
+        assert!(!writable || at == "/work" || at.starts_with("/proc") || at == "/dev", "{line}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn the_disks_of_an_app_that_writes_are_saved_as_of_one_moment() {
+    let node = Node::start().await;
+    let shop = Arc::new(bucket::Shop::default());
+    let at = shop.open();
+    let set = id("5e75", 1);
+    // It counts on one disk and then on the other: the first is at most one ahead, at any moment. What
+    // it writes when it ends nobody has seen before.
+    let count = "n=0; trap 'echo $n >/a/last; exit 0' TERM\n\
+                 while :; do n=$((n+1)); for disk in /a /b; do echo $n >$disk/new; mv $disk/new $disk/n; done; done";
+    let fields = json!({ "command": ["sh", "-c", count], "volumes": [volume(1, "/a"), volume(2, "/b")] });
+    node.set(vec![app(1, 1, BUSYBOX, &fields)]);
+    node.running(1, 1, 120).await;
+    let number = |volume: u8, name: &str| {
+        let text = std::fs::read_to_string(node.data(volume).join(name)).unwrap_or_default();
+        text.trim().parse::<u64>().unwrap_or_default()
+    };
+    node.until("it counts", 30, || (number(2, "n") > 0).then_some(())).await;
+    things_of_others(&node.data(1).join("things"));
+    ok(std::fs::write(node.data(2).join("film"), bucket::noise(1, 100 * MIB as usize)), "a file");
+    let pid = node.pid(1).await;
+
+    let disks = |a: u8, b: u8| json!([{ "name": "a", "volume_id": id("cccc", a) }, { "name": "b", "volume_id": id("cccc", b) }]);
+    let ask = |more: Value| {
+        let mut params = bucket::params(at, &set);
+        for (name, value) in more.as_object().into_iter().flatten() {
+            params[name] = value.clone();
+        }
+        params
+    };
+    let backup = |n: u8, stop_app: bool| {
+        ask(json!({ "backup_id": id("bbbb", n), "why": "night", "disks": disks(1, 2), "stop_app": stop_app,
+                    "keep": { "days": 40_000, "weeks": 4 } }))
+    };
+    for n in 1..=5 {
+        let before = number(2, "n");
+        let looked = async {
+            if n == 1 {
+                is_shut_in(&node, n).await;
+            }
+        };
+        let (saved, ()) = tokio::join!(node.ended(n, "disks.backup", backup(n, n == 5)), looked);
+        let saved = &saved["result"];
+        println!("{} ms still, {} new bytes", saved["stood_still_ms"], saved["new_bytes"]);
+        assert_eq!(saved["whole"], json!(true), "{saved}");
+        let (a, b) = (10 + n, 20 + n);
+        let failed = node.operate(30 + n, "disks.restore", ask(json!({ "newest": true, "disks": disks(a, b) }))).await;
+        assert_eq!(failed, None);
+        let (first, then) = (number(a, "n"), number(b, "n"));
+        println!("{before} before it, {first} and {then} in it, {} now", number(1, "n"));
+        assert!(before <= then && (then..=then + 1).contains(&first));
+        let [was, is] = [1, a].map(|volume| look::tree(&node.data(volume).join("things")));
+        assert!(was.len() == 5 && was == is, "{} of them: {}", was.len(), look::differences(&was, &is).join("\n"));
+        if n < 5 {
+            assert!(first <= number(1, "n"));
+            assert_eq!(node.pid(1).await, pid, "it was not ended");
+        } else {
+            assert_eq!(number(a, "last"), first, "what it wrote at its end");
+        }
+    }
+    let known = number(1, "n");
+    node.until("it goes on", 60, || (number(1, "n") != known).then_some(())).await;
+    let checked = node.ended(40, "disks.check", ask(json!({ "newest": true }))).await;
+    assert_eq!(checked["result"]["damaged"], json!([]), "{checked}");
     node.end().await;
 }
