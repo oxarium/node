@@ -38,6 +38,8 @@ const SOON: Duration = Duration::from_secs(1);
 const TRIES: usize = 3;
 /// Files with several names whose names are kept together, in a disk.
 const LINKS: usize = 64 << 10;
+/// What a file has takes so much on a disk, or a multiple of it. A directory takes this too.
+const ON_DISK: u64 = 4096;
 /// How much content of packs that are hardly used is sent once more, at most, in a backup.
 const AGAIN: u64 = 1 << 30;
 /// How much of a list is sealed at a time.
@@ -343,6 +345,7 @@ impl Run<'_> {
             read: 0,
             reading: Duration::ZERO,
             count: End::default(),
+            disk_bytes: 0,
             left_out: 0,
             links: HashMap::new(),
         };
@@ -585,6 +588,8 @@ struct Look<'r, 'a> {
     pace: Option<&'r Pace>,
     progress: &'r Progress,
     count: End,
+    /// What the disk at hand takes ([`TreeSummary::disk_bytes`]).
+    disk_bytes: u64,
     left_out: u64,
     /// The numbers of files with several names, by their inodes.
     links: HashMap<u64, u64>,
@@ -665,7 +670,7 @@ impl Look<'_, '_> {
         let root = look::open(&parent, c".", DIRECTORY).map_err(|e| broken(e.into()))?;
         let stat = fstat(&root).map_err(|e| broken(e.into()))?;
         let before = self.count;
-        (self.left_out, self.links) = (0, HashMap::new());
+        (self.disk_bytes, self.left_out, self.links) = (0, 0, HashMap::new());
         let mut was = None;
         for old in &mut self.olds {
             was = old.tree(self.packs, DISK, &disk.name)?;
@@ -703,6 +708,7 @@ impl Look<'_, '_> {
                         old.enter(was.as_ref().is_some_and(|was| was.node.is(list::Kind::Directory)));
                     }
                     self.count.directories += 1;
+                    self.disk_bytes += ON_DISK;
                     self.write(Is::Node(node))?;
                     look::make_room(&mut open);
                     open.push(Names::of(dir).map_err(broken)?);
@@ -725,7 +731,8 @@ impl Look<'_, '_> {
             bytes: self.count.bytes - before.bytes,
         };
         let (kind, name, volume_id) = (DISK.to_owned(), disk.name.clone(), disk.volume_id.clone());
-        let mut tree = TreeSummary { kind, name, volume_id, left_out: self.left_out, ..TreeSummary::default() };
+        let (disk_bytes, left_out) = (self.disk_bytes, self.left_out);
+        let mut tree = TreeSummary { kind, name, volume_id, disk_bytes, left_out, ..TreeSummary::default() };
         tree.count(count);
         Ok(tree)
     }
@@ -819,6 +826,12 @@ impl Look<'_, '_> {
         Ok(())
     }
 
+    /// A file is written down: its size, and what it takes on a disk.
+    fn has(&mut self, (size, on_disk): (u64, u64)) {
+        self.count.bytes += size;
+        self.disk_bytes += on_disk;
+    }
+
     /// Nobody has written to this file since. What of it is not in the storage any more is read.
     fn keep(&mut self, dir: &OwnedFd, name: &CStr, at: usize, mut node: Node) -> Result<bool, Error> {
         let mut blocks = Some(std::mem::take(&mut node.blocks));
@@ -863,7 +876,8 @@ impl Look<'_, '_> {
             }
             blocks = self.olds[at].more(self.packs)?;
         }
-        self.count.bytes += entry.end(&mut self.out, self.packs, None)?;
+        let written = entry.end(&mut self.out, self.packs, None)?;
+        self.has(written);
         Ok(true)
     }
 
@@ -945,7 +959,8 @@ impl Look<'_, '_> {
             entry.push(out, packs, at, block)
         };
         let size = file::read(&file, size, in_place, &mut next, self.buffer, &mut each)?;
-        self.count.bytes += entry.end(&mut self.out, self.packs, Some(size))?;
+        let written = entry.end(&mut self.out, self.packs, Some(size))?;
+        self.has(written);
         self.reading += since.elapsed();
         self.changed |= !unchanged || had != kept || kept != has;
         // Also when only its age has changed: next time it need not be read.
@@ -975,16 +990,19 @@ struct Written {
     blocks: Vec<Block>,
     /// Where the last block ends.
     end: u64,
+    /// How much all of its blocks have.
+    content: u64,
 }
 
 impl Written {
     fn new(node: Node) -> Self {
-        Self { size: node.size, node: Some(node), blocks: Vec::new(), end: 0 }
+        Self { size: node.size, node: Some(node), blocks: Vec::new(), end: 0, content: 0 }
     }
 
     fn push<T: Takes>(&mut self, out: &mut Out<T>, packs: &Packs, at: u64, block: Block) -> Result<(), Error> {
         let skipped = at.saturating_sub(self.end);
         self.end = at + u64::from(block.length);
+        self.content += u64::from(block.length);
         self.blocks.push(Block { skipped, ..block });
         if self.blocks.len() == BLOCKS { self.write(out, packs) } else { Ok(()) }
     }
@@ -1001,12 +1019,13 @@ impl Written {
         .map_err(broken)
     }
 
-    /// `size`: what it turned out to have. Returns the size that stands in the draft.
-    fn end<T: Takes>(mut self, out: &mut Out<T>, packs: &Packs, size: Option<u64>) -> Result<u64, Error> {
+    /// `size`: what it turned out to have. Returns the size that stands in the draft, and what the file takes
+    /// on a disk.
+    fn end<T: Takes>(mut self, out: &mut Out<T>, packs: &Packs, size: Option<u64>) -> Result<(u64, u64), Error> {
         if self.node.is_some() {
             self.size = size.unwrap_or(self.size);
         }
         self.write(out, packs)?;
-        Ok(self.size)
+        Ok((self.size, self.content.next_multiple_of(ON_DISK)))
     }
 }

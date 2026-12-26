@@ -54,6 +54,9 @@ pub struct TreeSummary {
     /// Symlinks and pipes.
     pub others: u64,
     pub bytes: u64,
+    /// About what all of it takes on a disk: a hole in a file takes nothing.
+    #[serde(default)]
+    pub disk_bytes: u64,
     /// Sockets, devices, and extended attributes that nobody could take along.
     pub left_out: u64,
 }

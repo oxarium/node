@@ -22,13 +22,17 @@ impl Room {
         Self { reserve, left: Mutex::new(0) }
     }
 
+    /// How much may be written where this file is.
+    pub fn free(&self, file: impl AsFd) -> io::Result<u64> {
+        let there = fstatvfs(file)?;
+        Ok((there.blocks_available() * there.fragment_size()).saturating_sub(self.reserve))
+    }
+
     /// Before so many bytes are written to a file. An error: there is no room for them.
     pub fn take(&self, file: impl AsFd, bytes: u64) -> io::Result<()> {
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
         if *left < bytes {
-            let there = fstatvfs(file)?;
-            let free = there.blocks_available() * there.fragment_size();
-            *left = free.saturating_sub(self.reserve).min(STEP.max(bytes));
+            *left = self.free(file)?.min(STEP.max(bytes));
             if *left < bytes {
                 return Err(io::ErrorKind::StorageFull.into());
             }

@@ -21,7 +21,7 @@ use super::object::{self, Opener, SALT};
 use super::pace::{Phase, Progress};
 use super::room::Room;
 use super::set::Set;
-use super::summary::Summary;
+use super::summary::{Summary, TreeSummary};
 use super::{Disk, Error, Id, attributes};
 
 /// How much is fetched together, sealed, and into how many files at most.
@@ -267,8 +267,18 @@ pub fn run(
         }
         roots.push((disk, OwnedFd::from(File::open(&disk.path).map_err(broken)?)));
     }
+    let room = Room::new(reserve);
+    // Said before anything is written, and not hours later.
+    let asked = |tree: &&TreeSummary| tree.kind == DISK && disks.iter().any(|disk| disk.name == tree.name);
+    let needs = summary.trees.iter().filter(asked).map(|tree| tree.disk_bytes).sum();
+    if let Some((_, root)) = roots.first() {
+        let free = room.free(root).map_err(|e| Error::disk("the server's disk", e))?;
+        if needs > free {
+            return Err(Error::TooLarge { needs, free });
+        }
+    }
     let (open, files, links) = (Vec::new(), Vec::new(), Vec::new());
-    let (fetch, room) = (Fetch::new(set), Room::new(reserve));
+    let fetch = Fetch::new(set);
     let mut restore = Restore { fetch, room, progress, open, skipped: 0, files, at: 0, links, left_out: 0 };
     while let Some(is) = entries.entry().map_err(|e| list::error(&summary.list.name, e))? {
         match is {

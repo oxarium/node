@@ -89,6 +89,11 @@ pub enum Error {
         source: io::Error,
     },
     NoRoom,
+    /// The disks of a backup need more than the server has for them.
+    TooLarge {
+        needs: u64,
+        free: u64,
+    },
     TooDeep,
     /// The app went on before everything was seen.
     Late,
@@ -139,7 +144,7 @@ impl Error {
             Self::Store { source, .. } if source.kind() == io::ErrorKind::PermissionDenied => "storage_refused",
             Self::Store { source, .. } if source.kind() == io::ErrorKind::StorageFull => "no_room",
             Self::Store { .. } => "storage_unreachable",
-            Self::NoRoom => "no_room",
+            Self::NoRoom | Self::TooLarge { .. } => "no_room",
             Self::TooDeep => "too_deep",
             Self::Late => "late",
             Self::NotABackup { .. } | Self::Damaged { .. } => "damaged",
@@ -157,6 +162,10 @@ impl fmt::Display for Error {
             Self::Disk { what, source } => write!(f, "{what}: {source}"),
             Self::Store { object, source } => write!(f, "the backup storage, {object}: {source}"),
             Self::NoRoom => f.write_str("there is not enough room on the server's disk"),
+            Self::TooLarge { needs, free } => {
+                let (needs, free) = (size(*needs), size(*free));
+                write!(f, "the disks of this backup need {needs}, and the server has {free} for them")
+            }
             Self::TooDeep => write!(f, "directories are nested deeper than {}", look::MAX_DEPTH),
             Self::Late => f.write_str("the app went on before all of its disks were seen"),
             Self::NotABackup { object } => write!(f, "{object} is not a part of a backup"),
@@ -168,6 +177,14 @@ impl fmt::Display for Error {
             Self::NoBackup => f.write_str("there is no such backup"),
             Self::NotEmpty { disk } => write!(f, "the disk {disk} is not empty"),
         }
+    }
+}
+
+/// For people.
+fn size(bytes: u64) -> String {
+    match bytes.div_ceil(1_000_000) {
+        mb @ 0..1000 => format!("{mb} MB"),
+        mb => format!("{}.{} GB", mb / 1000, mb % 1000 / 100),
     }
 }
 
@@ -217,5 +234,8 @@ mod tests {
         assert_eq!((through.code(), through.to_string().as_str()), ("damaged", "lists/x is damaged at byte 52"));
         assert_eq!(Error::disk("a list", io::ErrorKind::StorageFull.into()).code(), "no_room");
         assert_eq!(Error::store("lists/x", io::ErrorKind::PermissionDenied.into()).code(), "storage_refused");
+        let large = Error::TooLarge { needs: 14_260_000_000, free: 999_000_000 };
+        let said = "the disks of this backup need 14.2 GB, and the server has 999 MB for them";
+        assert_eq!((large.code(), large.to_string().as_str()), ("no_room", said));
     }
 }

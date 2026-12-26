@@ -1226,6 +1226,30 @@ fn a_backup_after_a_restore_sends_nothing() {
     w.compare(&done.id, &w.trees());
 }
 
+/// How much room a restore needs is known before it begins.
+#[test]
+fn a_backup_says_what_it_takes_on_a_disk() {
+    let mut w = World::new(&["data", "empty"]);
+    let (root, mut dice) = (w.disks[0].path.clone(), Dice(72));
+    // Most of it is a hole.
+    let mut table = ok(File::create(root.join("table")), "a file");
+    ok(table.write_all(&dice.bytes(3 * MIB)), "a file");
+    ok(table.set_len(1 << 32), "a file");
+    ok(fs::create_dir(root.join("notes")), "a directory");
+    for n in 0..10 {
+        ok(fs::write(root.join(format!("notes/{n}")), dice.bytes(100)), "a file");
+    }
+    ok(fs::write(root.join("nothing"), b""), "a file");
+    let sizes = |done: &Summary| done.trees.iter().map(|tree| (tree.bytes, tree.disk_bytes)).collect::<Vec<_>>();
+    let expected = [((1 << 32) + 1000, 3 * MIB as u64 + 11 * 4096), (0, 0)];
+    assert_eq!(sizes(&w.backup()), expected);
+    // Later ones do not read them again.
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..2 {
+        assert_eq!(sizes(&w.backup()), expected);
+    }
+}
+
 #[test]
 fn the_reserve_of_the_server_is_left_alone() {
     let mut w = World::new(&["data"]);
