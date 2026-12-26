@@ -427,8 +427,13 @@ async fn a_health_command_tells_when_an_app_is_ready() {
         });
         app(n, 1, BUSYBOX, &fields)
     };
-    // Ready after a while, and asked as the container's own user, in its directory.
-    let own = json!(["sh", "-c", "{ id -u; pwd; echo $OWN; } > /tmp/as; cat /tmp/as > /out/as; test -e /tmp/up"]);
+    // Ready after a while, and asked as the container's own user, in its directory. It prints something, as `curl`
+    // does, which fails when nothing takes it.
+    let own = json!([
+        "sh",
+        "-c",
+        "echo up && echo up >&2 && { id -u; pwd; echo $OWN; } > /tmp/as; cat /tmp/as > /out/as; test -e /tmp/up"
+    ]);
     // The agent ends while this one is asked. The next agent asks anew, and gets an answer.
     let first = json!(["sh", "-c", "echo asked >> /out/asked; test -e /out/go || exec sleep 3600"]);
     let long = json!({ "timeout_s": 3600, "start_timeout_s": 600 });

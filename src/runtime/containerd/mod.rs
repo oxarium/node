@@ -1251,8 +1251,9 @@ impl RuntimeDriver for Containerd {
         let container = with_timeout(CALL_TIMEOUT, self.containers().get(get)).await?.into_inner().container;
         let spec = container.and_then(|c| c.spec).unwrap_or_default().value;
         let process = spec::own_process(&spec, command).map_err(|e| RuntimeError::Other(e.to_string()))?;
-        // Without files for it the shim gives it /dev/null.
-        let run = || self.run_in(container_id, HEALTH_EXEC_ID, &process, Default::default(), timeout);
+        // The /dev/null of a shim that is told nothing can only be read: `curl` ends with 23 there.
+        let nowhere = || ["/dev/null"; 2].map(str::to_owned);
+        let run = || self.run_in(container_id, HEALTH_EXEC_ID, &process, nowhere(), timeout);
         let mut ended = run().await;
         if matches!(&ended, Err(RuntimeError::Other(m)) if m.contains("AlreadyExists")) {
             self.end_exec(container_id, HEALTH_EXEC_ID).await;
