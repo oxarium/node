@@ -30,6 +30,8 @@ pub(super) struct Ahead {
     /// thrown away.
     held: HashMap<ImageRef, bool>,
     failed: HashMap<ImageRef, Failure>,
+    /// What releases waited for when the list was last looked at.
+    awaited: HashSet<ImageRef>,
     /// The disk is too full for what nobody needs yet.
     full: bool,
 }
@@ -41,11 +43,14 @@ impl Ahead {
 
     /// The image whose turn it is; on a disk that is `full` only one that a release waits for. An
     /// image that has left the list is forgotten, its failures too: when it comes back, somebody
-    /// asks for it again.
+    /// asks for it again. So does a release that begins to wait for one: it counts its own tries.
     pub fn next<'a>(&mut self, list: &'a [Prefetch], full: bool, now: Instant) -> Option<&'a Prefetch> {
         let listed: HashSet<&ImageRef> = list.iter().map(|p| &p.image).collect();
         self.held.retain(|image, _| listed.contains(image));
-        self.failed.retain(|image, _| listed.contains(image));
+        let awaited: HashSet<ImageRef> = list.iter().filter(|p| p.awaited).map(|p| p.image.clone()).collect();
+        let before = std::mem::replace(&mut self.awaited, awaited);
+        self.failed
+            .retain(|image, _| listed.contains(image) && (before.contains(image) || !self.awaited.contains(image)));
         self.full = full;
         if self.in_flight {
             return None;
@@ -100,7 +105,8 @@ impl Ahead {
             return None;
         }
         let of = |p: &Prefetch| {
-            let failure = self.failed.get(&p.image);
+            // Of the time before a release waited for it: `next` forgets it.
+            let failure = self.failed.get(&p.image).filter(|_| !p.awaited || self.awaited.contains(&p.image));
             let state = match failure {
                 Some(_) => PrefetchState::Failed,
                 None if self.held.contains_key(&p.image) => PrefetchState::Held,
@@ -184,6 +190,25 @@ mod tests {
         assert_eq!(ahead.next(&all[1..], false, now), Some(&all[1]));
         assert_eq!(ahead.next(&all, false, now), Some(&all[0]), "no pause is left of the last time");
         assert_eq!(said(&ahead, &all), [""; 0]);
+    }
+
+    #[test]
+    fn a_release_counts_its_own_tries() {
+        let (mut list, now, mut ahead) = (list(&["web"]), Instant::now(), Ahead::default());
+        for _ in 0..5 {
+            ahead.ended(list[0].image.clone(), Err("no answer".to_owned()), now);
+        }
+        assert_eq!(ahead.next(&list, false, now), None);
+        assert_eq!(said(&ahead, &list), ["web=failed 5 no answer"]);
+        list[0].awaited = true;
+        assert_eq!(said(&ahead, &list), [""; 0], "nothing was tried for the release yet");
+        assert_eq!(ahead.next(&list, false, now), Some(&list[0]), "at once");
+        ahead.ended(list[0].image.clone(), Err("no answer".to_owned()), now);
+        assert_eq!(ahead.next(&list, false, now), None);
+        assert_eq!(said(&ahead, &list), ["web=failed 1 no answer"]);
+        list[0].awaited = false;
+        assert_eq!(ahead.next(&list, false, now), None, "the pause stays when nobody waits any more");
+        assert_eq!(said(&ahead, &list), ["web=failed 1 no answer"]);
     }
 
     #[test]
