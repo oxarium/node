@@ -1219,10 +1219,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // from: every source here is a router.
         let mut allow = d.spec.ingress_from.clone();
         allow.extend(d.node_sources.iter().copied());
+        let (used, available) = crate::metrics::disk_usage(&layout.root);
+        let conf = files::postgresql_conf(&d.spec, self.address, used.saturating_add(available));
         let mut changed = false;
-        changed |= layout
-            .write(&layout.conf("postgresql.conf"), &files::postgresql_conf(&d.spec, self.address), 0o644, None)
-            .map_err(io)?;
+        changed |= layout.write(&layout.conf("postgresql.conf"), &conf, 0o644, None).map_err(io)?;
         changed |= layout
             .write(&layout.conf("pg_hba.conf"), &files::pg_hba(&d.spec, &allow, &allow, locked), 0o644, None)
             .map_err(io)?;

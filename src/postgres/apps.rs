@@ -570,7 +570,7 @@ mod tests {
                 spec["extensions"] = serde_json::json!([]);
                 let spec = parse_postgres_spec(&spec).unwrap();
                 let hba = pg_hba(&spec, &[here], &[here], false);
-                let server = Self(Cluster::start(&["max_connections=40"], Some(&hba))?);
+                let server = Self(Cluster::start(&["max_connections=40", "temp_file_limit=10MB"], Some(&hba))?);
                 server.0.bootstrap(&spec).await;
                 Some(server)
             }
@@ -926,6 +926,9 @@ mod tests {
                 "CREATE EXTENSION dblink",
                 "CREATE EXTENSION pg_stat_statements",
                 &format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{TWO}'"),
+                "SET temp_file_limit = -1",
+                &format!("ALTER ROLE {ONE} SET temp_file_limit = -1"),
+                &format!("ALTER DATABASE {ONE} SET temp_file_limit = -1"),
             ] {
                 assert_eq!(refused(&mut own, sql).await, "42501", "{sql}");
             }
@@ -940,6 +943,18 @@ mod tests {
             let rows = own.query(&activity, T).await.unwrap();
             assert_eq!(rows, [[Some("<insufficient privilege>".to_owned()), None, None]]);
             assert_eq!(refused(&mut own, &format!("SELECT pg_database_size('{TWO}')")).await, "42501");
+        }
+
+        /// `temp_file_limit` of the instance (here 10 MB) holds for a statement of an app.
+        #[tokio::test]
+        async fn one_statement_writes_no_more_than_it_may() {
+            let Some(pg) = Server::start().await else { return };
+            let apps = [pg.app(ONE, "one").await];
+            pg.pass(&apps).await;
+            let mut own = pg.session(ONE).await.unwrap();
+            ok(&mut own, "SELECT count(*) FROM generate_series(1, 200000)").await;
+            assert_eq!(refused(&mut own, "SELECT count(*) FROM generate_series(1, 2000000)").await, "53400");
+            ok(&mut own, "CREATE TABLE after AS SELECT 1").await;
         }
     }
 }
