@@ -173,10 +173,22 @@ fn not_started(e: &RuntimeError) -> Option<&str> {
     }
 }
 
+/// Whom a container runs as: `set` by the agent, else what `own` or the image says.
+fn whom(set: Option<(u32, u32)>, own: Option<&Container>, image: Option<&str>) -> Whom {
+    match (set, own) {
+        (Some((uid, gid)), _) => Whom::Plain(ImageUser::Ids { uid, gid: Some(gid) }),
+        (None, Some(own)) if own.user.is_some() || !own.groups.is_empty() || own.of_compose() => Whom::AsDocker {
+            user: own.user.as_deref().or(image).unwrap_or_default().trim().to_owned(),
+            groups: own.groups.clone(),
+        },
+        _ => Whom::Plain(image::parse_user(image)),
+    }
+}
+
 /// The signal that asks the first process of an app's container to end.
 fn stop_signal(own: &Container, image: &image::ProcessConfig) -> Option<u32> {
     let of_image = || image.stop_signal.as_deref().and_then(container::signal).unwrap_or(SIGTERM);
-    own.stop_signal.or_else(|| own.stack.is_some().then(of_image))
+    own.stop_signal.or_else(|| own.of_compose().then(of_image))
 }
 
 /// Finds the user that a container runs as, and fills its volumes. `root` has the image's files,
@@ -393,17 +405,7 @@ impl Containerd {
         lease: &str,
         id: &str,
     ) -> Result<spec::ProcessIdentity, RuntimeError> {
-        let own = req.spec.app.as_ref().map(|app| &app.container);
-        let user = match (req.user, own) {
-            (Some((uid, gid)), _) => Whom::Plain(ImageUser::Ids { uid, gid: Some(gid) }),
-            (None, Some(own)) if own.user.is_some() || !own.groups.is_empty() || own.stack.is_some() => {
-                Whom::AsDocker {
-                    user: own.user.as_deref().or(config.user.as_deref()).unwrap_or_default().trim().to_owned(),
-                    groups: own.groups.clone(),
-                }
-            }
-            _ => Whom::Plain(image::parse_user(config.user.as_deref())),
-        };
+        let user = whom(req.user, req.spec.app.as_ref().map(|app| &app.container), config.user.as_deref());
         let volumes = req.volumes.clone();
         if !user.is_in_image() && volumes.is_empty() {
             return settle(None, &user, &volumes);
@@ -1784,19 +1786,44 @@ mod tests {
         assert_eq!(not_started(&error("transport error")), None);
     }
 
+    fn in_a_stack(joins: bool) -> Container {
+        let stack = container::Stack { id: "one".to_owned(), names: vec![], joins };
+        Container { stack: Some(stack), ..Default::default() }
+    }
+
     #[test]
-    fn a_container_of_a_stack_is_asked_to_end_as_in_docker() {
+    fn a_container_of_a_compose_file_runs_as_in_docker() {
+        let found = |own: &Container, image: Option<&str>| {
+            let id = whom(None, Some(own), image).find("web:x:1000:50::/:\n", "disks:x:7:web\n");
+            let id = id.unwrap_or_else(|e| panic!("{e}"));
+            (id.uid, id.gid, id.groups)
+        };
+        let of_stack = in_a_stack(false);
+        assert_eq!(found(&of_stack, Some("2000")), (2000, 0, vec![]));
+        assert_eq!(found(&of_stack, Some("web")), (1000, 50, vec![7]));
+        // What only joins stays what it was.
+        for own in [Container::default(), in_a_stack(true)] {
+            assert_eq!(found(&own, Some("2000")), (2000, 2000, vec![]));
+            assert_eq!(found(&own, Some("web")), (1000, 50, vec![]));
+            assert_eq!(found(&own, None), (0, 0, vec![]));
+        }
+        assert_eq!(whom(Some((70, 71)), Some(&of_stack), Some("web")), whom(Some((70, 71)), None, None));
+    }
+
+    #[test]
+    fn a_container_of_a_compose_file_is_asked_to_end_as_in_docker() {
         let image = |signal: Option<&str>| image::ProcessConfig {
             stop_signal: signal.map(str::to_owned),
             ..Default::default()
         };
-        let stack = container::Stack { id: "one".to_owned(), names: vec![] };
-        let of_stack = Container { stack: Some(stack), ..Default::default() };
+        let of_stack = in_a_stack(false);
         for (signal, expected) in [(Some("SIGINT"), 2), (Some("no signal"), 15), (None, 15)] {
             assert_eq!(stop_signal(&of_stack, &image(signal)), Some(expected), "{signal:?}");
         }
         assert_eq!(stop_signal(&Container { stop_signal: Some(3), ..of_stack }, &image(Some("SIGINT"))), Some(3));
-        assert_eq!(stop_signal(&Container::default(), &image(Some("SIGINT"))), None);
+        for own in [Container::default(), in_a_stack(true)] {
+            assert_eq!(stop_signal(&own, &image(Some("SIGINT"))), None);
+        }
     }
 
     fn digest_of(bytes: &[u8]) -> String {

@@ -747,9 +747,9 @@ fn validate_argv(field: &str, list: Option<Vec<String>>) -> Result<Option<Vec<St
 
 /// Checks the name of a variable. In a container of a compose file it may be any that Docker takes
 /// from one: programs are set by names such as `discovery.type`.
-pub fn check_env_key(field: &str, key: &str, in_stack: bool) -> Result<(), ValidationError> {
+pub fn check_env_key(field: &str, key: &str, of_compose: bool) -> Result<(), ValidationError> {
     let other = |c: char| c == '=' || c.is_whitespace() || c.is_control();
-    let (valid, rule) = if in_stack {
+    let (valid, rule) = if of_compose {
         ((1..=256).contains(&key.len()) && !key.contains(other), "be 1 to 256 bytes without =, blanks and controls")
     } else {
         (valid_env_key(key), "match ^[A-Za-z_][A-Za-z0-9_]{0,255}$")
@@ -815,7 +815,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
     }
     let mut total = 0usize;
     for (key, value) in &env {
-        check_env_key("env", key, raw.stack.is_some())?;
+        check_env_key("env", key, raw.stack.as_ref().is_some_and(RawStack::of_compose))?;
         if value.len() > MAX_ENV_VALUE_BYTES || value.contains('\0') {
             return Err(invalid(format!("env {key}: value too long or contains NUL")));
         }
