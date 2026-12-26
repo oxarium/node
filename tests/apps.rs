@@ -1054,6 +1054,27 @@ async fn a_start_never_touches_the_network_of_a_task_that_still_lives() {
     assert_eq!(v.state, InstanceState::Running);
 }
 
+/// What an app counts and what it may take are two numbers. The second one needs no new container.
+#[tokio::test]
+async fn a_limit_apart_from_what_an_app_counts_changes_while_it_runs() {
+    let w = World::plain();
+    let of = |max: u64| {
+        spec(json!({ "resources": { "cpu_millis": 100, "memory_bytes": 33_554_432, "memory_max_bytes": max } }))
+    };
+    let cid = format!("i-{ID}-g1");
+    let cgroup = w.cgroup(&cid);
+    let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).unwrap_or_default();
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 27), 1, &of(1 << 30));
+    running(&s).await;
+    assert_eq!((read("memory.max"), read("memory.low")), ((1u64 << 30).to_string(), "0".to_owned()));
+
+    s.desired.send_replace(Some(desired(2, &of(2 << 30))));
+    let v = until(&s, "generation 2", |v| v.generation == 2 && v.phase == Phase::Running).await;
+    eventually("the new limit", WAIT, || Some(()).filter(|()| read("memory.max") == (2u64 << 30).to_string())).await;
+    assert_eq!(container_id(&v), cid);
+    assert_eq!(w.runtime.running().iter().map(|c| c.starts).collect::<Vec<_>>(), [1]);
+}
+
 /// Writes a cgroup's `memory.pressure` every 100 ms as if every process of it
 /// waited for memory `percent` of the time.
 fn stall(dir: std::path::PathBuf, percent: Arc<std::sync::atomic::AtomicU64>) -> tokio::task::JoinHandle<()> {

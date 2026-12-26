@@ -405,9 +405,10 @@ pub struct Resources {
     /// `resources.cpu_max_millis` as sent: absent = capped at `cpu_millis`, `0` = no cap
     /// (fleet-protocol.md "CPU is a share; it is a cap only where a size was sold").
     pub cpu_max_millis: Option<u32>,
-    /// `resources.memory_max_bytes` (databases only): the container's limit, while
-    /// `memory_bytes` is what it is guaranteed (`memory.low`). Absent: the limit is
-    /// `memory_bytes` (fleet-protocol.md "A self-hosted database's memory is a guarantee").
+    /// `resources.memory_max_bytes`: the container's limit. `memory_bytes` is then what a
+    /// database is guaranteed (`memory.low`; fleet-protocol.md "A self-hosted database's memory
+    /// is a guarantee"), and for an app only what the scheduler counts. Absent: the limit is
+    /// `memory_bytes`.
     pub memory_max_bytes: Option<u64>,
 }
 
@@ -694,6 +695,8 @@ struct RawResources {
     memory_bytes: u64,
     #[serde(default)]
     cpu_max_millis: Option<u64>,
+    #[serde(default)]
+    memory_max_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -831,6 +834,10 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
     let memory_bytes = raw.resources.memory_bytes;
     if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&memory_bytes) {
         return Err(invalid("resources.memory_bytes must be between 8 MiB and 1 TiB"));
+    }
+    let memory_max_bytes = raw.resources.memory_max_bytes;
+    if memory_max_bytes.is_some_and(|max| !(memory_bytes..=MAX_MEMORY_BYTES).contains(&max)) {
+        return Err(invalid("resources.memory_max_bytes must be between resources.memory_bytes and 1 TiB"));
     }
 
     let raw_ports = raw.ports.unwrap_or_default();
@@ -981,7 +988,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         command,
         args,
         env,
-        resources: Resources { cpu_millis, memory_bytes, cpu_max_millis, memory_max_bytes: None },
+        resources: Resources { cpu_millis, memory_bytes, cpu_max_millis, memory_max_bytes },
         ports,
         sandbox,
         health,
@@ -1737,6 +1744,23 @@ mod tests {
         assert_eq!(cap(Some(json!(2000))).ok(), Some(Some(2000)));
         assert!(cap(Some(json!(5))).is_err(), "below the range");
         assert!(cap(Some(json!(u64::MAX))).is_err(), "above the range");
+    }
+
+    #[test]
+    fn memory_max_bytes_is_the_limit() {
+        const COUNTED: u64 = 32 << 20;
+        let limit = |max: Option<serde_json::Value>| {
+            let mut s = spec();
+            if let Some(max) = max {
+                s["resources"]["memory_max_bytes"] = max;
+            }
+            parse_container_spec(&s).map(|s| (s.resources.memory_bytes, s.resources.memory_limit()))
+        };
+        assert_eq!(limit(None).ok(), Some((COUNTED, COUNTED)), "absent: what it counts");
+        assert_eq!(limit(Some(json!(2_147_483_648u64))).ok(), Some((COUNTED, 2_147_483_648)));
+        assert_eq!(limit(Some(json!(COUNTED))).ok(), Some((COUNTED, COUNTED)));
+        assert!(limit(Some(json!(COUNTED - 1))).is_err(), "less than it counts");
+        assert!(limit(Some(json!(u64::MAX))).is_err(), "above the range");
     }
 
     #[test]

@@ -308,6 +308,14 @@ fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
     state.root().join("apps").join(format!("{id}.json"))
 }
 
+/// The limit of a task that has one apart from what it counts (`resources.memory_max_bytes`). It is
+/// written after every start: it may have changed since the container was made.
+fn limit_memory(cgroup: Option<&Path>, max: Option<u64>) {
+    if max.is_some() {
+        crate::cgroup::set_memory(cgroup, 0, max);
+    }
+}
+
 fn secs(n: u32) -> Duration {
     Duration::from_secs(u64::from(n))
 }
@@ -776,7 +784,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.files_dirty
             && let Some(c) = self.container.clone()
         {
-            // `hosts` converges in place, also while the instance runs.
+            // `hosts` and the memory limit converge in place, also while the instance runs.
+            if self.started_at.is_some() {
+                limit_memory(self.ctx.runtime.cgroup_dir(&c.id).as_deref(), d.spec.resources.memory_max_bytes);
+            }
             match self.write_files(&app, &c.id) {
                 Ok(changed) => {
                     self.files_dirty = false;
@@ -1022,6 +1033,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// What a wake of this instance is expected to need.
     fn memory_need(&self, d: &AppDesired) -> u64 {
         match self.persisted.memory_bytes {
+            // With a limit of its own, `memory_bytes` is what it takes in normal use.
+            0 if d.spec.resources.memory_max_bytes.is_some() => d.spec.resources.memory_bytes,
             0 => d.spec.resources.memory_bytes / 2,
             observed => observed,
         }
@@ -1085,6 +1098,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                             d.spec.resources.cpu_millis,
                             d.spec.identity.is_some(),
                         );
+                        limit_memory(cgroup.as_deref(), d.spec.resources.memory_max_bytes);
                         self.boost = Some(StartBoost::begin(cgroup, START_BOOST));
                     }
                 }
@@ -1455,7 +1469,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         {
             self.memory_bytes = usage.memory_bytes;
             self.persisted.memory_bytes = usage.memory_bytes;
-            if crawl::near(usage.memory_bytes, d.spec.resources.memory_bytes) {
+            if crawl::near(usage.memory_bytes, d.spec.resources.memory_limit()) {
                 self.next_crawl_check.get_or_insert(now);
             }
             if let Some((at, before)) = self.last_cpu {
@@ -1835,7 +1849,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 if dir
                     .as_deref()
                     .and_then(crate::cgroup::memory_current)
-                    .is_some_and(|current| crawl::near(current, d.spec.resources.memory_bytes))
+                    .is_some_and(|current| crawl::near(current, d.spec.resources.memory_limit()))
                 {
                     self.next_crawl_check = Some(Instant::now());
                 }

@@ -4,8 +4,8 @@
 //! - a database's volume outlives its container: a new version finds the data, and an agent that
 //!   restarts finds the container;
 //! - an image that runs as a user of its own writes into a new volume;
-//! - the user, the groups, the host name, the directory, the memory file systems and the signal
-//!   that a compose file gives are what the container has;
+//! - the user, the groups, the host name, the directory, the memory file systems, the memory and
+//!   the signal that a compose file gives are what the container has;
 //! - files that come with the spec are the container's user's to read and nobody's to change;
 //! - a health command runs as the container does, and one that does not end, or prints without
 //!   end, costs the node nothing;
@@ -340,6 +340,7 @@ async fn a_container_has_what_its_compose_file_says() {
                   { hostname; cat /etc/hostname; id -u; id -G; pwd\n\
                   for dir in /dev/shm /run/own; do df -k $dir | tail -1 | awk '{ print $2 }'; done\n\
                   stat -c %a /run/own; } > /out/said 2>&1\n\
+                  grep MemTotal /proc/meminfo > /out/memory\n\
                   touch /out/ready\n\
                   while :; do sleep 60 & wait; done";
     let fields = json!({
@@ -349,6 +350,8 @@ async fn a_container_has_what_its_compose_file_says() {
         "group_add": ["4242", "root"],
         "working_dir": "/srv/app",
         "stop_signal": "SIGINT",
+        "resources": { "cpu_millis": 250, "cpu_max_millis": 0,
+                       "memory_bytes": 64 * MIB, "memory_max_bytes": 768 * MIB },
         "shm_bytes": 256 * MIB,
         "tmpfs": [{ "path": "/run/own", "bytes": 8 * MIB }],
         "volumes": [volume(1, "/out")]
@@ -360,6 +363,11 @@ async fn a_container_has_what_its_compose_file_says() {
     let said = || std::fs::read_to_string(out.join("said")).unwrap_or_default();
     let expected = "own.name\nown.name\n33\n33 0 4242\n/srv/app\n262144\n8192\n1777\n";
     assert_eq!(said(), expected);
+    let list = ok(node.runtime.list().await, "list");
+    let cgroup = list.first().and_then(|w| node.runtime.cgroup_dir(&w.container_id)).unwrap_or_default();
+    let limit = std::fs::read_to_string(cgroup.join("memory.max")).unwrap_or_default();
+    assert_eq!(limit.trim(), (768 * MIB).to_string(), "it may take more than it counts");
+    println!("it sees {}", std::fs::read_to_string(out.join("memory")).unwrap_or_default());
     // Its shell alone is asked, and by its own signal: `sleep` would not end from it by itself.
     let began = Instant::now();
     node.set(vec![]);

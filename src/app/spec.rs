@@ -408,8 +408,8 @@ pub(super) fn put(h: &mut Sha256, bytes: &[u8]) {
 /// values included), resources, ports, sandbox and [`Container`]. Recorded as the
 /// container's spec-hash label, next to the same values in its OCI spec.
 /// `hosts`, `isolation`, `sleep_after_s`, `health`, `schedule`,
-/// `stop_grace_s` and `image_pull` are not part of it: they converge in
-/// place.
+/// `stop_grace_s`, `image_pull` and `resources.memory_max_bytes` are not
+/// part of it: they converge in place.
 pub fn run_hash(spec: &ContainerSpec) -> String {
     fn put_list(h: &mut Sha256, list: Option<&[String]>) {
         match list {
@@ -732,6 +732,7 @@ pub mod tests {
             ("/isolation/ingress_from", json!(["10.90.0.4/32"])),
             ("/isolation/egress_routers", json!(["10.90.0.4"])),
             ("/sleep_after_s", json!(null)),
+            ("/resources/memory_max_bytes", json!(1_073_741_824u64)),
             ("/health", json!({ "port": 8080 })),
             ("/stop_grace_s", json!(30)),
             ("/image_pull/token", json!("another-token")),
