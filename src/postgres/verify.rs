@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
+use super::apps::connect_to;
 use super::instance::truncate;
 use super::sql;
 use super::wire::{PgConn, PgError};
@@ -31,12 +32,21 @@ const READER_OPTIONS: &str = "-c search_path=pg_catalog -c default_transaction_r
 fn reader() -> String {
     let mut out = String::new();
     sql::create_role_if_missing(&mut out, READER, true);
-    let _ = writeln!(
-        out,
-        "ALTER ROLE {READER} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS;\n\
-         GRANT CONNECT ON DATABASE main TO {READER};"
-    );
+    let _ = writeln!(out, "ALTER ROLE {READER} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS;");
     out
+}
+
+/// A table to count.
+struct Table {
+    database: String,
+    /// Quoted by the server, as `table` and `owner`.
+    schema: String,
+    table: String,
+    /// `None`: a superuser's.
+    owner: Option<String>,
+    /// For the report: `schema.table`, with the database before it when that is an app's.
+    name: String,
+    bytes: u64,
 }
 
 /// Fills `report`; an error ends the checks (the verification failed).
@@ -44,61 +54,87 @@ pub(super) async fn check(socket: &Path, report: &mut VerificationReport) -> Res
     let mut agent = PgConn::connect(socket, "postgres", "main", CONNECT_TIMEOUT)
         .await
         .map_err(|e| format!("cannot connect to the restored database main: {e}"))?;
-    let result = check_main(&mut agent, socket, report).await;
+    let result = check_all(&mut agent, socket, report).await;
     agent.close().await;
     result
 }
 
-async fn check_main(agent: &mut PgConn, socket: &Path, report: &mut VerificationReport) -> Result<(), String> {
-    let num = |v: Option<String>| v.and_then(|v| v.parse::<u64>().ok());
-    agent.query(sql::VERIFY_STATEMENT_TIMEOUT, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
-    report.tables = num(agent.query_one(sql::VERIFY_TABLES, SQL_TIMEOUT).await.map_err(|e| format!("tables: {e}"))?);
-    report.size_bytes = num(agent.query_one(sql::VERIFY_SIZE, SQL_TIMEOUT).await.map_err(|e| format!("size: {e}"))?);
-    let largest = agent.query(sql::VERIFY_LARGEST, SQL_TIMEOUT).await.map_err(|e| format!("largest tables: {e}"))?;
-    agent.query(&reader(), SQL_TIMEOUT).await.map_err(|e| format!("reader: {e}"))?;
-    for row in largest.into_iter().take(VERIFY_TABLES_MAX) {
-        let mut cells = row.into_iter();
-        let mut next = || cells.next().flatten();
-        let (Some(schema), Some(table), Some(mut name), owner) = (next(), next(), next(), next()) else { continue };
-        truncate(&mut name, VERIFY_TABLE_NAME_MAX);
-        let rows = count(agent, socket, &schema, &table, owner.as_deref())
-            .await
-            .map_err(|e| format!("count of {name}: {e}"))?;
-        report.rows.push(TableRows { table: name, rows });
+fn number(cell: Option<String>) -> Option<u64> {
+    cell.and_then(|v| v.parse().ok())
+}
+
+async fn check_all(agent: &mut PgConn, socket: &Path, report: &mut VerificationReport) -> Result<(), String> {
+    let databases = agent.query(sql::VERIFY_DATABASES, SQL_TIMEOUT).await.map_err(|e| format!("databases: {e}"))?;
+    let mut largest = Vec::new();
+    for database in databases.into_iter().filter_map(|row| row.into_iter().next().flatten()) {
+        let mut there =
+            connect_to(socket, &database).await.map_err(|e| format!("cannot connect to {database}: {e}"))?;
+        let found = look(&mut there, &database, report).await;
+        there.close().await;
+        largest.append(&mut found?);
     }
-    let failures =
-        num(agent.query_one(sql::VERIFY_CHECKSUMS, SQL_TIMEOUT).await.map_err(|e| format!("checksums: {e}"))?);
-    report.checksum_failures = failures;
-    match failures {
+    largest.sort_by_key(|t| std::cmp::Reverse(t.bytes));
+    largest.truncate(VERIFY_TABLES_MAX);
+    if !largest.is_empty() {
+        agent.query(&reader(), SQL_TIMEOUT).await.map_err(|e| format!("reader: {e}"))?;
+    }
+    for table in largest {
+        let rows = count(socket, &table).await.map_err(|e| format!("count of {}: {e}", table.name))?;
+        report.rows.push(TableRows { table: table.name, rows });
+    }
+    let failures = agent.query_one(sql::VERIFY_CHECKSUMS, SQL_TIMEOUT).await.map_err(|e| format!("checksums: {e}"))?;
+    report.checksum_failures = number(failures);
+    match report.checksum_failures {
         Some(0) => Ok(()),
         Some(n) => Err(format!("{n} data pages failed their checksum")),
         None => Err("checksum failures unreadable".into()),
     }
 }
 
+/// Adds what one database holds to `report`, and returns its largest tables.
+async fn look(c: &mut PgConn, database: &str, report: &mut VerificationReport) -> Result<Vec<Table>, String> {
+    c.query(sql::VERIFY_STATEMENT_TIMEOUT, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+    let tables = number(c.query_one(sql::VERIFY_TABLES, SQL_TIMEOUT).await.map_err(|e| format!("tables: {e}"))?);
+    report.tables = Some(report.tables.unwrap_or(0) + tables.unwrap_or(0));
+    let bytes = number(c.query_one(sql::VERIFY_SIZE, SQL_TIMEOUT).await.map_err(|e| format!("size: {e}"))?);
+    report.size_bytes = Some(report.size_bytes.unwrap_or(0) + bytes.unwrap_or(0));
+    let largest = c.query(sql::VERIFY_LARGEST, SQL_TIMEOUT).await.map_err(|e| format!("largest tables: {e}"))?;
+    let largest = largest.into_iter().filter_map(|row| {
+        let mut cells = row.into_iter();
+        let mut next = || cells.next().flatten();
+        let (schema, table, mut name) = (next()?, next()?, next()?);
+        let (owner, bytes) = (next(), number(next()).unwrap_or(0));
+        if database != "main" {
+            name = format!("{database}.{name}");
+        }
+        truncate(&mut name, VERIFY_TABLE_NAME_MAX);
+        Some(Table { database: database.to_owned(), schema, table, owner, name, bytes })
+    });
+    Ok(largest.collect())
+}
+
 /// Every row of one table, in a session of the [`READER`]'s own. It has the rights of the table's
-/// `owner` for as long (an index may call a function that only the owner may), a superuser's never.
-/// The names are quoted already.
-async fn count(
-    agent: &mut PgConn,
-    socket: &Path,
-    schema: &str,
-    table: &str,
-    owner: Option<&str>,
-) -> Result<u64, PgError> {
-    let mut grant =
-        format!("GRANT USAGE ON SCHEMA {schema} TO {READER};\nGRANT SELECT ON TABLE {schema}.{table} TO {READER};");
+/// owner for as long (an index may call a function that only the owner may), a superuser's never.
+async fn count(socket: &Path, t: &Table) -> Result<u64, PgError> {
+    let Table { database, schema, table, owner, .. } = t;
+    let mut agent = connect_to(socket, database).await?;
+    let mut grant = format!(
+        "GRANT CONNECT ON DATABASE {} TO {READER};\nGRANT USAGE ON SCHEMA {schema} TO {READER};\n\
+         GRANT SELECT ON TABLE {schema}.{table} TO {READER};",
+        sql::ident(database)
+    );
     if let Some(owner) = owner {
         let _ = write!(grant, "\nGRANT {owner} TO {READER};");
     }
     agent.query(&grant, SQL_TIMEOUT).await?;
-    let mut reader = PgConn::connect_with(socket, READER, "main", READER_OPTIONS, CONNECT_TIMEOUT).await?;
+    let mut reader = PgConn::connect_with(socket, READER, database, READER_OPTIONS, CONNECT_TIMEOUT).await?;
     let counted = reader.query_one(&format!("SELECT count(*) FROM {schema}.{table}"), SQL_TIMEOUT).await;
     reader.close().await;
     if let Some(owner) = owner {
         agent.query(&format!("REVOKE {owner} FROM {READER}"), SQL_TIMEOUT).await?;
     }
-    Ok(counted?.and_then(|rows| rows.parse().ok()).unwrap_or(0))
+    agent.close().await;
+    Ok(number(counted?).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -108,7 +144,7 @@ mod tests {
 
     use super::*;
     use crate::postgres::spec::parse_postgres_spec;
-    use crate::postgres::spec::tests::sample;
+    use crate::postgres::spec::tests::{apps_sample, sample};
     use crate::postgres::testserver::Cluster;
 
     const T: Duration = Duration::from_secs(60);
@@ -165,5 +201,33 @@ mod tests {
         let rights = "SELECT format('%s %s %s', rolsuper, has_table_privilege(oid, 'pg_authid', 'SELECT'), \
              (SELECT count(*) FROM pg_auth_members m WHERE m.member = r.oid)) FROM pg_roles r WHERE rolname = 'oxarium_reader'";
         assert_eq!(agent.query_one(rights, T).await.unwrap().as_deref(), Some("f f 0"));
+    }
+
+    /// The apps' databases count as `main` does: opened, added up, and the largest tables of all read.
+    #[tokio::test]
+    async fn every_apps_database_is_checked() {
+        let Some(pg) = Cluster::start(&[], None) else { return };
+        let mut spec = apps_sample(serde_json::json!([]));
+        spec["extensions"] = serde_json::json!([]);
+        pg.bootstrap(&parse_postgres_spec(&spec).unwrap()).await;
+        let empty = checked(&pg).await;
+        let mut agent = pg.agent("template1").await;
+        for (name, rows) in [("a_aaaaaaa1", 9000), ("a_bbbbbbb2", 5000)] {
+            for sql in [
+                format!("CREATE ROLE {name} LOGIN"),
+                format!("CREATE DATABASE {name} OWNER {name} TEMPLATE template0"),
+                format!("REVOKE ALL ON DATABASE {name} FROM PUBLIC"),
+                format!("ALTER DATABASE {name} SET role = {name}"),
+            ] {
+                agent.query(&sql, T).await.unwrap();
+            }
+            let mut own = PgConn::connect_with(&pg.socket(), name, name, "-c search_path=public", T).await.unwrap();
+            own.query(&format!("CREATE TABLE users AS SELECT generate_series(1, {rows}) AS id"), T).await.unwrap();
+        }
+        let report = checked(&pg).await;
+        let rows: Vec<_> = report.rows.iter().take(2).map(|t| (t.table.as_str(), t.rows)).collect();
+        assert_eq!(rows, [("a_aaaaaaa1.public.users", 9000), ("a_bbbbbbb2.public.users", 5000)]);
+        assert_eq!(report.tables, empty.tables.map(|n| n + 2));
+        assert!(report.size_bytes > empty.size_bytes.map(|b| b + 10_000_000), "{report:?}");
     }
 }

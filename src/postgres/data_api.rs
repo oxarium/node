@@ -2454,6 +2454,7 @@ mod tests {
                 sql::QUOTA_OFF,
                 sql::QUOTA_STATE,
                 sql::VERIFY_STATEMENT_TIMEOUT,
+                sql::VERIFY_DATABASES,
                 sql::VERIFY_TABLES,
                 sql::VERIFY_LARGEST,
                 sql::VERIFY_SIZE,

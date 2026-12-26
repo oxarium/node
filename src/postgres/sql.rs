@@ -509,15 +509,20 @@ pub fn drop_extension(ext: Extension) -> String {
 
 // ------------------------------------------------------------ verification
 
+/// The databases with a customer's data: `main`, and the apps' own in an instance of the kind `apps`
+/// (not one whose deletion did not end: nobody can open it).
+pub const VERIFY_DATABASES: &str = "SELECT datname FROM pg_database \
+     WHERE datname = 'main' OR (datname ~ '^a_[a-z0-9]{8}$' AND datconnlimit <> -2) ORDER BY datname <> 'main', datname";
+
 /// Tables of a restored database (fleet-protocol "Restore verification").
 pub const VERIFY_TABLES: &str = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
      WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
        AND n.nspname NOT LIKE 'pg\\_toast%'";
 
-/// The 5 largest tables: schema and name quoted by the server, both as they are, and the quoted
-/// owner unless that is a superuser.
+/// The 5 largest tables of a database: schema and name quoted by the server, both as they are, the
+/// quoted owner unless that is a superuser, and the size.
 pub const VERIFY_LARGEST: &str = "SELECT quote_ident(n.nspname), quote_ident(c.relname), n.nspname || '.' || c.relname, \
-     CASE WHEN NOT r.rolsuper THEN quote_ident(r.rolname) END \
+     CASE WHEN NOT r.rolsuper THEN quote_ident(r.rolname) END, pg_relation_size(c.oid) \
      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_roles r ON r.oid = c.relowner \
      WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
        AND n.nspname NOT LIKE 'pg\\_toast%' \
