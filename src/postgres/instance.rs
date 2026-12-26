@@ -21,6 +21,7 @@
 //!
 //! An agent restart adopts what runs: nothing is restarted.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use tokio::time::Instant;
 use super::files::{self, Layout};
 use super::spec::{BackupMode, InitSpec, PostgresSpec};
 use super::wire::{PgConn, PgError};
-use super::{OpResult, PgDesired, PgOp, PgView, Phase, data_api, sql, verify, walg};
+use super::{OpResult, PgDesired, PgOp, PgView, Phase, apps, data_api, sql, verify, walg};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
@@ -62,6 +63,9 @@ const DATA_API_CHECK: Duration = Duration::from_secs(60);
 fn data_api_backoff() -> Backoff {
     Backoff::new(Duration::from_secs(15), Duration::from_secs(60))
 }
+/// How often the apps' databases are looked at without a reason: an app may have changed what the
+/// agent keeps, and their sizes go into the report.
+const APPS_CHECK: Duration = Duration::from_secs(60);
 const SMART_STOP: Duration = Duration::from_secs(10);
 const FAST_STOP: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -360,6 +364,10 @@ struct Persisted {
     sql_hash: Option<String>,
     /// What [`Actor::converge_data_api`] last applied (a hash of the `data_api` field).
     data_api_hash: Option<String>,
+    /// The spec's `apps` that [`Actor::converge_apps`] last went through (a hash).
+    apps_hash: Option<String>,
+    /// The extensions it made, by app.
+    app_extensions: BTreeMap<String, String>,
     /// Whether the report's `over_quota` is in the database. Not so at first: a restored one is as
     /// read-only as its source was.
     quota_told: bool,
@@ -452,6 +460,9 @@ struct Actor<R, N> {
     data_api_retry: Option<Instant>,
     data_api_backoff: Backoff,
     data_api_checked_at: Instant,
+    /// The next look at the apps' databases, sooner after a failure.
+    apps_at: Instant,
+    apps_backoff: Backoff,
     next_tick: Instant,
     idle_since: Option<Instant>,
     /// Asked to sleep now by the memory-pressure rule.
@@ -602,6 +613,8 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         data_api_retry: None,
         data_api_backoff: data_api_backoff(),
         data_api_checked_at: Instant::now(),
+        apps_at: Instant::now(),
+        apps_backoff: data_api_backoff(),
         next_tick: Instant::now() + TICK,
         idle_since: None,
         sleep_now: Arc::new(Notify::new()),
@@ -1038,6 +1051,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     if self.wake_requested {
                         self.wake_requested = false;
                         self.start(&d).await;
+                    } else if self.other_apps(&d) {
+                        // An app waits for its database, or another must not get in any more.
+                        tracing::info!(instance = %self.id, "waking postgres: its apps changed");
+                        self.start(&d).await;
                     } else if due {
                         // The turn is asked before waking: a backup the node
                         // would defer must not cost a start and a sleep (WAL,
@@ -1389,6 +1406,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // Before anybody is sent here: a restore or PITR may have brought back old grants and an
         // old login. A clean wake from sleep changed nothing, unless the field did.
         self.converge_data_api(d, true, !trust_status).await;
+        if !trust_status {
+            self.persisted.app_extensions.clear();
+        }
+        self.converge_apps(d, !trust_status).await;
         self.phase = Phase::Running;
         self.wake_requested = false;
         self.persisted.sleeping = false;
@@ -1824,6 +1845,63 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
+    /// Whether the spec's apps are not those of the last pass.
+    fn other_apps(&self, d: &PgDesired) -> bool {
+        d.spec.apps.as_deref().is_some_and(|wanted| self.persisted.apps_hash != Some(apps::hash(wanted)))
+    }
+
+    /// The apps' databases ([`apps::converge`]): when the spec's `apps` changed, and with `force`
+    /// also without that (a start that was no clean wake, and every [`APPS_CHECK`]).
+    async fn converge_apps(&mut self, d: &PgDesired, force: bool) {
+        let Some(wanted) = d.spec.apps.as_deref() else { return };
+        // A verification copy is looked at as it was restored.
+        if d.spec.verifying() || !(force || self.other_apps(d)) {
+            return;
+        }
+        let Some(socket) = self.layout.as_ref().map(Layout::socket) else { return };
+        let mut extensions = self.persisted.app_extensions.clone();
+        let pass = match apps::converge(&socket, wanted, &mut extensions).await {
+            Ok(pass) => pass,
+            Err(e) => {
+                tracing::warn!(instance = %self.id, error = %e, "the apps' databases: trying again");
+                self.apps_at = Instant::now() + self.apps_backoff.next_delay();
+                return;
+            }
+        };
+        if pass.created > 0 {
+            tracing::info!(instance = %self.id, databases = pass.created, "databases made for apps");
+        }
+        if pass.ended > 0 {
+            tracing::warn!(instance = %self.id, transactions = pass.ended, "ended transactions of apps that were open for a day");
+        }
+        for app in pass.apps.iter().filter(|a| a.message.is_some()) {
+            tracing::warn!(instance = %self.id, app = %app.name, error = ?app.message, "an app's database is not ready; trying again");
+        }
+        self.apps_at = Instant::now()
+            + if pass.failed() {
+                self.apps_backoff.next_delay()
+            } else {
+                self.apps_backoff.reset();
+                APPS_CHECK
+            };
+        // A new database does not know that the instance takes no writes, and an owner can forget it.
+        if self.persisted.report.over_quota {
+            self.persisted.quota_told = false;
+        }
+        let hash = Some(apps::hash(wanted));
+        let before = PostgresReport { apps: self.persisted.report.apps.take(), ..PostgresReport::default() };
+        let after = PostgresReport { apps: Some(pass.apps), ..PostgresReport::default() };
+        let changed = before.notable_change(&after)
+            || self.persisted.apps_hash != hash
+            || self.persisted.app_extensions != extensions;
+        self.persisted.report.apps = after.apps;
+        self.persisted.apps_hash = hash;
+        self.persisted.app_extensions = extensions;
+        if changed {
+            self.save().await;
+        }
+    }
+
     async fn converge_running(&mut self, d: &PgDesired) {
         if self.files_dirty {
             // The limit and the guarantee are written to the running task: a change restarts nothing.
@@ -1861,6 +1939,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                         self.message = None;
                     }
                     self.converge_data_api(d, false, false).await;
+                    self.converge_apps(d, false).await;
                 }
                 Err(e) => {
                     tracing::warn!(instance = %self.id, error = %e, "postgres convergence failed");
@@ -1880,6 +1959,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if Instant::now() >= self.next_tick {
             self.tick(d).await;
             self.refresh_data_api().await;
+        }
+        // The tick may have put it to sleep.
+        if self.phase == Phase::Running && d.spec.apps.is_some() && Instant::now() >= self.apps_at {
+            self.converge_apps(d, true).await;
+            self.check_quota().await;
         }
     }
 
@@ -1960,7 +2044,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             let r = &mut self.persisted.report;
             r.connections = clients;
             if let Some(size) = num(1) {
-                r.size_bytes = size.max(0) as u64;
+                let apps: u64 = r.apps.iter().flatten().filter_map(|a| a.bytes_used).sum();
+                r.size_bytes = size.max(0) as u64 + apps;
             }
             if clients > 0 {
                 r.last_active_at = Some(now);
@@ -2824,7 +2909,7 @@ mod tests {
         assert_eq!(b.ceiling(), Duration::from_secs(60));
     }
     use crate::postgres::spec::parse_postgres_spec;
-    use crate::postgres::spec::tests::sample;
+    use crate::postgres::spec::tests::{VERIFIER, apps_sample, sample};
 
     #[test]
     fn activity_snapshots_keep_ids_durations_and_roles_only() {
@@ -2911,7 +2996,7 @@ mod tests {
         let base = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
         let h = restart_hash(&base);
         let mut v = sample();
-        v["roles"][0]["verifier"] = serde_json::json!(crate::postgres::spec::tests::VERIFIER.replace("4096", "8192"));
+        v["roles"][0]["verifier"] = serde_json::json!(VERIFIER.replace("4096", "8192"));
         v["ingress_from"] = serde_json::json!(["10.90.0.9/32"]);
         v["sleep_after_s"] = serde_json::json!(60);
         v["extensions"] = serde_json::json!(["pgcrypto"]);
@@ -2931,6 +3016,11 @@ mod tests {
         v = sample();
         v["resources"]["memory_max_bytes"] = serde_json::json!(2_147_483_648u64);
         assert_eq!(restart_hash(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"))), h);
+        // Another app gets its database while the others go on.
+        let app = serde_json::json!([{ "name": "a_7hq2m4xk", "verifier": VERIFIER, "connections": 30 }]);
+        let [none, one] = [serde_json::json!([]), app]
+            .map(|apps| parse_postgres_spec(&apps_sample(apps)).unwrap_or_else(|e| panic!("{e}")));
+        assert_eq!(restart_hash(&none), restart_hash(&one));
     }
 
     #[test]
