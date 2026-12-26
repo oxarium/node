@@ -89,7 +89,7 @@ state_is() { [ "$(inst "$1" "$2" | jq -r .state)" = "$3" ]; }
 gone() { [ -z "$(inst "$1" "$2")" ] && [ -z "$(cid "$1" "$2")" ]; }
 cid() { nx "$1" ctr -n oxarium containers ls -q | grep "^i-$2-g" | tail -n1 || true; }
 pid() { nx "$1" ctr -n oxarium tasks ls | awk -v c="i-$2-g" 'index($1, c) == 1 && $3 == "RUNNING" { print $2 }'; }
-router_log() { nx db sh -c "find /var/lib/oxarium-node -type f -name 'i-$ROUTER-g1*' -path '*log*' -exec cat {} +"; }
+router_log() { nx db sh -c "cat /var/log/oxarium-node/i-$ROUTER-g1.std*.log"; }
 
 # The keys of a password, as Postgres and the routes want them.
 keys() {
