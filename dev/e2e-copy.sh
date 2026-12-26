@@ -301,4 +301,47 @@ wait_for "V3 has an address" 60 has "$V3"
 B3=$(at "$V3"); echo "V3 $B3, $((SECONDS - left)) s after V1 and D1 were gone"
 [ "$B3" = "$AV" ] || [ "$B3" = "$AD" ] || fail "V3 has $B3: the address that rested is not free again"
 pass "4: V2 did not get $AV or $AD, kept its own $B2, and after the minute V3 got $B3"
+
+# ---------------------------------------------------------------------------
+say "5. an upgrade in the middle of a check: the agent of v0.1.0-rc.4.2 begins, the new one reports"
+V4=$(uuid 25 1); V4_VOL=$(uuid 25 3)
+OLD="$here/.bin/oxarium-node-rc42"
+curl -fsSLo "$OLD" https://github.com/oxarium/node/releases/download/v0.1.0-rc.4.2/oxarium-node-0.1.0-rc.4.2-linux-amd64
+echo "3a108cd1d06c3ecb6eaef164d6f8aacf0f2da08ac27a6878c33d1be6dc1647ec  $OLD" | sha256sum -c -
+# Its rows take 15 s to count, and only the owner or the reader of a copy may.
+psql_as node3 migration "$A1" "CREATE FUNCTION slow() RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END'; CREATE INDEX ON rows_after (x) WHERE slow(); CREATE OR REPLACE FUNCTION slow() RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN PERFORM pg_sleep(15); IF current_user NOT IN (''migration'', ''oxarium_reader'') THEN RAISE EXCEPTION ''read by %'', current_user; END IF; RETURN true; END'" || fail "a table that is slow to count"
+BOP=$(uuid 12 2)
+put "$NDB" operations "$(jq -cn --arg o "$BOP" --arg i "$P1" '[{ id: $o, kind: "postgres.backup", params: { instance_id: $i } }]')"
+wait_for "postgres.backup" 300 op_final "$NDB" "$BOP"
+[ "$(op "$NDB" "$BOP" | jq -r .state)" = succeeded ] || fail "postgres.backup: $(op "$NDB" "$BOP")"
+use_agent() {
+  docker cp "$1" oxarium-nodes-node2-1:/usr/local/bin/oxarium-node.next
+  nx node2 sh -c 'chmod 0755 /usr/local/bin/oxarium-node.next && mv /usr/local/bin/oxarium-node.next /usr/local/bin/oxarium-node'
+  local before; before=$(nx node2 pgrep -x oxarium-node)
+  nx node2 pkill -TERM -x oxarium-node
+  wait_for "the other agent runs" 60 bash -c "p=\$(docker exec oxarium-nodes-node2-1 pgrep -x oxarium-node) && [ -n \"\$p\" ] && [ \"\$p\" != $before ]"
+  echo "agent: $(nx node2 oxarium-node --version)"
+}
+use_agent "$OLD"
+ON_NODE2[V4]=$(from "$V4" "$V4_VOL" verify "" ' | .spec.ingress_from = []'); push "$N2" ON_NODE2
+restored() { [ "$(nx node2 cat "/var/lib/oxarium-node/postgres/$V4.json" 2>/dev/null | jq -r .restore_done)" = true ]; }
+wait_for "V4 restored by the old agent" 300 restored
+sleep 3
+T_OLD=$(task node2 "$V4"); echo "V4 under the old agent: server $T_OLD, interfaces '$(links node2 "$V4")', report $(inst "$N2" "$V4" | jq -c .postgres.verification)"
+if checked "$V4"; then fail "the old agent has reported already"; fi
+use_agent "$here/.bin/oxarium-node"
+wait_for "V4 checked by the new agent" 300 checked "$V4"
+report=$(inst "$N2" "$V4" | jq -c .postgres.verification); echo "V4: $report"
+[ "$(jq -r .result <<<"$report")" = passed ] || fail "the check of V4"
+[ "$(jq -r '.rows[] | select(.table == "public.rows_after") | .rows' <<<"$report")" = 5000 ] || fail "rows of V4"
+T_NEW=$(task node2 "$V4")
+[ "$T_NEW" != "$T_OLD" ] || fail "the server of V4 did not start again"
+if grep -qw eth0 <<<"$(links node2 "$V4")"; then fail "V4 still has eth0"; fi
+[ "$(at "$P4")" = "$A4" ] && [ "$(task node2 "$P4")" = "$T4" ] || fail "P4 changed over the change of agents"
+use_agent "$here/.bin/oxarium-node"
+sleep 30
+[ "$(inst "$N2" "$V4" | jq -c .postgres.verification)" = "$report" ] || fail "V4 has another report: $(inst "$N2" "$V4" | jq -c .postgres.verification)"
+[ "$(task node2 "$V4")" = "$T_NEW" ] || fail "V4 started again after its report"
+if grep -qw eth0 <<<"$(links node2 "$V4")"; then fail "V4 has a network again"; fi
+pass "5: the old agent began, the new one started the copy again, checked it without eth0 and with the rights of the owner; a third one left it alone; P4 kept its process through all of it"
 summary
