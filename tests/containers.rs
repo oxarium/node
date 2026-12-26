@@ -1172,7 +1172,8 @@ async fn a_shell_in_a_terminal_follows_its_window() {
         client.sees("waits").await;
         client.says(json!({ "resize": { "cols": 100, "rows": 30 } })).await;
         client.sees("told").await;
-        client.types("echo slee''ps; sleep 300\n").await;
+        // It says itself that it runs: a Ctrl-C before that is the shell's, which waits for it to end.
+        client.types("sh -c 'echo slee''ps; exec sleep 300'\n").await;
         client.sees("sleeps").await;
         client.types("\u{3}").await;
         client.types("echo code=$?\n").await;
