@@ -128,6 +128,7 @@ impl Sandbox {
                 insecure_registries: Vec::new(),
                 registry_hosts_dir: None,
                 direct_runc: None,
+                program: "/nowhere".into(),
             }),
             "containerd",
         );

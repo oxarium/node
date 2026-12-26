@@ -7,14 +7,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
-    BindMount, CreateRequest, Created, ExecOutput, ExecRequest, MountedVolume, ObservedApp, ObservedWorkload, PullAuth,
-    RuntimeDriver, RuntimeError, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
+    BindMount, CreateRequest, Created, ExecOutput, ExecRequest, Helper, MountedVolume, ObservedApp, ObservedWorkload,
+    PullAuth, RuntimeDriver, RuntimeError, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use tokio::sync::mpsc;
@@ -88,6 +89,8 @@ pub struct FakeRuntime {
     pub gvisor: bool,
     /// Parent of the fake cgroup directories (`<root>/<container id>`).
     pub cgroup_root: Mutex<Option<PathBuf>>,
+    /// The agent's own programs that run beside it.
+    helpers: Mutex<BTreeMap<String, Child>>,
 }
 
 impl FakeRuntime {
@@ -95,6 +98,18 @@ impl FakeRuntime {
         match self.state.lock() {
             Ok(mut s) => f(&mut s),
             Err(p) => f(&mut p.into_inner()),
+        }
+    }
+
+    /// The helpers that were not ended yet.
+    pub fn helpers(&self) -> Vec<String> {
+        self.helpers.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect()
+    }
+
+    /// The helper `id` ends as by the kernel's hand.
+    pub fn kill_helper(&self, id: &str) {
+        if let Some(child) = self.helpers.lock().unwrap_or_else(PoisonError::into_inner).get_mut(id) {
+            let _ = child.kill();
         }
     }
 
@@ -454,6 +469,43 @@ impl RuntimeDriver for FakeRuntime {
             // Every fake image "holds" one mebibyte.
             (before - s.images.len()) as u64 * 1024 * 1024
         }))
+    }
+
+    /// The program without its container: it finds the things of its order where they really are.
+    async fn start_helper(&self, helper: &Helper) -> Result<(), RuntimeError> {
+        let start = || -> std::io::Result<Child> {
+            let mut order = std::fs::read_to_string(&helper.input)?;
+            for mount in &helper.mounts {
+                order = order.replace(&format!("\"{}", mount.destination), &format!("\"{}", mount.source.display()));
+            }
+            let place = helper.input.with_extension("placed");
+            std::fs::write(&place, order)?;
+            let input = std::fs::File::open(&place)?;
+            std::fs::remove_file(&place)?;
+            let append = |path| std::fs::OpenOptions::new().append(true).open(path);
+            Command::new(env!("CARGO_BIN_EXE_oxarium-node"))
+                .args(&helper.args)
+                .env_clear()
+                .stdin(input)
+                .stdout(append(&helper.output)?)
+                .stderr(append(&helper.errors)?)
+                .spawn()
+        };
+        let child = start().map_err(|e| RuntimeError::Other(e.to_string()))?;
+        self.helpers.lock().unwrap_or_else(PoisonError::into_inner).insert(helper.id.clone(), child);
+        Ok(())
+    }
+
+    async fn helper_runs(&self, id: &str) -> Result<bool, RuntimeError> {
+        let mut helpers = self.helpers.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(helpers.get_mut(id).is_some_and(|child| child.try_wait().is_ok_and(|ended| ended.is_none())))
+    }
+
+    async fn end_helper(&self, id: &str) -> Result<(), RuntimeError> {
+        if let Some(mut child) = self.helpers.lock().unwrap_or_else(PoisonError::into_inner).remove(id) {
+            let _ = (child.kill(), child.wait());
+        }
+        Ok(())
     }
 
     fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {

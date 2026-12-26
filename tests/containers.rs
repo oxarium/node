@@ -118,6 +118,7 @@ fn start_agent(config: &Config) -> (Arc<Containerd>, Arc<HostNetwork>, Agent) {
             insecure_registries: Vec::new(),
             registry_hosts_dir: None,
             direct_runc: None,
+            program: "/nowhere".into(),
         }),
         "containerd",
     );

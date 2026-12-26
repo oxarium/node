@@ -38,7 +38,7 @@ use tokio::time::Instant;
 
 use super::containerd::start_time;
 use super::{
-    CreateRequest, Created, ExecOutput, ExecRequest, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError,
+    CreateRequest, Created, ExecOutput, ExecRequest, Helper, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError,
     TaskStatus,
 };
 use crate::validate::{ImageRef, Sandbox};
@@ -475,6 +475,19 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
         let _busy = self.change().await?;
         lock(&self.ready_images).clear();
         self.inner.prune_images(keep_digests, in_use).await
+    }
+
+    // containerd has no part in helpers.
+    async fn start_helper(&self, helper: &Helper) -> Result<(), RuntimeError> {
+        self.inner.start_helper(helper).await
+    }
+
+    async fn helper_runs(&self, id: &str) -> Result<bool, RuntimeError> {
+        self.inner.helper_runs(id).await
+    }
+
+    async fn end_helper(&self, id: &str) -> Result<(), RuntimeError> {
+        self.inner.end_helper(id).await
     }
 
     fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {

@@ -51,17 +51,17 @@ use self::image::{ImageConfig, ImageUser, Resolved, Whom};
 /// The kernel's start time of a live process (`None` once it is gone).
 pub(crate) use self::direct::start_time;
 use super::{
-    CreateRequest, Created, ExecOutput, ExecRequest, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE, LABEL_KIND,
-    LABEL_MANAGED, LABEL_SANDBOX, LABEL_SERVICE, LABEL_SPEC_HASH, LABEL_STOP_GRACE, LABEL_STOP_SIGNAL, LABEL_USER,
-    LABEL_VOLUME, LABEL_VOLUMES, MountedVolume, ObservedApp, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError,
-    TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
+    CreateRequest, Created, ExecOutput, ExecRequest, Helper, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE,
+    LABEL_KIND, LABEL_MANAGED, LABEL_SANDBOX, LABEL_SERVICE, LABEL_SPEC_HASH, LABEL_STOP_GRACE, LABEL_STOP_SIGNAL,
+    LABEL_USER, LABEL_VOLUME, LABEL_VOLUMES, MountedVolume, ObservedApp, ObservedWorkload, PullAuth, RuntimeDriver,
+    RuntimeError, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
 use crate::app::container::{self, Container};
 use crate::storage::tree;
 use crate::validate::{ImageRef, Sandbox};
 
-use self::direct::Direct;
 pub use self::direct::Launcher;
+use self::direct::{Direct, Streams};
 
 const SIGTERM: u32 = 15;
 const SIGKILL: u32 = 9;
@@ -114,12 +114,16 @@ pub struct ContainerdConfig {
     /// runc directly, without a shim ([`direct`]); `None`: every task has
     /// a shim.
     pub direct_runc: Option<Launcher>,
+    /// The agent's own program, for its helpers. It has to run without any library.
+    pub program: PathBuf,
 }
 
 pub struct Containerd {
     channel: UdsChannel,
     config: ContainerdConfig,
     direct: Option<Direct>,
+    /// Runs helpers, whether or not the agent runs any other task itself. `None`: there is no runc.
+    helpers: Option<Direct>,
     /// Held while volumes are filled: a node copies for one container at a time.
     fills: tokio::sync::Mutex<()>,
 }
@@ -228,8 +232,11 @@ impl Containerd {
                 }
             },
         };
+        let launcher = config.direct_runc.clone().unwrap_or_else(Launcher::found);
+        let helpers = Direct::find_runc(&config.shim_search_path)
+            .map(|runc| Direct::new(runc, launcher, &config.run_dir.join("helpers")));
         rootfs::clear_views(&config.run_dir.join("views"));
-        Ok(Self { channel, config, direct, fills: Default::default() })
+        Ok(Self { channel, config, direct, helpers, fills: Default::default() })
     }
 
     fn containers(&self) -> containers::containers_client::ContainersClient<UdsChannel> {
@@ -1083,7 +1090,8 @@ impl RuntimeDriver for Containerd {
             let [stdout, stderr] = self.log_paths(container_id);
             create_log(&stdout)?;
             create_log(&stderr)?;
-            let pid = direct.start(container_id, &spec, &mounts, &stdout, &stderr).await?;
+            let streams = Streams { stdin: None, stdout: &stdout, stderr: &stderr };
+            let pid = direct.start(container_id, &spec, Some(&mounts), streams).await?;
             self.hold_to_spec(container_id, rules);
             return Ok(pid);
         }
@@ -1370,6 +1378,27 @@ impl RuntimeDriver for Containerd {
             .map(|(_, size)| size)
             .sum();
         Ok(content_before.saturating_sub(content_after) + snapshots_freed)
+    }
+
+    async fn start_helper(&self, helper: &Helper) -> Result<(), RuntimeError> {
+        let Some(runner) = &self.helpers else {
+            return Err(RuntimeError::Invalid("unsupported_operation: there is no runc".to_owned()));
+        };
+        let spec = spec::helper(helper, &self.config.program, &format!("/oxarium/{}", helper.id));
+        let streams = Streams { stdin: Some(&helper.input), stdout: &helper.output, stderr: &helper.errors };
+        runner.start(&helper.id, spec.to_string().as_bytes(), None, streams).await.map(|_| ())
+    }
+
+    async fn helper_runs(&self, id: &str) -> Result<bool, RuntimeError> {
+        let Some(runner) = &self.helpers else { return Ok(false) };
+        Ok(runner.state(id).await?.is_some_and(|task| task.status == TaskStatus::Running))
+    }
+
+    async fn end_helper(&self, id: &str) -> Result<(), RuntimeError> {
+        match &self.helpers {
+            Some(runner) if runner.owns(id) => runner.delete(id).await,
+            _ => Ok(()),
+        }
     }
 
     fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {
@@ -1838,6 +1867,7 @@ mod tests {
                 insecure_registries: vec![],
                 registry_hosts_dir: None,
                 direct_runc: None,
+                program: "/nowhere".into(),
             })
             .unwrap()
         }

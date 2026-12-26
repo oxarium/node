@@ -275,6 +275,7 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         insecure_registries: config.insecure_registries.clone(),
         registry_hosts_dir: config.registry_hosts_dir.clone(),
         direct_runc: config.direct_runc.clone(),
+        program: std::env::current_exe().map_err(|e| AgentError::Runtime(format!("the agent's own program: {e}")))?,
     })
     .map_err(|e| AgentError::Runtime(e.to_string()))?;
     let unit = Systemd::new(&config.containerd_unit)

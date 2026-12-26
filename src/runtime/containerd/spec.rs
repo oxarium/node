@@ -7,10 +7,12 @@
 //! swap, cgroup limits from `resources`, a pids limit, and the network
 //! namespace prepared by the network driver.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::image::ProcessConfig;
-use crate::runtime::{CreateRequest, ExecRequest, RuntimeError, VolumeMount, WorkloadNetwork};
+use crate::runtime::{BindMount, CreateRequest, ExecRequest, Helper, RuntimeError, VolumeMount, WorkloadNetwork};
 use crate::validate::ServiceIdentity;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -425,6 +427,73 @@ pub fn build(
     Ok(spec)
 }
 
+/// What a helper may do with files that are not its own. It gets no other right.
+const HELPER_CAPABILITIES: &[&str] =
+    &["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER", "CAP_FSETID"];
+/// It can be done again: when the server runs out of memory, it goes before any app.
+const OOM_SCORE_ADJ_HELPER: i32 = 1000;
+/// Where a helper finds the program that it runs.
+const HELPER_PROGRAM: &str = "/oxarium-node";
+
+/// The spec of a helper: an empty root with the program and what is mounted, and the node's network.
+pub fn helper(helper: &Helper, program: &Path, cgroups_path: &str) -> Value {
+    let args: Vec<&str> = std::iter::once(HELPER_PROGRAM).chain(helper.args.iter().map(String::as_str)).collect();
+    let mut mounts = vec![
+        json!({ "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] }),
+        json!({ "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "noexec", "mode=755", "size=64k"] }),
+        json!({
+            "destination": HELPER_PROGRAM,
+            "type": "bind",
+            "source": program.to_string_lossy(),
+            "options": ["bind", "nosuid", "nodev", "ro"]
+        }),
+    ];
+    for BindMount { source, destination, read_only } in &helper.mounts {
+        let access = if *read_only { "ro" } else { "rw" };
+        mounts.push(json!({
+            "destination": destination,
+            "type": "bind",
+            "source": source.to_string_lossy(),
+            "options": ["bind", "nosuid", "nodev", "noexec", access]
+        }));
+    }
+    let namespaces = ["pid", "ipc", "uts", "mount", "cgroup"].map(|kind| json!({ "type": kind }));
+    json!({
+        "ociVersion": "1.1.0",
+        "process": {
+            "terminal": false,
+            "user": { "uid": 0, "gid": 0 },
+            "args": args,
+            "env": [],
+            "cwd": "/",
+            "capabilities": {
+                "bounding": HELPER_CAPABILITIES,
+                "effective": HELPER_CAPABILITIES,
+                "permitted": HELPER_CAPABILITIES
+            },
+            "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
+            "noNewPrivileges": true,
+            "oomScoreAdj": OOM_SCORE_ADJ_HELPER
+        },
+        "root": { "path": "rootfs", "readonly": true },
+        "hostname": helper.id,
+        "mounts": mounts,
+        "linux": {
+            "resources": {
+                "devices": [ { "allow": false, "access": "rwm" } ],
+                "memory": { "limit": helper.memory_bytes, "swap": helper.memory_bytes },
+                "pids": { "limit": 64 },
+                "unified": { "cpu.weight": "1", "memory.oom.group": "1" }
+            },
+            "cgroupsPath": cgroups_path,
+            "namespaces": namespaces,
+            "maskedPaths": MASKED_PATHS,
+            "readonlyPaths": READONLY_PATHS,
+            "seccomp": seccomp_profile()
+        }
+    })
+}
+
 /// The OCI `Process` of a container's first process, from the spec that it was made with, but
 /// with other arguments: the same user, environment, directory and rights.
 pub fn own_process(spec: &[u8], args: &[String]) -> Result<Value, serde_json::Error> {
@@ -731,5 +800,47 @@ mod tests {
         assert!(mounts.iter().any(|m| m["destination"] == "/var/lib/postgresql"
             && m["options"].as_array().is_some_and(|o| o.contains(&json!("rw")))));
         assert!(mounts.iter().any(|m| m["destination"] == "/tmp"));
+    }
+
+    #[test]
+    fn a_helper_gets_what_is_mounted_and_little_else() {
+        let mount = |source: &str, destination: &str, read_only| BindMount {
+            source: source.into(),
+            destination: destination.into(),
+            read_only,
+        };
+        let spec = helper(
+            &Helper {
+                id: "disks-1".into(),
+                args: vec!["disks".into()],
+                input: "/in".into(),
+                output: "/out".into(),
+                errors: "/err".into(),
+                mounts: vec![mount("/volumes/a/data", "/disks/0", true), mount("/volumes/w", "/work", false)],
+                memory_bytes: 512 << 20,
+            },
+            Path::new("/usr/local/bin/oxarium-node"),
+            "/oxarium/disks-1",
+        );
+        assert_eq!(spec["process"]["args"], json!(["/oxarium-node", "disks"]));
+        assert_eq!((&spec["process"]["noNewPrivileges"], &spec["root"]["readonly"]), (&json!(true), &json!(true)));
+        let rights = &spec["process"]["capabilities"];
+        assert_eq!(rights["bounding"], rights["effective"]);
+        assert!(!rights.to_string().contains("SYS_ADMIN") && !rights.to_string().contains("SETUID"));
+        let mounts = spec["mounts"].as_array().unwrap_or_else(|| panic!("mounts"));
+        let options = |destination: &str| {
+            let of = mounts.iter().find(|m| m["destination"] == destination);
+            of.unwrap_or_else(|| panic!("{destination}"))["options"].to_string()
+        };
+        assert!(options("/disks/0").contains("\"ro\"") && options("/work").contains("\"rw\""));
+        for destination in ["/disks/0", "/work"] {
+            assert!(["nosuid", "nodev", "noexec"].iter().all(|o| options(destination).contains(o)), "{destination}");
+        }
+        assert!(options("/oxarium-node").contains("\"ro\"") && !options("/oxarium-node").contains("noexec"));
+        let linux = &spec["linux"];
+        assert_eq!(linux["resources"]["memory"], json!({ "limit": 512 << 20, "swap": 512 << 20 }));
+        assert!(!linux["namespaces"].to_string().contains("network"), "it has the node's");
+        // Without this it could open any file of the file system that a disk lies on.
+        assert!(linux["seccomp"].to_string().contains("open_by_handle_at"));
     }
 }
