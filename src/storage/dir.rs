@@ -102,7 +102,11 @@ impl StorageDriver for DirStorage {
         let path = self.checked_path(volume_id)?;
         let root = self.root.clone();
         let p = path.clone();
-        let meta = VolumeMeta { quota_bytes: Some(quota_bytes), instance_id: Some(instance_id.to_owned()), app: false };
+        let meta = VolumeMeta {
+            quota_bytes: Some(quota_bytes),
+            instance_id: Some(instance_id.to_owned()),
+            ..Default::default()
+        };
         let m = meta.clone();
         tokio::task::spawn_blocking(move || -> Result<u64, StorageError> {
             create(&root, &p, &m)?;

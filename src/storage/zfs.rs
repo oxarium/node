@@ -154,7 +154,11 @@ impl<C: ZfsCommand> StorageDriver for ZfsStorage<C> {
         if existing.is_none() {
             self.create(dataset.clone(), &path, Some(quota_bytes)).await?;
         }
-        let meta = VolumeMeta { quota_bytes: Some(quota_bytes), instance_id: Some(instance_id.to_owned()), app: false };
+        let meta = VolumeMeta {
+            quota_bytes: Some(quota_bytes),
+            instance_id: Some(instance_id.to_owned()),
+            ..Default::default()
+        };
         claim(path.clone(), meta).await?;
         let (used, quota) = existing.unwrap_or((0, Some(quota_bytes)));
         if quota != Some(quota_bytes) {

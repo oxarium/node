@@ -56,9 +56,16 @@ pub struct VolumeMeta {
     /// An app's volume: any number of its instances mount it, and it has no quota.
     #[serde(default)]
     pub app: bool,
+    /// It is being filled from a backup, and no container gets it before that is done
+    /// ([`app::begin_restore`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restoring: bool,
 }
 
 pub const META_FILE: &str = "volume.json";
+/// Beside the volumes, under a name that none of them can have: what the backups of the apps' disks
+/// need on the same file system.
+const BACKUPS: &str = ".backups";
 
 pub trait StorageDriver: Send + Sync + 'static {
     fn name(&self) -> &'static str;
@@ -158,6 +165,9 @@ pub(crate) fn write_meta(dir: &Path, meta: &VolumeMeta) -> Result<(), StorageErr
     if current.app != meta.app && current != VolumeMeta::default() {
         return Err(StorageError(format!("it is {} volume", if current.app { "an app's" } else { "a database's" })));
     }
+    if current.restoring {
+        return Err(StorageError("its files are not all back from the backup yet".to_owned()));
+    }
     let bytes = serde_json::to_vec(meta).map_err(|e| StorageError(e.to_string()))?;
     crate::state::write_atomic(&dir.join(META_FILE), &bytes).map_err(|e| StorageError(format!("volume.json: {e}")))
 }
@@ -166,6 +176,12 @@ pub(crate) fn write_meta(dir: &Path, meta: &VolumeMeta) -> Result<(), StorageErr
 pub enum AnyStorage {
     Dir(dir::DirStorage),
     Zfs(zfs::ZfsStorage<zfs::SystemZfs>),
+}
+
+impl AnyStorage {
+    pub fn backups_dir(&self) -> PathBuf {
+        self.path(BACKUPS)
+    }
 }
 
 impl StorageDriver for AnyStorage {
