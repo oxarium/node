@@ -1,8 +1,9 @@
 //! The desired state on disk (`desired.json`), by which a server goes on without its control
 //! plane. It is the document as it came, but for two things. What the files of apps hold
 //! (`spec.files[].content`) is sealed with a key made from the node's own, so that a copy of this
-//! file alone does not tell it. And the operations on the disks of apps are not in it: they carry
-//! the keys to an app's backups, and none begins without the control plane.
+//! file alone does not tell it. And two kinds of operations are not in it, because they carry secrets
+//! and none begins without the control plane: those on the disks of apps (the keys to an app's
+//! backups) and the commands to run in containers (what they are given to read).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -21,6 +22,8 @@ use crate::state::{StateDir, write_atomic};
 const MAX_BYTES: u64 = 2 * MAX_STATE as u64;
 /// Before a sealed content. No base64 begins like this.
 const SEALED: &str = "sealed:";
+/// How the kinds of the operations begin that are not kept.
+const NOT_KEPT: [&str; 2] = ["disks.", crate::exec::order::KIND];
 
 pub struct Kept {
     state: StateDir,
@@ -69,13 +72,13 @@ impl Kept {
 }
 
 /// The document with the content of its files put through `with` (`None`: as it is), and without the
-/// operations on disks. `None`: it has neither. Only instances with files are looked into; the rest is
-/// long, and stays as it is.
+/// operations that are not kept. `None`: it has neither. Only instances with files are looked into;
+/// the rest is long, and stays as it is.
 fn change(document: &[u8], with: impl Fn(&str) -> io::Result<Option<String>>) -> io::Result<Option<Vec<u8>>> {
     const FILES: &str = "\"files\"";
-    const DISKS: &str = "\"disks.";
+    let not_kept = |text: &str| NOT_KEPT.iter().any(|kind| text.contains(&format!("\"{kind}")));
     let text = std::str::from_utf8(document).map_err(io::Error::other)?;
-    if !text.contains(FILES) && !text.contains(DISKS) {
+    if !text.contains(FILES) && !not_kept(text) {
         return Ok(None);
     }
     let top: BTreeMap<String, &RawValue> = serde_json::from_str(text)?;
@@ -84,9 +87,12 @@ fn change(document: &[u8], with: impl Fn(&str) -> io::Result<Option<String>>) ->
         out.push(if i == 0 { b'{' } else { b',' });
         serde_json::to_writer(&mut out, name)?;
         out.push(b':');
-        if name == "operations" && value.get().contains(DISKS) {
+        if name == "operations" && not_kept(value.get()) {
             let mut entries: Vec<Value> = serde_json::from_str(value.get())?;
-            entries.retain(|entry| !entry["kind"].as_str().is_some_and(|kind| kind.starts_with("disks.")));
+            entries.retain(|entry| {
+                let kind = entry["kind"].as_str().unwrap_or_default();
+                !NOT_KEPT.iter().any(|begin| kind.starts_with(begin))
+            });
             serde_json::to_writer(&mut out, &entries)?;
             continue;
         }
@@ -197,9 +203,10 @@ mod tests {
         let kept = kept(&dir, "key");
         let other = json!({ "id": "1", "kind": "image.prune", "params": { "keep": ["disks.backup"] } });
         let backup = json!({ "id": "2", "kind": "disks.backup", "params": { "encryption_key": "hunter2" } });
-        let state = json!({ "generation": 7, "instances": [], "operations": [other, backup] });
+        let command = json!({ "id": "3", "kind": "instance.exec", "params": { "stdin": "aHVudGVyMg==", "env": { "WORD": "hunter2" } } });
+        let state = json!({ "generation": 7, "instances": [], "operations": [other, backup, command] });
         ok(kept.write(&ok(serde_json::to_vec(&state))));
-        assert!(!on_disk(&kept).contains("hunter2"));
+        assert!(!on_disk(&kept).contains("hunter2") && !on_disk(&kept).contains("aHVudGVyMg"));
         let read: Value = ok(serde_json::from_slice(&ok(kept.read())));
         assert_eq!(read, json!({ "generation": 7, "instances": [], "operations": [other] }));
     }

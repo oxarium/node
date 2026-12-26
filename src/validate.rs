@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 
 use crate::app::container::{RawContainer, RawStack, RawTmpfs, RawVolume};
 use crate::app::spec::{AppSpec, RawAppFields, RawIsolation, RawSchedule, RawService, parse_app_fields};
+use crate::exec::order::{self, Order};
 use crate::identity;
 use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec, valid_app_name};
 use crate::protocol::types::RawDesiredState;
@@ -1133,6 +1134,9 @@ pub struct DesiredState {
     /// Why the network section was ignored (the previous one stays applied).
     pub network_error: Option<String>,
     pub operations: Vec<Operation>,
+    /// The commands to run in containers ([`crate::exec`]), which are no `operations` here: they
+    /// hold secrets, start only from a document that has just come, and are not kept with it.
+    pub commands: Vec<Order>,
     /// Instances whose new log lines are posted live, each until its time.
     pub log_tails: Vec<LogTail>,
     /// Images to hold before they are needed, most important first.
@@ -1198,6 +1202,7 @@ impl DesiredState {
             network: None,
             network_error: None,
             operations: vec![],
+            commands: vec![],
             log_tails: vec![],
             prefetch: vec![],
         }
@@ -1266,7 +1271,19 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
 
     let mut operations = Vec::new();
     let mut op_ids = HashSet::new();
+    let mut commands = Vec::new();
     for value in &raw.operations {
+        if order::is_order(value) {
+            match order::parse(value) {
+                Ok(order) => {
+                    if op_ids.insert(order.id.clone()) {
+                        commands.push(order);
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "ignoring a command without a usable id"),
+            }
+            continue;
+        }
         match parse_operation(value) {
             Ok(op) => {
                 if op_ids.insert(op.id.clone()) {
@@ -1291,6 +1308,7 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
         network,
         network_error,
         operations,
+        commands,
         log_tails,
         prefetch,
     })
@@ -1887,6 +1905,29 @@ mod tests {
         );
         assert_eq!(state.operations[0].kind, OperationKind::InstanceRun { instance_id: app.to_owned() });
         assert!(matches!(&state.operations[1].kind, OperationKind::ImagePrune { keep } if keep.len() == 1));
+    }
+
+    #[test]
+    fn commands_are_no_operations() {
+        let id = |n: u8| format!("0193aaaa-bbbb-7ccc-8ddd-0000000000{n:02}");
+        let command = |n: u8, params: serde_json::Value| json!({ "id": id(n), "kind": "instance.exec", "params": params, "deadline": "2026-12-26T20:00:30Z" });
+        let run = json!({ "id": id(41), "kind": "instance.run", "params": { "instance_id": ID } });
+        let fine = json!({ "instance_id": ID, "command": ["id"] });
+        let read = |operations: serde_json::Value| {
+            parse_desired_state(&doc(json!([]), network(), operations), None).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let state = read(json!([
+            command(40, fine.clone()),
+            run,
+            command(41, fine.clone()),
+            command(40, fine.clone()),
+            command(42, json!({ "command": [] })),
+            { "kind": "instance.exec", "params": fine },
+        ]));
+        assert_eq!(state.operations.iter().map(|o| o.id.clone()).collect::<Vec<_>>(), [id(41)]);
+        // An id counts once, whatever it is of, and nobody could be told of one without.
+        let of = |order: &Order| (order.id.clone(), order.command.is_ok());
+        assert_eq!(state.commands.iter().map(of).collect::<Vec<_>>(), [(id(40), true), (id(42), false)]);
     }
 
     /// fleet-protocol.md "A refused spec stops nothing": a refused entry goes on with the one
