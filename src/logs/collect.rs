@@ -537,26 +537,31 @@ impl Collector {
                 finished.push(name.clone());
             }
         }
+        let mut ended = HashSet::new();
         for name in finished {
-            if let Some(stream) = self.streams.remove(&name)
-                && stream.gone
-            {
+            let Some(stream) = self.streams.remove(&name) else { continue };
+            if stream.gone {
                 let _ = std::fs::remove_file(&stream.path);
             }
+            if stream.gone || !stream.seen {
+                ended.insert(stream.instance);
+            }
         }
-
-        self.flush(now);
+        // Nothing more comes of these, and their last lines say how they ended.
+        ended.retain(|id| self.streams.values().all(|s| s.instance != *id));
+        self.flush(now, &ended);
         let open: HashSet<&str> = self.streams.values().map(|s| s.instance.as_str()).collect();
         self.instances.retain(|id, inst| open.contains(id.as_str()) || !inst.idle());
     }
 
-    /// Appends the lines that no file brought to the spools, and closes what is due.
-    fn flush(&mut self, now: Instant) {
+    /// Appends the lines that no file brought to the spools, and closes what is due: the old ones, and those of the
+    /// instances that `ended`.
+    fn flush(&mut self, now: Instant, ended: &HashSet<String>) {
         let Self { instances, spool_dir, store, warned_spool, chunk_age, .. } = self;
         let mut spools = Spools { dir: spool_dir, store, now, warned: warned_spool };
         for (id, inst) in instances {
             spools.write(id, inst);
-            if inst.opened.is_some_and(|at| now.duration_since(at) >= *chunk_age) {
+            if inst.opened.is_some_and(|at| now.duration_since(at) >= *chunk_age || ended.contains(id)) {
                 spools.close(id, inst);
             }
         }
@@ -565,7 +570,7 @@ impl Collector {
     /// Closes every open spool now (the agent is stopping).
     pub fn close_all(&mut self, now: Instant) {
         let age = std::mem::replace(&mut self.chunk_age, Duration::ZERO);
-        self.flush(now);
+        self.flush(now, &HashSet::new());
         self.chunk_age = age;
     }
 }
@@ -899,6 +904,30 @@ mod tests {
         };
         assert_eq!(lines_of(A), ["first", "last words", "no newline"]);
         assert_eq!(lines_of(B), ["short lived"]);
+    }
+
+    #[test]
+    fn the_last_lines_of_a_removed_container_do_not_wait() {
+        let mut f = fixture(Duration::from_secs(60));
+        let (out, err) = (name(A, 1, STDOUT_SUFFIX), name(A, 1, STDERR_SUFFIX));
+        f.append(&out, b"building\n");
+        f.append(&err, b"no such file\n");
+        f.append(&name(B, 1, STDOUT_SUFFIX), b"still running\n");
+        f.tick_at(0, &[], &[]);
+        let logs = f.logs.clone();
+        let remove = |file: &str| {
+            std::fs::rename(logs.join(file), logs.join(format!("{file}{GONE_SUFFIX}")))
+                .unwrap_or_else(|e| panic!("{e}"));
+        };
+        // The other half of its output is still open.
+        remove(&out);
+        f.tick_at(1, &[], &[]);
+        assert_eq!(f.store.stats().0, 0);
+        remove(&err);
+        f.tick_at(2, &[], &[]);
+        let chunks = f.chunk_lines();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((chunks[0].0.instance_id.as_str(), chunks[0].0.lines), (A, 2));
     }
 
     #[test]
