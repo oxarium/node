@@ -70,6 +70,9 @@ pub struct Note {
     pub mark: String,
     pub asked: Moment,
     pub timeout_s: u32,
+    /// It ends with its client, and so with the agent.
+    #[serde(default)]
+    pub stream: bool,
     /// It was given something to read.
     #[serde(default)]
     pub stdin: bool,
@@ -156,6 +159,7 @@ mod tests {
             mark: "7/9".to_owned(),
             asked: ok(Moment::now()),
             timeout_s: 60,
+            stream: false,
             stdin: false,
             runs: false,
             end: None,

@@ -406,7 +406,11 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
     let commands = exec.table();
     // Where the shims write a process down for a moment: see `containerd.service`.
     let handed_over = config.containerd_socket.parent().into_iter().chain([Path::new("/tmp")]).map(Path::to_owned);
-    let exec = exec.serve(runtime.clone(), registry.clone(), handed_over.collect());
+    let console = {
+        let shared = shared.clone();
+        Arc::new(move || shared.client())
+    };
+    let exec = exec.serve(runtime.clone(), registry.clone(), console, handed_over.collect());
     let services = Services {
         storage: storage.clone(),
         usage: UsageMonitor::spawn(storage, VOLUME_USAGE_INTERVAL),

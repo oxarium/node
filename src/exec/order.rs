@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zeroize::Zeroizing;
 
+use crate::runtime::Window;
 use crate::secret::Secret;
 use crate::validate::{ValidationError, check_env_key, parse_uuid};
 
@@ -41,9 +42,12 @@ pub struct Command {
     /// Variables beside those of the container, or in their place.
     pub env: Vec<(String, Secret)>,
     pub stdin: Option<Input>,
+    /// Not for one with a stream.
     pub timeout_s: u32,
     /// Its input and output go through a connection of their own.
     pub stream: bool,
+    /// Only with a stream: the terminal that it runs in.
+    pub terminal: Option<Window>,
 }
 
 /// What a command reads. It never prints, and is zeroed when dropped.
@@ -57,6 +61,10 @@ impl Input {
 
     pub fn expose(&self) -> &[u8] {
         &self.0
+    }
+
+    pub fn expose_mut(&mut self) -> &mut [u8] {
+        &mut self.0
     }
 }
 
@@ -123,7 +131,30 @@ fn command(params: &Value) -> Result<Command, String> {
             None => return wrong("stream", "be true or false"),
         },
     };
-    Ok(Command { instance_id, words, env, stdin, timeout_s, stream })
+    let terminal = match field("terminal") {
+        None => None,
+        Some(size) => match window(size) {
+            Some(window) => Some(window),
+            None => return wrong("terminal", "have cols and rows from 1 to 10000"),
+        },
+    };
+    // One without a stream has no client who sits in front of it, and one with a stream reads what that one types.
+    if terminal.is_some() && !stream {
+        return wrong("terminal", "be null without a stream");
+    }
+    if stdin.is_some() && stream {
+        return wrong("stdin", "be null with a stream");
+    }
+    Ok(Command { instance_id, words, env, stdin, timeout_s, stream, terminal })
+}
+
+/// The size of a terminal, as the control plane writes it.
+pub fn window(size: &Value) -> Option<Window> {
+    let length = |name: &str| {
+        let length = u16::try_from(size.get(name)?.as_u64()?).ok()?;
+        (1..=10_000).contains(&length).then_some(length)
+    };
+    Some(Window { cols: length("cols")?, rows: length("rows")? })
 }
 
 fn words(list: &Value) -> Option<Vec<String>> {
@@ -198,7 +229,33 @@ mod tests {
         });
         let command = order(&blank).command.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((command.words, command.env.len(), command.stdin), (None, 0, None));
-        assert_eq!((command.timeout_s, command.stream), (DEFAULT_TIMEOUT_S, true));
+        assert_eq!((command.timeout_s, command.stream, command.terminal), (DEFAULT_TIMEOUT_S, true, None));
+    }
+
+    #[test]
+    fn a_shell_in_a_terminal() {
+        let of = |more: Value| {
+            let mut params = json!({ "instance_id": APP, "command": null, "terminal": { "cols": 120, "rows": 40 } });
+            if let (Some(params), Some(more)) = (params.as_object_mut(), more.as_object()) {
+                params.extend(more.clone());
+            }
+            order(&params).command.map(|command| command.terminal)
+        };
+        assert_eq!(of(json!({ "stream": true })), Ok(Some(Window { cols: 120, rows: 40 })));
+        assert!(of(json!({ "stream": false })).is_err_and(|why| why.starts_with("params.terminal must")));
+        let typed = json!({ "stream": true, "stdin": BASE64.encode(b"hunter2") });
+        assert!(of(typed).is_err_and(|why| why.starts_with("params.stdin must") && !why.contains("hunter2")));
+        for size in [
+            json!({ "cols": 0, "rows": 1 }),
+            json!({ "cols": 1, "rows": 10_001 }),
+            json!({ "cols": 80 }),
+            json!([80, 24]),
+        ] {
+            assert!(
+                of(json!({ "stream": true, "terminal": size }))
+                    .is_err_and(|why| why.starts_with("params.terminal must"))
+            );
+        }
     }
 
     #[test]

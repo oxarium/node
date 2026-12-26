@@ -1,6 +1,7 @@
 //! What a command writes and reads. It goes through named pipes in a folder of its own below the
-//! agent's run folder, which is in memory. The last 64 KiB of each stream stay there until the
-//! control plane has them: an agent that takes over finds what the one before it had read.
+//! agent's run folder, which is in memory. Without a client in front of it the last 64 KiB of each
+//! stream stay there until the control plane has them: an agent that takes over finds what the one
+//! before it had read.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -25,12 +26,13 @@ const PIECE: usize = 16 * 1024;
 const BURST: u64 = 256 * 1024;
 const PAUSE: Duration = Duration::from_millis(8);
 /// When a command has ended its children may still hold the pipes. Read on until nothing comes for
-/// this long. Who writes without end is read for this long too, and
-const QUIET: Duration = Duration::from_millis(500);
+/// this long, which is also what a shim may need on a busy server. Who writes without end is read for
+/// this long too, and
+pub const QUIET: Duration = Duration::from_secs(2);
 /// until none of it can be the command's own: more than the pipes and the shim hold.
-const LEFT: u64 = 1024 * 1024;
+pub const LEFT: u64 = 1024 * 1024;
 /// But no longer than this.
-const REST: Duration = Duration::from_secs(5);
+pub const REST: Duration = Duration::from_secs(5);
 /// How long the shim may take to open its end of the pipe that a command reads from.
 const OPENS: Duration = Duration::from_secs(5);
 
@@ -62,13 +64,14 @@ impl Folder {
         entries.filter_map(|entry| Some((entry.file_name().into_string().ok()?, Self(entry.path())))).collect()
     }
 
-    /// Anew, with its pipes.
-    pub fn make(&self, stdin: bool) -> io::Result<()> {
+    /// Anew, with its pipes: `stdin` if there is something to read, `stderr` unless it is written into
+    /// the other one, as in a terminal.
+    pub fn make(&self, stdin: bool, stderr: bool) -> io::Result<()> {
         self.remove()?;
         DirBuilder::new().recursive(true).mode(0o700).create(&self.0)?;
-        let pipes = if stdin { &["stdin", "stdout", "stderr"][..] } else { &["stdout", "stderr"][..] };
-        for name in pipes {
-            nix::unistd::mkfifo(&self.0.join(name), Mode::S_IRUSR | Mode::S_IWUSR)?;
+        let pipes = [(stdin, self.stdin()), (true, self.stdout()), (stderr, self.stderr())];
+        for (_, path) in pipes.iter().filter(|(wanted, _)| *wanted) {
+            nix::unistd::mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR)?;
         }
         Ok(())
     }
@@ -100,20 +103,23 @@ impl Folder {
         Ok(Kept { stdout, stderr, cut: more_out || more_err })
     }
 
-    /// Gives a command what it is to read. Its end comes with
-    /// [`crate::runtime::Processes::close_stdin`]: the shim holds the pipe open too.
-    pub async fn feed(&self, input: &Input) -> io::Result<()> {
+    /// Where a command reads from. Its end comes with [`crate::runtime::Processes::close_stdin`]: the
+    /// shim holds the pipe open too.
+    pub async fn input(&self) -> io::Result<pipe::Sender> {
         let since = Instant::now();
-        let mut pipe = loop {
+        loop {
             match pipe::OpenOptions::new().open_sender(self.stdin()) {
-                Ok(pipe) => break pipe,
                 Err(e) if e.raw_os_error() == Some(Errno::ENXIO as i32) && since.elapsed() < OPENS => {
                     sleep(Duration::from_millis(2)).await;
                 }
-                Err(e) => return Err(e),
+                opened => return opened,
             }
-        };
-        match pipe.write_all(input.expose()).await {
+        }
+    }
+
+    /// Gives a command all that it is to read.
+    pub async fn feed(&self, input: &Input) -> io::Result<()> {
+        match self.input().await?.write_all(input.expose()).await {
             // It has ended, or wants no more.
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
             written => written,
@@ -176,60 +182,110 @@ impl Tail {
     }
 }
 
-struct Stream {
-    /// `None`: it is at its end.
-    pipe: Option<pipe::Receiver>,
-    tail: Tail,
+/// The reading ends of what a command writes. They have to be there before it starts: its shim gives
+/// up on one that nobody reads from.
+pub struct Pipes {
+    /// `None`: it is at its end, or there is no second one.
+    ends: [Option<pipe::Receiver>; 2],
+    /// Not all of it can be read.
+    pub lost: bool,
 }
 
-impl Stream {
-    fn open(path: PathBuf) -> io::Result<Self> {
-        Ok(Self { pipe: Some(pipe::OpenOptions::new().open_receiver(&path)?), tail: Tail::open(path)? })
+impl Pipes {
+    pub fn open(folder: &Folder) -> io::Result<Self> {
+        let open = |path: PathBuf| pipe::OpenOptions::new().open_receiver(path);
+        let stdout = open(folder.stdout())?;
+        let stderr = match open(folder.stderr()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            opened => Some(opened?),
+        };
+        Ok(Self { ends: [Some(stdout), stderr], lost: false })
     }
 
-    /// Whether nobody could write to it any more, at some moment before this one.
-    async fn readable(&self) -> bool {
-        match &self.pipe {
-            // An error is found when it is read.
-            Some(pipe) => pipe.ready(Interest::READABLE).await.is_ok_and(|ready| ready.is_read_closed()),
-            None => std::future::pending().await,
+    /// For a command whose pipes cannot be opened any more.
+    pub fn none() -> Self {
+        Self { ends: [None, None], lost: true }
+    }
+
+    /// What comes next, behind `free` bytes of room, and from which of the two. `None`: both are at
+    /// their end. Only for a command that has started: before that a pipe looks as if it were at its
+    /// end. Nothing is lost when it is dropped.
+    pub async fn next(&mut self, free: usize, most: usize) -> Option<(usize, Vec<u8>)> {
+        loop {
+            let [out, err] = &self.ends;
+            if out.is_none() && err.is_none() {
+                return None;
+            }
+            let (which, closed) = tokio::select! {
+                closed = readable(out) => (0, closed),
+                closed = readable(err) => (1, closed),
+            };
+            let mut bytes = vec![0; free + most];
+            match self.ends[which].as_ref().map(|end| end.try_read(&mut bytes[free..])) {
+                Some(Ok(n)) if n > 0 => {
+                    bytes.truncate(free + n);
+                    return Some((which, bytes));
+                }
+                Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if closed {
+                        self.anew(which);
+                    }
+                }
+                _ => self.ends[which] = None,
+            }
         }
     }
 
     /// Whoever wrote had closed the pipe, and then somebody opened it. For tokio the first is final:
     /// it would never wait for this pipe again. So it gets to know it anew.
-    fn anew(&mut self) -> io::Result<()> {
-        if let Some(pipe) = self.pipe.take() {
-            self.pipe = Some(pipe::Receiver::from_owned_fd(pipe.into_nonblocking_fd()?)?);
+    fn anew(&mut self, which: usize) {
+        let end = self.ends[which].take().and_then(|end| end.into_nonblocking_fd().ok());
+        self.ends[which] = end.and_then(|end| pipe::Receiver::from_owned_fd(end).ok());
+        self.lost |= self.ends[which].is_none();
+    }
+
+    /// Reads on, slowly, and keeps nothing of it: so a command that writes can end.
+    pub async fn drain(&mut self) {
+        while self.next(0, PIECE).await.is_some() {
+            sleep(PAUSE).await;
         }
-        Ok(())
     }
 }
 
-/// The reading end of both streams. It has to be there before a command starts: its shim gives up
-/// on one that nobody reads from.
+/// Whether nobody could write to it any more, at some moment before this one.
+async fn readable(end: &Option<pipe::Receiver>) -> bool {
+    match end {
+        // An error is found when it is read.
+        Some(end) => end.ready(Interest::READABLE).await.is_ok_and(|ready| ready.is_read_closed()),
+        None => std::future::pending().await,
+    }
+}
+
+/// What a command writes, of which the last bytes are kept.
 pub struct Output {
-    streams: [Stream; 2],
-    buffer: Vec<u8>,
+    folder: Folder,
+    pipes: Pipes,
+    tails: [Option<Tail>; 2],
     /// So many bytes so far, and at how many it pauses.
     read: u64,
     pause: u64,
     /// Something could not be kept.
-    pub lost: bool,
+    lost: bool,
 }
 
 impl Output {
-    pub fn open(folder: &Folder) -> io::Result<Self> {
-        let streams = [Stream::open(folder.stdout())?, Stream::open(folder.stderr())?];
-        Ok(Self { streams, buffer: Vec::new(), read: 0, pause: BURST, lost: false })
+    pub fn new(folder: Folder, pipes: Pipes) -> Self {
+        Self { folder, pipes, tails: [None, None], read: 0, pause: BURST, lost: false }
     }
 
-    /// Reads until both streams are at their end. Only for a command that has started: before that a
-    /// pipe looks as if it were at its end.
+    /// Whether some of it is missing.
+    pub fn lost(&self) -> bool {
+        self.lost || self.pipes.lost
+    }
+
+    /// Reads until both streams are at their end.
     pub async fn read(&mut self) {
         while self.piece().await {}
-        // It may be long until the command ends.
-        self.buffer = Vec::new();
     }
 
     /// Reads what an ended command has left in the pipes.
@@ -249,31 +305,22 @@ impl Output {
             sleep(PAUSE).await;
             self.pause = self.read + BURST;
         }
-        let [out, err] = &mut self.streams;
-        if out.pipe.is_none() && err.pipe.is_none() {
-            return false;
-        }
-        let (stream, closed) = tokio::select! {
-            closed = out.readable() => (out, closed),
-            closed = err.readable() => (err, closed),
-        };
-        self.buffer.resize(PIECE, 0);
-        match stream.pipe.as_ref().map(|pipe| pipe.try_read(&mut self.buffer)) {
-            Some(Ok(n)) if n > 0 => {
-                self.read += n as u64;
-                if !self.lost && stream.tail.add(&self.buffer[..n]).is_err() {
-                    // Read on all the same: the command waits when nobody does.
-                    self.lost = true;
-                }
-            }
-            Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
-                if closed && stream.anew().is_err() {
-                    self.lost = true;
-                }
-            }
-            _ => stream.pipe = None,
-        }
+        let Some((which, bytes)) = self.pipes.next(0, PIECE).await else { return false };
+        self.read += bytes.len() as u64;
+        // What cannot be kept is read all the same: the command waits when nobody does.
+        self.lost = self.lost || self.keep(which, &bytes).is_err();
         true
+    }
+
+    fn keep(&mut self, which: usize, bytes: &[u8]) -> io::Result<()> {
+        let tail = match &mut self.tails[which] {
+            Some(tail) => tail,
+            none => {
+                let pipe = if which == 0 { self.folder.stdout() } else { self.folder.stderr() };
+                none.insert(Tail::open(pipe)?)
+            }
+        };
+        tail.add(bytes)
     }
 }
 
@@ -298,12 +345,16 @@ mod tests {
         Folder::of(dir.path(), "0193aaaa-0000-7000-8000-000000000001")
     }
 
+    fn output(folder: &Folder) -> Output {
+        Output::new(folder.clone(), ok(Pipes::open(folder)))
+    }
+
     #[tokio::test]
     async fn both_streams_are_read_to_their_end() {
         let dir = ok(tempfile::tempdir());
         let folder = folder(&dir);
-        ok(folder.make(false));
-        let mut output = ok(Output::open(&folder));
+        ok(folder.make(false, true));
+        let mut output = output(&folder);
         let mut child = shell(&folder, "echo out; echo err >&2; printf more");
         output.read().await;
         ok(child.wait());
@@ -319,8 +370,8 @@ mod tests {
     async fn the_last_bytes_of_a_long_stream_are_kept() {
         let dir = ok(tempfile::tempdir());
         let folder = folder(&dir);
-        ok(folder.make(false));
-        let mut output = ok(Output::open(&folder));
+        ok(folder.make(false, true));
+        let mut output = output(&folder);
         let mut child = shell(&folder, "seq 1 100000; printf end >&2");
         output.read().await;
         ok(child.wait());
@@ -351,13 +402,13 @@ mod tests {
     async fn children_that_hold_the_pipes_do_not_hold_the_answer() {
         let dir = ok(tempfile::tempdir());
         let folder = folder(&dir);
-        ok(folder.make(false));
-        let mut output = ok(Output::open(&folder));
+        ok(folder.make(false, true));
+        let mut output = output(&folder);
         let mut child = shell(&folder, "echo out; sleep 30 & echo $!");
         ok(child.wait());
         let began = Instant::now();
         output.rest().await;
-        assert!(began.elapsed() < Duration::from_secs(3));
+        assert!(began.elapsed() < REST);
         let kept = String::from_utf8(ok(folder.kept()).stdout).unwrap_or_default();
         let sleeper = kept.strip_prefix("out\n").unwrap_or_default().trim().to_owned();
         assert!(sleeper.parse::<u32>().is_ok(), "{kept}");
@@ -368,8 +419,8 @@ mod tests {
     async fn children_that_write_without_end_do_not_hold_it_either() {
         let dir = ok(tempfile::tempdir());
         let folder = folder(&dir);
-        ok(folder.make(false));
-        let mut output = ok(Output::open(&folder));
+        ok(folder.make(false, true));
+        let mut output = output(&folder);
         let mut child = shell(&folder, "yes & echo done >&2");
         ok(child.wait());
         let began = Instant::now();
@@ -379,7 +430,7 @@ mod tests {
             began.elapsed()
         };
         let ((), others) = tokio::join!(output.rest(), others);
-        assert!(others < Duration::from_millis(400) && began.elapsed() < Duration::from_secs(3), "{others:?}");
+        assert!(others < Duration::from_millis(400) && began.elapsed() < REST, "{others:?}");
         let kept = ok(folder.kept());
         assert_eq!((kept.stdout.len(), kept.stderr.as_slice(), kept.cut), (KEPT, &b"done\n"[..], true));
         // Without a reader `yes` ends by itself.
@@ -389,8 +440,8 @@ mod tests {
     async fn a_pipe_that_was_closed_once_is_read_on() {
         let dir = ok(tempfile::tempdir());
         let folder = folder(&dir);
-        ok(folder.make(false));
-        let mut output = ok(Output::open(&folder));
+        ok(folder.make(false, true));
+        let mut output = output(&folder);
         // Somebody only looks whether it is read.
         for pipe in [folder.stdout(), folder.stderr()] {
             drop(ok(OpenOptions::new().write(true).open(pipe)));
@@ -411,8 +462,8 @@ mod tests {
     async fn a_command_gets_what_it_is_to_read() {
         let dir = ok(tempfile::tempdir());
         let folder = folder(&dir);
-        ok(folder.make(true));
-        let mut output = ok(Output::open(&folder));
+        ok(folder.make(true, true));
+        let mut output = output(&folder);
         let read = |path: PathBuf| ok(OpenOptions::new().read(true).write(true).open(path));
         let write = |path: PathBuf| ok(OpenOptions::new().write(true).open(path));
         // It stops reading before the end: that is no failure.

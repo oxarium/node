@@ -2,6 +2,9 @@
 //!
 //! It runs at most once. So its start is noted before it is asked for, what may have run is never
 //! started again, and its end is noted before the runtime forgets it.
+//!
+//! One without a stream goes on when the agent ends, for as long as it has time. One with a stream
+//! ends with its client: it is told so by SIGHUP, as whoever sat at a terminal that is gone.
 
 use std::future::pending;
 use std::io;
@@ -9,23 +12,27 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use super::Console;
 use super::journal::{End, How, Journal, Moment, Note, Notes, Word};
 use super::order::{Command, Input};
-use super::output::Output;
+use super::output::{Output, Pipes};
+use super::stream::{self, Side};
 use super::table::Table;
 use crate::app::{AppView, Phase, Using, WakeHandle};
+use crate::protocol::client::Line;
 use crate::protocol::types::InstanceState;
-use crate::runtime::{ExecProcess, NotStarted, ProcessId, Processes, RuntimeError, StartError, TaskStatus};
+use crate::runtime::{ExecProcess, NotStarted, ProcessId, Processes, RuntimeError, StartError, TaskStatus, Window};
 use crate::secret::redact;
 use crate::wake::{Registry, Target};
 
+const SIGHUP: u32 = 1;
 const SIGTERM: u32 = 15;
 const SIGKILL: u32 = 9;
-/// What a command has after SIGTERM to end by itself, and what the kernel has after SIGKILL before
-/// the end of its time is told without it.
+/// What a command has after the first signal to end by itself, and what the kernel has after SIGKILL
+/// before the end of its time is told without it.
 const GRACE: Duration = Duration::from_secs(5);
 const GONE: Duration = Duration::from_secs(10);
 /// The runtime starts a process first and then gives up on one of whose output nobody reads, after
@@ -49,17 +56,14 @@ pub struct Context<R> {
     pub registry: Registry,
     pub journal: Journal,
     pub table: Arc<Table>,
+    pub console: Console,
 }
 
 /// A process that has started.
 struct Started {
     process: ProcessId,
     mark: String,
-    /// When its time is over.
-    until: Instant,
-    /// `None`: what it writes is lost.
-    output: Option<Output>,
-    input: Option<Input>,
+    pipes: Pipes,
     /// Its instance does not sleep meanwhile.
     using: Option<Using>,
 }
@@ -87,19 +91,31 @@ impl Drop for Open<'_> {
 }
 
 /// Runs a command that has a place in the table. `until`: when it has to have started.
-pub async fn run<R: Processes>(ctx: Arc<Context<R>>, id: String, command: Command, until: Instant) {
+pub async fn run<R: Processes>(ctx: Arc<Context<R>>, id: String, mut command: Command, until: Instant) {
     let _open = Open(&ctx.table, &id);
-    let instance_id = command.instance_id.clone();
     let work = async {
-        let Some(handle) = known(&ctx.registry, &instance_id, until).await else {
-            return refuse(&ctx, &id, Refused(Word::NotRunning, None)).await;
-        };
-        match start(&ctx, &id, &handle, command, until).await {
+        let mut line = None;
+        match begin(&ctx, &id, &command, &mut line, until).await {
             Ok(started) => {
-                tracing::info!(operation = %id, instance = %instance_id, "a command has started");
-                follow(&ctx, &id, started).await;
+                tracing::info!(operation = %id, instance = %command.instance_id, "a command has started");
+                let time = Duration::from_secs(command.timeout_s.into());
+                let (input, terminal) = (command.stdin.take(), command.terminal);
+                // With its variables.
+                drop(command);
+                match line {
+                    Some(line) => converse(&ctx, &id, started, line, terminal).await,
+                    None => follow(&ctx, &id, started, input, Instant::now() + time).await,
+                }
             }
-            Err(refused) => refuse(&ctx, &id, refused).await,
+            Err(refused) => {
+                let word = refused.0;
+                let told = async {
+                    if let Some(line) = line {
+                        stream::refuse(line, word).await;
+                    }
+                };
+                tokio::join!(refuse(&ctx, &id, refused), told);
+            }
         }
     };
     tokio::pin!(work);
@@ -121,23 +137,29 @@ pub async fn go_on<R: Processes>(ctx: Arc<Context<R>>, id: String, note: Note) {
     }
     // Before anything is asked: the runtime may wait for somebody who reads, and until then it
     // answers nothing about this process.
-    let mut output = Output::open(&ctx.table.folder(&id)).ok();
+    let folder = ctx.table.folder(&id);
+    let pipes = Pipes::open(&folder).unwrap_or_else(|_| Pipes::none());
     let instance = known(&ctx.registry, &note.instance_id, Instant::now() + KNOWN).await;
     let using = instance.map(|instance| instance.uses.enter());
     let found = find(&ctx, &note, &process).await;
     tracing::info!(operation = %id, instance = %note.instance_id, found = ?found, "going on with a command");
     match found {
         Found::Runs(left) => {
-            let until = Instant::now() + left;
-            let started = Started { process, mark: note.mark, until, output, input: None, using };
-            follow(&ctx, &id, started).await;
+            let started = Started { process, mark: note.mark, pipes, using };
+            if note.stream {
+                // Its client was gone with the agent.
+                hang_up(&ctx, &id, started).await;
+            } else {
+                follow(&ctx, &id, started, None, Instant::now() + left).await;
+            }
         }
         Found::Ended(how) => {
-            if let Some(output) = &mut output {
-                output.rest().await;
+            if !note.stream {
+                Output::new(folder, pipes).rest().await;
             }
-            drop((output, using));
-            finish(&ctx, &id, process, End { how, cut: true }).await;
+            drop(using);
+            finish(&ctx, &id, &process, End { how, cut: true }, note.stream).await;
+            forget(&ctx, &process).await;
         }
         Found::Refused(word) => refuse(&ctx, &id, Refused(word, Some(process))).await,
     }
@@ -242,19 +264,69 @@ async fn place(registry: &Registry, handle: &WakeHandle, view: &mut watch::Recei
     }
 }
 
+/// Starts a command, for one with a stream after its client is there: that one is in `line` then,
+/// also when the command has not started.
+async fn begin<R: Processes>(
+    ctx: &Context<R>,
+    id: &str,
+    command: &Command,
+    line: &mut Option<Line>,
+    until: Instant,
+) -> Result<Started, Refused> {
+    let handle = known(&ctx.registry, &command.instance_id, until).await.ok_or(Word::NotRunning)?;
+    // Before the instance is looked at: it does not doze off any more then.
+    let using = handle.uses.enter();
+    if command.stream {
+        meet(ctx, id, &handle, line, until).await?;
+    }
+    start(ctx, id, &handle, command, using, until).await
+}
+
+/// Reaches the client of a command, and wakes the instance meanwhile.
+async fn meet<R: Processes>(
+    ctx: &Context<R>,
+    id: &str,
+    handle: &WakeHandle,
+    line: &mut Option<Line>,
+    until: Instant,
+) -> Result<(), Word> {
+    let mut view = handle.view.clone();
+    let opens = stream::open(&ctx.console, &ctx.table, id, until);
+    let wakes = timeout_at(until, place(&ctx.registry, handle, &mut view));
+    tokio::pin!(opens, wakes);
+    let mut awake = false;
+    while !awake || line.is_none() {
+        let other_side = line.as_ref().map(|line| &line.other_side);
+        let leaves = async {
+            match other_side {
+                Some(client) => client.leaves().await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            opened = opens.as_mut(), if line.is_none() => *line = Some(opened.ok_or(Word::NotStarted)?),
+            ready = wakes.as_mut(), if !awake => {
+                ready.ok().flatten().ok_or(Word::NotRunning)?;
+                awake = true;
+            }
+            // It did not want to wait for so long.
+            () = leaves => return Err(Word::NotStarted),
+        }
+    }
+    Ok(())
+}
+
 async fn start<R: Processes>(
     ctx: &Context<R>,
     id: &str,
     handle: &WakeHandle,
-    mut command: Command,
+    command: &Command,
+    using: Using,
     until: Instant,
 ) -> Result<Started, Refused> {
-    // Before the instance is looked at: it does not doze off any more then.
-    let using = handle.uses.enter();
     let mut view = handle.view.clone();
-    let shell = command.words.is_none();
-    let programs = match command.words.take() {
-        Some(words) => vec![words],
+    let programs = match &command.words {
+        Some(words) => vec![words.clone()],
         None => vec![vec!["bash".to_owned()], vec!["sh".to_owned()]],
     };
     let process = |container_id: &str| ProcessId { container_id: container_id.to_owned(), exec_id: id.to_owned() };
@@ -280,17 +352,12 @@ async fn start<R: Processes>(
                     return Err(word.into());
                 }
                 let process = process(&container_id);
-                let begun = begin(ctx, id, &process, &mark, args, &command, until).await;
-                let e = match begun {
-                    Ok(output) => {
-                        let until = Instant::now() + Duration::from_secs(command.timeout_s.into());
-                        let input = command.stdin.take();
-                        return Ok(Started { process, mark, until, output: Some(output), input, using: Some(using) });
-                    }
+                let e = match start_one(ctx, id, &process, &mark, args, command, until).await {
+                    Ok(pipes) => return Ok(Started { process, mark, pipes, using: Some(using) }),
                     Err(e) => e,
                 };
                 if e.reason != NotStarted::NoProgram {
-                    let text = without_secrets(&e.text, &command);
+                    let text = without_secrets(&e.text, command);
                     tracing::warn!(operation = %id, reason = ?e.reason, error = %text, "a command did not start");
                 }
                 match e.reason {
@@ -305,7 +372,7 @@ async fn start<R: Processes>(
                     }
                 }
             }
-            let word = if shell { Word::NoShell } else { Word::NotFound };
+            let word = if command.words.is_none() { Word::NoShell } else { Word::NotFound };
             return Err(word.into());
         }
         // The container has ended, and its instance does not know yet.
@@ -319,7 +386,7 @@ async fn start<R: Processes>(
 
 /// Notes that the start is asked for, and asks for it. After an error there is no process, unless it
 /// may have run.
-async fn begin<R: Processes>(
+async fn start_one<R: Processes>(
     ctx: &Context<R>,
     id: &str,
     process: &ProcessId,
@@ -327,11 +394,12 @@ async fn begin<R: Processes>(
     args: &[String],
     command: &Command,
     until: Instant,
-) -> Result<Output, StartError> {
+) -> Result<Pipes, StartError> {
     let failed = |e: io::Error| StartError::new(NotStarted::Failed, e.to_string());
     let folder = ctx.table.folder(id);
-    folder.make(command.stdin.is_some()).map_err(failed)?;
-    let output = Output::open(&folder).map_err(failed)?;
+    let reads = command.stream || command.stdin.is_some();
+    folder.make(reads, command.terminal.is_none()).map_err(failed)?;
+    let pipes = Pipes::open(&folder).map_err(failed)?;
     let (key, note) = (
         id.to_owned(),
         Note {
@@ -340,6 +408,7 @@ async fn begin<R: Processes>(
             mark: mark.to_owned(),
             asked: Moment::now().map_err(failed)?,
             timeout_s: command.timeout_s,
+            stream: command.stream,
             stdin: command.stdin.is_some(),
             runs: false,
             end: None,
@@ -349,20 +418,20 @@ async fn begin<R: Processes>(
     let what = ExecProcess {
         args: args.to_vec(),
         env: command.env.clone(),
-        stdin: command.stdin.is_some().then(|| folder.stdin()),
+        stdin: reads.then(|| folder.stdin()),
         stdout: folder.stdout(),
         stderr: folder.stderr(),
-        terminal: None,
+        terminal: command.terminal,
     };
     if let Err(e) = ctx.runtime.make_process(process, &what).await {
         return Err(undo(ctx, process, e).await);
     }
-    let Err(e) = ctx.runtime.start_process(process, &args[0], until).await else { return Ok(output) };
+    let Err(e) = ctx.runtime.start_process(process, &args[0], until).await else { return Ok(pipes) };
     if e.reason == NotStarted::Unknown {
         // Perhaps only the answer was lost.
         let state = timeout(LOST, ctx.runtime.process_state(process)).await;
         if matches!(state, Ok(Ok(Some(TaskStatus::Running | TaskStatus::Paused)))) {
-            return Ok(output);
+            return Ok(pipes);
         }
     }
     Err(undo(ctx, process, e).await)
@@ -379,17 +448,16 @@ async fn undo<R: Processes>(ctx: &Context<R>, process: &ProcessId, e: StartError
     }
 }
 
-/// Follows a process to its end, and tells it.
-async fn follow<R: Processes>(ctx: &Context<R>, id: &str, started: Started) {
-    let Started { process, mark, until, mut output, input, using } = started;
+/// Follows a process to its end, or to that of its time, and tells it with the last of its output.
+async fn follow<R: Processes>(ctx: &Context<R>, id: &str, started: Started, input: Option<Input>, until: Instant) {
+    let Started { process, mark, pipes, using } = started;
+    let mut output = Output::new(ctx.table.folder(id), pipes);
     let end = {
         let ended = ends(ctx.runtime.as_ref(), &process, &mark);
         tokio::pin!(ended);
         let (how, gone) = {
             let reads = async {
-                if let Some(output) = &mut output {
-                    output.read().await;
-                }
+                output.read().await;
                 pending().await
             };
             let gets = async {
@@ -404,12 +472,8 @@ async fn follow<R: Processes>(ctx: &Context<R>, id: &str, started: Started) {
                 end = gets => end,
             }
         };
-        let mut cut = output.is_none();
-        if let Some(output) = &mut output {
-            output.rest().await;
-            cut |= output.lost;
-        }
-        let end = End { how, cut };
+        output.rest().await;
+        let end = End { how, cut: output.lost() };
         if !gone {
             // Not even SIGKILL has ended it so far. Its time is over all the same.
             ctx.table.end(id, end);
@@ -418,7 +482,70 @@ async fn follow<R: Processes>(ctx: &Context<R>, id: &str, started: Started) {
         end
     };
     drop((output, using));
-    finish(ctx, id, process, end).await;
+    finish(ctx, id, &process, end, false).await;
+    forget(ctx, &process).await;
+}
+
+/// Lets a process and the client who sits in front of it talk, until one of the two is gone.
+async fn converse<R: Processes>(
+    ctx: &Context<R>,
+    id: &str,
+    mut started: Started,
+    line: Line,
+    terminal: Option<Window>,
+) {
+    let (runtime, folder) = (&*ctx.runtime, ctx.table.folder(id));
+    {
+        let Started { process, mark, pipes, using } = &mut started;
+        let process = &*process;
+        let (tell, told) = oneshot::channel();
+        let talks = stream::talk(line, Side { runtime, process, folder: &folder, terminal }, pipes, told);
+        let runs = async {
+            sleep(SOON).await;
+            note_running(ctx, id).await;
+            pending::<()>().await;
+        };
+        tokio::pin!(talks);
+        tokio::select! {
+            how = ends(runtime, process, mark) => {
+                *using = None;
+                // The client gets the last of its output in its own time, and then hears the same.
+                let _ = tell.send(how);
+                tokio::join!(finish(ctx, id, process, End { how, cut: false }, true), talks);
+                return forget(ctx, process).await;
+            }
+            () = talks.as_mut() => {}
+            () = runs => {}
+        }
+    }
+    hang_up(ctx, id, started).await;
+}
+
+/// Ends a process whose client is gone.
+async fn hang_up<R: Processes>(ctx: &Context<R>, id: &str, started: Started) {
+    let Started { process, mark, mut pipes, using } = started;
+    let how = {
+        let ended = ends(ctx.runtime.as_ref(), &process, &mark);
+        tokio::pin!(ended);
+        let stops = async {
+            match stop(ctx.runtime.as_ref(), &process, SIGHUP, ended.as_mut()).await {
+                Some(how) => how,
+                None => ended.await,
+            }
+        };
+        // It may have something to say about it, and nobody hears it.
+        let reads = async {
+            pipes.drain().await;
+            pending().await
+        };
+        tokio::select! {
+            how = stops => how,
+            how = reads => how,
+        }
+    };
+    drop((pipes, using));
+    finish(ctx, id, &process, End { how, cut: false }, true).await;
+    forget(ctx, &process).await;
 }
 
 /// Gives a process what it is to read, and notes that it runs and has it. `false`: it did not get it.
@@ -432,12 +559,22 @@ async fn hand<R: Processes>(ctx: &Context<R>, id: &str, process: &ProcessId, inp
                 return false;
             }
             drop(input);
-            while let Err(RuntimeError::Unavailable(e)) = ctx.runtime.close_stdin(process).await {
-                tracing::debug!(operation = %id, error = %e, "cannot end the input of a command");
-                sleep(ASK_AGAIN).await;
-            }
+            close_input(ctx.runtime.as_ref(), process).await;
         }
     }
+    note_running(ctx, id).await;
+    true
+}
+
+/// Lets a process see the end of what it reads.
+pub(super) async fn close_input<R: Processes>(runtime: &R, process: &ProcessId) {
+    while let Err(RuntimeError::Unavailable(e)) = runtime.close_stdin(process).await {
+        tracing::debug!(operation = %process.exec_id, error = %e, "cannot end the input of a command");
+        sleep(ASK_AGAIN).await;
+    }
+}
+
+async fn note_running<R>(ctx: &Context<R>, id: &str) {
     let key = id.to_owned();
     let runs = move |notes: &mut Notes| {
         if let Some(note) = notes.get_mut(&key) {
@@ -447,21 +584,30 @@ async fn hand<R: Processes>(ctx: &Context<R>, id: &str, process: &ProcessId, inp
     if let Err(e) = ctx.journal.change(runs).await {
         tracing::warn!(operation = %id, error = %e, "cannot note that a command runs");
     }
-    true
 }
 
-/// Waits for the end of a process, for as long as it has. When its time is over it is asked to end,
-/// and then ended. The second one says whether it is gone.
+/// Waits for the end of a process, for as long as it has. When its time is over it is ended. The
+/// second one says whether it is gone.
 async fn in_time<R: Processes>(
     runtime: &R,
     process: &ProcessId,
     until: Instant,
     mut ends: Pin<&mut impl Future<Output = How>>,
 ) -> (How, bool) {
-    if let Ok(how) = timeout_at(until, ends.as_mut()).await {
-        return (how, true);
+    match timeout_at(until, ends.as_mut()).await {
+        Ok(how) => (how, true),
+        Err(_) => (How::Failed(Word::TimedOut), stop(runtime, process, SIGTERM, ends).await.is_some()),
     }
-    for (signal, time) in [(SIGTERM, GRACE), (SIGKILL, GONE)] {
+}
+
+/// Asks a process with `signal` to end, and ends it when it does not. `None`: it is still there.
+async fn stop<R: Processes>(
+    runtime: &R,
+    process: &ProcessId,
+    signal: u32,
+    mut ends: Pin<&mut impl Future<Output = How>>,
+) -> Option<How> {
+    for (signal, time) in [(signal, GRACE), (SIGKILL, GONE)] {
         let signalled = async {
             if let Err(e) = runtime.signal_process(process, signal).await {
                 tracing::warn!(operation = %process.exec_id, signal, error = %e, "cannot signal a command");
@@ -469,12 +615,12 @@ async fn in_time<R: Processes>(
             pending::<()>().await;
         };
         tokio::select! {
-            _ = ends.as_mut() => return (How::Failed(Word::TimedOut), true),
+            how = ends.as_mut() => return Some(how),
             () = signalled => {}
             () = sleep(time) => {}
         }
     }
-    (How::Failed(Word::TimedOut), false)
+    None
 }
 
 /// How a process ends that has started.
@@ -487,12 +633,16 @@ async fn ends<R: Processes>(runtime: &R, process: &ProcessId, mark: &str) -> How
             return How::ExitCode(code);
         }
         // A signal ended it, or the runtime has lost it. A container that is being ended takes it
-        // along, and one that has ended by itself is gone in a moment.
-        for _ in 0..20 {
+        // along, and one that has ended by itself is gone in a moment: that is what SIGKILL may mean,
+        // and a code without a signal.
+        let looks = if matches!(ended, Ok(code) if code != 128 && code != 128 + SIGKILL) { 1 } else { 20 };
+        for look in 0..looks {
+            if look > 0 {
+                sleep(Duration::from_millis(50)).await;
+            }
             if runtime.task_ends(&process.container_id, mark) {
                 return How::Failed(Word::ContainerEnded);
             }
-            sleep(Duration::from_millis(50)).await;
         }
         match ended {
             Ok(code) => return How::ExitCode(code),
@@ -504,10 +654,14 @@ async fn ends<R: Processes>(runtime: &R, process: &ProcessId, mark: &str) -> How
     }
 }
 
-/// Notes the end of a command that has run, tells it, and lets the runtime forget it.
-async fn finish<R: Processes>(ctx: &Context<R>, id: &str, process: ProcessId, end: End) {
+/// Notes the end of a command that has run, and tells it. After that the runtime may forget it.
+async fn finish<R: Processes>(ctx: &Context<R>, id: &str, process: &ProcessId, end: End, stream: bool) {
     if end.how == How::Failed(Word::UnknownEnd) {
-        return refuse(ctx, id, Refused(Word::UnknownEnd, Some(process))).await;
+        return refuse(ctx, id, Refused(Word::UnknownEnd, Some(process.clone()))).await;
+    }
+    if stream {
+        // Its client has the output, or nobody.
+        remove_folder(ctx, id);
     }
     let mut noted = note_end(ctx, id, end).await;
     ctx.table.end(id, end);
@@ -520,14 +674,11 @@ async fn finish<R: Processes>(ctx: &Context<R>, id: &str, process: ProcessId, en
         sleep(NOTE_AGAIN).await;
         noted = note_end(ctx, id, end).await;
     }
-    forget(ctx, &process).await;
 }
 
 /// Tells that a command has not run, or that nobody knows, and ends what there may be of it.
 async fn refuse<R: Processes>(ctx: &Context<R>, id: &str, Refused(word, process): Refused) {
-    if let Err(e) = ctx.table.folder(id).remove() {
-        tracing::warn!(operation = %id, error = %e, "cannot remove the folder of a command");
-    }
+    remove_folder(ctx, id);
     let end = End { how: How::Failed(word), cut: false };
     note_end(ctx, id, end).await;
     ctx.table.end(id, end);
@@ -537,6 +688,12 @@ async fn refuse<R: Processes>(ctx: &Context<R>, id: &str, Refused(word, process)
         let _ = timeout(GONE, ctx.runtime.wait_process(&process)).await;
         ctx.table.close(id);
         forget(ctx, &process).await;
+    }
+}
+
+fn remove_folder<R>(ctx: &Context<R>, id: &str) {
+    if let Err(e) = ctx.table.folder(id).remove() {
+        tracing::warn!(operation = %id, error = %e, "cannot remove the folder of a command");
     }
 }
 

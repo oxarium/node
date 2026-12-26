@@ -3,16 +3,18 @@
 //! An order comes with a desired state and starts only from one that has just come: it carries
 //! secrets, so it is not kept with the state on the disk. The command then runs beside the first
 //! process of the container, at most once, and does not need the agent: what it writes waits in
-//! pipes, and the agent after this one finds it by the operation's id.
+//! pipes, and the agent after this one finds it by the operation's id. Only one that a client sits in
+//! front of ends with the agent, as it ends with its client.
 //!
 //! Modules: [`order`] (what comes in), [`table`] (what is known, and what a report says of it),
-//! [`run`] (one command from its start to its end), [`output`] (its pipes), [`journal`] (what is
-//! noted of it on the disk).
+//! [`run`] (one command from its start to its end), [`output`] (its pipes), [`stream`] (its client),
+//! [`journal`] (what is noted of it on the disk).
 
 pub mod journal;
 pub mod order;
 pub mod output;
 pub mod run;
+pub mod stream;
 pub mod table;
 
 use std::os::unix::fs::MetadataExt;
@@ -29,6 +31,7 @@ use self::order::Order;
 use self::output::Folder;
 use self::run::Context;
 use self::table::{Fresh, Table};
+use crate::protocol::ControlPlane;
 use crate::runtime::Processes;
 use crate::state::StateDir;
 use crate::validate::{DesiredState, RunState};
@@ -40,6 +43,9 @@ const STARTS_WITHIN: Duration = Duration::from_secs(30);
 /// of its start. One that is this old was left there by a crash.
 const HANDED_OVER: [&str; 2] = ["runc-process", "runsc-process"];
 const LEFT: Duration = Duration::from_secs(60);
+
+/// The control plane, as it is to be spoken to at this moment: that changes with the certificate.
+pub type Console = Arc<dyn Fn() -> Arc<ControlPlane> + Send + Sync>;
 
 /// The part of the agent that runs commands.
 pub struct Exec {
@@ -72,10 +78,16 @@ impl Exec {
     }
 
     /// `handed_over`: the folders in which the shims write a process down.
-    pub async fn serve<R: Processes>(self, runtime: Arc<R>, registry: Registry, handed_over: Vec<PathBuf>) {
+    pub async fn serve<R: Processes>(
+        self,
+        runtime: Arc<R>,
+        registry: Registry,
+        console: Console,
+        handed_over: Vec<PathBuf>,
+    ) {
         let _ = tokio::task::spawn_blocking(move || handed_over.iter().for_each(|folder| remove_left(folder))).await;
         let Self { table, journal, left } = self;
-        let ctx = Arc::new(Context { runtime, registry, journal, table });
+        let ctx = Arc::new(Context { runtime, registry, journal, table, console });
         let mut commands = JoinSet::new();
         for (id, note) in left {
             commands.spawn(run::go_on(ctx.clone(), id, note));
@@ -108,8 +120,6 @@ fn take<R: Processes>(ctx: &Arc<Context<R>>, Fresh { state, orders }: Fresh, com
                 tracing::warn!(operation = %id, why = %why, "a command that cannot be run");
                 Word::NotStarted
             }
-            // Not yet.
-            (_, Ok(command)) if command.stream => Word::NotStarted,
             (Some(until), Ok(command)) => match runs_commands(&state, &command.instance_id) {
                 Err(word) => word,
                 Ok(()) if ctx.table.admit(&id, &command.instance_id) => {
@@ -240,7 +250,7 @@ mod tests {
         let dir = ok(tempfile::tempdir());
         let state = ok(StateDir::open(dir.path().join("state")));
         let folder = Folder::of(dir.path(), "a");
-        ok(folder.make(false));
+        ok(folder.make(false, true));
         let exec = Exec::new(state, dir.path());
         assert!(!folder.exists() && exec.table().reports().is_empty());
     }

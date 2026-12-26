@@ -283,7 +283,7 @@ mod tests {
     fn with_output(table: &Table, id: &str, text: &str) {
         assert!(table.admit(id, "app"));
         let folder = table.folder(id);
-        ok(folder.make(false));
+        ok(folder.make(false, true));
         ok(std::fs::write(folder.stdout().with_extension("newer"), text));
     }
 
