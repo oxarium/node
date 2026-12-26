@@ -48,6 +48,8 @@ http = "1.6.0"
 http-body-util = "0.1.5"
 bytes = "1.12.2"
 tower-service = "0.3.3"
+# What a connection holds in the kernel: tokio has no setting for that.
+socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
 # TLS 1.2 is for buckets only, as in the console: a storage that has no newer one works for all backups.
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }

@@ -3,25 +3,34 @@
 //! Connections are pooled (one long-poll and one report request in flight
 //! at most), bodies are capped at 1 MiB in both directions, and every
 //! request has a deadline. Non-2xx answers are decoded as RFC 9457 problems
-//! so the caller can react to the contract's `code` values.
+//! so the caller can react to the contract's `code` values. Only the stream
+//! of a command has a connection of its own ([`Line`]).
 
 use std::convert::Infallible;
 use std::fmt;
+use std::io;
+use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Method, Request, StatusCode, Uri, header};
+use http::{Method, Request, Response, StatusCode, Uri, header};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Frame, SizeHint};
-use hyper_rustls::HttpsConnector;
+use http_body_util::{BodyExt, Empty, Full, Limited};
+use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::client::conn::http1;
+use hyper::upgrade::Upgraded;
+use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use socket2::SockRef;
+use tokio::io::Interest;
+use tokio::net::TcpStream;
+use tower_service::Service;
 
 use super::types::{
     JoinRequest, JoinResponse, LogChunkGrant, LogChunkRequest, Problem, RenewRequest, RenewResponse, Report,
@@ -40,6 +49,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Contract: one live-tail request lasts at most 55 s.
 pub const TAIL_REQUEST_S: u64 = 55;
 const TAIL_TIMEOUT: Duration = Duration::from_secs(TAIL_REQUEST_S + 15);
+/// For one try to open the stream of a command.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_PROTOCOL: &str = "oxarium-exec";
+/// As much of a stream waits in the kernel to be sent. It would be some MiB for a client that reads
+/// nothing, and all of it counts as the agent's memory.
+const STREAM_UNSENT: u32 = 128 * 1024;
 
 /// Request body of every client of the agent.
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -141,6 +156,15 @@ impl ApiError {
             _ => None,
         }
     }
+
+    /// Whether the same question may soon get another answer.
+    pub fn may_change(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::Timeout => true,
+            Self::Http { status, .. } => matches!(*status, 409 | 429 | 500..),
+            Self::InvalidUrl(_) | Self::Decode(_) => false,
+        }
+    }
 }
 
 /// Validated `https://host[:port][/prefix]` base URL.
@@ -183,10 +207,38 @@ impl ServerUrl {
     }
 }
 
+/// The connection of a command's stream, from the moment at which both sides have left HTTP.
+pub struct Line {
+    pub io: TokioIo<Upgraded>,
+    pub other_side: OtherSide,
+}
+
+/// A connection once more, to learn that its other side is gone while nobody reads from it.
+pub struct OtherSide(TcpStream);
+
+impl OtherSide {
+    pub fn of(connection: &TcpStream) -> io::Result<Self> {
+        TcpStream::from_std(connection.as_fd().try_clone_to_owned()?.into()).map(Self)
+    }
+
+    /// Returns when it has closed the connection, also if something that it sent before is still to
+    /// be read.
+    pub async fn leaves(&self) {
+        while let Ok(ready) = self.0.ready(Interest::READABLE).await {
+            if ready.is_read_closed() {
+                return;
+            }
+            // What has come is read elsewhere. From here on only something new counts.
+            let _ = self.0.try_io(Interest::READABLE, || io::Result::<()>::Err(io::ErrorKind::WouldBlock.into()));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ControlPlane {
     base: ServerUrl,
     client: Client<HttpsConnector<HttpConnector>, Body>,
+    streams: HttpsConnector<HttpConnector>,
 }
 
 impl fmt::Debug for ControlPlane {
@@ -202,17 +254,17 @@ impl ControlPlane {
         http.set_connect_timeout(Some(Duration::from_secs(10)));
         http.set_keepalive(Some(Duration::from_secs(30)));
         http.set_nodelay(true);
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_only()
-            .enable_http1()
-            .wrap_connector(http);
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(50))
             .pool_max_idle_per_host(2)
             .http1_max_buf_size(256 * 1024)
-            .build(https);
-        Self { base, client }
+            .build(over_tls(http.clone(), tls.clone()));
+        // A stream may be quiet for as long as its client likes. One that is gone without a word is
+        // noticed within a minute.
+        http.set_keepalive(Some(Duration::from_secs(25)));
+        http.set_keepalive_interval(Some(Duration::from_secs(10)));
+        http.set_keepalive_retries(Some(3));
+        Self { base, client, streams: over_tls(http, tls) }
     }
 
     pub fn base(&self) -> &ServerUrl {
@@ -257,27 +309,9 @@ impl ControlPlane {
         let request = builder.body(body).map_err(|e| ApiError::Transport(e.to_string()))?;
         let exchange = async {
             let response = self.client.request(request).await.map_err(|e| ApiError::Transport(error_chain(&e)))?;
-            let status = response.status();
-            let retry_after = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map(|s| Duration::from_secs(s.min(3600)));
-            let collected = Limited::new(response.into_body(), limit)
-                .collect()
-                .await
-                .map_err(|e| ApiError::Decode(format!("response body: {e}")))?;
-            Ok::<_, ApiError>((status, collected.to_bytes(), retry_after))
+            answer(response, limit).await
         };
-        let (status, bytes, retry_after) =
-            tokio::time::timeout(timeout, exchange).await.map_err(|_| ApiError::Timeout)??;
-        if status.is_success() {
-            return Ok((status, bytes));
-        }
-        let problem: Problem = serde_json::from_slice(&bytes).unwrap_or_default();
-        let code = problem.code.filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
-        Err(ApiError::Http { status: status.as_u16(), code, retry_after })
+        tokio::time::timeout(timeout, exchange).await.map_err(|_| ApiError::Timeout)?
     }
 
     async fn post_json<T: Serialize, R: DeserializeOwned>(&self, path: &str, body: &T) -> Result<R, ApiError> {
@@ -338,6 +372,70 @@ impl ControlPlane {
             .await
             .map(drop)
     }
+
+    /// `GET /agent/v1/streams/{operation_id}` (mTLS), on a connection of its own, which from `101` on
+    /// belongs to a command and its client. The operation id is a validated UUID.
+    pub async fn stream(&self, operation_id: &str) -> Result<Line, ApiError> {
+        let uri = self.base.endpoint(&format!("/agent/v1/streams/{operation_id}"))?;
+        let opens = open_line(self.streams.clone(), uri);
+        tokio::time::timeout(STREAM_TIMEOUT, opens).await.map_err(|_| ApiError::Timeout)?
+    }
+}
+
+fn over_tls(http: HttpConnector, tls: rustls::ClientConfig) -> HttpsConnector<HttpConnector> {
+    hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(tls).https_only().enable_http1().wrap_connector(http)
+}
+
+/// What a request was answered with, in at most `limit` bytes.
+async fn answer(response: Response<Incoming>, limit: usize) -> Result<(StatusCode, Bytes), ApiError> {
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.min(3600)));
+    let collected = Limited::new(response.into_body(), limit)
+        .collect()
+        .await
+        .map_err(|e| ApiError::Decode(format!("response body: {e}")))?;
+    let bytes = collected.to_bytes();
+    if status.is_success() {
+        return Ok((status, bytes));
+    }
+    let problem: Problem = serde_json::from_slice(&bytes).unwrap_or_default();
+    let code = problem.code.filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+    Err(ApiError::Http { status: status.as_u16(), code, retry_after })
+}
+
+async fn open_line(mut connector: HttpsConnector<HttpConnector>, uri: Uri) -> Result<Line, ApiError> {
+    let transport = |e: hyper::Error| ApiError::Transport(error_chain(&e));
+    let request = Request::get(uri.path())
+        .header(header::HOST, uri.authority().map_or("", |authority| authority.as_str()))
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, STREAM_PROTOCOL)
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| ApiError::Transport(e.to_string()))?;
+    let connects = async {
+        std::future::poll_fn(|cx| connector.poll_ready(cx)).await?;
+        connector.call(uri).await
+    };
+    let io = connects.await.map_err(|e| ApiError::Transport(error_chain(&*e)))?;
+    let tcp = match &io {
+        MaybeHttpsStream::Http(tcp) => tcp.inner(),
+        MaybeHttpsStream::Https(tls) => tls.inner().get_ref().0.inner().inner(),
+    };
+    let other_side = SockRef::from(tcp).set_tcp_notsent_lowat(STREAM_UNSENT).and_then(|()| OtherSide::of(tcp));
+    let other_side = other_side.map_err(|e| ApiError::Transport(e.to_string()))?;
+    let (mut sender, connection) = http1::handshake(io).await.map_err(transport)?;
+    tokio::spawn(connection.with_upgrades());
+    let mut response = sender.send_request(request).await.map_err(transport)?;
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let io = hyper::upgrade::on(&mut response).await.map_err(transport)?;
+        return Ok(Line { io: TokioIo::new(io), other_side });
+    }
+    let (status, _) = answer(response, MAX_BODY).await?;
+    Err(ApiError::Decode(format!("unexpected status {status}")))
 }
 
 /// Flattens an error and its sources into one line (hyper's top-level
@@ -358,6 +456,8 @@ fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
     use super::*;
 
     #[test]
@@ -386,5 +486,28 @@ mod tests {
         assert!(expired.needs_renewal());
         let token = ApiError::Http { status: 401, code: Some("join_token_invalid".into()), retry_after: None };
         assert!(token.is_token_invalid() && !token.needs_renewal());
+        let other = ApiError::Http { status: 409, code: Some("other_console".into()), retry_after: None };
+        let nobody = ApiError::Http { status: 404, code: Some("not_found".into()), retry_after: None };
+        assert!(other.may_change() && ApiError::Timeout.may_change() && !nobody.may_change());
+    }
+
+    #[tokio::test]
+    async fn the_other_side_leaves_while_nobody_reads() {
+        fn ok<T>(result: io::Result<T>) -> T {
+            result.unwrap_or_else(|e| panic!("{e}"))
+        }
+        let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let mut there = ok(TcpStream::connect(ok(listener.local_addr())).await);
+        let (here, _) = ok(listener.accept().await);
+        let other_side = ok(OtherSide::of(&here));
+        let soon = Duration::from_millis(100);
+        for text in [&b"one"[..], b"two"] {
+            ok(there.write_all(text).await);
+            assert!(tokio::time::timeout(soon, other_side.leaves()).await.is_err(), "it is there, and writes");
+        }
+        drop(there);
+        assert!(tokio::time::timeout(Duration::from_secs(5), other_side.leaves()).await.is_ok());
+        let mut unread = [0; 16];
+        assert_eq!(here.try_read(&mut unread).ok(), Some(6), "nothing of it was taken");
     }
 }
