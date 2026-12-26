@@ -29,8 +29,8 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 const LINE_COST: u64 = 16;
 /// The lines of an instance are written to its spool when they are this long.
 const PIECE: usize = 256 * 1024;
-/// Contract: a chunk is closed at 4 MiB. The spool is not compressed yet,
-/// so the chunk is never larger than that.
+/// Contract: a chunk is closed at 4 MiB. That is with its last piece, which
+/// is up to 2.5 MiB long where the lines are empty, and before compression.
 pub const MAX_SPOOL_BYTES: u64 = 4 * 1024 * 1024;
 /// What one tick reads of one file. A writer faster than this is far
 /// beyond the allowance: the rest is skipped unread.
