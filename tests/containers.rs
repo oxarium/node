@@ -1,0 +1,325 @@
+//! Containers of apps on a real kernel: the whole agent against the fake control plane, with
+//! containerd, gVisor and the CNI plugins as the installer pins them, and nftables.
+//!
+//! - a database's volume outlives its container: a new version finds the data, and an agent that
+//!   restarts finds the container;
+//! - an image that runs as a user of its own writes into a new volume.
+//!
+//! Needs root, cgroup v2, a containerd at `$OXA_TEST_CONTAINERD_SOCKET` whose PATH has runsc and
+//! its shim (`$OXA_TEST_SHIM_DIR`), the plugins in `$OXA_TEST_CNI_DIR`, and nft; ignored by
+//! default. CI runs it as root (`.github/workflows/ci.yml`, "gVisor on a real kernel"). The tests
+//! share the node's bridge and firewall: one after the other.
+
+mod common;
+
+use std::net::Ipv4Addr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oxarium_fakecp::{Handle, Options};
+use oxarium_node::agent::AgentError;
+use oxarium_node::agent::daemon::{Exit, run_with};
+use oxarium_node::agent::join::{JoinArgs, join};
+use oxarium_node::config::Config;
+use oxarium_node::identity::WireguardKey;
+use oxarium_node::network::NetworkDriver;
+use oxarium_node::network::host::HostNetwork;
+use oxarium_node::runtime::RuntimeDriver;
+use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
+use oxarium_node::state::StateDir;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+const MARIADB: &str =
+    "docker.io/library/mariadb:11@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8";
+const KUMA: &str =
+    "docker.io/louislam/uptime-kuma:2@sha256:d4cc60d8f4f2b103425ae4206ddbb2f2cc8f01b3280c7b9f9b4f1a5dc9eb279e";
+const N8N: &str = "docker.io/n8nio/n8n:latest@sha256:159f0a34add1ebc16dfc788997f2c2d7efafc505527ce735564245520df7d7b4";
+const MIB: u64 = 1 << 20;
+
+fn ok<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> T {
+    r.unwrap_or_else(|e| panic!("{what}: {e}"))
+}
+
+fn setting(name: &str, default: &str) -> PathBuf {
+    std::env::var_os(name).map_or_else(|| default.into(), Into::into)
+}
+
+/// The id of the `n`th thing of a kind.
+fn id(kind: &str, n: u8) -> String {
+    format!("0193{kind}-0000-7000-8000-0000000000{n:02x}")
+}
+
+/// An app's container; `n` tells it and its service from the others of a test.
+fn app(n: u8, generation: u64, image: &str, extra: &Value) -> Value {
+    let mut spec = json!({
+        "image": image,
+        "sandbox": "gvisor",
+        "env": {},
+        "resources": { "cpu_millis": 2000, "memory_bytes": 1024 * MIB },
+        "ports": [],
+        "health": null,
+        "restart": "always",
+        "stop_grace_s": 30,
+        "service": { "id": id("5555", n), "environment_id": id("eeee", 1), "kind": "worker" },
+        "isolation": { "group": id("eeee", 1), "ingress_from": [], "egress_routers": [] }
+    });
+    if let (Some(spec), Some(extra)) = (spec.as_object_mut(), extra.as_object()) {
+        spec.extend(extra.clone());
+    }
+    json!({ "id": id("aaaa", n), "workload_id": id("5555", n), "generation": generation, "kind": "container",
+            "desired_state": "running", "spec": spec })
+}
+
+fn tcp(port: u16) -> Value {
+    json!([{ "name": "main", "container_port": port, "protocol": "tcp" }])
+}
+
+fn volume(n: u8, path: &str) -> Value {
+    json!({ "id": id("cccc", n), "path": path })
+}
+
+struct Agent {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<Result<Exit, AgentError>>,
+}
+
+struct Node {
+    cp: Handle,
+    id: String,
+    config: Config,
+    runtime: Arc<Containerd>,
+    network: Arc<HostNetwork>,
+    agent: Agent,
+    _dir: tempfile::TempDir,
+}
+
+fn start_agent(config: &Config) -> (Arc<Containerd>, Arc<HostNetwork>, Agent) {
+    let runtime = ok(
+        Containerd::new(ContainerdConfig {
+            socket: config.containerd_socket.clone(),
+            namespace: config.containerd_namespace.clone(),
+            snapshotter: config.snapshotter.clone(),
+            log_dir: config.log_dir.clone(),
+            run_dir: config.run_dir.clone(),
+            shim_search_path: config.shim_search_path.clone(),
+            cgroup_root: "/sys/fs/cgroup".into(),
+            insecure_registries: Vec::new(),
+            registry_hosts_dir: None,
+            direct_runc: None,
+        }),
+        "containerd",
+    );
+    let state = ok(StateDir::open(&config.state_dir), "state");
+    let key = ok(state.read_limited(&state.wireguard_key_path(), 4096), "WireGuard key");
+    let key = ok(WireguardKey::from_base64(String::from_utf8_lossy(&key).trim()), "WireGuard key");
+    let public = key.public_bytes();
+    let network = ok(HostNetwork::new(&config.run_dir, &config.cni_bin_dir, &config.nft_binary, key, None), "network");
+    let (runtime, network) = (Arc::new(runtime), Arc::new(network));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(run_with(config.clone(), state, runtime.clone(), network.clone(), public, async {
+        let _ = stopped.await;
+    }));
+    (runtime, network, Agent { stop, task })
+}
+
+impl Node {
+    async fn start() -> Self {
+        common::init_logs();
+        let dir = ok(tempfile::tempdir(), "tempdir");
+        let at = |name: &str| dir.path().join(name);
+        let config = Config {
+            state_dir: at("state"),
+            run_dir: at("run"),
+            log_dir: at("log"),
+            storage_dir: at("volumes"),
+            build_dir: at("builds"),
+            disk_path: dir.path().to_path_buf(),
+            containerd_socket: setting("OXA_TEST_CONTAINERD_SOCKET", "/run/containerd/containerd.sock"),
+            containerd_namespace: "oxarium-containers-test".into(),
+            shim_search_path: vec![setting("OXA_TEST_SHIM_DIR", "/usr/local/bin")],
+            cni_bin_dir: setting("OXA_TEST_CNI_DIR", "/opt/cni/bin"),
+            advertise_address: Some(Ipv4Addr::LOCALHOST.into()),
+            wake_port: 0,
+            ..Config::default()
+        };
+        for sub in [&config.log_dir, &config.run_dir] {
+            ok(std::fs::create_dir_all(sub), "directory");
+        }
+        let options = Options { state_path: Some(at("cp.json")), report_interval_seconds: 1, ..Default::default() };
+        let cp = ok(oxarium_fakecp::start(options).await, "fake control plane");
+        let args = JoinArgs {
+            server: format!("https://127.0.0.1:{}", cp.agent_addr.port()),
+            token: cp.create_token("compute", 900),
+            ca_pin: cp.ca_pin.clone(),
+        };
+        let id = ok(join(&config, args).await, "join").node_id;
+        let (runtime, network, agent) = start_agent(&config);
+        assert!(runtime.sandbox_available(oxarium_node::validate::Sandbox::Gvisor), "no runsc shim");
+        Self { cp, id, config, runtime, network, agent, _dir: dir }
+    }
+
+    /// The agent ends and another one takes over what it left.
+    async fn restart(&mut self) {
+        let reports = self.cp.node(&self.id).map_or(0, |n| n.reports);
+        let (runtime, network, agent) = {
+            let (stop, _) = oneshot::channel();
+            let ended =
+                std::mem::replace(&mut self.agent, Agent { stop, task: tokio::spawn(async { Ok(Exit::Shutdown) }) });
+            let _ = ended.stop.send(());
+            let exit = ok(ok(ended.task.await, "the agent's task"), "the agent");
+            assert_eq!(exit, Exit::Shutdown);
+            start_agent(&self.config)
+        };
+        (self.runtime, self.network, self.agent) = (runtime, network, agent);
+        self.until("a report of the new agent", 30, || self.cp.node(&self.id).filter(|n| n.reports > reports + 1))
+            .await;
+    }
+
+    fn set(&self, instances: Vec<Value>) {
+        self.cp.set_instances(&self.id, instances);
+    }
+
+    fn reported(&self, list: &str, id: &str) -> Option<Value> {
+        let report = self.cp.node(&self.id)?.last_report?;
+        report[list].as_array()?.iter().find(|entry| entry["id"] == id).cloned()
+    }
+
+    /// Polls `check` until it has an answer. Without one it says what the agent knew last.
+    async fn until<T>(&self, what: &str, seconds: u64, check: impl Fn() -> Option<T>) -> T {
+        let began = Instant::now();
+        loop {
+            if let Some(found) = check() {
+                println!("{what}: after {} ms", began.elapsed().as_millis());
+                return found;
+            }
+            if began.elapsed() > Duration::from_secs(seconds) {
+                let report = self.cp.node(&self.id).and_then(|n| n.last_report).unwrap_or_default();
+                for entry in std::fs::read_dir(&self.config.log_dir).into_iter().flatten().flatten() {
+                    println!("== {}\n{}", entry.file_name().to_string_lossy(), last_lines(&entry.path(), 40));
+                }
+                let log = common::captured_logs();
+                let tail: Vec<&str> = log.lines().rev().take(60).collect();
+                println!("== agent\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+                panic!("{what}: not within {seconds} s; reported: {report:#}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Waits until instance `n` runs in this generation.
+    async fn running(&self, n: u8, generation: u64, seconds: u64) -> Value {
+        let id = id("aaaa", n);
+        self.until(&format!("instance {n} runs in generation {generation}"), seconds, || {
+            self.reported("instances", &id).filter(|i| i["generation"] == generation && i["state"] == "running")
+        })
+        .await
+    }
+
+    async fn pid(&self, n: u8) -> Option<u32> {
+        let id = id("aaaa", n);
+        let list = ok(self.runtime.list().await, "list");
+        list.into_iter().find(|w| w.key.instance_id == id && w.is_running())?.task.map(|t| t.pid)
+    }
+
+    /// Runs an operation and returns the message it failed with, if it did.
+    async fn operate(&self, n: u8, kind: &str, params: Value) -> Option<String> {
+        let id = id("dddd", n);
+        self.cp.set_operations(&self.id, vec![json!({ "id": id, "kind": kind, "params": params })]);
+        let done = self.until(kind, 60, || self.reported("operations", &id).filter(|o| o["state"] != "running")).await;
+        (done["state"] != "succeeded").then(|| done["message"].as_str().unwrap_or_default().to_owned())
+    }
+
+    fn data(&self, volume: u8) -> PathBuf {
+        self.config.storage_dir.join(id("cccc", volume)).join("data")
+    }
+
+    async fn end(self) {
+        self.set(vec![]);
+        self.until("everything is gone", 90, || {
+            let gone = std::fs::read_dir(self.config.run_dir.join("instances")).map_or(0, Iterator::count) == 0;
+            (gone && self.reported("instances", &id("aaaa", 1)).is_none()).then_some(())
+        })
+        .await;
+        let _ = self.agent.stop.send(());
+        let _ = self.agent.task.await;
+        ok(self.network.teardown().await, "teardown");
+        let left = ok(self.runtime.list().await, "list");
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+fn last_lines(path: &Path, count: usize) -> String {
+    let text = std::fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn a_database_finds_its_data_after_a_new_version_and_an_agent_restart() {
+    let mut node = Node::start().await;
+    let database = |generation, name: &str| {
+        app(
+            1,
+            generation,
+            MARIADB,
+            &json!({
+                "env": { "MARIADB_ROOT_PASSWORD": "for-this-test-only", "MARIADB_DATABASE": name },
+                "ports": tcp(3306),
+                "volumes": [volume(1, "/var/lib/mysql")]
+            }),
+        )
+    };
+    node.set(vec![database(1, "first")]);
+    node.running(1, 1, 300).await;
+    let data = node.data(1);
+    assert!(data.join("first").is_dir(), "the database of its first start");
+    let owner = ok(std::fs::metadata(&data), "volume");
+    assert_ne!(owner.uid(), 0, "the image's directory is the database user's, and the volume is as well");
+    let above = ok(std::fs::metadata(node.config.storage_dir.join(id("cccc", 1))), "volume");
+    assert_eq!((above.uid(), above.mode() & 0o777), (0, 0o700), "closed to everybody but root");
+
+    let pid = node.pid(1).await;
+    node.restart().await;
+    node.running(1, 1, 30).await;
+    assert_eq!((node.pid(1).await, pid.is_some()), (pid, true), "the container went on");
+
+    // It would make the other database only in an empty volume.
+    node.set(vec![database(2, "second")]);
+    node.running(1, 2, 120).await;
+    assert!(data.join("first").is_dir() && !data.join("second").exists(), "the data of the version before");
+
+    let id = json!({ "volume_id": id("cccc", 1) });
+    assert_eq!(node.operate(1, "volume.delete", id.clone()).await.as_deref(), Some("volume_attached"));
+    node.set(vec![]);
+    let instance = node.config.run_dir.join("instances");
+    node.until("the database is gone", 60, || {
+        (std::fs::read_dir(&instance).map_or(0, Iterator::count) == 0).then_some(())
+    })
+    .await;
+    assert_eq!(node.operate(2, "volume.delete", id).await, None);
+    assert!(!data.exists());
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn an_image_with_a_user_of_its_own_writes_into_a_new_volume() {
+    let node = Node::start().await;
+    let n8n = json!({ "ports": tcp(5678), "volumes": [volume(1, "/home/node/.n8n")] });
+    let kuma = json!({ "ports": tcp(3001), "volumes": [volume(2, "/app/data")] });
+    node.set(vec![app(1, 1, N8N, &n8n), app(2, 1, KUMA, &kuma)]);
+    node.running(1, 1, 600).await;
+    node.running(2, 1, 600).await;
+    // Its settings, which it could not keep in a directory of root's.
+    let settings = ok(std::fs::metadata(node.data(1).join("config")), "n8n's settings");
+    assert_eq!(settings.uid(), 1000);
+    assert_eq!(ok(std::fs::metadata(node.data(1)), "volume").uid(), 1000);
+    assert!(node.data(2).join("upload").is_dir());
+    node.end().await;
+}

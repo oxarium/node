@@ -125,8 +125,9 @@ jobs:
 
   # What the agent asks of a gVisor sandbox holds, read from the kernel: memory.oom.group and
   # oom_score_adj after a start, a stop of a sandbox that does not answer, the end of one that
-  # crawls at its memory limit. containerd and gVisor as the installer pins them, a containerd of
-  # their own (the runner's Docker is left alone); only the test binary runs under sudo.
+  # crawls at its memory limit; and the containers of apps, run by the whole agent: volumes.
+  # containerd, gVisor and the CNI plugins as the installer pins them, a containerd of their own
+  # (the runner's Docker is left alone); only the test binaries run under sudo.
   gvisor:
     name: gVisor on a real kernel
     runs-on: ubuntu-24.04
@@ -137,7 +138,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
-        run: cargo test --locked --test gvisor --no-run
+        run: cargo test --locked --test gvisor --test containers --no-run
       - name: containerd and gVisor
         run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
       - name: gVisor tests
@@ -146,6 +147,15 @@ jobs:
           OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
           OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
         run: cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture
+      - name: Containers of apps
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+          OXA_TEST_CNI_DIR: ${{ runner.temp }}/gvisor-runtime/cni
+        run: |
+          command -v nft >/dev/null || sudo apt-get install -y -qq --no-install-recommends nftables
+          cargo test --locked --test containers -- --ignored --test-threads=1 --nocapture
       - name: containerd's log
         if: ${{ failure() }}
         run: sudo tail -n 200 "$RUNNER_TEMP/gvisor-runtime/containerd.log"

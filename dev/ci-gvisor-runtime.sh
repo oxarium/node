@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# For the CI job "gVisor on a real kernel": containerd and gVisor in the versions the self-host
-# installer pins (read from it, checked by its sums), in DIR, and a containerd of their own with
-# its own root, state and socket (DIR/containerd.sock), so the runner's Docker is not touched.
+# For the CI job "gVisor on a real kernel": containerd, gVisor and the CNI plugins in the versions
+# the self-host installer pins (read from it, checked by its sums), in DIR, and a containerd of
+# their own with its own root, state and socket (DIR/containerd.sock), so the runner's Docker is
+# not touched.
 #
 #   sudo dev/ci-gvisor-runtime.sh DIR
 set -euo pipefail
@@ -13,11 +14,18 @@ containerd_version=$(pin CONTAINERD_VERSION)
 containerd_sha256=$(pin CONTAINERD_SHA256)
 gvisor_release=$(pin GVISOR_RELEASE)
 gvisor_sha512=$(pin GVISOR_SHA512)
-[ -n "$containerd_version" ] && [ -n "$gvisor_release" ] || { echo "no pins in $installer" >&2; exit 1; }
+cni_version=$(pin CNI_VERSION)
+cni_sha256=$(pin CNI_SHA256)
+[ -n "$containerd_version" ] && [ -n "$gvisor_release" ] && [ -n "$cni_version" ] ||
+  { echo "no pins in $installer" >&2; exit 1; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-install -d -m 0755 "$dir/bin"
+install -d -m 0755 "$dir/bin" "$dir/cni"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/cni.tgz" \
+  "https://github.com/containernetworking/plugins/releases/download/v$cni_version/cni-plugins-linux-amd64-v$cni_version.tgz"
+echo "$cni_sha256  $tmp/cni.tgz" | sha256sum -c -
+tar -C "$dir/cni" -xzf "$tmp/cni.tgz" ./bridge ./static ./loopback
 curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/containerd.tgz" \
   "https://github.com/containerd/containerd/releases/download/v$containerd_version/containerd-static-$containerd_version-linux-amd64.tar.gz"
 echo "$containerd_sha256  $tmp/containerd.tgz" | sha256sum -c -
