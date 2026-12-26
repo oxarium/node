@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use time::OffsetDateTime;
 
 use super::files::{MOUNT, PG_GID, PG_UID, PGDATA, WALG, WALG_CONFIG, walg_env};
@@ -175,7 +176,7 @@ pub fn refused_for_room(output: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-struct RawBackup {
+struct RawBackup<'a> {
     backup_name: String,
     #[serde(default, with = "time::serde::rfc3339::option")]
     start_time: Option<OffsetDateTime>,
@@ -185,16 +186,23 @@ struct RawBackup {
     compressed_size: Option<u64>,
     #[serde(default)]
     uncompressed_size: Option<u64>,
-    #[serde(default)]
-    user_data: Option<serde_json::Value>,
+    /// Any JSON: as it stands in the list.
+    #[serde(default, borrow)]
+    user_data: Option<&'a RawValue>,
+}
+
+/// The one member of a backup's user data that is used.
+#[derive(Deserialize)]
+struct UserData {
+    arch: String,
 }
 
 /// The architecture recorded in a backup's user data (`None` for backups
 /// taken before it was recorded, or anything that is not a plain name).
-fn recorded_arch(user_data: Option<&serde_json::Value>) -> Option<String> {
-    let arch = user_data?.get("arch")?.as_str()?;
+fn recorded_arch(user_data: Option<&RawValue>) -> Option<String> {
+    let UserData { arch } = serde_json::from_str(user_data?.get()).ok()?;
     let plain = !arch.is_empty() && arch.len() <= 32 && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    plain.then(|| arch.to_owned())
+    plain.then_some(arch)
 }
 
 /// `backup-list --json --detail` → newest first, at most `limit`.
@@ -204,12 +212,12 @@ pub fn parse_backup_list(stdout: &str, limit: usize) -> Result<Vec<BackupReport>
     if text.is_empty() || text == "null" {
         return Ok(Vec::new());
     }
-    let raw: Vec<RawBackup> = serde_json::from_str(text).map_err(|e| format!("backup-list: {e}"))?;
+    let raw: Vec<RawBackup<'_>> = serde_json::from_str(text).map_err(|e| format!("backup-list: {e}"))?;
     let mut out: Vec<BackupReport> = raw
         .into_iter()
         .filter(|b| super::spec::valid_backup_name(&b.backup_name))
         .filter_map(|b| {
-            let arch = recorded_arch(b.user_data.as_ref());
+            let arch = recorded_arch(b.user_data);
             Some(BackupReport {
                 arch,
                 name: b.backup_name,

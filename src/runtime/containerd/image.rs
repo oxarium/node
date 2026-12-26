@@ -1,8 +1,17 @@
 //! OCI / Docker image metadata: index → platform manifest → config, and the
 //! layer chain id that names the unpacked snapshot. Pure functions over
 //! bytes read from containerd's content store (bounded by the caller).
+//!
+//! Whoever made the image wrote them. Only the fields that are used are
+//! read, everything else is skipped where it stands, and of a list no more
+//! is held than its use needs: so they take about their own length in
+//! memory, whatever is in them.
+
+use std::fmt;
 
 use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 pub const MEDIA_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -31,14 +40,102 @@ pub struct Platform {
     pub variant: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct Index {
-    manifests: Vec<Descriptor>,
+impl Descriptor {
+    /// How well a manifest of an index fits this machine: an exact variant,
+    /// then none, then another one; `None` for one of another platform.
+    fn fit(&self, arch: &str) -> Option<u8> {
+        let platform = self.platform.as_ref().filter(|p| p.os == "linux" && p.architecture == arch)?;
+        if !valid_digest(&self.digest) {
+            return None;
+        }
+        Some(match platform.variant.as_deref() {
+            Some("v8") if arch == "arm64" => 2,
+            None => 1,
+            Some(_) => 0,
+        })
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct Manifest {
-    config: Descriptor,
+/// An index or a manifest: its three fields that are used, as they stand in it.
+#[derive(Deserialize)]
+struct Blob<'a> {
+    #[serde(rename = "mediaType", default, borrow)]
+    media_type: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    manifests: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    config: Option<&'a RawValue>,
+}
+
+/// The manifest of an index for `arch`. Of all its entries only the best so far is held.
+struct Choice<'a> {
+    arch: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for Choice<'_> {
+    type Value = Option<Descriptor>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Choice<'_> {
+    type Value = Option<Descriptor>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of manifests")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+        let mut best: Option<(u8, Descriptor)> = None;
+        while let Some(entry) = entries.next_element::<Descriptor>()? {
+            if let Some(fit) = entry.fit(self.arch)
+                && best.as_ref().is_none_or(|(so_far, _)| fit >= *so_far)
+            {
+                best = Some((fit, entry));
+            }
+        }
+        Ok(best.map(|(_, entry)| entry))
+    }
+}
+
+/// The layers' digests, up to the first that is none: `chain_id` refuses the image there.
+fn digests<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    struct Digests;
+
+    impl<'de> Visitor<'de> for Digests {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of digests")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut digests = Vec::new();
+            while let Some(digest) = entries.next_element::<String>()? {
+                let valid = valid_digest(&digest);
+                digests.push(digest);
+                if !valid {
+                    while entries.next_element::<IgnoredAny>()?.is_some() {}
+                    break;
+                }
+            }
+            Ok(digests)
+        }
+    }
+
+    deserializer.deserialize_seq(Digests)
+}
+
+/// The start of `text`, for an error message.
+pub(super) fn start(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+
+fn unreadable(what: &str, e: &serde_json::Error) -> String {
+    // The parser quotes what it did not expect.
+    format!("{what}: {}", start(&e.to_string()))
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -59,7 +156,7 @@ pub struct ProcessConfig {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 struct RootFs {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "digests")]
     diff_ids: Vec<String>,
 }
 
@@ -73,7 +170,7 @@ pub struct ImageConfig {
 
 impl ImageConfig {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(bytes).map_err(|e| format!("image config: {e}"))
+        serde_json::from_slice(bytes).map_err(|e| unreadable("image config", &e))
     }
 
     pub fn process(&self) -> ProcessConfig {
@@ -88,7 +185,7 @@ impl ImageConfig {
         let mut chain = String::new();
         for diff in &self.rootfs.diff_ids {
             if !valid_digest(diff) {
-                return Err(format!("invalid layer digest {diff:?}"));
+                return Err(format!("invalid layer digest {:?}", start(diff)));
             }
             chain = if chain.is_empty() {
                 diff.clone()
@@ -133,37 +230,21 @@ pub enum Resolved {
 /// Interprets an index or a manifest. Media types in the blob win over the
 /// descriptor's (some registries omit one of them).
 pub fn resolve_blob(media_type: &str, bytes: &[u8], arch: &str) -> Result<Resolved, String> {
-    let declared: Option<String> = serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .and_then(|v| v.get("mediaType").and_then(|m| m.as_str()).map(str::to_owned));
-    let media_type = declared.as_deref().unwrap_or(media_type);
-    let looks_like_index = is_index(media_type)
-        || serde_json::from_slice::<serde_json::Value>(bytes).ok().is_some_and(|v| v.get("manifests").is_some());
-    if looks_like_index {
-        let index: Index = serde_json::from_slice(bytes).map_err(|e| format!("image index: {e}"))?;
-        let wanted_variant = if arch == "arm64" { Some("v8") } else { None };
-        let choice = index
-            .manifests
-            .iter()
-            .filter(|m| valid_digest(&m.digest))
-            .filter(|m| m.platform.as_ref().is_some_and(|p| p.os == "linux" && p.architecture == arch))
-            .max_by_key(|m| {
-                let variant = m.platform.as_ref().and_then(|p| p.variant.as_deref());
-                // Prefer an exact variant, then no variant.
-                match (variant, wanted_variant) {
-                    (Some(v), Some(w)) if v == w => 2,
-                    (None, _) => 1,
-                    _ => 0,
-                }
-            })
-            .ok_or_else(|| format!("image has no linux/{arch} manifest"))?;
-        return Ok(Resolved::Manifest(choice.clone()));
+    let blob: Blob<'_> = serde_json::from_slice(bytes).map_err(|e| unreadable("image manifest", &e))?;
+    let declared: Option<String> = blob.media_type.and_then(|m| serde_json::from_str(m.get()).ok());
+    if is_index(declared.as_deref().unwrap_or(media_type)) || blob.manifests.is_some() {
+        let manifests = blob.manifests.ok_or("image index: it lists no manifests")?;
+        let choice = Choice { arch }
+            .deserialize(&mut serde_json::Deserializer::from_str(manifests.get()))
+            .map_err(|e| unreadable("image index", &e))?;
+        return choice.map(Resolved::Manifest).ok_or_else(|| format!("image has no linux/{arch} manifest"));
     }
-    let manifest: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("image manifest: {e}"))?;
-    if !valid_digest(&manifest.config.digest) {
+    let config = blob.config.ok_or("image manifest: it names no config")?;
+    let config: Descriptor = serde_json::from_str(config.get()).map_err(|e| unreadable("image manifest", &e))?;
+    if !valid_digest(&config.digest) {
         return Err("image manifest has an invalid config digest".to_owned());
     }
-    Ok(Resolved::Config(manifest.config))
+    Ok(Resolved::Config(config))
 }
 
 /// Parsed `User` of an image config.
@@ -264,6 +345,72 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&manifest).unwrap_or_default();
         assert!(matches!(resolve_blob("", &bytes, "amd64"), Ok(Resolved::Config(d)) if d.digest == D1));
+    }
+
+    /// Fields that nobody uses, in every place, with everything JSON knows.
+    #[test]
+    fn unknown_fields_are_skipped() {
+        let more = serde_json::json!([{ "a": [1, null, true, "x"], "b": { "c": {} } }, 1.5e300, "\u{1F600}", []]);
+        let descriptor = |digest: &str, platform: serde_json::Value| {
+            serde_json::json!({ "mediaType": MEDIA_OCI_MANIFEST, "digest": digest, "size": 1, "platform": platform,
+                                "annotations": more, "data": more, "urls": more, "artifactType": more })
+        };
+        let amd64 = serde_json::json!({ "architecture": "amd64", "os": "linux", "os.version": more, "features": more });
+        let other = serde_json::json!({ "architecture": "amd64", "os": "windows", "os.version": "10" });
+        let index = serde_json::json!({
+            "schemaVersion": more, "mediaType": MEDIA_OCI_INDEX, "annotations": more, "subject": more, "config": more,
+            "manifests": [descriptor(D1, other), descriptor(D2, amd64.clone()), descriptor("no digest", amd64.clone())],
+        });
+        match resolve_blob("", &serde_json::to_vec(&index).unwrap_or_default(), "amd64") {
+            Ok(Resolved::Manifest(d)) => assert_eq!((d.digest.as_str(), d.size), (D2, 1)),
+            found => panic!("{found:?}"),
+        }
+        let manifest = serde_json::json!({
+            "schemaVersion": 2, "mediaType": more, "config": descriptor(D1, amd64), "layers": more,
+            "annotations": more, "subject": more,
+        });
+        match resolve_blob(MEDIA_OCI_MANIFEST, &serde_json::to_vec(&manifest).unwrap_or_default(), "amd64") {
+            Ok(Resolved::Config(d)) => assert_eq!(d.digest, D1),
+            found => panic!("{found:?}"),
+        }
+        let config = serde_json::json!({
+            "architecture": more, "os": more, "history": more, "container_config": more, "created": more,
+            "config": { "User": "1000", "Env": ["A=b"], "Cmd": ["/x"], "Entrypoint": null, "WorkingDir": "/w",
+                        "Labels": more, "Volumes": more, "ExposedPorts": more, "Healthcheck": more },
+            "rootfs": { "type": more, "diff_ids": [D1], "base": more },
+        });
+        let config = ImageConfig::parse(&serde_json::to_vec(&config).unwrap_or_default());
+        let config = config.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.chain_id().ok().as_deref(), Some(D1));
+        let expected = ProcessConfig {
+            user: Some("1000".into()),
+            env: Some(vec!["A=b".into()]),
+            entrypoint: None,
+            cmd: Some(vec!["/x".into()]),
+            working_dir: Some("/w".into()),
+            stop_signal: None,
+        };
+        assert_eq!(config.process(), expected);
+    }
+
+    #[test]
+    fn what_is_missing_or_wrong_is_said_in_a_few_words() {
+        let said = |blob: serde_json::Value| {
+            let e = resolve_blob("", &serde_json::to_vec(&blob).unwrap_or_default(), "amd64").err().unwrap_or_default();
+            assert!(!e.is_empty() && e.len() < 400, "{} bytes", e.len());
+            e
+        };
+        assert_eq!(said(serde_json::json!({ "mediaType": MEDIA_OCI_INDEX })), "image index: it lists no manifests");
+        assert_eq!(said(serde_json::json!({ "layers": [] })), "image manifest: it names no config");
+        said(serde_json::json!([]));
+        let long = "x".repeat(1 << 20);
+        said(serde_json::json!({ "config": long }));
+        said(serde_json::json!({ "config": { "digest": D1, "size": long } }));
+        said(serde_json::json!({ "manifests": [{ "digest": 7 }] }));
+        let layers = serde_json::json!({ "rootfs": { "diff_ids": [D1, long, 7, {}] } });
+        let config = ImageConfig::parse(&serde_json::to_vec(&layers).unwrap_or_default());
+        let e = config.unwrap_or_else(|e| panic!("{e}")).chain_id().err().unwrap_or_default();
+        assert!(e.starts_with("invalid layer digest") && e.len() < 400, "{} bytes", e.len());
     }
 
     #[test]

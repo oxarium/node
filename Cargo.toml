@@ -76,7 +76,7 @@ nix = { version = "0.31.4", default-features = false, features = ["mount", "sche
 
 # Serialisation, config, observability.
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std", "raw_value"] }
 toml = { version = "0.9.8", default-features = false, features = ["parse", "serde", "std"] }
 time = { version = "0.3.55", default-features = false, features = ["std", "formatting", "parsing", "serde"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
