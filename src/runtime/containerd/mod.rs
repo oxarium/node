@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use prost::Message;
 use prost_types::Any;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -344,6 +345,7 @@ impl Containerd {
                     read.map_err(|e| RuntimeError::Other(format!("cannot read the image's user database: {e}")))?;
                 let (uid, default_gid) =
                     passwd.as_deref().and_then(|p| image::lookup_passwd(p, &user)).ok_or_else(|| {
+                        let user = image::start(&user);
                         RuntimeError::Invalid(format!("unknown_user: {user:?} is not in the image's /etc/passwd"))
                     })?;
                 let gid = match group {
@@ -353,7 +355,7 @@ impl Containerd {
                         Err(_) => groups
                             .as_deref()
                             .and_then(|db| image::lookup_group(db, &g))
-                            .ok_or_else(|| RuntimeError::Invalid(format!("unknown_group: {g:?}")))?,
+                            .ok_or_else(|| RuntimeError::Invalid(format!("unknown_group: {:?}", image::start(&g))))?,
                     },
                 };
                 Ok(spec::ProcessIdentity { uid, gid })
@@ -1275,17 +1277,44 @@ struct OomRules {
     group: bool,
 }
 
+/// The members of a spec that [`OomRules`] are in: the rest, an app's environment above all, is skipped.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OomSpec {
+    process: OomProcess,
+    linux: OomLinux,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OomProcess {
+    #[serde(rename = "oomScoreAdj")]
+    score_adj: Option<i32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OomLinux {
+    resources: OomResources,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OomResources {
+    unified: OomUnified,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OomUnified {
+    #[serde(rename = "memory.oom.group")]
+    group: Option<String>,
+}
+
 impl OomRules {
     fn of(spec: &[u8]) -> Self {
-        let Ok(spec) = serde_json::from_slice::<serde_json::Value>(spec) else { return Self::default() };
-        Self {
-            score_adj: spec
-                .pointer("/process/oomScoreAdj")
-                .and_then(serde_json::Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok()),
-            group: spec.pointer("/linux/resources/unified/memory.oom.group").and_then(serde_json::Value::as_str)
-                == Some("1"),
-        }
+        let OomSpec { process, linux } = serde_json::from_slice(spec).unwrap_or_default();
+        Self { score_adj: process.score_adj, group: linux.resources.unified.group.as_deref() == Some("1") }
     }
 }
 
