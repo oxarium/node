@@ -9,28 +9,34 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::os::fd::AsFd;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::future::select_ok;
 use http::{Method, Request, Response, StatusCode, Uri, header};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::client::conn::http1;
 use hyper::upgrade::Upgraded;
-use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use nix::sys::socket::{setsockopt, sockopt};
+use rustls_pki_types::ServerName;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use socket2::SockRef;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::Interest;
-use tokio::net::TcpStream;
-use tower_service::Service;
+use tokio::net::{TcpSocket, TcpStream, lookup_host};
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_rustls::TlsConnector;
 
 use super::types::{
     JoinRequest, JoinResponse, LogChunkGrant, LogChunkRequest, Problem, RenewRequest, RenewResponse, Report,
@@ -55,6 +61,14 @@ const STREAM_PROTOCOL: &str = "oxarium-exec";
 /// As much of a stream waits in the kernel to be sent. It would be some MiB for a client that reads
 /// nothing, and all of it counts as the agent's memory.
 const STREAM_UNSENT: u32 = 128 * 1024;
+/// So much may wait there to be read, by a command that reads nothing; the kernel makes it twice as
+/// much. By itself it goes up to 6 MiB for each stream, or 32 with Linux 7.0. With less than this a
+/// line of 30 ms is slower than it was.
+const STREAM_UNREAD: usize = 2 * 1024 * 1024;
+/// As many streams have that at a time, and the others a quarter.
+static WIDE: Semaphore = Semaphore::const_new(4);
+/// A host may have several addresses. The next one is tried so long after the one before.
+const NEXT_ADDRESS: Duration = Duration::from_millis(300);
 
 /// Request body of every client of the agent.
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -211,6 +225,8 @@ impl ServerUrl {
 pub struct Line {
     pub io: TokioIo<Upgraded>,
     pub other_side: OtherSide,
+    /// Its place among the wide ones, for as long as it is there.
+    _wide: Option<SemaphorePermit<'static>>,
 }
 
 /// A connection once more, to learn that its other side is gone while nobody reads from it.
@@ -238,7 +254,7 @@ impl OtherSide {
 pub struct ControlPlane {
     base: ServerUrl,
     client: Client<HttpsConnector<HttpConnector>, Body>,
-    streams: HttpsConnector<HttpConnector>,
+    streams: TlsConnector,
 }
 
 impl fmt::Debug for ControlPlane {
@@ -258,13 +274,8 @@ impl ControlPlane {
             .pool_idle_timeout(Duration::from_secs(50))
             .pool_max_idle_per_host(2)
             .http1_max_buf_size(256 * 1024)
-            .build(over_tls(http.clone(), tls.clone()));
-        // A stream may be quiet for as long as its client likes. One that is gone without a word is
-        // noticed within a minute.
-        http.set_keepalive(Some(Duration::from_secs(25)));
-        http.set_keepalive_interval(Some(Duration::from_secs(10)));
-        http.set_keepalive_retries(Some(3));
-        Self { base, client, streams: over_tls(http, tls) }
+            .build(over_tls(http, tls.clone()));
+        Self { base, client, streams: Arc::new(tls).into() }
     }
 
     pub fn base(&self) -> &ServerUrl {
@@ -377,7 +388,7 @@ impl ControlPlane {
     /// belongs to a command and its client. The operation id is a validated UUID.
     pub async fn stream(&self, operation_id: &str) -> Result<Line, ApiError> {
         let uri = self.base.endpoint(&format!("/agent/v1/streams/{operation_id}"))?;
-        let opens = open_line(self.streams.clone(), uri);
+        let opens = open_line(&self.streams, uri);
         tokio::time::timeout(STREAM_TIMEOUT, opens).await.map_err(|_| ApiError::Timeout)?
     }
 }
@@ -408,31 +419,62 @@ async fn answer(response: Response<Incoming>, limit: usize) -> Result<(StatusCod
     Err(ApiError::Http { status: status.as_u16(), code, retry_after })
 }
 
-async fn open_line(mut connector: HttpsConnector<HttpConnector>, uri: Uri) -> Result<Line, ApiError> {
+/// How much a new stream may leave unread, and its place if it is a wide one.
+fn unread() -> (usize, Option<SemaphorePermit<'static>>) {
+    let wide = WIDE.try_acquire().ok();
+    (if wide.is_some() { STREAM_UNREAD } else { STREAM_UNREAD / 4 }, wide)
+}
+
+/// A connection for a stream, to the first address of the host that answers.
+async fn connect(host: &str, port: u16, unread: usize) -> io::Result<TcpStream> {
+    let addresses = (0..).zip(lookup_host((host, port)).await?);
+    let tries: Vec<_> = addresses.map(|(nth, address)| Box::pin(reach(address, NEXT_ADDRESS * nth, unread))).collect();
+    if tries.is_empty() {
+        return Err(io::ErrorKind::HostUnreachable.into());
+    }
+    Ok(select_ok(tries).await?.0)
+}
+
+async fn reach(address: SocketAddr, later: Duration, unread: usize) -> io::Result<TcpStream> {
+    tokio::time::sleep(later).await;
+    let socket = if address.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    socket.set_nodelay(true)?;
+    let options = SockRef::from(&socket);
+    options.set_tcp_notsent_lowat(STREAM_UNSENT)?;
+    // Before it connects: how much may ever be on its way is settled with that. Only somebody who may
+    // set up the network gets more than the system's limit, which as a rule is lower than ours.
+    if setsockopt(&socket, sockopt::RcvBufForce, &unread).is_err() {
+        options.set_recv_buffer_size(unread)?;
+    }
+    // A stream may be quiet for as long as its client likes. One that is gone without a word is
+    // noticed within a minute.
+    let quiet = TcpKeepalive::new().with_time(Duration::from_secs(25));
+    options.set_tcp_keepalive(&quiet.with_interval(Duration::from_secs(10)).with_retries(3))?;
+    socket.connect(address).await
+}
+
+async fn open_line(tls: &TlsConnector, uri: Uri) -> Result<Line, ApiError> {
     let transport = |e: hyper::Error| ApiError::Transport(error_chain(&e));
+    let unreachable = |e: io::Error| ApiError::Transport(error_chain(&e));
     let request = Request::get(uri.path())
         .header(header::HOST, uri.authority().map_or("", |authority| authority.as_str()))
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, STREAM_PROTOCOL)
         .body(Empty::<Bytes>::new())
         .map_err(|e| ApiError::Transport(e.to_string()))?;
-    let connects = async {
-        std::future::poll_fn(|cx| connector.poll_ready(cx)).await?;
-        connector.call(uri).await
-    };
-    let io = connects.await.map_err(|e| ApiError::Transport(error_chain(&*e)))?;
-    let tcp = match &io {
-        MaybeHttpsStream::Http(tcp) => tcp.inner(),
-        MaybeHttpsStream::Https(tls) => tls.inner().get_ref().0.inner().inner(),
-    };
-    let other_side = SockRef::from(tcp).set_tcp_notsent_lowat(STREAM_UNSENT).and_then(|()| OtherSide::of(tcp));
-    let other_side = other_side.map_err(|e| ApiError::Transport(e.to_string()))?;
+    // An IPv6 address stands in brackets there.
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
+    let (unread, wide) = unread();
+    let tcp = connect(host, uri.port_u16().unwrap_or(443), unread).await.map_err(unreachable)?;
+    let other_side = OtherSide::of(&tcp).map_err(unreachable)?;
+    let io = TokioIo::new(tls.connect(name, tcp).await.map_err(unreachable)?);
     let (mut sender, connection) = http1::handshake(io).await.map_err(transport)?;
     tokio::spawn(connection.with_upgrades());
     let mut response = sender.send_request(request).await.map_err(transport)?;
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let io = hyper::upgrade::on(&mut response).await.map_err(transport)?;
-        return Ok(Line { io: TokioIo::new(io), other_side });
+        return Ok(Line { io: TokioIo::new(io), other_side, _wide: wide });
     }
     let (status, _) = answer(response, MAX_BODY).await?;
     Err(ApiError::Decode(format!("unexpected status {status}")))
@@ -491,11 +533,29 @@ mod tests {
         assert!(other.may_change() && ApiError::Timeout.may_change() && !nobody.may_change());
     }
 
+    fn ok<T>(result: io::Result<T>) -> T {
+        result.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[tokio::test]
+    async fn a_few_streams_may_leave_more_unread_than_the_others() {
+        let mut streams: Vec<_> = std::iter::repeat_with(unread).take(6).collect();
+        let may = |streams: &[(usize, _)]| streams.iter().map(|(bytes, _)| bytes >> 10).collect::<Vec<_>>();
+        assert_eq!(may(&streams), [2048, 2048, 2048, 2048, 512, 512]);
+        streams.remove(1);
+        streams.push(unread());
+        assert_eq!(may(&streams), [2048, 2048, 2048, 512, 512, 2048]);
+
+        let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let port = ok(listener.local_addr()).port();
+        let tcp = ok(connect("127.0.0.1", port, 20_000).await);
+        assert_eq!(ok(SockRef::from(&tcp).recv_buffer_size()), 40_000);
+        drop((tcp, listener));
+        assert!(connect("127.0.0.1", port, 20_000).await.is_err());
+    }
+
     #[tokio::test]
     async fn the_other_side_leaves_while_nobody_reads() {
-        fn ok<T>(result: io::Result<T>) -> T {
-            result.unwrap_or_else(|e| panic!("{e}"))
-        }
         let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
         let mut there = ok(TcpStream::connect(ok(listener.local_addr())).await);
         let (here, _) = ok(listener.accept().await);

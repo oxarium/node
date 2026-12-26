@@ -85,7 +85,7 @@ pub async fn refuse(line: Line, word: Word) {
 
 /// Lets the two talk until the client has left, or has heard all: `ended` says how the command ended.
 pub async fn talk<R: Processes>(line: Line, side: Side<'_, R>, pipes: &mut Pipes, ended: oneshot::Receiver<How>) {
-    let Line { io, other_side } = line;
+    let Line { io, other_side, .. } = line;
     let (from, to) = split(io);
     let (typed, input) = mpsc::channel(WAITING);
     let (size, sizes) = watch::channel(side.terminal);
