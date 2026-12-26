@@ -150,11 +150,13 @@ struct Ask<'a> {
 struct Failed {
     error: io::Error,
     again: bool,
+    /// There is no such object, whoever says so.
+    gone: bool,
 }
 
 impl Failed {
     fn now(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
-        Self { error: io::Error::other(error), again: true }
+        Self { error: io::Error::other(error), again: true, gone: false }
     }
 }
 
@@ -213,7 +215,8 @@ impl Bucket {
 
     /// One try.
     async fn once(&self, ask: &Ask<'_>) -> Result<Response<Incoming>, Failed> {
-        let request = self.request(ask).map_err(|error| Failed { error: io::Error::other(error), again: false })?;
+        let request = self.request(ask);
+        let request = request.map_err(|e| Failed { error: io::Error::other(e), again: false, gone: false })?;
         let long = QUIET + Duration::from_secs(ask.content.length() / SLOW);
         let answer = timeout(long, self.client.request(request)).await;
         let answer = answer.map_err(|_| Failed::now("no answer"))?.map_err(|e| Failed::now(told(&e)))?;
@@ -274,17 +277,20 @@ fn refusal(status: StatusCode, xml: &str) -> Failed {
         text.chars().filter(|c| !c.is_control()).take(200).collect::<String>()
     };
     let (code, message) = (say("Code"), say("Message"));
+    // A bucket that is not there is no missing object.
+    let gone = status == StatusCode::NOT_FOUND && code != "NoSuchBucket";
     let kind = match status {
         StatusCode::INSUFFICIENT_STORAGE => io::ErrorKind::StorageFull,
-        // A bucket that is not there is no missing object.
-        StatusCode::NOT_FOUND if code != "NoSuchBucket" => io::ErrorKind::NotFound,
+        // Without a word of S3 it comes from whatever stands before a storage that is just starting.
+        _ if gone && code.is_empty() => io::ErrorKind::Other,
+        _ if gone => io::ErrorKind::NotFound,
         StatusCode::RANGE_NOT_SATISFIABLE => io::ErrorKind::UnexpectedEof,
         StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS => io::ErrorKind::Other,
         status if status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED => io::ErrorKind::Other,
         _ => io::ErrorKind::PermissionDenied,
     };
     let text = [status.as_str(), &code, &message].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
-    Failed { error: io::Error::new(kind, text.join(" ")), again: kind == io::ErrorKind::Other }
+    Failed { error: io::Error::new(kind, text.join(" ")), again: kind == io::ErrorKind::Other, gone }
 }
 
 /// What stands between `<name>` and `</name>`, one after the other.
@@ -442,8 +448,11 @@ impl Store for Bucket {
         let one = async |name: &String| {
             let (query, content, sha256) = (String::new(), Content::Nothing, nothing());
             let ask = Ask { method: Method::DELETE, name: Some(name), query, range: None, content, sha256 };
-            let done = self.patiently(async || text(self.once(&ask).await?, REFUSAL).await.map(|_| ())).await;
-            done.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+            let done = self.patiently(async || match self.once(&ask).await {
+                Err(failed) if failed.gone => Ok(()),
+                answer => text(answer?, REFUSAL).await.map(|_| ()),
+            });
+            done.await
         };
         self.runtime.block_on(stream::iter(names).map(one).buffer_unordered(TOGETHER).try_collect::<()>())
     }
@@ -486,6 +495,7 @@ mod tests {
         assert_eq!((refused.error.kind(), refused.again), (io::ErrorKind::PermissionDenied, false));
         for (status, code, kind) in [
             (404, "NoSuchKey", io::ErrorKind::NotFound),
+            (404, "", io::ErrorKind::Other),
             (404, "NoSuchBucket", io::ErrorKind::PermissionDenied),
             (301, "PermanentRedirect", io::ErrorKind::PermissionDenied),
             (400, "AuthorizationHeaderMalformed", io::ErrorKind::PermissionDenied),

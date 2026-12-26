@@ -98,35 +98,50 @@ impl<'a> Fetch<'a> {
         })
     }
 
-    /// One request for neighbours in a pack.
+    fn pack(&self, piece: &Piece) -> &list::Pack {
+        &self.packs[piece.block.pack as usize - 1]
+    }
+
+    /// One request for neighbours in a pack. What is not as the list says is asked for once more: something
+    /// may have changed it on its way.
     fn request(&self, pieces: &[Piece], put: &Put<'_>, wrong: &Wrong<'_>) -> Result<(), Error> {
-        let Some(first) = pieces.first() else { return Ok(()) };
-        let pack = &self.packs[first.block.pack as usize - 1];
+        let mut left: Vec<&Piece> = pieces.iter().collect();
+        for _ in 0..2 {
+            left = self.once(&left, put)?;
+        }
+        let Some(first) = left.first() else { return Ok(()) };
+        wrong(Error::Damaged { object: self.pack(first).name.clone(), place: first.block.place.into() })
+    }
+
+    /// Answers with the pieces that are not as the list says.
+    fn once<'p>(&self, pieces: &[&'p Piece], put: &Put<'_>) -> Result<Vec<&'p Piece>, Error> {
+        let Some(first) = pieces.first() else { return Ok(Vec::new()) };
+        let pack = self.pack(first);
         let salt = <[u8; SALT]>::try_from(pack.salt.as_slice()).unwrap_or_default();
         let opener = Opener::with_salt(self.set.key, object::Kind::Pack, &pack.name, &salt)?;
         let from = u64::from(first.block.place);
-        let length = pieces.iter().map(end).max().unwrap_or(from) - from;
+        let length = pieces.iter().copied().map(end).max().unwrap_or(from) - from;
         let mut there = Vec::with_capacity(length as usize);
         match self.set.get(&pack.name, from, length as usize, &mut there) {
-            Err(e) if e.code() == "damaged" => return wrong(e),
+            Err(e) if e.is_damage() => return Ok(pieces.to_vec()),
             other => other?,
         }
         self.read.fetch_add(there.len() as u64, Ordering::Relaxed);
-        let (mut sealed, mut content) = (Vec::new(), Vec::new());
-        for piece in pieces {
+        let (mut sealed, mut content, mut left) = (Vec::new(), Vec::new(), Vec::new());
+        for &piece in pieces {
             let place = u64::from(piece.block.place);
-            let damaged = || Error::Damaged { object: pack.name.clone(), place };
             let part = (place - from) as usize..(end(piece) - from) as usize;
             sealed.clear();
             // Opened in a place of its own: two pieces may be the same block.
             sealed.extend_from_slice(there.get(part).unwrap_or_default());
             let opened = opener.open(place, false, &mut sealed, &mut content, piece.block.length as usize);
-            match opened.and_then(|()| if sha256(&content) == piece.block.sha256 { Ok(()) } else { Err(damaged()) }) {
-                Ok(()) => put(piece, &content)?,
-                Err(e) => wrong(e)?,
+            if opened.is_ok() && sha256(&content) == piece.block.sha256 {
+                put(piece, &content)?;
+            } else {
+                left.push(piece);
             }
         }
-        Ok(())
+        Ok(left)
     }
 }
 
