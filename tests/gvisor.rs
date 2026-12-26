@@ -9,6 +9,9 @@
 //!   (or killed by the kernel as a whole) and ended at once;
 //! - one that the kernel ended is deleted as soon as it is seen gone.
 //!
+//! And what the agent asks of this containerd: all containers are listed,
+//! however long their specs are together.
+//!
 //! Needs root, cgroup v2 and a containerd at `$OXA_TEST_CONTAINERD_SOCKET`
 //! whose PATH has runsc and its shim; ignored by default. CI runs it as root
 //! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), with the versions
@@ -94,6 +97,7 @@ impl Drop for Netns {
 struct Sandbox {
     runtime: Containerd,
     id: String,
+    request: CreateRequest,
     _netns: Netns,
     _dir: tempfile::TempDir,
 }
@@ -168,7 +172,7 @@ impl Sandbox {
         let began = Instant::now();
         ok(runtime.start(&id).await, "start");
         println!("{name}: start took {} ms", began.elapsed().as_millis());
-        Self { runtime, id, _netns: netns, _dir: dir }
+        Self { runtime, id, request, _netns: netns, _dir: dir }
     }
 
     fn cgroup(&self) -> PathBuf {
@@ -219,6 +223,38 @@ async fn a_sandbox_holds_to_its_spec_at_an_oom() {
     let began = Instant::now();
     ok(sandbox.runtime.stop(&sandbox.id, Duration::from_secs(5)).await, "stop");
     println!("rules: a plain stop took {} ms", began.elapsed().as_millis());
+    sandbox.remove().await;
+}
+
+/// containerd sends no answer of more than 16 MiB.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn every_container_is_listed_however_long_the_specs_are() {
+    let sandbox = Sandbox::start("list", SLEEP, 128 * MIB).await;
+    let mut request = sandbox.request.clone();
+    request.spec.env.insert("LONG".into(), "x".repeat(1 << 20));
+    let mut ids = vec![sandbox.id.clone()];
+    for i in 0..17 {
+        request.key = WorkloadKey::new(format!("0193dddd-0000-7000-8001-{i:012x}"), 1);
+        let id = request.key.container_id();
+        // One of an earlier run that did not end.
+        let _ = sandbox.runtime.remove(&id, Duration::from_secs(1)).await;
+        ok(sandbox.runtime.create(&request).await, "create");
+        ids.push(id);
+    }
+    let began = Instant::now();
+    let listed = sandbox.runtime.list().await;
+    println!("list: {} containers took {} ms", ids.len(), began.elapsed().as_millis());
+    for id in &ids[1..] {
+        ok(sandbox.runtime.remove(id, Duration::from_secs(1)).await, "remove");
+    }
+    let listed = ok(listed, "list");
+    let running: Vec<&str> = listed.iter().filter(|w| w.is_running()).map(|w| w.container_id.as_str()).collect();
+    assert_eq!(running, [sandbox.id.as_str()]);
+    let mut found: Vec<String> = listed.into_iter().map(|w| w.container_id).collect();
+    found.sort();
+    ids.sort();
+    assert_eq!(found, ids);
     sandbox.remove().await;
 }
 
