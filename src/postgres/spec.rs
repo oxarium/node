@@ -26,6 +26,8 @@ const MAX_SETTINGS: usize = 32;
 const MAX_INGRESS: usize = 64;
 const MAX_PROJECTS: usize = 256;
 const MAX_GRANTS: usize = 256;
+const MAX_APPS: usize = 256;
+const MAX_APP_CONNECTIONS: u32 = 1000;
 
 fn invalid(msg: impl Into<String>) -> ValidationError {
     ValidationError(msg.into())
@@ -37,6 +39,9 @@ pub use crate::secret::Secret;
 pub enum DbKind {
     Project,
     Workspace,
+    /// The one Postgres of a workspace's apps (contract `apps.md` "Managed services"): a role and a
+    /// database for each app beside `main`, which nobody is sent to.
+    Apps,
 }
 
 /// The tenant roles of every database.
@@ -90,6 +95,20 @@ impl Extension {
             _ => return None,
         })
     }
+}
+
+/// One app's role and database in an instance of the kind `apps`; both have this name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppDatabase {
+    /// `^a_[a-z0-9]{8}$`
+    pub name: String,
+    pub verifier: Secret,
+    /// How many sessions the role may have at once.
+    pub connections: u32,
+    /// Created by the agent, for those that the role may not create itself.
+    pub extensions: Vec<Extension>,
+    /// No login and no sessions; the database stays.
+    pub locked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,6 +302,9 @@ pub struct PostgresSpec {
     /// The Data API in this database (`docs/data-api.md`); project databases only. `None`:
     /// off, both logins `NOLOGIN`.
     pub data_api: Option<DataApiSpec>,
+    /// `Some` for the kind `apps`, sorted by name. An app's database that is not in here is locked
+    /// and kept.
+    pub apps: Option<Vec<AppDatabase>>,
 }
 
 /// `data_api` of a project database's spec (`fleet-protocol.md`, "Data API in a project's
@@ -344,6 +366,7 @@ impl PostgresSpec {
             out.push(api.authenticator.expose());
             out.push(api.service.expose());
         }
+        out.extend(self.apps.iter().flatten().map(|a| a.verifier.expose()));
         out.retain(|s| !s.is_empty());
         out
     }
@@ -380,6 +403,20 @@ struct RawSpec {
     init: RawInit,
     #[serde(default)]
     data_api: Option<RawDataApi>,
+    #[serde(default)]
+    apps: Option<Vec<RawApp>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawApp {
+    name: String,
+    verifier: String,
+    connections: u64,
+    #[serde(default)]
+    extensions: Vec<String>,
+    #[serde(default)]
+    locked: bool,
 }
 
 #[derive(Deserialize)]
@@ -505,6 +542,11 @@ pub fn valid_ref(s: &str) -> bool {
 pub fn valid_project_role(s: &str) -> bool {
     s.strip_prefix("project_")
         .is_some_and(|r| (1..=54).contains(&r.len()) && all_bytes(r, |b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// `^a_[a-z0-9]{8}$`: an app's role and its database.
+pub fn valid_app_name(s: &str) -> bool {
+    s.strip_prefix("a_").is_some_and(|r| r.len() == 8 && all_bytes(r, |b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
 /// SQL identifier a tenant may have created: `^[A-Za-z_][A-Za-z0-9_$]{0,62}$`.
@@ -889,6 +931,58 @@ fn parse_workspace(raw: RawWorkspace) -> Result<Vec<ProjectAccess>, ValidationEr
     Ok(out)
 }
 
+/// Sorted, without repeats.
+fn parse_extensions(names: Vec<String>) -> Result<Vec<Extension>, ValidationError> {
+    let mut extensions = Vec::new();
+    for name in names {
+        let ext = Extension::parse(&name).ok_or_else(|| {
+            invalid(format!("extension {:?} is not allowed", name.chars().take(64).collect::<String>()))
+        })?;
+        if !extensions.contains(&ext) {
+            extensions.push(ext);
+        }
+    }
+    extensions.sort();
+    Ok(extensions)
+}
+
+fn parse_apps(raw: Vec<RawApp>) -> Result<Vec<AppDatabase>, ValidationError> {
+    if raw.len() > MAX_APPS {
+        return Err(invalid(format!("apps has more than {MAX_APPS} entries")));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for (i, a) in raw.into_iter().enumerate() {
+        if !valid_app_name(&a.name) {
+            return Err(invalid(format!("apps[{i}].name must match ^a_[a-z0-9]{{8}}$")));
+        }
+        if !seen.insert(a.name.clone()) {
+            return Err(invalid(format!("apps[{i}].name is listed twice")));
+        }
+        if !valid_verifier(&a.verifier) {
+            return Err(invalid(format!("apps[{i}].verifier is not a SCRAM-SHA-256 verifier")));
+        }
+        let connections = u32::try_from(a.connections)
+            .ok()
+            .filter(|c| (1..=MAX_APP_CONNECTIONS).contains(c))
+            .ok_or_else(|| invalid(format!("apps[{i}].connections must be between 1 and {MAX_APP_CONNECTIONS}")))?;
+        let extensions = parse_extensions(a.extensions).map_err(|e| invalid(format!("apps[{i}]: {e}")))?;
+        // It counts for the whole server: one app would read how much the others ask.
+        if extensions.contains(&Extension::PgStatStatements) {
+            return Err(invalid(format!("apps[{i}]: pg_stat_statements is not for one app of several")));
+        }
+        out.push(AppDatabase {
+            name: a.name,
+            verifier: Secret::new(a.verifier),
+            connections,
+            extensions,
+            locked: a.locked,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
 /// A schema name the Data API may expose: a plain lower-case name (as PostgREST takes it from
 /// `Accept-Profile`) that is not a system schema.
 pub fn exposable_schema(name: &str) -> bool {
@@ -945,7 +1039,8 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
     let kind = match raw.kind.as_str() {
         "project" => DbKind::Project,
         "workspace" => DbKind::Workspace,
-        _ => return Err(invalid("kind must be project or workspace")),
+        "apps" => DbKind::Apps,
+        _ => return Err(invalid("kind must be project, workspace or apps")),
     };
     let image: ImageRef = raw.image.parse()?;
     let cpu_millis = u32::try_from(raw.resources.cpu_millis)
@@ -1011,22 +1106,22 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
     }
     roles.sort_by_key(|r| r.role);
 
-    let mut extensions = Vec::new();
-    for name in raw.extensions.unwrap_or_default() {
-        let ext = Extension::parse(&name).ok_or_else(|| {
-            invalid(format!("extension {:?} is not allowed", name.chars().take(64).collect::<String>()))
-        })?;
-        if !extensions.contains(&ext) {
-            extensions.push(ext);
-        }
-    }
-    extensions.sort();
+    let extensions = parse_extensions(raw.extensions.unwrap_or_default())?;
 
     let workspace = match (kind, raw.workspace) {
         (DbKind::Workspace, Some(w)) => Some(parse_workspace(w)?),
         (DbKind::Workspace, None) => Some(Vec::new()),
-        (DbKind::Project, None) => None,
-        (DbKind::Project, Some(_)) => return Err(invalid("workspace must be null for a project database")),
+        (DbKind::Project | DbKind::Apps, None) => None,
+        (DbKind::Project | DbKind::Apps, Some(_)) => {
+            return Err(invalid("workspace must be null for a project or apps database"));
+        }
+    };
+    let apps = match (kind, raw.apps) {
+        (DbKind::Apps, Some(apps)) => Some(parse_apps(apps)?),
+        // Not the same as an empty list, which locks every app out.
+        (DbKind::Apps, None) => return Err(invalid("apps is required for the kind apps")),
+        (DbKind::Project | DbKind::Workspace, None) => None,
+        (DbKind::Project | DbKind::Workspace, Some(_)) => return Err(invalid("apps is only for the kind apps")),
     };
 
     let raw_ingress = raw.ingress_from.unwrap_or_default();
@@ -1047,7 +1142,9 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
     let data_api = match (kind, raw.data_api) {
         (_, None) => None,
         (DbKind::Project, Some(api)) => Some(parse_data_api(api)?),
-        (DbKind::Workspace, Some(_)) => return Err(invalid("data_api: a Workspace DB never has the Data API")),
+        (DbKind::Workspace | DbKind::Apps, Some(_)) => {
+            return Err(invalid("data_api is only for a project database"));
+        }
     };
 
     let backup = raw.backup.map(parse_backup).transpose()?;
@@ -1065,6 +1162,10 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
                 return Err(invalid(format!("init.mode {mode} needs the backup storage settings")));
             }
             let dump = match (mode, raw.init.dump) {
+                // It is made of `main`, where an app has nothing.
+                ("dump", Some(_)) if kind == DbKind::Apps => {
+                    return Err(invalid("init.mode dump is not for the kind apps"));
+                }
                 ("dump", Some(d)) => {
                     let url = d.upload_url.trim();
                     if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 4096 {
@@ -1114,6 +1215,7 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         backup,
         init,
         data_api,
+        apps,
     })
 }
 
@@ -1172,6 +1274,88 @@ pub mod tests {
         assert_eq!(spec.sleep_after_s, Some(600));
         assert_eq!(spec.init, InitSpec::New);
         assert_eq!(spec.secrets().len(), 5);
+    }
+
+    /// An instance of the kind `apps` with `apps`.
+    pub fn apps_sample(apps: serde_json::Value) -> serde_json::Value {
+        let mut v = with(sample(), "/kind", json!("apps"));
+        v["apps"] = apps;
+        v
+    }
+
+    #[test]
+    fn the_apps_of_a_workspace_share_one_instance() {
+        let app = |name: &str| json!({ "name": name, "verifier": VERIFIER, "connections": 30 });
+        let mut second = app("a_00000001");
+        second["extensions"] = json!(["vector", "citext", "vector"]);
+        second["locked"] = json!(true);
+        let spec = parse_postgres_spec(&apps_sample(json!([app("a_7hq2m4xk"), second.clone()])))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.kind, DbKind::Apps);
+        let Some(apps) = spec.apps.as_deref() else { panic!("no apps") };
+        assert_eq!(apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a_00000001", "a_7hq2m4xk"], "sorted");
+        assert_eq!((apps[0].connections, apps[0].locked), (30, true));
+        assert_eq!(apps[0].extensions, [Extension::Vector, Extension::Citext]);
+        assert_eq!((apps[1].locked, apps[1].extensions.len()), (false, 0), "both may be left out");
+        assert_eq!(spec.secrets().iter().filter(|s| **s == VERIFIER).count(), 5, "three roles and two apps");
+        assert!(!format!("{spec:?}").contains(VERIFIER));
+
+        // Nothing is locked because a field was left out.
+        assert!(parse_postgres_spec(&with(sample(), "/kind", json!("apps"))).is_err());
+        assert_eq!(parse_postgres_spec(&apps_sample(json!([]))).map(|s| s.apps), Ok(Some(Vec::new())));
+
+        let changed = |field: &str, value: serde_json::Value| {
+            let mut a = app("a_7hq2m4xk");
+            a[field] = value;
+            json!([a])
+        };
+        let many: Vec<_> = (0..257).map(|i| app(&format!("a_{i:08}"))).collect();
+        for bad in [
+            json!([app("a_7hq2m4xk"), app("a_7hq2m4xk")]),
+            json!([app("app")]),
+            json!([app("a_7HQ2m4xk")]),
+            json!([app("a_7hq2m4x")]),
+            json!([app("a_7hq2m4xk1")]),
+            json!([app("a_7hq2m4x\"")]),
+            json!(many),
+            changed("verifier", json!("md5abcdef")),
+            changed("connections", json!(0)),
+            changed("connections", json!(1001)),
+            changed("connections", json!(-1)),
+            changed("extensions", json!(["postgres_fdw"])),
+            changed("extensions", json!(["pg_stat_statements"])),
+            changed("database", json!("main")),
+        ] {
+            let Err(err) = parse_postgres_spec(&apps_sample(bad.clone())) else { panic!("{bad} was taken") };
+            assert!(!err.0.contains("SCRAM-SHA-256$"), "{err}");
+        }
+    }
+
+    #[test]
+    fn what_other_databases_have_is_not_for_the_apps_one() {
+        let apps = || apps_sample(json!([]));
+        let mut in_a_project = sample();
+        in_a_project["apps"] = json!([]);
+        let mut api = apps();
+        api["data_api"] = json!({ "schemas": ["public"], "auto_rls": true, "authenticator_verifier": VERIFIER,
+                                  "service_verifier": VERIFIER.replace("c2Fsd", "dGxhc") });
+        let mut bypass = apps();
+        bypass["roles"][0]["bypass_rls"] = json!(true);
+        let init = |mode: &str| json!({ "mode": mode, "from_prefix": "databases/x/", "target": "latest" });
+        let mut dump = init("dump");
+        dump["dump"] = json!({ "upload_url": "https://bucket.example/x", "max_bytes": 1024 });
+        for (bad, why) in [
+            (in_a_project, "apps in a project's database"),
+            (api, "the Data API"),
+            (bypass, "BYPASSRLS"),
+            (with(apps(), "/workspace", json!({ "projects": [] })), "projects"),
+            (with(apps(), "/init", dump), "a dump of main, which is empty"),
+        ] {
+            assert!(parse_postgres_spec(&bad).is_err(), "{why}");
+        }
+        for mode in ["restore", "verify"] {
+            assert!(parse_postgres_spec(&with(apps(), "/init", init(mode))).is_ok(), "{mode}");
+        }
     }
 
     #[test]

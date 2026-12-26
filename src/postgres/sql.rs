@@ -107,7 +107,8 @@ pub fn roles(spec: &PostgresSpec) -> String {
         DbKind::Project => {
             let _ = writeln!(out, "GRANT pg_read_all_data TO readonly;");
         }
-        DbKind::Workspace => {
+        // It would read every app's database as well.
+        DbKind::Workspace | DbKind::Apps => {
             // Only when granted: a plain REVOKE warns on every convergence.
             let _ = writeln!(
                 out,
