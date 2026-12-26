@@ -2469,7 +2469,8 @@ mod tests {
             let mut running = Vec::new();
             for _ in 0..100 {
                 running = parse_activity(admin.query(sql::ACTIVITY, T).await.unwrap());
-                if !running.is_empty() {
+                // It counts as running before it is parsed, and has no id until then.
+                if running.first().is_some_and(|r| r.queryid.is_some()) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
