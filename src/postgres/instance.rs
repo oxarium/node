@@ -751,19 +751,18 @@ where
     again
 }
 
-/// Makes `main` and the apps' databases read-only (`over`) or writable, unless they are so already;
-/// `before` is what the instance reported until now. Returns whether anything changed.
+/// Makes `main` read-only (`over`) or writable, unless it is so already; `before` is what the
+/// instance reported until now. Returns whether anything changed.
 ///
 /// A session keeps the default it began with, and a router keeps sessions for as long as somebody
 /// uses them. So the tenant's end both ways: otherwise a busy app could not write after the
 /// database could.
 pub(super) async fn tell_quota(c: &mut PgConn, over: bool, before: bool) -> Result<bool, PgError> {
-    let is = c.query_one(sql::QUOTA_STATE, SQL_TIMEOUT).await?;
-    let told = is.as_deref() == Some(if over { "on" } else { "off" });
-    if !told {
+    let is = c.query_one(sql::QUOTA_STATE, SQL_TIMEOUT).await?.as_deref() == Some("true");
+    if is != over {
         c.query(if over { sql::QUOTA_ON } else { sql::QUOTA_OFF }, SQL_TIMEOUT).await?;
     }
-    let changed = !told || before != over;
+    let changed = is != over || before != over;
     if changed {
         c.query(sql::TERMINATE_TENANTS, SQL_TIMEOUT).await?;
     }
@@ -1895,7 +1894,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         let Some(socket) = self.layout.as_ref().map(Layout::socket) else { return };
         let mut extensions = self.persisted.app_extensions.clone();
-        let pass = match apps::converge(&socket, wanted, &mut extensions).await {
+        let full = self.persisted.report.over_quota;
+        let pass = match apps::converge(&socket, wanted, full, &mut extensions).await {
             Ok(pass) => pass,
             Err(e) => {
                 tracing::warn!(instance = %self.id, error = %e, "the apps' databases: trying again");
@@ -1919,10 +1919,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.apps_backoff.reset();
                 APPS_CHECK
             };
-        // A new database does not know that the instance takes no writes, and an owner can forget it.
-        if self.persisted.report.over_quota {
-            self.persisted.quota_told = false;
-        }
         let hash = Some(apps::hash(wanted));
         let before = PostgresReport { apps: self.persisted.report.apps.take(), ..PostgresReport::default() };
         let after = PostgresReport { apps: Some(pass.apps), ..PostgresReport::default() };
@@ -2811,6 +2807,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 self.persisted.report.over_quota = over;
                 self.persisted.quota_told = true;
+                // Each app's database is told by its own pass, now.
+                self.apps_at = Instant::now();
                 self.save().await;
             }
             Err(e) => tracing::warn!(instance = %self.id, error = %e, "cannot apply the quota state"),

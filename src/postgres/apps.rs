@@ -4,7 +4,8 @@
 //! Every pass reads what the server has ([`STATE`]) and runs only what differs. So the same pass
 //! makes a new app's database, finishes one that stopped half way (`CREATE DATABASE` is no part of a
 //! transaction), sets right what a restore brought back, and undoes what an app did to itself: a role
-//! may change its own password, and an owner may let everybody connect.
+//! may change its own password, and an owner may let everybody connect. It also says to each database
+//! whether it takes writes.
 //!
 //! Nothing in a pass drops anything: what the spec does not list loses its login and stays. Only
 //! [`delete`] drops, and it is given the name.
@@ -64,6 +65,8 @@ const STATE: &str = "SELECT n.name, \
         AND has_database_privilege(r.oid, d.oid, 'CONNECT') \
         AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) p \
             WHERE p.grantee = 0 AND p.grantor = d.datdba))::text, \
+    EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE s.setdatabase = d.oid AND s.setrole = 0 \
+        AND 'default_transaction_read_only=on' = ANY (s.setconfig))::text, \
     pg_database_size(d.oid)::text \
     FROM (SELECT rolname AS name FROM pg_authid UNION SELECT datname FROM pg_database) n \
     LEFT JOIN pg_authid r ON r.rolname = n.name \
@@ -93,6 +96,7 @@ struct FoundDatabase {
     half_dropped: bool,
     /// The app's own, open to it and to nobody else.
     in_order: bool,
+    read_only: bool,
     bytes: Option<u64>,
 }
 
@@ -104,7 +108,7 @@ fn parse_state(rows: Vec<Row>) -> BTreeMap<String, Found> {
             let name = next()?;
             let (login, connections, verifier) = (next(), next(), next());
             let (powerful, sessions) = (next(), next());
-            let (half_dropped, in_order, bytes) = (next(), next(), next());
+            let (half_dropped, in_order, read_only, bytes) = (next(), next(), next(), next());
             let yes = |cell: &Option<String>| cell.as_deref() == Some("true");
             let role = login.is_some().then(|| FoundRole {
                 can_login: yes(&login),
@@ -116,6 +120,7 @@ fn parse_state(rows: Vec<Row>) -> BTreeMap<String, Found> {
             let database = half_dropped.is_some().then(|| FoundDatabase {
                 half_dropped: yes(&half_dropped),
                 in_order: yes(&in_order),
+                read_only: yes(&read_only),
                 bytes: bytes.and_then(|n| n.parse().ok()),
             });
             Some((name, Found { role, database }))
@@ -170,6 +175,14 @@ fn set_in_order(name: &str) -> String {
     )
 }
 
+/// Whether the app's sessions write, from the next one on. It is a default like `main`'s when the
+/// volume is full: a session may choose otherwise, which is how one makes room again.
+fn set_read_only(name: &str, read_only: bool) -> String {
+    let change =
+        if read_only { "SET default_transaction_read_only = on" } else { "RESET default_transaction_read_only" };
+    format!("ALTER DATABASE {} {change}", ident(name))
+}
+
 /// `extension` in `public`, where an app looks for it. Its script runs as the superuser, so not in a
 /// schema where the owner may have put something in its way: it gets one of its own and moves then.
 fn create_extension(extension: Extension) -> String {
@@ -215,7 +228,7 @@ pub(super) fn hash(apps: &[AppDatabase]) -> String {
 #[derive(Debug, Default)]
 pub(super) struct Pass {
     pub apps: Vec<AppDatabaseReport>,
-    /// Databases made in this pass: nobody has told them whether the instance takes writes.
+    /// Databases made in this pass.
     pub created: u32,
     /// Transactions ended for their age.
     pub ended: u32,
@@ -260,11 +273,13 @@ fn trouble(what: &'static str) -> impl FnOnce(PgError) -> Trouble {
     }
 }
 
-/// One pass. `extensions` is what earlier passes made, by app (empty: look again), so that a pass
-/// with nothing to do opens no session in an app's database.
+/// One pass. With `full` the instance has no room, and no app writes. `extensions` is what earlier
+/// passes made, by app (empty: look again), so that a pass with nothing to do opens no session in an
+/// app's database.
 pub(super) async fn converge(
     socket: &Path,
     apps: &[AppDatabase],
+    full: bool,
     extensions: &mut BTreeMap<String, String>,
 ) -> Result<Pass, PgError> {
     let mut admin = PgConn::connect(socket, "postgres", ADMIN_DB, CONNECT_TIMEOUT).await?;
@@ -276,7 +291,7 @@ pub(super) async fn converge(
         let is = found.get(name).unwrap_or(&nothing);
         let wanted = apps.iter().find(|a| a.name == name && !a.locked);
         let result = match wanted {
-            Some(app) => open(&mut admin, socket, app, is, extensions, &mut pass.created).await.map(|()| READY),
+            Some(app) => open(&mut admin, socket, app, is, full, extensions, &mut pass.created).await.map(|()| READY),
             None => lock(&mut admin, name, is).await.map(|()| LOCKED),
         };
         let (state, message) = match result {
@@ -300,6 +315,7 @@ async fn open(
     socket: &Path,
     app: &AppDatabase,
     is: &Found,
+    read_only: bool,
     extensions: &mut BTreeMap<String, String>,
     created: &mut u32,
 ) -> Result<(), Trouble> {
@@ -328,6 +344,12 @@ async fn open(
     if !wanted.is_empty() && extensions.get(&app.name) != Some(&wanted) {
         create_extensions(socket, app).await?;
         extensions.insert(app.name.clone(), wanted);
+    }
+    if is.database.as_ref().is_some_and(|d| d.read_only) != read_only {
+        let what = "The writes of this database could not be stopped or allowed again";
+        admin.query(&set_read_only(&app.name, read_only), SQL_TIMEOUT).await.map_err(trouble(what))?;
+        // A session keeps the default it began with.
+        admin.query(&end_sessions(&app.name), SQL_TIMEOUT).await.map_err(trouble(what))?;
     }
     if is.role.as_ref().is_none_or(|r| !r.can_login) {
         let login = format!("ALTER ROLE {} LOGIN", ident(&app.name));
@@ -466,9 +488,9 @@ mod tests {
         let cell = |v: &str| (v != "-").then(|| v.to_owned());
         let row = |text: &str| text.split(' ').map(cell).collect::<Row>();
         let found = parse_state(vec![
-            row("a_00000001 true 30 SCRAM false 2 false true 7900000"),
-            row("a_00000002 false -1 - true 0 - - -"),
-            row("a_00000003 - - - - 0 true - -"),
+            row("a_00000001 true 30 SCRAM false 2 false true true 7900000"),
+            row("a_00000002 false -1 - true 0 - - false -"),
+            row("a_00000003 - - - - 0 true - false -"),
         ]);
         let whole = &found["a_00000001"];
         let role = whole.role.as_ref().unwrap();
@@ -476,7 +498,7 @@ mod tests {
         assert!(role.is_as(&app("a_00000001", "SCRAM")) && !role.is_as(&app("a_00000001", "SCRAM2")));
         assert!(!role.is_as(&AppDatabase { connections: 31, ..app("a_00000001", "SCRAM") }));
         let database = whole.database.as_ref().unwrap();
-        assert!(database.in_order && !database.half_dropped);
+        assert!(database.in_order && database.read_only && !database.half_dropped);
         assert_eq!(database.bytes, Some(7_900_000));
         let role_only = &found["a_00000002"];
         assert!(role_only.database.is_none());
@@ -525,8 +547,6 @@ mod tests {
 
         use super::*;
         use crate::postgres::files::pg_hba;
-        use crate::postgres::instance::tell_quota;
-        use crate::postgres::sql;
         use crate::postgres::testserver::Cluster;
         use crate::validate::Ipv4Net;
 
@@ -572,7 +592,12 @@ mod tests {
             }
 
             async fn pass(&self, apps: &[AppDatabase]) -> Pass {
-                converge(&self.socket(), apps, &mut BTreeMap::new()).await.unwrap()
+                converge(&self.socket(), apps, false, &mut BTreeMap::new()).await.unwrap()
+            }
+
+            /// A pass while the instance has no room.
+            async fn full(&self, apps: &[AppDatabase]) -> Pass {
+                converge(&self.socket(), apps, true, &mut BTreeMap::new()).await.unwrap()
             }
 
             /// Who and where one is with this login, or what `psql` says instead.
@@ -758,7 +783,7 @@ mod tests {
 
             let with = AppDatabase { extensions: vec![Extension::Citext], ..plain };
             let mut known = BTreeMap::new();
-            let pass = converge(&pg.socket(), std::slice::from_ref(&with), &mut known).await.unwrap();
+            let pass = converge(&pg.socket(), std::slice::from_ref(&with), false, &mut known).await.unwrap();
             assert_eq!(pass.apps[0].message, None);
             assert_eq!(known, BTreeMap::from([(ONE.to_owned(), "citext".to_owned())]));
             let mut agent = connect_to(&pg.socket(), ONE).await.unwrap();
@@ -813,20 +838,26 @@ mod tests {
             let Some(pg) = Server::start().await else { return };
             let mut apps = vec![pg.app(ONE, "one").await];
             pg.pass(&apps).await;
-            ok(&mut pg.session(ONE).await.unwrap(), "CREATE TABLE room (x int)").await;
-            let mut agent = pg.agent().await;
-            assert!(tell_quota(&mut agent, true, false).await.unwrap());
-            assert_eq!(refused(&mut pg.session(ONE).await.unwrap(), "INSERT INTO room VALUES (1)").await, "25006");
-            // An app that comes now does not write either, once it is told again.
-            apps.push(pg.app(TWO, "two").await);
+            let mut before = pg.session(ONE).await.unwrap();
+            ok(&mut before, "CREATE TABLE room (x int)").await;
+            // Nothing to say, nobody disturbed.
             pg.pass(&apps).await;
-            assert_eq!(pg.ask(ADMIN_DB, sql::QUOTA_STATE).await, "some");
-            assert!(tell_quota(&mut agent, true, true).await.unwrap());
-            assert_eq!(pg.ask(ADMIN_DB, sql::QUOTA_STATE).await, "on");
+            ok(&mut before, "INSERT INTO room VALUES (1)").await;
+
+            pg.full(&apps).await;
+            assert!(before.query("SELECT 1", T).await.is_err(), "it could still write");
+            let mut during = pg.session(ONE).await.unwrap();
+            assert_eq!(refused(&mut during, "INSERT INTO room VALUES (2)").await, "25006");
+            // An app that comes now does not write either, and the others go on reading.
+            apps.push(pg.app(TWO, "two").await);
+            assert_eq!(states(&pg.full(&apps).await), [(ONE, READY), (TWO, READY)]);
             assert_eq!(refused(&mut pg.session(TWO).await.unwrap(), "CREATE TABLE room (x int)").await, "25006");
-            assert!(tell_quota(&mut agent, false, true).await.unwrap());
-            ok(&mut pg.session(ONE).await.unwrap(), "INSERT INTO room VALUES (1)").await;
-            assert!(!tell_quota(&mut agent, false, false).await.unwrap());
+            ok(&mut during, "SELECT x FROM room").await;
+
+            pg.pass(&apps).await;
+            assert!(during.query("SELECT 1", T).await.is_err(), "it would never write again");
+            ok(&mut pg.session(ONE).await.unwrap(), "INSERT INTO room VALUES (2)").await;
+            ok(&mut pg.session(TWO).await.unwrap(), "CREATE TABLE room (x int)").await;
         }
 
         /// An app's role is a stranger with a password, and the owner of one database.
