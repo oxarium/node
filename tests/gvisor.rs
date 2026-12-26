@@ -161,6 +161,7 @@ impl Sandbox {
             pids_limit: 256,
             kind: WorkloadKind::App,
             mounts: Vec::<BindMount>::new(),
+            volumes: Vec::new(),
             user: Some((65534, 65534)),
             locked_down: false,
             volume: None,

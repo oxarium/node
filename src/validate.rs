@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
+use crate::app::container::{RawContainer, RawVolume};
 use crate::app::spec::{AppSpec, RawAppFields, RawIsolation, RawSchedule, RawService, parse_app_fields};
 use crate::identity;
 use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec};
@@ -581,6 +582,9 @@ struct RawContainerSpec {
     hosts: Option<BTreeMap<String, String>>,
     #[serde(default)]
     schedule: Option<RawSchedule>,
+    // Containers of apps (crate::app::container).
+    #[serde(default)]
+    volumes: Option<Vec<RawVolume>>,
 }
 
 #[derive(Deserialize)]
@@ -897,13 +901,14 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         isolation: raw.isolation,
         hosts: raw.hosts,
         schedule: raw.schedule,
+        container: RawContainer { volumes: raw.volumes },
     };
     let app = if app_fields.any() || health_is_app {
         if network == NetworkMode::Host || identity.is_some() || egress_to.is_some() {
             return Err(invalid(
                 "app instance fields (image_pull, secret_env, restart, stop_grace_s, sleep_after_s, service, \
-                 isolation, hosts, schedule, health.start_timeout_s) need network: bridge, no identity and no \
-                 egress_to",
+                 isolation, hosts, schedule, health.start_timeout_s, volumes) need network: bridge, no identity \
+                 and no egress_to",
             ));
         }
         let app = parse_app_fields(app_fields, &env, image.registry())?;

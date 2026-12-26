@@ -16,6 +16,7 @@
 //! memory is short).
 
 pub mod build;
+pub mod container;
 pub mod crash;
 pub mod crawl;
 pub mod cron;
@@ -25,6 +26,7 @@ pub mod instance;
 pub mod pressure;
 pub mod probe;
 pub mod spec;
+pub mod volumes;
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;

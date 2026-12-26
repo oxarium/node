@@ -33,6 +33,12 @@ pub const LABEL_SANDBOX: &str = "oxarium.sandbox";
 pub const LABEL_KIND: &str = "oxarium.kind";
 pub const LABEL_USER: &str = "oxarium.user";
 pub const LABEL_VOLUME: &str = "oxarium.volume";
+/// The volumes of an app's container ([`MountedVolume`]).
+pub const LABEL_VOLUMES: &str = "oxarium.volumes";
+/// The service that an app's container is of.
+pub const LABEL_SERVICE: &str = "oxarium.service";
+/// Seconds that an app's container gets to end by itself.
+pub const LABEL_STOP_GRACE: &str = "oxarium.stop-grace";
 
 /// What a container runs (recorded as a label so an agent restart knows how
 /// to stop it: a Postgres server gets a clean shutdown, not SIGKILL).
@@ -127,11 +133,48 @@ pub struct ObservedWorkload {
     /// uid/gid the process runs as (recorded at creation).
     pub user: Option<(u32, u32)>,
     pub volume: Option<String>,
+    /// What an app's container says of itself.
+    pub app: ObservedApp,
+}
+
+/// Recorded on an app's container: the agent that removes it may not have its spec any more.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedApp {
+    pub service: Option<String>,
+    pub volumes: Vec<MountedVolume>,
+    pub stop_grace_s: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedVolume {
+    pub id: String,
+    pub read_only: bool,
+}
+
+impl MountedVolume {
+    /// `<id>:rw,<id>:ro`
+    pub fn label(volumes: &[VolumeMount]) -> String {
+        let one = |v: &VolumeMount| format!("{}:{}", v.volume.id, if v.volume.read_only { "ro" } else { "rw" });
+        volumes.iter().map(one).collect::<Vec<_>>().join(",")
+    }
+
+    pub fn from_label(label: &str) -> Vec<Self> {
+        let one = |entry: &str| {
+            let (id, access) = entry.split_once(':')?;
+            Some(Self { id: id.to_owned(), read_only: access == "ro" })
+        };
+        label.split(',').filter_map(one).collect()
+    }
 }
 
 impl ObservedWorkload {
     pub fn is_running(&self) -> bool {
         matches!(self.task, Some(TaskState { status: TaskStatus::Running | TaskStatus::Paused, .. }))
+    }
+
+    /// Whether a process of it may still be at work: also when its shim did not say.
+    pub fn may_run(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| !matches!(task.status, TaskStatus::Stopped { .. }))
     }
 }
 
@@ -141,6 +184,15 @@ pub struct BindMount {
     pub source: PathBuf,
     pub destination: String,
     pub read_only: bool,
+}
+
+/// A volume of an app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeMount {
+    /// The volume's own directory on the server; the container gets the one in it that
+    /// [`crate::storage::app`] fills.
+    pub directory: PathBuf,
+    pub volume: crate::app::container::Volume,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +218,7 @@ pub struct CreateRequest {
     pub pids_limit: u32,
     pub kind: WorkloadKind,
     pub mounts: Vec<BindMount>,
+    pub volumes: Vec<VolumeMount>,
     /// Overrides the image's USER.
     pub user: Option<(u32, u32)>,
     /// No capabilities at all, read-only root filesystem with a private

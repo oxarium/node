@@ -43,11 +43,12 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use self::identity::{CertificateIssuer, Identities};
 use self::operations::OperationLog;
+use crate::app::container::Volume;
 use crate::app::instance::{self as app_instance, AppContext, Clock};
 use crate::app::pressure::Pressure;
 use crate::app::spec::{tcp_ports, udp_ports};
@@ -169,6 +170,10 @@ fn kept_postgres(desired: &DesiredState) -> HashSet<&str> {
     desired.postgres.iter().map(|p| p.id.as_str()).chain(refused).collect()
 }
 
+fn app_volumes(d: &DesiredInstance) -> impl Iterator<Item = &Volume> {
+    d.spec.app.iter().flat_map(|app| &app.container.volumes)
+}
+
 /// The firewall rules of an isolated app instance.
 fn app_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<AppRules> {
     let isolation = d.spec.app.as_ref()?.isolation.as_ref()?;
@@ -191,6 +196,9 @@ fn restricted_rules(d: &DesiredInstance, address: Ipv4Addr) -> Option<Restricted
     let data_ports = (d.spec.identity == Some(ServiceIdentity::Data)).then(|| tcp_ports(&d.spec));
     Some(RestrictedRules { address, egress_to, data_ports })
 }
+
+/// The control plane takes no report with more volumes.
+const MAX_REPORTED_VOLUMES: usize = 1000;
 
 /// A Data API instance runs as this user, whatever its image says (contract: not root).
 const DATA_UID: u32 = 65532;
@@ -448,6 +456,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             build_dir: settings.build_dir.clone(),
             build_slots: Arc::new(tokio::sync::Semaphore::new(settings.max_builds.max(1))),
             budget: budget.clone(),
+            storage: services.storage.clone(),
+            volume_locks: Default::default(),
         });
         let (acks_tx, acks_rx) = mpsc::unbounded_channel();
         let pg_ctx = Arc::new(PgContext {
@@ -541,7 +551,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             self.desired = first;
         }
         let mut exits = self.runtime.watch_exits();
-        let mut usage = self.usage.rx.clone();
+        let mut usage = self.usage.clone();
         let mut need_pass = true;
         loop {
             if need_pass {
@@ -585,7 +595,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                         }
                     }
                 }
-                Ok(()) = usage.changed() => {
+                Ok(()) = async { tokio::select! { r = usage.rx.changed() => r, r = usage.apps.changed() => r } } => {
                     need_pass = false;
                     self.publish();
                 }
@@ -1158,6 +1168,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             pids_limit: self.settings.pids_limit,
             kind: WorkloadKind::Container,
             mounts,
+            volumes: Vec::new(),
             // A Data API instance takes traffic from strangers: no capabilities, a read-only
             // root, not root (contract "Data API service").
             user: data.then_some((DATA_UID, DATA_UID)),
@@ -1401,24 +1412,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     }
                 }
                 OperationKind::VolumeDelete { volume_id } => {
+                    let app = |d: &DesiredInstance| app_volumes(d).any(|v| v.id == *volume_id);
                     let attached = desired.postgres.iter().any(|p| p.spec.volume.id == *volume_id)
                         || self.pg.values().any(|e| e.volume_id == *volume_id)
-                        || self.pg_observed_volumes.contains(volume_id);
-                    if attached {
-                        Err("volume_attached".to_owned())
-                    } else {
-                        if !self.begin_operation(&op.id) {
-                            continue;
-                        }
-                        let result = self.storage.remove(volume_id).await;
-                        self.usage.refresh();
-                        match result {
-                            Ok(()) => {
-                                tracing::info!(volume = %volume_id, "volume deleted");
-                                Ok(serde_json::json!({}))
-                            }
-                            Err(e) => Err(format!("volume_delete_failed: {e}")),
-                        }
+                        || self.pg_observed_volumes.contains(volume_id)
+                        || desired.instances.iter().any(app);
+                    match self.app_ctx.volume_locks.take(volume_id).filter(|_| !attached) {
+                        None => Err("volume_attached".to_owned()),
+                        Some(taken) => match self.dispatch_volume_delete(&op.id, volume_id, taken).await {
+                            Some(result) => result,
+                            None => continue,
+                        },
                     }
                 }
             };
@@ -1466,6 +1470,42 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let id = op_id.to_owned();
         tokio::spawn(async move {
             let result = rx.await.unwrap_or_else(|_| Err("interrupted".to_owned()));
+            let _ = events.send(Event::OperationDone { id, result }).await;
+        });
+        None
+    }
+
+    /// Deletes a volume that no spec has, unless a container still does. The pass does not wait for
+    /// it: an app can have millions of files.
+    async fn dispatch_volume_delete(
+        &mut self,
+        op_id: &str,
+        volume_id: &str,
+        taken: OwnedRwLockWriteGuard<()>,
+    ) -> Option<OpResult> {
+        match self.runtime.list().await {
+            Ok(list) if list.iter().any(|w| w.app.volumes.iter().any(|v| v.id == volume_id)) => {
+                return Some(Err("volume_attached".to_owned()));
+            }
+            Ok(_) => {}
+            Err(e) => return Some(Err(format!("volume_delete_failed: {e}"))),
+        }
+        if !self.begin_operation(op_id) {
+            return None;
+        }
+        let (storage, usage, events) = (self.storage.clone(), self.usage.clone(), self.events_tx.clone());
+        let (id, volume_id) = (op_id.to_owned(), volume_id.to_owned());
+        tokio::spawn(async move {
+            let result = storage.remove(&volume_id).await;
+            drop(taken);
+            usage.refresh();
+            let result = match result {
+                Ok(()) => {
+                    tracing::info!(volume = %volume_id, "volume deleted");
+                    Ok(serde_json::json!({}))
+                }
+                Err(e) => Err(format!("volume_delete_failed: {e}")),
+            };
             let _ = events.send(Event::OperationDone { id, result }).await;
         });
         None
@@ -2147,12 +2187,21 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             }
         }
         let listed: Vec<String> = desired.operations.iter().map(|o| o.id.clone()).collect();
-        let attached: HashMap<&str, &str> =
+        let mut attached: HashMap<&str, &str> =
             self.pg.iter().filter(|(_, e)| !e.retiring).map(|(id, e)| (e.volume_id.as_str(), id.as_str())).collect();
-        let usage = self.usage.rx.borrow().clone();
+        // Of the instances that have an app's volume the one that writes to it, if there is one.
+        for read_only in [false, true] {
+            for d in &desired.instances {
+                for v in app_volumes(d).filter(|v| v.read_only == read_only) {
+                    attached.entry(&v.id).or_insert(&d.id);
+                }
+            }
+        }
+        let (usage, of_apps) = (self.usage.rx.borrow().clone(), self.usage.apps.borrow().clone());
         let mut volumes: Vec<VolumeReport> = usage
             .volumes
             .values()
+            .chain(of_apps.iter())
             .map(|v| VolumeReport {
                 id: v.id.clone(),
                 driver: self.storage.name().to_owned(),
@@ -2161,7 +2210,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 instance_id: attached.get(v.id.as_str()).map(|s| (*s).to_owned()),
             })
             .collect();
-        volumes.sort_by(|a, b| a.id.cmp(&b.id));
+        // The databases first: their quotas need it.
+        volumes.sort_by(|a, b| (a.quota_bytes.is_none(), &a.id).cmp(&(b.quota_bytes.is_none(), &b.id)));
+        volumes.truncate(MAX_REPORTED_VOLUMES);
         let status = NodeStatus {
             observed_generation: self.observed_generation,
             instances,

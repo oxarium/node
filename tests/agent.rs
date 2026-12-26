@@ -785,6 +785,53 @@ fn app_instance(id: &str, generation: u64, extra: Value) -> Value {
     v
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apps_volume_is_reported_and_deleted_only_when_nothing_has_it() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let (app, volume) = ("0193ffff-0000-7000-8000-000000000201", "0193ffff-3333-7000-8000-000000000001");
+    let directory = config.storage_dir.join(volume);
+    let delete = |n: u8| {
+        let id = format!("0193ffff-4444-7000-8000-00000000000{n}");
+        cp.set_operations(&node, vec![json!({ "id": id, "kind": "volume.delete", "params": { "volume_id": volume } })]);
+        id
+    };
+    cp.set_instances(&node, vec![app_instance(app, 1, json!({ "volumes": [{ "id": volume, "path": "/data" }] }))]);
+    eventually("the app runs", WAIT, || (runtime.running().len() == 1).then_some(())).await;
+    std::fs::create_dir_all(directory.join("data")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(directory.join("data/row"), vec![7u8; 50_000]).unwrap_or_else(|e| panic!("{e}"));
+    let id = delete(1);
+    let refused =
+        eventually("refused", WAIT, || reported_operation(&cp, &node, &id).filter(|o| o["state"] == "failed")).await;
+    assert_eq!(refused["message"], "volume_attached");
+    assert!(directory.join("data/row").exists());
+
+    // Measured when an agent starts, then every minute.
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+    let agent = start_agent(&config, &runtime, &network);
+    let reported = || {
+        let report = cp.node(&node)?.last_report?;
+        report["volumes"].as_array()?.iter().find(|v| v["id"] == volume).cloned()
+    };
+    let v = eventually("reported", WAIT, || reported().filter(|v| v["instance_id"] == app)).await;
+    assert_eq!((v["driver"].as_str(), &v["quota_bytes"]), (Some("dir"), &Value::Null));
+    assert!(v["bytes_used"].as_u64() >= Some(50_000), "{v}");
+
+    cp.set_instances(&node, vec![]);
+    eventually("the app is gone", WAIT, || runtime.containers().is_empty().then_some(())).await;
+    let id = delete(2);
+    eventually("deleted", WAIT, || reported_operation(&cp, &node, &id).filter(|o| o["state"] == "succeeded")).await;
+    assert!(!directory.exists());
+    eventually("not reported any more", WAIT, || reported().is_none().then_some(())).await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
 /// The state is one document for the whole server: where it grows long, everybody's changes must still arrive, and
 /// after a restart of the server without its console everybody's apps start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

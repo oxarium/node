@@ -609,6 +609,7 @@ mod tests {
                 kind: WorkloadKind::Container,
                 user: None,
                 volume: None,
+                app: Default::default(),
             }
         }
     }

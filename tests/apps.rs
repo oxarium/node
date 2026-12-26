@@ -19,6 +19,7 @@ use oxarium_node::app::{AppDesired, AppOp, AppView, OpResult, Phase};
 use oxarium_node::protocol::types::{InstanceState, LastExit, RunState as RunOutcome};
 use oxarium_node::runtime::{ObservedWorkload, Puller, RuntimeDriver, WorkloadKind};
 use oxarium_node::state::StateDir;
+use oxarium_node::storage::{AnyStorage, dir::DirStorage};
 use oxarium_node::validate::{ContainerSpec, RunState, Sandbox, parse_container_spec};
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -74,6 +75,8 @@ impl World {
             build_dir: tmp.path().join("builds"),
             build_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             budget: oxarium_node::budget::Budget::new(None),
+            storage: Arc::new(AnyStorage::Dir(DirStorage::new(tmp.path().join("volumes")))),
+            volume_locks: Default::default(),
         });
         Self { _tmp: tmp, runtime, network, ctx, exits, log_events: std::sync::Mutex::new(log_events) }
     }
@@ -190,6 +193,47 @@ fn web(port: u16, extra: Value) -> ContainerSpec {
     s.app = more.app;
     s.health = more.health;
     s
+}
+
+#[tokio::test]
+async fn versions_of_a_service_write_to_its_volume_one_after_the_other() {
+    const THIRD: &str = "0193cccc-0000-7000-8000-000000000003";
+    const VOLUME: &str = "0193cccc-0000-7000-8000-0000000000aa";
+    let w = World::plain();
+    let of = |service: u8, environment: &str| {
+        spec(json!({
+            "volumes": [{ "id": VOLUME, "path": "/data" }],
+            "service": { "id": format!("0193cccc-1111-7000-8000-00000000000{service}"), "kind": "worker",
+                         "environment_id": "0193cccc-2222-7000-8000-000000000001" },
+            "env": { "VERSION": environment },
+            "stop_grace_s": 45
+        }))
+    };
+    let first = w.start(ID, Ipv4Addr::new(10, 96, 7, 20), 1, &of(1, "one"));
+    running(&first).await;
+    let (_, c) = w.runtime.container(ID).unwrap_or_else(|| panic!("no container"));
+    assert_eq!(c.volumes.iter().map(|v| v.volume.path.as_str()).collect::<Vec<_>>(), ["/data"]);
+    assert_eq!(c.volumes[0].directory.file_name().and_then(|n| n.to_str()), Some(VOLUME));
+    assert!(c.volumes[0].directory.join("volume.json").exists(), "made before the container");
+
+    // Another service writes to it as well, the next version of this one waits.
+    let second = w.start(OTHER, Ipv4Addr::new(10, 96, 7, 21), 1, &of(1, "two"));
+    let third = w.start(THIRD, Ipv4Addr::new(10, 96, 7, 22), 1, &of(2, "one"));
+    running(&third).await;
+    let waiting = until(&second, "waits", |v| v.message.as_deref().is_some_and(|m| m.starts_with("waiting"))).await;
+    assert_eq!((waiting.phase, waiting.restarts), (Phase::Pending, 0));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(view(&second).phase, Phase::Pending, "for as long as the first one runs");
+
+    // Its next version in the same instance starts when it is gone itself, and so does the other.
+    first.desired.send_replace(Some(desired(2, &of(1, "three"))));
+    until(&first, "replaced", |v| v.generation == 2 && v.phase != Phase::Stopping).await;
+    first.desired.send_replace(None);
+    until(&first, "gone", |v| v.phase == Phase::Gone).await;
+    assert_eq!(w.runtime.grace(ID), Some(Duration::from_secs(45)), "the time it needs to end");
+    running(&second).await;
+    let versions: Vec<_> = w.runtime.running().iter().filter_map(|c| c.env.get("VERSION").cloned()).collect();
+    assert_eq!(versions, ["two", "one"]);
 }
 
 #[tokio::test]

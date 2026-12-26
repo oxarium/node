@@ -10,7 +10,7 @@
 use serde_json::{Value, json};
 
 use super::image::ProcessConfig;
-use crate::runtime::{CreateRequest, ExecRequest, RuntimeError, WorkloadNetwork};
+use crate::runtime::{CreateRequest, ExecRequest, RuntimeError, VolumeMount, WorkloadNetwork};
 use crate::validate::ServiceIdentity;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -291,6 +291,19 @@ pub fn build(
             "options": options
         }));
     }
+    for VolumeMount { directory, volume } in &request.volumes {
+        // Unlike those above it is the app's own: programs may lie in it.
+        mounts.push(json!({
+            "destination": volume.path,
+            "type": "bind",
+            "source": crate::storage::app::data_dir(directory).to_string_lossy(),
+            "options": ["rbind", "nosuid", "nodev", if volume.read_only { "ro" } else { "rw" }]
+        }));
+    }
+    if !request.volumes.is_empty() {
+        // One that lies in another one comes after it.
+        mounts.sort_by(|a, b| a["destination"].as_str().cmp(&b["destination"].as_str()));
+    }
 
     let mut namespaces = vec![
         json!({ "type": "pid" }),
@@ -471,6 +484,7 @@ mod tests {
             pids_limit: 4096,
             kind: crate::runtime::WorkloadKind::Container,
             mounts: vec![],
+            volumes: vec![],
             user: None,
             locked_down: false,
             volume: None,
@@ -612,6 +626,25 @@ mod tests {
         assert_eq!(app.pointer("/linux/resources/unified"), Some(&json!({ "memory.oom.group": "1" })));
         assert_eq!(app.pointer("/process/oomScoreAdj"), Some(&json!(500)));
         assert_eq!(plain.pointer("/process/oomScoreAdj"), Some(&json!(500)));
+
+        // An app's volumes, each after the one it lies in, and the agent's files after them all.
+        let mut own = request.clone();
+        for (path, read_only) in [("/srv/data/cache", false), ("/etc", true), ("/srv/data", false)] {
+            own.volumes.push(VolumeMount {
+                directory: PathBuf::from("/var/lib/oxarium-node/volumes/v"),
+                volume: crate::app::container::Volume { id: "v".into(), path: path.into(), read_only, copy: true },
+            });
+        }
+        let spec =
+            build(&own, &image(), &ProcessIdentity { uid: 0, gid: 0 }, "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
+        let mounts = spec.pointer("/mounts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let at = |path: &str| mounts.iter().position(|m| m["destination"] == path).unwrap_or_else(|| panic!("{path}"));
+        assert!(
+            at("/etc") < at("/etc/hosts") && at("/srv/data") < at("/srv/data/cache") && at("/dev") < at("/dev/shm")
+        );
+        assert_eq!(mounts[at("/srv/data")]["source"], "/var/lib/oxarium-node/volumes/v/data");
+        assert_eq!(mounts[at("/srv/data")]["options"], json!(["rbind", "nosuid", "nodev", "rw"]));
+        assert_eq!(mounts[at("/etc")]["options"], json!(["rbind", "nosuid", "nodev", "ro"]));
 
         // Locked down (Postgres): no capabilities, read-only root, volume mount.
         let mut pg = request;

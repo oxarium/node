@@ -1,5 +1,6 @@
-//! Reads `/etc/passwd` and `/etc/group` from an image (to resolve a named
-//! `USER`) by mounting a read-only snapshot view on a private directory.
+//! Mounts a read-only view of an image's files on a private directory: to
+//! resolve a named `USER` with its `/etc/passwd` and `/etc/group`, and to
+//! fill an app's empty volume ([`crate::storage::app`]).
 //!
 //! The image is untrusted: files are read with a size cap (a huge passwd
 //! file must not exhaust the agent, cf. CVE-2026-135844 in runc's user
@@ -87,18 +88,33 @@ fn read_confined(root: &Path, relative: &[&str]) -> io::Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Mounts the view on `target`, reads passwd and group, unmounts.
-pub fn read_user_db(mounts: &[Mount], target: &Path) -> io::Result<(Option<String>, Option<String>)> {
+/// The image's `/etc/passwd` and `/etc/group`.
+pub fn read_user_db(root: &Path) -> io::Result<(Option<String>, Option<String>)> {
+    Ok((read_confined(root, &["etc", "passwd"])?, read_confined(root, &["etc", "group"])?))
+}
+
+/// Mounts the view on `target` for as long as `read` takes.
+pub fn with_view<T>(mounts: &[Mount], target: &Path, read: impl FnOnce(&Path) -> T) -> io::Result<T> {
     fs::create_dir_all(target)?;
+    unmount(target);
     mount_view(mounts, target)?;
-    let result = (|| {
-        let passwd = read_confined(target, &["etc", "passwd"])?;
-        let group = read_confined(target, &["etc", "group"])?;
-        Ok((passwd, group))
-    })();
-    let _ = nix::mount::umount2(target, MntFlags::MNT_DETACH);
+    let result = read(target);
+    unmount(target);
     let _ = fs::remove_dir(target);
-    result
+    Ok(result)
+}
+
+/// Everything that is mounted there: an agent that was killed meanwhile left its view.
+fn unmount(target: &Path) {
+    while nix::mount::umount2(target, MntFlags::MNT_DETACH).is_ok() {}
+}
+
+/// Unmounts the views that an earlier agent process left in `dir`.
+pub fn clear_views(dir: &Path) {
+    for view in fs::read_dir(dir).into_iter().flatten().flatten() {
+        unmount(&view.path());
+        let _ = fs::remove_dir(view.path());
+    }
 }
 
 #[cfg(test)]

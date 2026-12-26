@@ -1305,6 +1305,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 destination: files::MOUNT.to_owned(),
                 read_only: false,
             }],
+            volumes: vec![],
             user: Some((files::PG_UID, files::PG_GID)),
             locked_down: true,
             volume: Some(self.volume_id.clone()),

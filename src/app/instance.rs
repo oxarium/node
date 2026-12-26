@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -45,6 +45,7 @@ use super::idle::IdleTracker;
 use super::pressure::Pressure;
 use super::probe::{self, Target};
 use super::spec::{AppSpec, CronSpec, Restart, run_hash, run_hash_matches, tcp_ports};
+use super::volumes::{VolumeLocks, other_writer};
 use super::{AppDesired, AppOp, AppView, OpResult, Phase, files};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
@@ -53,10 +54,11 @@ use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunS
 use crate::reconciler::support;
 use crate::runtime::{
     BindMount, BuilderProfile, CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError,
-    TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
+    TaskStatus, VolumeMount, WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
 use crate::secret::redact;
 use crate::state::StateDir;
+use crate::storage::{AnyStorage, StorageDriver};
 use crate::validate::{DEFAULT_START_TIMEOUT_S, RunState, Sandbox};
 
 /// The CPU limit of a starting task is lifted for this long at most.
@@ -74,6 +76,10 @@ const BUILD_POLL: Duration = Duration::from_secs(2);
 const BUILD_DISK_CHECK: Duration = Duration::from_secs(5);
 const BUILD_QUEUE_RETRY: Duration = Duration::from_secs(2);
 const INSPECT_RUNNING: Duration = Duration::from_secs(60);
+const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
+/// How often a container looks again whether the one that writes to its volume has ended.
+const VOLUME_RETRY: Duration = Duration::from_secs(1);
+const VOLUME_WAIT: &str = "waiting for its other version to end: both write to the same volume";
 /// A shared connection count may be this old.
 const SAMPLE_MAX_AGE: Duration = Duration::from_secs(5);
 /// Runs kept for the report until the control plane accepted them.
@@ -132,6 +138,8 @@ pub struct AppContext<R, N> {
     /// The node's background-work budget: a running build marks it busy
     /// so base backups wait (#38).
     pub budget: crate::budget::Budget,
+    pub storage: Arc<AnyStorage>,
+    pub volume_locks: VolumeLocks,
 }
 
 /// The reconciler's side of a running instance task.
@@ -212,6 +220,8 @@ struct Actor<R, N> {
     exits: watch::Receiver<u64>,
     kind: Option<Kind>,
     container: Option<Current>,
+    /// How long the current container has to end by itself, also when the instance goes.
+    stop_grace: Duration,
     stale: Vec<ObservedWorkload>,
     phase: Phase,
     message: Option<String>,
@@ -288,6 +298,11 @@ fn secs(n: u32) -> Duration {
     Duration::from_secs(u64::from(n))
 }
 
+/// The grace of a container whose spec is not known any more.
+fn stop_grace(w: &ObservedWorkload) -> Duration {
+    w.app.stop_grace_s.map_or(DEFAULT_STOP_GRACE, secs)
+}
+
 /// Starts the task of one instance. `desired: None` retires whatever
 /// containers `observed` lists (an instance that is no longer desired).
 pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
@@ -330,6 +345,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         view_tx,
         kind: None,
         container: None,
+        stop_grace: DEFAULT_STOP_GRACE,
         stale: Vec::new(),
         phase: Phase::Pending,
         message: None,
@@ -610,6 +626,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.stale.push(current);
             return;
         }
+        self.stop_grace = stop_grace(&current);
         self.container = Some(Current {
             id: current.container_id.clone(),
             hash: current.spec_hash.clone(),
@@ -652,6 +669,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.set(Phase::Failed, Some("invalid_spec: not an app instance".to_owned()));
             return;
         };
+        self.stop_grace = secs(app.stop_grace_s);
         let kind = Kind::of(&app);
         if self.persisted.generation != d.generation {
             self.new_generation(&d).await;
@@ -867,6 +885,23 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             builder = Some(BuilderProfile { cpu_weight: b.cpu_weight });
             pids_limit = b.pids;
         }
+        let (mut volumes, mut holds) = (Vec::new(), Vec::new());
+        for volume in &app.container.volumes {
+            let prepared = match self.ctx.volume_locks.hold(&volume.id) {
+                Some(hold) => {
+                    holds.push(hold);
+                    self.ctx.storage.prepare_app(&volume.id).await.map_err(|e| e.0)
+                }
+                None => Err("it is being deleted".to_owned()),
+            };
+            match prepared {
+                Ok(directory) => volumes.push(VolumeMount { directory, volume: volume.clone() }),
+                Err(e) => {
+                    self.fail_setup(format!("volume at {}: {e}", volume.path));
+                    return false;
+                }
+            }
+        }
         let request = CreateRequest {
             key,
             spec: (*d.spec).clone(),
@@ -880,6 +915,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             pids_limit,
             kind: WorkloadKind::App,
             mounts,
+            volumes,
             user,
             locked_down: false,
             volume: None,
@@ -920,6 +956,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// need it as much as a wake (fleet-protocol.md "Fit on a `system` node").
     async fn start(&mut self, d: &AppDesired, app: &AppSpec, wake: bool) -> bool {
         let Some(c) = self.container.clone() else { return false };
+        let _turn = if app.container.writes() {
+            // Held until the task runs, and is there for the next one to see.
+            let Some(turn) = self.volume_turn(app, &c.id).await else { return false };
+            Some(turn)
+        } else {
+            None
+        };
         self.ctx.pressure.make_room(&self.id, self.memory_need(d)).await;
         // A task of this container that is still there (a stop that did not
         // end it) is ended and deleted first, and only then is its network
@@ -1002,6 +1045,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 false
             }
         }
+    }
+
+    /// The turn to start a container that writes to volumes. `None`: it cannot start yet, another
+    /// version of its service is still at work in one of them.
+    async fn volume_turn(&mut self, app: &AppSpec, container_id: &str) -> Option<OwnedMutexGuard<()>> {
+        let service = app.service.as_ref().map(|s| s.id.as_str());
+        let turn = self.ctx.volume_locks.turn(service.unwrap_or_default()).await;
+        let list = match self.ctx.runtime.list().await {
+            Ok(list) => list,
+            Err(e) => {
+                self.fail_setup(format!("start failed: {e}"));
+                return None;
+            }
+        };
+        if let Some(w) = other_writer(&list, container_id, service, &app.container) {
+            tracing::debug!(instance = %self.id, container = %w.container_id, "waiting for its volume");
+            self.clear_running();
+            self.retry_at = Some(Instant::now() + VOLUME_RETRY);
+            self.set(Phase::Pending, Some(VOLUME_WAIT.to_owned()));
+            return None;
+        }
+        Some(turn)
     }
 
     /// Ends and deletes a task of the container that is still there.
@@ -1899,7 +1964,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let stale = std::mem::take(&mut self.stale);
         for w in stale {
             tracing::info!(instance = %self.id, container = %w.container_id, "removing previous app container");
-            if let Err(e) = self.remove_container(&w.container_id, Duration::from_secs(10)).await {
+            if let Err(e) = self.remove_container(&w.container_id, stop_grace(&w)).await {
                 tracing::warn!(container = %w.container_id, error = %e, "cannot remove previous container; retrying");
                 self.stale.push(w);
             }
@@ -1917,12 +1982,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.ctx.pressure.remove(&self.id);
         self.boost = None;
-        let mut containers: Vec<String> = self.stale.iter().map(|w| w.container_id.clone()).collect();
+        let mut containers: Vec<_> = self.stale.iter().map(|w| (w.container_id.clone(), stop_grace(w))).collect();
         if let Some(c) = &self.container {
-            containers.push(c.id.clone());
+            containers.push((c.id.clone(), self.stop_grace));
         }
-        for id in containers {
-            if let Err(e) = self.remove_container(&id, Duration::from_secs(10)).await {
+        for (id, grace) in containers {
+            if let Err(e) = self.remove_container(&id, grace).await {
                 tracing::warn!(container = %id, error = %e, "cannot remove app container; retrying");
                 self.retry_at = Some(Instant::now() + Duration::from_secs(5));
                 return;

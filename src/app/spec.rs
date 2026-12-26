@@ -14,6 +14,7 @@ use std::net::Ipv4Addr;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::container::{Container, RawContainer};
 use super::cron::Schedule;
 use crate::secret::Secret;
 use crate::validate::{ContainerSpec, Ipv4Net, Protocol, ValidationError, parse_uuid, valid_domain, valid_env_key};
@@ -97,6 +98,7 @@ pub struct AppSpec {
     pub cron: Option<CronSpec>,
     /// Set for a `build` instance (see [`super::build`]).
     pub build: Option<std::sync::Arc<super::build::BuildSpec>>,
+    pub container: Container,
 }
 
 impl AppSpec {
@@ -119,6 +121,7 @@ pub struct RawAppFields {
     pub isolation: Option<RawIsolation>,
     pub hosts: Option<BTreeMap<String, String>>,
     pub schedule: Option<RawSchedule>,
+    pub container: RawContainer,
 }
 
 impl RawAppFields {
@@ -132,6 +135,7 @@ impl RawAppFields {
             || self.isolation.is_some()
             || self.hosts.is_some()
             || self.schedule.is_some()
+            || self.container.any()
     }
 }
 
@@ -370,6 +374,7 @@ pub fn parse_app_fields(
         hosts,
         cron,
         build: None,
+        container: Container::parse(raw.container)?,
     })
 }
 
@@ -393,17 +398,19 @@ pub fn udp_ports(spec: &ContainerSpec) -> Vec<u16> {
 /// Version tag of [`run_hash`]; a label with another tag is never compared.
 const RUN_HASH_PREFIX: &str = "a1:";
 
+/// A field of [`run_hash`], after its length.
+pub(super) fn put(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
+}
+
 /// Digest of what needs a new container: image, argv, environment (secret
-/// values included), resources, ports and sandbox. Recorded as the
+/// values included), resources, ports, sandbox and [`Container`]. Recorded as the
 /// container's spec-hash label, next to the same values in its OCI spec.
 /// `hosts`, `isolation`, `sleep_after_s`, `health`, `schedule`,
 /// `stop_grace_s` and `image_pull` are not part of it: they converge in
 /// place.
 pub fn run_hash(spec: &ContainerSpec) -> String {
-    fn put(h: &mut Sha256, bytes: &[u8]) {
-        h.update((bytes.len() as u64).to_be_bytes());
-        h.update(bytes);
-    }
     fn put_list(h: &mut Sha256, list: Option<&[String]>) {
         match list {
             None => h.update([0u8]),
@@ -443,6 +450,9 @@ pub fn run_hash(spec: &ContainerSpec) -> String {
     h.update([u8::from(restart == Restart::Never)]);
     if let Some(build) = spec.app.as_ref().and_then(|a| a.build.as_ref()) {
         put(&mut h, build.document.expose().as_bytes());
+    }
+    if let Some(app) = &spec.app {
+        app.container.hash_into(&mut h);
     }
     format!("{RUN_HASH_PREFIX}{}", data_encoding::HEXLOWER.encode(&h.finalize()[..16]))
 }
@@ -547,6 +557,7 @@ pub mod tests {
             "isolation",
             "hosts",
             "schedule",
+            "volumes",
         ] {
             nulls[key] = json!(null);
         }

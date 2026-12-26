@@ -52,9 +52,11 @@ use self::image::{ImageConfig, ImageUser, Resolved};
 pub(crate) use self::direct::start_time;
 use super::{
     CreateRequest, Created, ExecOutput, ExecRequest, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE, LABEL_KIND,
-    LABEL_MANAGED, LABEL_SANDBOX, LABEL_SPEC_HASH, LABEL_USER, LABEL_VOLUME, ObservedWorkload, PullAuth, RuntimeDriver,
-    RuntimeError, TaskState, TaskStatus, WorkloadKey, WorkloadKind,
+    LABEL_MANAGED, LABEL_SANDBOX, LABEL_SERVICE, LABEL_SPEC_HASH, LABEL_STOP_GRACE, LABEL_USER, LABEL_VOLUME,
+    LABEL_VOLUMES, MountedVolume, ObservedApp, ObservedWorkload, PullAuth, RuntimeDriver, RuntimeError, TaskState,
+    TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
+use crate::storage::tree;
 use crate::validate::{ImageRef, Sandbox};
 
 use self::direct::Direct;
@@ -110,6 +112,8 @@ pub struct Containerd {
     channel: UdsChannel,
     config: ContainerdConfig,
     direct: Option<Direct>,
+    /// Held while volumes are filled: a node copies for one container at a time.
+    fills: tokio::sync::Mutex<()>,
 }
 
 fn status(e: tonic::Status) -> RuntimeError {
@@ -142,6 +146,65 @@ async fn with_timeout<T>(
     }
 }
 
+/// Finds the user that a container runs as, and fills its volumes. `root` has the image's files,
+/// when one of both needs them.
+fn settle(
+    root: Option<&Path>,
+    user: ImageUser,
+    volumes: &[VolumeMount],
+) -> Result<spec::ProcessIdentity, RuntimeError> {
+    let user = match user {
+        ImageUser::Ids { uid, gid } => {
+            spec::ProcessIdentity { uid, gid: gid.unwrap_or(if uid == 0 { 0 } else { uid }) }
+        }
+        ImageUser::Named { user, group } => {
+            let (passwd, groups) = root
+                .map(rootfs::read_user_db)
+                .transpose()
+                .map_err(|e| RuntimeError::Other(format!("cannot read the image's user database: {e}")))?
+                .unwrap_or_default();
+            let (uid, default_gid) =
+                passwd.as_deref().and_then(|p| image::lookup_passwd(p, &user)).ok_or_else(|| {
+                    let user = image::start(&user);
+                    RuntimeError::Invalid(format!("unknown_user: {user:?} is not in the image's /etc/passwd"))
+                })?;
+            let gid = match group {
+                None => default_gid,
+                Some(g) => match g.parse::<u32>() {
+                    Ok(gid) => gid,
+                    Err(_) => groups
+                        .as_deref()
+                        .and_then(|db| image::lookup_group(db, &g))
+                        .ok_or_else(|| RuntimeError::Invalid(format!("unknown_group: {:?}", image::start(&g))))?,
+                },
+            };
+            spec::ProcessIdentity { uid, gid }
+        }
+    };
+    for VolumeMount { directory, volume } in volumes {
+        let has = match root {
+            Some(root) if volume.copy => {
+                tree::open_dir(root).and_then(|root| tree::open_in(root, Path::new(&volume.path)))
+            }
+            _ => Ok(None),
+        };
+        has.and_then(|image| crate::storage::app::fill(directory, image.as_ref(), (user.uid, user.gid))).map_err(
+            |e| {
+                let message = format!("volume at {}: {e}", volume.path);
+                match e.kind() {
+                    // What the image has there is no other the next time.
+                    std::io::ErrorKind::NotADirectory => {
+                        RuntimeError::Invalid(format!("volume at {}: the image has a file there", volume.path))
+                    }
+                    std::io::ErrorKind::InvalidData => RuntimeError::Invalid(message),
+                    _ => RuntimeError::Other(message),
+                }
+            },
+        )?;
+    }
+    Ok(user)
+}
+
 fn request<T>(message: T, lease: Option<&str>) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     if let Some(lease) = lease
@@ -166,7 +229,8 @@ impl Containerd {
                 }
             },
         };
-        Ok(Self { channel, config, direct })
+        rootfs::clear_views(&config.run_dir.join("views"));
+        Ok(Self { channel, config, direct, fills: Default::default() })
     }
 
     fn containers(&self) -> containers::containers_client::ContainersClient<UdsChannel> {
@@ -301,65 +365,80 @@ impl Containerd {
                 .await;
     }
 
-    async fn resolve_user(
+    /// Whom the container runs as, with its volumes made ready: both may need the image's files,
+    /// which are mounted for that ([`rootfs::with_view`]).
+    async fn user_and_volumes(
         &self,
+        req: &CreateRequest,
         config: &image::ProcessConfig,
         chain_id: &str,
         lease: &str,
         id: &str,
     ) -> Result<spec::ProcessIdentity, RuntimeError> {
-        match image::parse_user(config.user.as_deref()) {
-            ImageUser::Ids { uid, gid } => {
-                Ok(spec::ProcessIdentity { uid, gid: gid.unwrap_or(if uid == 0 { 0 } else { uid }) })
+        let user = match req.user {
+            Some((uid, gid)) => ImageUser::Ids { uid, gid: Some(gid) },
+            None => image::parse_user(config.user.as_deref()),
+        };
+        let volumes = req.volumes.clone();
+        if matches!(user, ImageUser::Ids { .. }) && volumes.is_empty() {
+            return settle(None, user, &volumes);
+        }
+        let view = format!("oxarium-view-{id}");
+        let mounts = if matches!(user, ImageUser::Named { .. }) || volumes.iter().any(|v| v.volume.copy) {
+            Some(self.view(&view, chain_id, lease).await?)
+        } else {
+            None
+        };
+        let viewed = mounts.is_some();
+        let turn = if volumes.is_empty() { None } else { Some(self.fills.lock().await) };
+        let target = self.config.run_dir.join("views").join(id);
+        let settled = tokio::task::spawn_blocking(move || match mounts {
+            Some(mounts) => rootfs::with_view(&mounts, &target, |root| settle(Some(root), user, &volumes))
+                .unwrap_or_else(|e| Err(RuntimeError::Other(format!("cannot read the image's files: {e}")))),
+            None => settle(None, user, &volumes),
+        })
+        .await
+        .map_err(|e| RuntimeError::Other(e.to_string()));
+        drop(turn);
+        if viewed {
+            let _ = self.remove_snapshot(&view).await;
+        }
+        settled?
+    }
+
+    /// A read-only snapshot of an image's files. One that is there already was left by an agent
+    /// that was ended while it had it.
+    async fn view(
+        &self,
+        key: &str,
+        chain_id: &str,
+        lease: &str,
+    ) -> Result<Vec<api::containerd::types::Mount>, RuntimeError> {
+        let mut again = true;
+        loop {
+            let view = snapshots::ViewSnapshotRequest {
+                snapshotter: self.config.snapshotter.clone(),
+                key: key.to_owned(),
+                parent: chain_id.to_owned(),
+                labels: HashMap::new(),
+            };
+            match with_timeout(CALL_TIMEOUT, self.snapshots().view(request(view, Some(lease)))).await {
+                Ok(response) => return Ok(response.into_inner().mounts),
+                Err(RuntimeError::Other(m)) if again && m.contains("AlreadyExists") => {
+                    again = false;
+                    self.remove_snapshot(key).await?;
+                }
+                Err(e) => return Err(e),
             }
-            ImageUser::Named { user, group } => {
-                let view_key = format!("oxarium-view-{id}");
-                let mounts = with_timeout(
-                    CALL_TIMEOUT,
-                    self.snapshots().view(request(
-                        snapshots::ViewSnapshotRequest {
-                            snapshotter: self.config.snapshotter.clone(),
-                            key: view_key.clone(),
-                            parent: chain_id.to_owned(),
-                            labels: HashMap::new(),
-                        },
-                        Some(lease),
-                    )),
-                )
-                .await?
-                .into_inner()
-                .mounts;
-                let target = self.config.run_dir.join("views").join(id);
-                let read = tokio::task::spawn_blocking(move || rootfs::read_user_db(&mounts, &target))
-                    .await
-                    .map_err(|e| RuntimeError::Other(e.to_string()))?;
-                let _ = with_timeout(
-                    CALL_TIMEOUT,
-                    self.snapshots().remove(snapshots::RemoveSnapshotRequest {
-                        snapshotter: self.config.snapshotter.clone(),
-                        key: view_key,
-                    }),
-                )
-                .await;
-                let (passwd, groups) =
-                    read.map_err(|e| RuntimeError::Other(format!("cannot read the image's user database: {e}")))?;
-                let (uid, default_gid) =
-                    passwd.as_deref().and_then(|p| image::lookup_passwd(p, &user)).ok_or_else(|| {
-                        let user = image::start(&user);
-                        RuntimeError::Invalid(format!("unknown_user: {user:?} is not in the image's /etc/passwd"))
-                    })?;
-                let gid = match group {
-                    None => default_gid,
-                    Some(g) => match g.parse::<u32>() {
-                        Ok(gid) => gid,
-                        Err(_) => groups
-                            .as_deref()
-                            .and_then(|db| image::lookup_group(db, &g))
-                            .ok_or_else(|| RuntimeError::Invalid(format!("unknown_group: {:?}", image::start(&g))))?,
-                    },
-                };
-                Ok(spec::ProcessIdentity { uid, gid })
-            }
+        }
+    }
+
+    async fn remove_snapshot(&self, key: &str) -> Result<(), RuntimeError> {
+        let remove =
+            snapshots::RemoveSnapshotRequest { snapshotter: self.config.snapshotter.clone(), key: key.to_owned() };
+        match with_timeout(CALL_TIMEOUT, self.snapshots().remove(remove)).await {
+            Ok(_) | Err(RuntimeError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
@@ -724,6 +803,11 @@ fn observed(c: &containers::Container) -> Option<ObservedWorkload> {
         kind,
         user,
         volume: c.labels.get(LABEL_VOLUME).filter(|v| crate::storage::valid_volume_id(v)).cloned(),
+        app: ObservedApp {
+            service: c.labels.get(LABEL_SERVICE).cloned(),
+            volumes: c.labels.get(LABEL_VOLUMES).map(|l| MountedVolume::from_label(l)).unwrap_or_default(),
+            stop_grace_s: c.labels.get(LABEL_STOP_GRACE).and_then(|s| s.parse().ok()),
+        },
     })
 }
 
@@ -812,10 +896,7 @@ impl RuntimeDriver for Containerd {
         let lease = format!("oxarium-create-{id}");
         self.create_lease(&lease).await?;
         let result = async {
-            let user = match req.user {
-                Some((uid, gid)) => spec::ProcessIdentity { uid, gid },
-                None => self.resolve_user(&process, &chain_id, &lease, &id).await?,
-            };
+            let user = self.user_and_volumes(req, &process, &chain_id, &lease, &id).await?;
             let cgroups_path = format!("/oxarium/{id}");
             let spec = spec::build(req, &process, &user, &cgroups_path)?;
             let spec_bytes = serde_json::to_vec(&spec).map_err(|e| RuntimeError::Other(e.to_string()))?;
@@ -854,6 +935,13 @@ impl RuntimeDriver for Containerd {
             }
             if let Some(volume) = &req.volume {
                 labels.insert(LABEL_VOLUME.to_owned(), volume.clone());
+            }
+            if !req.volumes.is_empty() {
+                labels.insert(LABEL_VOLUMES.to_owned(), MountedVolume::label(&req.volumes));
+            }
+            if let Some(app) = &req.spec.app {
+                labels.insert(LABEL_STOP_GRACE.to_owned(), app.stop_grace_s.to_string());
+                labels.extend(app.service.as_ref().map(|s| (LABEL_SERVICE.to_owned(), s.id.clone())));
             }
             if self.runs_direct(req) {
                 labels.insert(LABEL_RUNNER.to_owned(), "runc".to_owned());
@@ -1123,18 +1211,7 @@ impl RuntimeDriver for Containerd {
             Ok(_) | Err(RuntimeError::NotFound(_)) => {}
             Err(e) => return Err(e),
         }
-        match with_timeout(
-            CALL_TIMEOUT,
-            self.snapshots().remove(snapshots::RemoveSnapshotRequest {
-                snapshotter: self.config.snapshotter.clone(),
-                key: container_id.to_owned(),
-            }),
-        )
-        .await
-        {
-            Ok(_) | Err(RuntimeError::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+        self.remove_snapshot(container_id).await?;
         // The collector reads what is left and deletes the files.
         for log in self.log_paths(container_id) {
             let mut gone = log.clone().into_os_string();
@@ -1740,6 +1817,7 @@ mod tests {
             pids_limit: 4096,
             kind: WorkloadKind::Container,
             mounts: vec![],
+            volumes: vec![],
             user: None,
             locked_down: false,
             volume: None,

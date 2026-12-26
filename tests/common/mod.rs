@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
-    BindMount, CreateRequest, Created, ExecOutput, ExecRequest, ObservedWorkload, PullAuth, RuntimeDriver,
-    RuntimeError, TaskState, TaskStatus, WorkloadKey, WorkloadKind,
+    BindMount, CreateRequest, Created, ExecOutput, ExecRequest, MountedVolume, ObservedApp, ObservedWorkload, PullAuth,
+    RuntimeDriver, RuntimeError, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use tokio::sync::mpsc;
@@ -36,6 +36,8 @@ pub struct FakeContainer {
     /// puts it into the OCI spec only).
     pub secret_env: BTreeMap<String, String>,
     pub mounts: Vec<BindMount>,
+    pub volumes: Vec<VolumeMount>,
+    pub app: ObservedApp,
     pub user: Option<(u32, u32)>,
     pub locked_down: bool,
     pub pids_limit: u32,
@@ -69,8 +71,8 @@ struct RuntimeState {
     refuse_stops: u32,
     /// How long a container that is removed drains first.
     drain: Duration,
-    /// When the container of an instance was removed ([`step`]).
-    removed: HashMap<String, u64>,
+    /// When the container of an instance was removed ([`step`]), and the time it was given to end.
+    removed: HashMap<String, (u64, Duration)>,
     /// Starts still to come whose task ends at once.
     crash_at_start: u32,
     exit_tx: Option<mpsc::Sender<()>>,
@@ -144,6 +146,7 @@ impl FakeRuntime {
             // What `create` answered, as the real driver keeps it in a label.
             user: Some(process_user()),
             volume: None,
+            app: c.app.clone(),
         }
     }
 
@@ -159,7 +162,12 @@ impl FakeRuntime {
 
     /// When the container of `instance_id` was removed.
     pub fn removed_at(&self, instance_id: &str) -> Option<u64> {
-        self.with(|s| s.removed.get(instance_id).copied())
+        self.with(|s| s.removed.get(instance_id).map(|r| r.0))
+    }
+
+    /// How long the container of `instance_id` had to end when it was removed.
+    pub fn grace(&self, instance_id: &str) -> Option<Duration> {
+        self.with(|s| s.removed.get(instance_id).map(|r| r.1))
     }
 
     /// The container of a database that an earlier agent process started and left running.
@@ -179,6 +187,8 @@ impl FakeRuntime {
                 env: BTreeMap::new(),
                 secret_env: BTreeMap::new(),
                 mounts: Vec::new(),
+                volumes: Vec::new(),
+                app: ObservedApp::default(),
                 user: None,
                 locked_down: true,
                 pids_limit: 0,
@@ -283,6 +293,13 @@ impl RuntimeDriver for FakeRuntime {
                     .flat_map(|a| a.secret_env.iter().map(|(k, v)| (k.clone(), v.expose().to_owned())))
                     .collect(),
                 mounts: r.mounts.clone(),
+                volumes: r.volumes.clone(),
+                // As the real driver, which writes and reads labels.
+                app: ObservedApp {
+                    service: r.spec.app.as_ref().and_then(|a| Some(a.service.as_ref()?.id.clone())),
+                    volumes: MountedVolume::from_label(&MountedVolume::label(&r.volumes)),
+                    stop_grace_s: r.spec.app.as_ref().map(|a| a.stop_grace_s),
+                },
                 user: r.user,
                 locked_down: r.locked_down,
                 pids_limit: r.pids_limit,
@@ -373,11 +390,11 @@ impl RuntimeDriver for FakeRuntime {
         Ok(())
     }
 
-    async fn remove(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
+    async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
         tokio::time::sleep(self.with(|s| s.drain)).await;
         self.with(|s| {
             if let Some(c) = s.containers.remove(container_id) {
-                s.removed.insert(c.key.instance_id, step());
+                s.removed.insert(c.key.instance_id, (step(), timeout));
             }
         });
         Ok(())
