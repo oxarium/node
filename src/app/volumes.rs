@@ -1,10 +1,13 @@
 //! Volumes that several containers want: two versions of a service do not write to one together,
-//! and none is deleted while a container is made that gets it.
+//! none is deleted while a container is made that gets it, and none is written to while it is read as
+//! it was at one moment ([`super::still`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
-use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
 
 use super::container::Container;
 use crate::runtime::ObservedWorkload;
@@ -27,6 +30,29 @@ impl<L: Default> Named<L> {
 pub struct VolumeLocks {
     starts: Named<tokio::sync::Mutex<()>>,
     volumes: Named<RwLock<()>>,
+    moves: Named<RwLock<()>>,
+    /// How often something stood still.
+    pauses: AtomicU64,
+    resting: Resting,
+}
+
+type Resting = Arc<watch::Sender<BTreeSet<String>>>;
+
+/// As long as it is there the services that write to some volumes end, and do not start again.
+pub struct Rest {
+    volumes: Vec<String>,
+    resting: Resting,
+}
+
+impl Drop for Rest {
+    fn drop(&mut self) {
+        self.resting.send_modify(|all| all.retain(|id| !self.volumes.contains(id)));
+    }
+}
+
+/// Everybody takes several locks in the same order.
+fn in_order(volumes: &[String]) -> BTreeSet<&str> {
+    volumes.iter().map(String::as_str).collect()
 }
 
 impl VolumeLocks {
@@ -44,6 +70,54 @@ impl VolumeLocks {
     /// For its deletion. `None` while a container is made that gets it.
     pub fn take(&self, volume_id: &str) -> Option<OwnedRwLockWriteGuard<()>> {
         self.volumes.get(volume_id).try_write_owned().ok()
+    }
+
+    /// For the time in which a container that writes to these starts or ends: not while they stand
+    /// still.
+    pub async fn moving(&self, volumes: &[String]) -> Vec<OwnedRwLockReadGuard<()>> {
+        let mut held = Vec::new();
+        for id in in_order(volumes) {
+            held.push(self.moves.get(id).read_owned().await);
+        }
+        held
+    }
+
+    /// For the time in which what writes to these stands still.
+    pub async fn still(&self, volumes: &[String]) -> Vec<OwnedRwLockWriteGuard<()>> {
+        let mut held = Vec::new();
+        for id in in_order(volumes) {
+            held.push(self.moves.get(id).write_owned().await);
+        }
+        self.pauses.fetch_add(1, Ordering::Relaxed);
+        held
+    }
+
+    /// Asks a container that writes to these whether it is well, and once more when something stood
+    /// still meanwhile: it could not answer then. The first of the two says how long that took.
+    pub async fn ask<F>(&self, volumes: &[String], check: impl Fn() -> F) -> (Duration, Result<(), String>)
+    where
+        F: Future<Output = Result<(), String>>,
+    {
+        let since = tokio::time::Instant::now();
+        loop {
+            drop(self.moving(volumes).await);
+            let (waited, pauses) = (since.elapsed(), self.pauses.load(Ordering::Relaxed));
+            let answer = check().await;
+            if answer.is_ok() || self.pauses.load(Ordering::Relaxed) == pauses {
+                return (waited, answer);
+            }
+        }
+    }
+
+    /// Has the services that write to these end for a while.
+    pub fn rest(&self, volumes: Vec<String>) -> Rest {
+        self.resting.send_modify(|all| all.extend(volumes.iter().cloned()));
+        Rest { volumes, resting: self.resting.clone() }
+    }
+
+    /// The volumes whose services rest.
+    pub fn resting(&self) -> watch::Receiver<BTreeSet<String>> {
+        self.resting.subscribe()
     }
 }
 
@@ -67,8 +141,6 @@ pub fn other_writer<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::app::container::Volume;
     use crate::runtime::{MountedVolume, ObservedApp, TaskState, TaskStatus, WorkloadKey, WorkloadKind};
@@ -148,5 +220,58 @@ mod tests {
         assert!(taken.is_some() && locks.hold("a").is_none() && locks.hold("b").is_some());
         drop(taken);
         assert!(locks.hold("a").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_starts_or_ends_while_the_volumes_stand_still() {
+        let locks = VolumeLocks::default();
+        let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let (one, both, other) = (ids(&["a"]), ids(&["b", "a"]), ids(&["c"]));
+        let soon = Duration::from_secs(1);
+        let ending = locks.moving(&one).await;
+        let starting = locks.moving(&both).await;
+        assert!(tokio::time::timeout(soon, locks.still(&one)).await.is_err(), "one of them is still ending");
+        drop((ending, starting));
+        let still = locks.still(&both).await;
+        assert!(tokio::time::timeout(soon, locks.moving(&one)).await.is_err());
+        drop(locks.moving(&other).await);
+        drop(still);
+        drop(locks.moving(&both).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_that_stood_still_is_asked_once_more() {
+        let locks = VolumeLocks::default();
+        let ids = ["a".to_owned()];
+        let (second, asked) = (Duration::from_secs(1), AtomicU64::new(0));
+        let check = || async {
+            tokio::time::sleep(second).await;
+            if asked.fetch_add(1, Ordering::Relaxed) == 0 { Err("no answer".to_owned()) } else { Ok(()) }
+        };
+        let pause = async {
+            tokio::time::sleep(second / 2).await;
+            let still = locks.still(&ids).await;
+            tokio::time::sleep(second * 4).await;
+            drop(still);
+        };
+        let ((waited, answer), ()) = tokio::join!(locks.ask(&ids, check), pause);
+        assert_eq!((waited, answer, asked.load(Ordering::Relaxed)), (second * 9 / 2, Ok(()), 2));
+        // Where nothing stood still, the first answer counts.
+        let sick = locks.ask(&ids, || async { Err("sick".to_owned()) }).await;
+        assert_eq!(sick, (Duration::ZERO, Err("sick".to_owned())));
+    }
+
+    #[test]
+    fn services_rest_while_it_is_asked_of_them() {
+        let locks = VolumeLocks::default();
+        let mut seen = locks.resting();
+        let first = locks.rest(vec!["a".to_owned(), "b".to_owned()]);
+        let second = locks.rest(vec!["c".to_owned()]);
+        assert!(seen.has_changed().is_ok_and(|changed| changed));
+        assert_eq!(seen.borrow_and_update().iter().map(String::as_str).collect::<String>(), "abc");
+        drop(first);
+        assert_eq!(seen.borrow_and_update().iter().map(String::as_str).collect::<String>(), "c");
+        drop(second);
+        assert!(seen.borrow_and_update().is_empty());
     }
 }

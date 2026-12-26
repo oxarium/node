@@ -236,6 +236,63 @@ async fn versions_of_a_service_write_to_its_volume_one_after_the_other() {
     assert_eq!(versions, ["two", "one"]);
 }
 
+/// A backup reads the volumes as they are at one moment: for so long nothing starts and nothing ends there, and
+/// an app that cannot answer is not taken for a sick one.
+#[tokio::test]
+async fn an_app_is_left_alone_while_its_volumes_stand_still() {
+    use std::sync::atomic::Ordering;
+    const VOLUME: &str = "0193cccc-0000-7000-8000-0000000000ab";
+    let w = World::plain();
+    let (port, healthy) = http_server();
+    let of = |version: &str, command: bool| {
+        let mut health = json!({ "http_path": "/healthz", "port": port, "interval_s": 1, "timeout_s": 1,
+                                 "failure_threshold": 1 });
+        if command {
+            health = json!({ "command": ["/bin/check"], "interval_s": 1, "failure_threshold": 1 });
+        }
+        let mut spec = web(port, json!({ "volumes": [{ "id": VOLUME, "path": "/data" }], "health": health }));
+        spec.env.insert("VERSION".to_owned(), version.to_owned());
+        spec
+    };
+    let s = w.start(ID, LOCAL, 1, &of("one", false));
+    until(&s, "well", |v| v.phase == Phase::Running && v.healthy == Some(true)).await;
+    let volumes = [VOLUME.to_owned()];
+
+    let still = w.ctx.volume_locks.still(&volumes).await;
+    healthy.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let v = view(&s);
+    assert_eq!((v.phase, v.healthy, v.restarts), (Phase::Running, Some(true), 0), "nobody asked it");
+    healthy.store(true, Ordering::SeqCst);
+    s.desired.send_replace(Some(desired(2, &of("two", true))));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let versions = || w.runtime.running().iter().filter_map(|c| c.env.get("VERSION").cloned()).collect::<Vec<_>>();
+    assert_eq!(versions(), ["one"], "the next version waits");
+    drop(still);
+    until(&s, "replaced", |v| v.generation == 2 && v.phase == Phase::Starting).await;
+    assert_eq!(versions(), ["two"]);
+
+    // Its command is not run either, and it is not late when it could not be.
+    let still = w.ctx.volume_locks.still(&volumes).await;
+    let asked = w.runtime.checks().len();
+    w.runtime.answer(Some(Ok(())));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!((w.runtime.checks().len(), view(&s).phase), (asked, Phase::Starting));
+    drop(still);
+    assert_eq!(running(&s).await.restarts, 0);
+
+    // One that ends for its backup starts again after it, and as if nothing had been.
+    let container = container_id(&view(&s));
+    let rest = w.ctx.volume_locks.rest(volumes.to_vec());
+    until(&s, "it rests", |v| v.phase == Phase::Pending).await;
+    assert_eq!((w.runtime.stops(), w.runtime.running().len()), (vec![container.clone()], 0));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(w.runtime.running().is_empty());
+    drop(rest);
+    let v = running(&s).await;
+    assert_eq!((container_id(&v), v.restarts), (container, 0));
+}
+
 #[tokio::test]
 async fn a_service_starts_with_secrets_and_hosts_and_is_replaced_only_when_needed() {
     let w = World::plain();
