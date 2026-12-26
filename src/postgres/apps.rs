@@ -570,7 +570,7 @@ mod tests {
                 spec["extensions"] = serde_json::json!([]);
                 let spec = parse_postgres_spec(&spec).unwrap();
                 let hba = pg_hba(&spec, &[here], &[here], false);
-                let server = Self(Cluster::start(&["max_connections=40"], Some(&hba))?);
+                let server = Self(Cluster::start(&["max_connections=40", "temp_file_limit=10MB"], Some(&hba))?);
                 server.0.bootstrap(&spec).await;
                 Some(server)
             }
@@ -926,6 +926,15 @@ mod tests {
                 "CREATE EXTENSION dblink",
                 "CREATE EXTENSION pg_stat_statements",
                 &format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{TWO}'"),
+                "SET temp_file_limit = -1",
+                &format!("ALTER ROLE {ONE} SET temp_file_limit = -1"),
+                &format!("ALTER DATABASE {ONE} SET temp_file_limit = -1"),
+                // Everybody in the server can read a setting that is kept, and some tools keep a
+                // secret in one. Postgres takes no name from an app that it does not know.
+                &format!("ALTER DATABASE {ONE} SET \"app.jwt_secret\" = 'x'"),
+                &format!("ALTER ROLE {ONE} SET \"app.jwt_secret\" = 'x'"),
+                &format!("ALTER ROLE {ONE} IN DATABASE {ONE} SET \"app.jwt_secret\" = 'x'"),
+                &format!("SET app.jwt_secret = 'x'; ALTER DATABASE {ONE} SET \"app.jwt_secret\" FROM CURRENT"),
             ] {
                 assert_eq!(refused(&mut own, sql).await, "42501", "{sql}");
             }
@@ -940,6 +949,83 @@ mod tests {
             let rows = own.query(&activity, T).await.unwrap();
             assert_eq!(rows, [[Some("<insufficient privilege>".to_owned()), None, None]]);
             assert_eq!(refused(&mut own, &format!("SELECT pg_database_size('{TWO}')")).await, "42501");
+        }
+
+        /// Everything that a neighbour can read of the server's catalogues and views, looked through
+        /// for what an app has left in as many places as it can.
+        #[tokio::test]
+        async fn what_a_neighbour_finds_of_an_app() {
+            let Some(pg) = Server::start().await else { return };
+            let apps = [pg.app(ONE, "one").await, pg.app(TWO, "two").await];
+            pg.pass(&apps).await;
+            let mut own = pg.session(ONE).await.unwrap();
+            for sql in [
+                "CREATE TABLE zz_inside_table (zz_inside_column text DEFAULT 'zz_inside_default')",
+                "INSERT INTO zz_inside_table VALUES ('zz_inside_row')",
+                "COMMENT ON TABLE zz_inside_table IS 'zz_inside_comment'",
+                "CREATE FUNCTION zz_inside_function() RETURNS text LANGUAGE sql AS $$ SELECT 'zz_inside_body' $$",
+                "CREATE SCHEMA zz_inside_schema",
+                "SELECT lo_from_bytea(0, 'zz_inside_object')",
+                "LISTEN zz_inside_channel",
+                "PREPARE zz_inside_statement AS SELECT 'zz_inside_prepared'",
+                "SELECT set_config('zz.inside', 'zz_inside_value', false)",
+                "SELECT 'zz_inside_query'",
+                &format!("COMMENT ON DATABASE {ONE} IS 'zz_comment'"),
+                &format!("ALTER ROLE {ONE} SET search_path = 'zz_kept_role'"),
+                &format!("ALTER DATABASE {ONE} SET search_path = 'zz_kept_database'"),
+                "SET application_name = 'zz_named'",
+            ] {
+                ok(&mut own, sql).await;
+            }
+            let mut other = pg.session(TWO).await.unwrap();
+            // The word comes in two halves: this session's own statement is in the views as well.
+            let look = "CREATE TEMP TABLE seen (word text, place text);
+                DO $scan$
+                DECLARE r regclass; list text; hit boolean; w text;
+                BEGIN
+                  FOR r IN SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname IN ('pg_catalog', 'information_schema') AND c.relkind IN ('r', 'v', 'm') LOOP
+                    SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) INTO list FROM pg_attribute
+                      WHERE attrelid = r AND attnum > 0 AND NOT attisdropped
+                        AND has_column_privilege(r, attnum, 'SELECT');
+                    CONTINUE WHEN list IS NULL;
+                    INSERT INTO seen VALUES ('read', r::text);
+                    FOREACH w IN ARRAY ARRAY['inside', 'comment', 'kept', 'named'] LOOP
+                      BEGIN
+                        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE ROW(%s)::text LIKE $1)', r, list)
+                          INTO hit USING '%zz' || '_' || w || '%';
+                        IF hit THEN INSERT INTO seen VALUES (w, r::text); END IF;
+                      EXCEPTION WHEN insufficient_privilege THEN
+                        INSERT INTO seen VALUES ('closed', r::text);
+                      END;
+                    END LOOP;
+                  END LOOP;
+                END $scan$";
+            ok(&mut other, look).await;
+            let mut found = async |word: &str| {
+                let places = "SELECT coalesce(string_agg(DISTINCT place, ' ' ORDER BY place), '') FROM seen";
+                other.query_one(&format!("{places} WHERE word = '{word}'"), T).await.unwrap().unwrap()
+            };
+            assert_eq!(found("inside").await, "", "what is in a database stays there");
+            assert_eq!(found("comment").await, "pg_shdescription", "a comment on the database itself");
+            assert_eq!(found("kept").await, "pg_db_role_setting pg_roles pg_user", "settings that Postgres knows");
+            assert_eq!(found("named").await, "pg_stat_activity", "the name that a session gives itself");
+            let read = found("read").await;
+            for view in ["pg_database", "pg_stat_activity", "pg_stat_database", "pg_locks", "pg_shdepend"] {
+                assert!(read.split(' ').any(|r| r == view), "{view} was not looked at: {read}");
+            }
+        }
+
+        /// `temp_file_limit` of the instance (here 10 MB) holds for a statement of an app.
+        #[tokio::test]
+        async fn one_statement_writes_no_more_than_it_may() {
+            let Some(pg) = Server::start().await else { return };
+            let apps = [pg.app(ONE, "one").await];
+            pg.pass(&apps).await;
+            let mut own = pg.session(ONE).await.unwrap();
+            ok(&mut own, "SELECT count(*) FROM generate_series(1, 200000)").await;
+            assert_eq!(refused(&mut own, "SELECT count(*) FROM generate_series(1, 2000000)").await, "53400");
+            ok(&mut own, "CREATE TABLE after AS SELECT 1").await;
         }
     }
 }

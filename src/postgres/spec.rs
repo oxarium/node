@@ -1491,7 +1491,7 @@ pub mod tests {
         assert!(spec.verifying());
         assert!(spec.backup.is_some(), "the restore needs the storage");
         assert!(spec.archives().is_none());
-        let conf = crate::postgres::files::postgresql_conf(&spec, std::net::Ipv4Addr::new(10, 0, 0, 2));
+        let conf = crate::postgres::files::postgresql_conf(&spec, std::net::Ipv4Addr::new(10, 0, 0, 2), 0);
         assert!(conf.contains("archive_command = '/bin/true'"), "{conf}");
         let normal = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
         assert!(!normal.verifying());

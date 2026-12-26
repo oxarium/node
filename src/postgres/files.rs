@@ -209,10 +209,20 @@ pg_prewarm.autoprewarm_interval = '300s'
 /// reservations (below it the image's defaults stay).
 const MIN_CONNECTIONS_FOR_RESERVATIONS: u32 = 8;
 
+/// What one process of an app may write beside its tables, in MiB (`temp_file_limit`, which only a
+/// superuser can raise): a sort, a hash, an index that is being built. Past it the statement fails,
+/// and the disk stays for the others. A 40th of the room, 5 GiB at most; on a small disk up to 1 GiB,
+/// because an index of that size needs as much.
+fn app_temp_file_mib(room_bytes: u64) -> u64 {
+    let least = (room_bytes / 16).min(1 << 30);
+    (room_bytes / 40).min(5 << 30).max(least) >> 20
+}
+
 /// `postgresql.conf`. Everything is reloadable; parameters that only take
 /// effect at server start (`max_connections`, `shared_buffers`, …) wait for
-/// the next start instead of forcing one.
-pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
+/// the next start instead of forcing one. `disk_bytes`: the size of the file system that the volume
+/// is on, 0 when nobody knows.
+pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr, disk_bytes: u64) -> String {
     let mut out = String::with_capacity(1536);
     out.push_str("# Managed by oxarium-node. Changes are overwritten.\n");
     let _ = writeln!(out, "include '{BASE_CONF}'");
@@ -253,6 +263,8 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr) -> String {
     }
     if spec.kind == DbKind::Apps {
         let _ = writeln!(out, "extension_control_path = '$system:{APP_EXTENSIONS}'");
+        let room = if disk_bytes == 0 { spec.volume.quota_bytes } else { spec.volume.quota_bytes.min(disk_bytes) };
+        let _ = writeln!(out, "temp_file_limit = '{}MB'", app_temp_file_mib(room));
     }
     let _ = writeln!(out, "include_if_exists = '{MOUNT}/conf/restore.conf'");
     out
@@ -544,11 +556,14 @@ mod tests {
     #[test]
     fn the_planner_counts_on_three_quarters_of_the_limit() {
         let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
-        assert!(!postgresql_conf(&spec, Ipv4Addr::LOCALHOST).contains("effective_cache_size"), "absent: the settings'");
+        assert!(
+            !postgresql_conf(&spec, Ipv4Addr::LOCALHOST, 0).contains("effective_cache_size"),
+            "absent: the settings'"
+        );
         let mut v = sample();
         v["settings"]["effective_cache_size"] = serde_json::json!("192MB");
         v["resources"]["memory_max_bytes"] = serde_json::json!(2_147_483_648u64);
-        let conf = postgresql_conf(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}")), Ipv4Addr::LOCALHOST);
+        let conf = postgresql_conf(&parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}")), Ipv4Addr::LOCALHOST, 0);
         // Later lines win: the limit's after the spec's; shared_buffers stays the spec's.
         assert!(conf.contains("effective_cache_size = '192MB'") && conf.contains("effective_cache_size = '1536MB'"));
         assert!(conf.find("effective_cache_size = '192MB'") < conf.find("effective_cache_size = '1536MB'"));
@@ -558,7 +573,7 @@ mod tests {
     #[test]
     fn conf_and_hba() {
         let spec = parse_postgres_spec(&sample()).unwrap_or_else(|e| panic!("{e}"));
-        let conf = postgresql_conf(&spec, Ipv4Addr::new(10, 96, 7, 12));
+        let conf = postgresql_conf(&spec, Ipv4Addr::new(10, 96, 7, 12), 0);
         assert!(conf.contains("listen_addresses = '10.96.7.12'"));
         assert!(conf.contains("shared_buffers = '32MB'"));
         assert!(conf.contains("max_connections = '20'"));
@@ -573,7 +588,7 @@ mod tests {
         assert!(conf.find(BASE_CONF) < conf.find("shared_preload_libraries"));
         let mut tiny = spec.clone();
         tiny.settings.insert("max_connections".into(), "5".into());
-        assert!(!postgresql_conf(&tiny, Ipv4Addr::new(10, 96, 7, 12)).contains("reserved_connections"));
+        assert!(!postgresql_conf(&tiny, Ipv4Addr::new(10, 96, 7, 12), 0).contains("reserved_connections"));
         assert!(conf.contains("wal-push %p"));
         assert!(conf.contains("archive_timeout = 60\n"), "pitr keeps a one-minute RPO");
         assert!(conf.contains("track_commit_timestamp = on\n"));
@@ -581,7 +596,7 @@ mod tests {
         if let Some(b) = daily.backup.as_mut() {
             b.mode = BackupMode::Daily;
         }
-        let daily_conf = postgresql_conf(&daily, Ipv4Addr::new(10, 96, 7, 12));
+        let daily_conf = postgresql_conf(&daily, Ipv4Addr::new(10, 96, 7, 12), 0);
         assert!(daily_conf.contains("archive_timeout = 300\n"));
         assert!(!daily_conf.contains("track_commit_timestamp"));
         assert!(
@@ -640,11 +655,32 @@ mod tests {
     fn only_apps_get_the_rest_of_contrib() {
         let conf = |v: serde_json::Value| {
             let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
-            postgresql_conf(&spec, Ipv4Addr::new(10, 96, 7, 12))
+            postgresql_conf(&spec, Ipv4Addr::new(10, 96, 7, 12), 0)
         };
         let line = "extension_control_path = '$system:/usr/local/share/oxarium/apps'\n";
         assert!(conf(apps_sample(serde_json::json!([]))).contains(line));
         assert!(!conf(sample()).contains("extension_control_path"));
+    }
+
+    #[test]
+    fn one_statement_of_an_app_does_not_fill_the_disk() {
+        let gb = 1_000_000_000;
+        for (room, mib) in
+            [(2 << 30, 128), (20 * gb, 1024), (40 * gb, 1024), (80 * gb, 1907), (160 * gb, 3814), (2000 * gb, 5120)]
+        {
+            assert_eq!(app_temp_file_mib(room), mib, "{room}");
+        }
+        let conf = |mut v: serde_json::Value, quota: u64, disk: u64| {
+            v["volume"]["quota_bytes"] = serde_json::json!(quota);
+            let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+            postgresql_conf(&spec, Ipv4Addr::LOCALHOST, disk)
+        };
+        let apps = || apps_sample(serde_json::json!([]));
+        // The smaller of the disk and the quota; the quota alone when the disk is not known.
+        assert!(conf(apps(), 64 << 40, 80 * gb).contains("temp_file_limit = '1907MB'\n"));
+        assert!(conf(apps(), 2 << 30, 80 * gb).contains("temp_file_limit = '128MB'\n"));
+        assert!(conf(apps(), 64 << 40, 0).contains("temp_file_limit = '5120MB'\n"));
+        assert!(!conf(sample(), 2 << 30, 80 * gb).contains("temp_file_limit"), "a project's file stays as it was");
     }
 
     #[test]

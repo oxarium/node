@@ -89,7 +89,10 @@ state_is() { [ "$(inst "$1" "$2" | jq -r .state)" = "$3" ]; }
 gone() { [ -z "$(inst "$1" "$2")" ] && [ -z "$(cid "$1" "$2")" ]; }
 cid() { nx "$1" ctr -n oxarium containers ls -q | grep "^i-$2-g" | tail -n1 || true; }
 pid() { nx "$1" ctr -n oxarium tasks ls | awk -v c="i-$2-g" 'index($1, c) == 1 && $3 == "RUNNING" { print $2 }'; }
-router_log() { nx db sh -c "cat /var/log/oxarium-node/i-$ROUTER-g1.std*.log"; }
+# What the router wrote: the agent collects it, so it is with the control plane or in the agent's spool.
+router_log() {
+  { api "$ADMIN/admin/logs/lines/$ROUTER" | jq -c '.[]'; nx db cat "/var/lib/oxarium-node/logs/spool/$ROUTER.ndjson" 2>/dev/null || true; } | jq -r .line
+}
 
 # The keys of a password, as Postgres and the routes want them.
 keys() {
@@ -107,8 +110,8 @@ random() { head -c 64 /dev/urandom | base64 -w0 | tr 'A-Z' 'a-z' | tr -cd 'a-z0-
 
 # ---------------------------------------------------------------------------
 # The apps: what their compose files say. `one` and `two` say the same.
-APPS="one two umami vectors many"
-declare -A SAYS=([one]=postgres [two]=postgres [umami]=umami [vectors]=affine [many]=n8n)
+APPS="one two umami vectors docs many"
+declare -A SAYS=([one]=postgres [two]=postgres [umami]=umami [vectors]=directus [docs]=docmost [many]=mmuser)
 REF="e2e$(random 11)"
 declare -A NAME=() ROLE_KEYS=() CLIENT_KEYS=()
 for a in $APPS; do
@@ -129,7 +132,7 @@ app_json() { # id group sandbox
   jq -cn --arg id "$1" --arg group "$2" --arg sandbox "$3" --arg image "$PG_IMAGE" --arg router "${OVERLAY[db]}" \
     '{ id: $id, workload_id: $id, generation: 1, kind: "container", desired_state: "running",
        spec: { image: $image, sandbox: $sandbox, command: ["sleep", "infinity"], args: null, env: {},
-               resources: { cpu_millis: 500, memory_bytes: 536870912 }, ports: [], health: null,
+               resources: { cpu_millis: 1000, memory_bytes: 1073741824 }, ports: [], health: null,
                restart: "always", stop_grace_s: 1, sleep_after_s: null,
                service: { id: $id, environment_id: $id, deployment_id: $id, kind: "worker" },
                isolation: { group: $group, ingress_from: [], egress_routers: [$router] },
@@ -178,7 +181,7 @@ declare -A LIMIT=()
 apps_spec() { # the apps that are listed: names as in APPS, or fewer
   for a in $1; do
     jq -cn --arg name "${NAME[$a]}" --argjson keys "${ROLE_KEYS[$a]}" --arg app "$a" --argjson limit "${LIMIT[$a]:-null}" \
-      '{ name: $name, verifier: $keys.verifier, connections: 30, extensions: (if $app == "vectors" then ["vector"] else [] end) }
+      '{ name: $name, verifier: $keys.verifier, connections: 100, extensions: (if $app == "vectors" then ["vector"] else [] end) }
         + (if $limit then { limit_bytes: $limit } else {} end)'
   done | jq -cs .
 }
@@ -190,8 +193,8 @@ pg_json() { # id database volume generation apps [jq filter]
     --arg router "${OVERLAY[db]}/32" '{
     id: $id, workload_id: $db, generation: $gen, kind: "postgres", desired_state: "running",
     spec: { database_id: $db, ref: $ref, kind: "apps", image: $image, apps: $apps,
-      resources: { cpu_millis: 1000, memory_bytes: 536870912 }, volume: { id: $vol, quota_bytes: 2147483648 },
-      sleep_after_s: null, settings: { max_connections: 200 }, statement_timeout_ms: 30000,
+      resources: { cpu_millis: 1000, memory_bytes: 2147483648 }, volume: { id: $vol, quota_bytes: 2147483648 },
+      sleep_after_s: null, settings: { max_connections: 300 }, statement_timeout_ms: 30000,
       roles: [ { name: "app", verifier: $v }, { name: "migration", verifier: $v }, { name: "readonly", verifier: $v } ],
       extensions: [], workspace: null, ingress_from: [$router],
       backup: { mode: "pitr", base_backup_interval_h: 24, retain_full: 2,
@@ -201,7 +204,7 @@ pg_json() { # id database volume generation apps [jq filter]
       init: { mode: "new" } } }' | jq -c "${6:-.}"
 }
 app_state() { inst db "$1" | jq -r --arg n "${NAME[$2]}" '.postgres.apps[]? | select(.name == $n) | .state'; }
-all_ready() { [ "$(inst db "$1" | jq '[.postgres.apps[]? | select(.state == "ready")] | length')" = 5 ]; }
+all_ready() { [ "$(inst db "$1" | jq '[.postgres.apps[]? | select(.state == "ready")] | length')" = "$(wc -w <<<"$APPS")" ]; }
 
 # What the control plane tells the router now: the instances that are given, at their addresses.
 SERVED=$PG
@@ -214,7 +217,7 @@ routes() { # instance...
     --arg wake "https://${OVERLAY[db]}:8491/node/v1/instances/$SERVED/wake" \
     '[{ ref: $ref, database_id: $id, status: "ready",
         upstream: { instance_id: $id, node_id: $node, address: $address, port: 5432, wake_url: $wake },
-        pool: { size: 150, max_clients: 1000 }, roles: (map(.role) | add), logins: map(.login) }]')
+        pool: { size: 290, max_clients: 1000 }, roles: (map(.role) | add), logins: map(.login) }]')
   apps=$(for a in $APPS; do
     list=$(for i in "$@"; do
       [ "${OF[$i]}" = "$a" ] || continue
@@ -285,10 +288,10 @@ push db
 pass "setup: node db (router, Postgres, apps) and node2 (apps)"
 
 # ---------------------------------------------------------------------------
-say "1. five apps on one Postgres: each says its compose file's words"
+say "1. six apps on one Postgres: each says its compose file's words"
 wait_for "the apps' Postgres running" 600 state_is db "$PG" running
 running=$(now_ms)
-wait_for "five databases ready" 60 all_ready "$PG"
+wait_for "six databases ready" 60 all_ready "$PG"
 echo "databases ready $(($(now_ms) - running)) ms after the report of the running instance: $(inst db "$PG" | jq -c .postgres.apps)"
 start one one db 1
 start two two node2 2
@@ -297,21 +300,22 @@ start umami umami node2 4
 sandbox=runc; nx db test -x /usr/local/bin/containerd-shim-runsc-v1 && sandbox=gvisor
 start vectors vectors db 5 "$sandbox"
 start many many node2 6
+start docs docs node2 9
 push db; push node2
-FIRST="one two two-b umami vectors many"
+FIRST="one two two-b umami vectors docs many"
 for i in $FIRST; do wait_for "$i running" 300 runs "$i"; done
 echo "addresses:$(for i in $FIRST; do printf ' %s=%s' "$i" "$(address "$i")"; done); vectors in $sandbox"
 wait_for "the router running" 300 state_is db "$ROUTER" running
 # shellcheck disable=SC2086
 routes $FIRST
 wait_for "the router has the routes" 30 bash -c "docker exec oxarium-nodes-db-1 curl -fsS http://127.0.0.1:9432/healthz | grep -q '\"routes_loaded\":true'"
-for i in one two umami vectors many; do
+for i in one two umami vectors docs many; do
   [ "$(as_app "$i" "SELECT current_database() || ' ' || current_user")" = "${NAME[$i]} ${NAME[$i]}" ] || fail "$i is not in its database"
   as_app "$i" "CREATE TABLE mine (who text); INSERT INTO mine VALUES ('$i')" || fail "$i cannot write"
 done
 [ "$(as_app vectors "SELECT '[1,2]'::vector <-> '[1,3]'")" = 1 ] || fail "vectors has no vector"
 for i in $FIRST; do own "$i" || fail "$i does not read its own"; done
-pass "1: five apps, each in its own database by the user, password and database of its compose file"
+pass "1: six apps, each in its own database by the user, password and database of its compose file"
 
 # ---------------------------------------------------------------------------
 say "2. the two apps that say postgres / postgres never meet: 45 clients at once"
@@ -336,17 +340,71 @@ echo "  that client waited $((SECONDS - from)) s"
 pass "2: 45 of 45 read their own; no app opens another's database, by its name, its login or past the router"
 
 # ---------------------------------------------------------------------------
-say "3. an app with 30 connections, and no more"
-inside many bash -c 'export PGPASSWORD=n8n; for i in $(seq 30); do
-  psql -XAtq "host=db.oxarium.internal user=n8n dbname=n8n sslmode=disable" -c "SELECT pg_sleep(25); SELECT 1" & done; wait' >"$work/thirty" 2>&1 &
-thirty=$!
-held() { [ "$(root_sql "$PG_VOL" main "SELECT count(*) FROM pg_stat_activity WHERE usename = '${NAME[many]}' AND query LIKE '%pg_sleep%'")" = 30 ]; }
-wait_for "30 sessions" 20 held
-refused "a connection above the 30" 'too many connections' as_app many "SELECT 1"
+say "3. six apps open at once what they open in real life, and what that weighs"
+# The most that each opens, from its source: n8n 2, Umami 10, NocoDB 10 and its worker 10, Directus 10,
+# Docmost 10, Mattermost 100. None of them closes one that it has.
+declare -A OPENS=([one]=2 [umami]=10 [two]=10 [two-b]=10 [vectors]=10 [docs]=10 [many]=100)
+all=0; for i in "${!OPENS[@]}"; do all=$((all + OPENS[$i])); done
+for i in one two umami vectors docs many; do
+  # shellcheck disable=SC2016
+  as_app "$i" 'DO $$ BEGIN FOR i IN 1..40 LOOP
+      EXECUTE format($t$CREATE TABLE t%s (id bigserial PRIMARY KEY, a text, b timestamptz DEFAULT now(), c jsonb, d int)$t$, i);
+      EXECUTE format($t$CREATE INDEX ON t%s (a)$t$, i);
+      EXECUTE format($t$CREATE INDEX ON t%s (d, b)$t$, i);
+      EXECUTE format($t$INSERT INTO t%s (a, d) SELECT md5(n::text), n FROM generate_series(1, 200) n$t$, i);
+    END LOOP; END $$' || fail "the tables of $i"
+done
+# What a session does as an app uses it: prepared statements, a join and an insert on 20 tables.
+work() {
+  local i
+  for i in $(seq 20); do
+    echo "PREPARE p$i (bigint) AS SELECT * FROM t$i WHERE id = \$1; EXECUTE p$i (5);"
+    echo "SELECT count(*) FROM t$i JOIN t$((i + 20)) USING (d) WHERE t$i.a > 'a';"
+    echo "INSERT INTO t$i (a, d) VALUES ('x', 1);"
+  done
+  echo "SELECT 'worked';"
+}
+WORK=$(work)
+# So many sessions of an app: open and idle, then after the work, then ended by a file each.
+sessions() { # instance count
+  # shellcheck disable=SC2016
+  inside "$1" env "N=$2" "WHO=${SAYS[${OF[$1]}]}" "WORK=$WORK" bash -c '
+    export PGPASSWORD=$WHO
+    until_there() { until [ -e "$1" ]; do sleep 2; done; }
+    for i in $(seq "$N"); do
+      { echo "SELECT 1;"; until_there /tmp/work; echo "$WORK"; until_there /tmp/end; echo "SELECT 4711;"; } |
+        psql -XAtq "host=db.oxarium.internal user=$WHO dbname=$WHO sslmode=disable" &
+    done; wait'
+}
+say_so() { for i in "${!OPENS[@]}"; do inside "$i" touch "$1" || fail "$i"; done; }
+open_and() { [ "$(root_sql "$PG_VOL" main "SELECT count(*) FROM pg_stat_activity WHERE usename ~ '^a_' AND state = 'idle' AND query LIKE '%$1%'")" = "$all" ]; }
+# The cgroup of Postgres in MiB: the processes' own memory, what they share, the kernel's (page tables).
+weigh() {
+  nx db cat "/sys/fs/cgroup/oxarium/$(cid db "$PG")/memory.stat" |
+    awk '{ v[$1] = $2 / 1048576 } END { printf "%d %d %d", v["anon"], v["shmem"], v["kernel"] }'
+}
+none() { [ "$(root_sql "$PG_VOL" main "SELECT count(*) FROM pg_stat_activity WHERE usename ~ '^a_'")" = 0 ]; }
+# The router keeps a connection that nobody uses for a minute.
+wait_for "no session left" 100 none
+read -r own0 shared0 kernel0 <<<"$(weigh)"
+for i in "${!OPENS[@]}"; do sessions "$i" "${OPENS[$i]}" >"$work/open-$i" 2>&1 & done
+wait_for "$all sessions" 60 open_and "SELECT 1"
+read -r own1 shared1 kernel1 <<<"$(weigh)"
+say_so /tmp/work
+wait_for "their work" 90 open_and "worked"
+read -r own2 shared2 kernel2 <<<"$(weigh)"
+line() { echo "  $1: own $2, shared $3, kernel $4 MiB; $((($2 + $3 + $4 - own0 - shared0 - kernel0) * 1024 / all)) KiB more for each session"; }
+echo "Postgres with 40 tables in each of six databases, max_connections 300:"
+echo "  no session: own $own0, shared $shared0, kernel $kernel0 MiB"
+line "$all open and idle" "$own1" "$shared1" "$kernel1"
+line "$all after work on 40 tables, idle" "$own2" "$shared2" "$kernel2"
+refused "a connection above the 100" 'too many connections' as_app many "SELECT 1"
 own one && own umami || fail "the others are held up"
-wait "$thirty" || true
-[ "$(grep -cx 1 "$work/thirty")" = 30 ] || fail "not all 30 were answered: $(sort "$work/thirty" | uniq -c | head -5)"
-pass "3: 30 sessions of one app at once, the next one refused with Postgres's own words, the others served"
+say_so /tmp/end
+for i in "${!OPENS[@]}"; do wait_for "the sessions of $i ended" 60 bash -c "[ \$(grep -cx 4711 '$work/open-$i') = ${OPENS[$i]} ]"; done
+wait
+[ "$(nx db cat "/sys/fs/cgroup/oxarium/$(cid db "$PG")/memory.events" | awk '$1 == "oom_kill" { print $2 }')" = 0 ] || fail "Postgres ran out of memory"
+pass "3: $all sessions of six apps at once, 100 of them of one app, whose next one is refused with Postgres's own words; the others served"
 
 # ---------------------------------------------------------------------------
 say "4. the instance sleeps, and all apps come at once"
@@ -359,7 +417,7 @@ for i in $FIRST; do [ -s "$work/woke-$i" ] || fail "$i did not get in after the 
 echo "answered after (ms, psql in the container included):$(for i in $FIRST; do printf ' %s=%s' "$i" "$(cat "$work/woke-$i")"; done)"
 ON_DB[pg]=$(pg_json "$PG" "$PG_DB" "$PG_VOL" 3 "$APPS"); push db
 wait_for "Postgres awake" 60 state_is db "$PG" running
-pass "4: six instances of five apps woke it together, each read its own"
+pass "4: seven instances of six apps woke it together, each read its own"
 
 # ---------------------------------------------------------------------------
 say "5. the agents of both nodes are replaced while the apps work"
@@ -407,16 +465,16 @@ from=$(now_ms)
 (own umami-b && echo $(($(now_ms) - from)) >"$work/hands") &
 sleep 3
 unset "ADDRESS[one]"
-routes two two-b umami vectors many one-b umami-b
+routes two two-b umami vectors docs many one-b umami-b
 wait "$!" || fail "umami-b was not let in"
 echo "umami-b was served after $(cat "$work/hands") ms; its route came after 3 s"
 refused "it says them again, with the new routes" 'password authentication failed' psql_as umami-b postgres postgres postgres "SELECT who FROM mine"
-NOW="two two-b umami vectors many one-b umami-b"
+NOW="two two-b umami vectors docs many one-b umami-b"
 for i in $NOW; do own "$i" || fail "$i does not read its own"; done
 pass "7: at the address of an app that has gone, its words open nothing; the new owner waits for its route and reads its own"
 
 # ---------------------------------------------------------------------------
-say "8. extensions: what an app creates itself, and what it may not"
+say "8. extensions, settings and temporary files: what an app does itself, and what it may not"
 # shellcheck disable=SC2016
 created=$(as_app vectors 'CREATE EXTENSION btree_gin; CREATE EXTENSION btree_gist; CREATE EXTENSION cube;
   CREATE EXTENSION dict_int; CREATE EXTENSION fuzzystrmatch; CREATE EXTENSION hstore; CREATE EXTENSION intarray; CREATE EXTENSION isn;
@@ -428,7 +486,13 @@ created=$(as_app vectors 'CREATE EXTENSION btree_gin; CREATE EXTENSION btree_gis
 echo "vector by an app that has it not in its spec: $(as_app umami "CREATE EXTENSION vector; SELECT 'created'" 2>&1 | head -n1 || true)"
 refused "pg_stat_statements" 'permission denied' as_app umami "CREATE EXTENSION pg_stat_statements"
 refused "an extension that is not in the image" 'not available' as_app umami "CREATE EXTENSION plpython3u"
-pass "8: 20 extensions by the app itself, vector by the agent, pg_stat_statements by nobody"
+# A kept setting can be read by every app in the server; Postgres takes none from an app that it does not know.
+refused "a secret as a setting" 'permission denied to set parameter' as_app umami "ALTER DATABASE ${NAME[umami]} SET \"app.jwt_secret\" = 'x'"
+[ "$(as_app umami "SHOW temp_file_limit")" = 128MB ] || fail "temp_file_limit: $(as_app umami "SHOW temp_file_limit")"
+# A row of it is 14 bytes there, so this is 160 MiB.
+refused "more temporary files than that" 'temporary file size exceeds' as_app umami "SELECT count(*) FROM generate_series(1, 12000000)"
+refused "a higher limit of its own" 'permission denied to set parameter' as_app umami "SET temp_file_limit = -1"
+pass "8: 20 extensions by the app itself, vector by the agent, pg_stat_statements by nobody; no secret among the settings; 128 MiB of temporary files for a statement"
 
 # ---------------------------------------------------------------------------
 say "9. an app over its share of the disk stops writing, alone"
@@ -440,7 +504,7 @@ wait_for "many over its share" 60 over true
 echo "many: $(inst db "$PG" | jq -c --arg n "${NAME[many]}" '.postgres.apps[] | select(.name == $n)')"
 refused "a write of many" 'read-only transaction' as_app many "CREATE TABLE more AS SELECT 1"
 own many || fail "many does not read any more"
-for i in two umami vectors one-b; do as_app "$i" "CREATE TABLE more AS SELECT 1; DROP TABLE more" || fail "$i cannot write any more"; done
+for i in two umami vectors docs one-b; do as_app "$i" "CREATE TABLE more AS SELECT 1; DROP TABLE more" || fail "$i cannot write any more"; done
 as_app many "BEGIN READ WRITE; DROP TABLE much; COMMIT" || fail "many cannot make room"
 from=$SECONDS
 wait_for "many under its share" 90 over false
@@ -451,7 +515,7 @@ ON_DB[pg]=$(pg_json "$PG" "$PG_DB" "$PG_VOL" 5 "$APPS"); push db
 pass "9: with a share of 64 MiB one app read on and wrote no more, the others wrote; it made room itself and wrote again"
 
 # ---------------------------------------------------------------------------
-say "10. a restore of the instance brings all five back; a copy of it is checked"
+say "10. a restore of the instance brings all six back; a copy of it is checked"
 op() { node_json "${NODE[db]}" | jq -c --arg id "$1" '.operation_results[$id] // (.last_report.operations[]? | select(.id == $id))'; }
 finished() { [[ "$(op "$1" | jq -r .state)" =~ ^(succeeded|failed)$ ]]; }
 run_op() { # number kind params
@@ -459,7 +523,8 @@ run_op() { # number kind params
   wait_for "$2" 300 finished "$(uuid 9 "$1")"
   [ "$(op "$(uuid 9 "$1")" | jq -r .state)" = succeeded ] || fail "$2: $(op "$(uuid 9 "$1")")"
 }
-as_app umami "INSERT INTO mine SELECT 'umami' FROM generate_series(1, 999)" || fail "rows"
+# The largest table of all, so that the checked copy counts it.
+as_app umami "INSERT INTO mine SELECT 'umami' FROM generate_series(1, 99999)" || fail "rows"
 run_op 1 postgres.backup "{\"instance_id\":\"$PG\"}"
 as_app two "CREATE TABLE after_the_backup AS SELECT 7 AS n" || fail "a table after the backup"
 wal=$(root_sql "$PG_VOL" main "SELECT pg_walfile_name(pg_switch_wal())")
@@ -470,25 +535,25 @@ ON_DB[pg2]=$(pg_json "$PG2" "$PG2_DB" "$PG2_VOL" 1 "$APPS" "$from_backup")
 ON_NODE2[check]=$(pg_json "$CHECK" "$CHECK" "$CHECK_VOL" 1 "$APPS" "$from_backup | .spec.init.mode = \"verify\" | .spec.ingress_from = []")
 push db; push node2
 wait_for "the restored instance running" 300 state_is db "$PG2" running
-wait_for "five databases ready in it" 60 all_ready "$PG2"
+wait_for "six databases ready in it" 60 all_ready "$PG2"
 SERVED=$PG2
 # shellcheck disable=SC2086
 routes $NOW
 unset "ON_DB[pg]"; push db
 wait_for "the first instance gone" 60 gone db "$PG"
-for i in two vectors many one-b; do own "$i" || fail "$i does not read its own after the restore"; done
-[ "$(as_app umami "SELECT count(*) FROM mine")" = 1000 ] || fail "rows of umami"
+for i in two vectors docs many one-b; do own "$i" || fail "$i does not read its own after the restore"; done
+[ "$(as_app umami "SELECT count(*) FROM mine")" = 100000 ] || fail "rows of umami"
 [ "$(as_app two "SELECT n FROM after_the_backup")" = 7 ] || fail "what came after the backup"
 checked() { [ -n "$(inst node2 "$CHECK" | jq -r '.postgres.verification.result // empty')" ]; }
 wait_for "the copy checked" 300 checked
 report=$(inst node2 "$CHECK" | jq -c .postgres.verification); echo "the copy: $report"
 [ "$(jq -r .result <<<"$report")" = passed ] || fail "the check of the copy"
-[ "$(jq -r --arg t "${NAME[umami]}.public.mine" '.rows[] | select(.table == $t) | .rows' <<<"$report")" = 1000 ] || fail "the copy's rows of umami"
-pass "10: all five read their own in the restored instance, with what came after the backup; the checked copy counted the apps' tables"
+[ "$(jq -r --arg t "${NAME[umami]}.public.mine" '.rows[] | select(.table == $t) | .rows' <<<"$report")" = 100000 ] || fail "the copy's rows of umami"
+pass "10: all six read their own in the restored instance, with what came after the backup; the checked copy counted the apps' tables"
 
 # ---------------------------------------------------------------------------
 say "11. an app leaves: locked and kept, then dropped by its name"
-ON_DB[pg2]=$(pg_json "$PG2" "$PG2_DB" "$PG2_VOL" 2 "one two umami vectors" "$from_backup"); push db
+ON_DB[pg2]=$(pg_json "$PG2" "$PG2_DB" "$PG2_VOL" 2 "one two umami vectors docs" "$from_backup"); push db
 locked() { [ "$(app_state "$PG2" many)" = locked ]; }
 wait_for "many locked" 60 locked
 refused "many" 'not permitted to log in|FATAL' as_app many "SELECT 1"
@@ -498,19 +563,20 @@ echo "deleted: $(op "$(uuid 9 2)" | jq -c .)"
 [ "$(root_sql "$PG2_VOL" main "SELECT count(*) FROM pg_database WHERE datname = '${NAME[many]}'")" = 0 ] || fail "the database of many is still there"
 dropped() { [ -z "$(app_state "$PG2" many)" ]; }
 wait_for "many out of the report" 90 dropped
-for i in two umami vectors one-b; do as_app "$i" "SELECT 1" >/dev/null || fail "$i after the deletion of many"; done
+for i in two umami vectors docs one-b; do as_app "$i" "SELECT 1" >/dev/null || fail "$i after the deletion of many"; done
 pass "11: many was locked with its data kept, then dropped by name; the others stayed"
 
 # ---------------------------------------------------------------------------
 say "12. no secret in a log or a report"
 for n in db node2; do docker logs "oxarium-nodes-$n-1" >>"$work/logs" 2>&1; node_json "${NODE[$n]}" | jq -c .last_report >>"$work/logs"; done
-router_log >>"$work/logs"
+router_log >"$work/router"
+[ -s "$work/router" ] || fail "no log of the router"
+cat "$work/router" >>"$work/logs"
 for a in $APPS; do
   for secret in $(jq -r '.verifier, .client_key, .scram.stored_key, .scram.server_key' <<<"${ROLE_KEYS[$a]}") $(jq -r '.client_key, .scram.stored_key' <<<"${CLIENT_KEYS[$a]}"); do
     if grep -qF -- "$secret" "$work/logs"; then fail "a secret of $a is in a log or a report"; fi
   done
 done
-[ -s "$work/logs" ] || fail "no logs"
-echo "router: $(router_log | jq -Rr 'fromjson? | [.level, .message] | join(" ")' | sort | uniq -c | sort -rn | head -12)"
-pass "12: no verifier and no key in $(wc -c <"$work/logs") bytes of agents' and router's logs and reports"
+echo "router: $(jq -Rr 'fromjson? | [.level, .fields.message // .message] | join(" ")' "$work/router" | sort | uniq -c | sort -rn | head -12)"
+pass "12: no verifier and no key in $(wc -c <"$work/logs") bytes of logs and reports, $(wc -l <"$work/router") lines of the router with them"
 summary
