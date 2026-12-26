@@ -1902,6 +1902,23 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
+    /// `postgres.app_database.delete`: one app's database and role, by name. Not while the spec has
+    /// the app open: the next pass would make it again, empty.
+    async fn delete_app_database(&mut self, d: &PgDesired, name: &str) -> Result<bool, String> {
+        let Some(wanted) = d.spec.apps.as_deref() else { return Err("not_an_apps_instance".into()) };
+        if wanted.iter().any(|a| a.name == name && !a.locked) {
+            return Err("app_database_in_use".into());
+        }
+        let socket = self.layout()?.socket();
+        let dropped = apps::delete(&socket, name).await.map_err(|e| format!("app_database_delete_failed: {e}"))?;
+        tracing::info!(instance = %self.id, app = %name, dropped, "an app's database deleted");
+        self.persisted.app_extensions.remove(name);
+        self.persisted.report.apps.iter_mut().for_each(|apps| apps.retain(|a| a.name != name));
+        self.apps_at = Instant::now();
+        self.save().await;
+        Ok(dropped)
+    }
+
     async fn converge_running(&mut self, d: &PgDesired) {
         if self.files_dirty {
             // The limit and the guarantee are written to the running task: a change restarts nothing.
@@ -2796,6 +2813,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     Err(e) if e.code() == Some("2BP01") => Err("extension_in_use".into()),
                     Err(e) => Err(format!("extension_drop_failed: {e}")),
                 }
+            }
+            PgOp::AppDatabaseDelete(name) => {
+                self.delete_app_database(&d, &name).await.map(|dropped| serde_json::json!({ "dropped": dropped }))
             }
         };
         self.next_tick = self.next_tick.min(Instant::now() + Duration::from_secs(1));

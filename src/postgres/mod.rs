@@ -107,8 +107,13 @@ pub struct PgView {
 #[derive(Clone, Debug)]
 pub enum PgOp {
     Backup,
-    SystemMigration { name: String, sql: String },
+    SystemMigration {
+        name: String,
+        sql: String,
+    },
     ExtensionDrop(Extension),
+    /// Drops one app's database and role, by name.
+    AppDatabaseDelete(String),
 }
 
 pub type OpResult = Result<serde_json::Value, String>;

@@ -1400,6 +1400,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                         None => continue,
                     }
                 }
+                OperationKind::PostgresAppDatabaseDelete { instance_id, name } => {
+                    match self.dispatch_postgres(&op.id, instance_id, PgOp::AppDatabaseDelete(name.clone())) {
+                        Some(result) => result,
+                        None => continue,
+                    }
+                }
                 OperationKind::VolumeDelete { volume_id } => {
                     let attached = desired.postgres.iter().any(|p| p.spec.volume.id == *volume_id)
                         || self.pg.values().any(|e| e.volume_id == *volume_id)
