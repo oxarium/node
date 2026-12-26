@@ -817,6 +817,53 @@ async fn a_state_of_more_than_a_mebibyte_is_taken_and_kept() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
+/// The routers have heard that an instance is gone before another one gets its address, also when the agent restarted
+/// in between. An instance that starts again keeps its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_goes_to_no_other_instance_for_a_while() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let mut agent = start_agent(&config, &runtime, &network);
+    let id = |n: u32| format!("0193ffff-0000-7000-8000-00000000020{n}");
+    let address = |id: &str| {
+        let report = reported_instance(&cp, &node, id).filter(|i| i["state"] == "running")?;
+        report["address"].as_str().map(str::to_owned)
+    };
+
+    let mut seen: Vec<String> = Vec::new();
+    for n in 1..=3 {
+        cp.set_instances(&node, Vec::new());
+        eventually("the one before is gone", WAIT, || {
+            let rules = network.rules().map_or(0, |r| r.apps.len());
+            (runtime.containers().is_empty() && rules == 0).then_some(())
+        })
+        .await;
+        if n == 3 {
+            assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+            agent = start_agent(&config, &runtime, &network);
+        }
+        cp.set_instances(&node, vec![if n == 2 { instance(&id(n), 1) } else { app_instance(&id(n), 1, json!({})) }]);
+        let given = eventually("the next one runs", WAIT, || address(&id(n))).await;
+        assert!(!seen.contains(&given), "{given} again after {seen:?}");
+        seen.push(given);
+    }
+
+    // The server lost its containers.
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+    let runtime = Arc::new(FakeRuntime::default());
+    let agent = start_agent(&config, &runtime, &network);
+    let (container, _) = eventually("it runs again", WAIT, || {
+        runtime.container(&id(3)).filter(|(container, _)| runtime.task_running(container))
+    })
+    .await;
+    assert_eq!(network.attached().get(&container).map(ToString::to_string), seen.pop());
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_instances_report_run_prune_and_keep_their_secrets() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
