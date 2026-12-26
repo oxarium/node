@@ -51,7 +51,10 @@ state = "$dir/state"
 [grpc]
   address = "$dir/containerd.sock"
 EOF
-# Its PATH finds the shims and runsc.
+# Its PATH finds the shims and runsc. The folder for what they hand over is that of the installer's unit.
+install -d -m 0711 /run/containerd
+XDG_RUNTIME_DIR=$(sed -n 's/^Environment=XDG_RUNTIME_DIR=//p' "$here/../dist/selfhost/containerd.service")
+export XDG_RUNTIME_DIR
 PATH="$dir/bin:$PATH" nohup "$dir/bin/containerd" --config "$dir/config.toml" >"$dir/containerd.log" 2>&1 &
 for _ in $(seq 1 50); do
   [ -S "$dir/containerd.sock" ] && "$dir/bin/ctr" --address "$dir/containerd.sock" version >/dev/null 2>&1 && break

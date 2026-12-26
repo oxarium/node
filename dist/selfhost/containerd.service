@@ -6,6 +6,9 @@ After=network.target local-fs.target
 [Service]
 ExecStartPre=-/sbin/modprobe overlay
 ExecStart=/usr/local/bin/containerd --config /etc/containerd/config.toml
+# The shims hand a command that starts in a container over in a file, with its variables, for a
+# moment. Here it is in memory; else it would be in /tmp.
+Environment=XDG_RUNTIME_DIR=/run/containerd
 Type=notify
 Delegate=yes
 # Shims and workloads outlive containerd restarts.

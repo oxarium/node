@@ -161,3 +161,21 @@ fresh; WITH=false
 is "back to the one before" "$(runs) $(did)" "2 after 1 of 1 2 3 backup before;restart oxarium-backend;$both"
 is "without what it brings" "$(grep -c '^DATA_IMAGE=' "$ETC/release.env" || true)" 0
 echo "ok: what does not come up leaves the release that ran"
+
+# --- containerd ---
+code=$(sed -n "/^apply_containerd() {/,/^}/p" oxarium-install)
+eval "${code//\/etc\/containerd/\"\$T\"\/containerd}"
+fresh; RELEASE_DIR=$PREFIX/releases/3
+mkdir "$T/containerd"
+cp containerd.service containerd.toml "$RELEASE_DIR/selfhost/"
+cp containerd.toml "$T/containerd/config.toml"
+grep -v XDG_RUNTIME_DIR containerd.service > "$UNITS/containerd.service"
+apply_containerd
+is "a server that runs its own containerd" "$(did)" ""
+touch "$ETC/.installed-containerd"
+apply_containerd
+is "a unit of the release before" "$(did)" "restart containerd;"
+cmp -s containerd.service "$UNITS/containerd.service" || fail "the new unit is not there"
+apply_containerd
+is "the same unit" "$(did)" "restart containerd;"
+echo "ok: containerd starts anew for a new unit, once"

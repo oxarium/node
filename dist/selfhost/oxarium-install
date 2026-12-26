@@ -640,7 +640,7 @@ protect_platform() {
 # installer owns conf.d/oxarium.conf; an operator's settings go in a later
 # file (e.g. zz-local.conf) and win. Reload; a setting that needs a restart
 # gets one under a backend hold, so no request fails.
-# On upgrade: the release's containerd daemon and settings, when they changed. Restarting
+# On upgrade: the release's containerd daemon, settings and unit, when they changed. Restarting
 # containerd leaves every workload running (shims and directly run tasks do not need it).
 apply_containerd() {
   [ -f "$ETC/.installed-containerd" ] || return 0
@@ -652,6 +652,11 @@ apply_containerd() {
   fi
   if ! cmp -s "$RELEASE_DIR/selfhost/containerd.toml" /etc/containerd/config.toml; then
     install -m 0644 "$RELEASE_DIR/selfhost/containerd.toml" /etc/containerd/config.toml
+    changed=true
+  fi
+  if ! cmp -s "$RELEASE_DIR/selfhost/containerd.service" "$UNITS/containerd.service"; then
+    install -m 0644 "$RELEASE_DIR/selfhost/containerd.service" "$UNITS/containerd.service"
+    systemctl daemon-reload
     changed=true
   fi
   if $changed; then
