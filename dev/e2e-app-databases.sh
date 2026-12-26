@@ -355,14 +355,16 @@ for i in one two umami vectors docs many; do
     END LOOP; END $$' || fail "the tables of $i"
 done
 # What a session does as an app uses it: prepared statements, a join and an insert on 20 tables.
-WORK=$(for i in $(seq 20); do
-  cat <<SQL
-PREPARE p$i (bigint) AS SELECT * FROM t$i WHERE id = \$1;
-EXECUTE p$i (5);
-SELECT count(*) FROM t$i JOIN t$((i + 20)) USING (d) WHERE t$i.a > 'a';
-INSERT INTO t$i (a, d) VALUES ('x', 1);
-SQL
-done; echo "SELECT 'worked';")
+work() {
+  local i
+  for i in $(seq 20); do
+    echo "PREPARE p$i (bigint) AS SELECT * FROM t$i WHERE id = \$1; EXECUTE p$i (5);"
+    echo "SELECT count(*) FROM t$i JOIN t$((i + 20)) USING (d) WHERE t$i.a > 'a';"
+    echo "INSERT INTO t$i (a, d) VALUES ('x', 1);"
+  done
+  echo "SELECT 'worked';"
+}
+WORK=$(work)
 # So many sessions of an app: open and idle, then after the work, then ended by a file each.
 sessions() { # instance count
   # shellcheck disable=SC2016
@@ -382,7 +384,8 @@ weigh() {
     awk '{ v[$1] = $2 / 1048576 } END { printf "%d %d %d", v["anon"], v["shmem"], v["kernel"] }'
 }
 none() { [ "$(root_sql "$PG_VOL" main "SELECT count(*) FROM pg_stat_activity WHERE usename ~ '^a_'")" = 0 ]; }
-wait_for "no session left" 30 none
+# The router keeps a connection that nobody uses for a minute.
+wait_for "no session left" 100 none
 read -r own0 shared0 kernel0 <<<"$(weigh)"
 for i in "${!OPENS[@]}"; do sessions "$i" "${OPENS[$i]}" >"$work/open-$i" 2>&1 & done
 wait_for "$all sessions" 60 open_and "SELECT 1"
