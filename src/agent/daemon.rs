@@ -39,6 +39,8 @@ use crate::app::still::let_go_on;
 use crate::backoff::Backoff;
 use crate::config::Config;
 use crate::config::StorageKind;
+use crate::exec::Exec;
+use crate::exec::table::{Fresh, Table};
 use crate::identity::{self, NodeKey, WireguardKey};
 use crate::logs::chunk::ChunkStore;
 use crate::logs::{LogSettings, LogSink};
@@ -50,9 +52,9 @@ use crate::protocol::types::{Report, ServiceCertificateResponse, WireguardReport
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
 use crate::reconciler::identity::CertificateIssuer;
 use crate::reconciler::{self, NodeStatus, Reconciler, ReportAcks, Services, Settings};
-use crate::runtime::RuntimeDriver;
 use crate::runtime::containerd::{Containerd, ContainerdConfig};
 use crate::runtime::idle::{Idle, Systemd, Unit as _};
+use crate::runtime::{Processes, RuntimeDriver};
 use crate::state::{NodeRecord, StateDir};
 use crate::storage::{AnyStorage, UsageMonitor, dir::DirStorage, zfs};
 use crate::tls::NodeCertResolver;
@@ -323,7 +325,7 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
 }
 
 /// The daemon with injected drivers (used by `run` and by tests).
-pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
+pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
     config: Config,
     state: StateDir,
     runtime: Arc<R>,
@@ -400,6 +402,11 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
             }
         }));
     }
+    let exec = Exec::new(state.clone(), &config.run_dir);
+    let commands = exec.table();
+    // Where the shims write a process down for a moment: see `containerd.service`.
+    let handed_over = config.containerd_socket.parent().into_iter().chain([Path::new("/tmp")]).map(Path::to_owned);
+    let exec = exec.serve(runtime.clone(), registry.clone(), handed_over.collect());
     let services = Services {
         storage: storage.clone(),
         usage: UsageMonitor::spawn(storage, VOLUME_USAGE_INTERVAL),
@@ -448,13 +455,14 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
 
     let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
-        tokio::spawn(poll_loop(shared.clone(), kept, desired_tx, wg_public)),
+        tokio::spawn(exec),
+        tokio::spawn(poll_loop(shared.clone(), kept, desired_tx, commands.clone(), wg_public)),
         tokio::spawn(report_loop(
             shared.clone(),
             status_rx.clone(),
             network.clone(),
             config.disk_path.clone(),
-            acks,
+            Accepts { runs: acks, commands },
             log_store,
         )),
         log_task,
@@ -495,6 +503,7 @@ pub async fn run_with<R: RuntimeDriver, N: NetworkDriver>(
         Ok(()) => tracing::info!("all managed instances stopped and removed"),
         Err(e) => tracing::error!(error = %e, "fencing could not remove every instance"),
     }
+    crate::exec::output::remove_all(&config.run_dir);
     if let Err(e) = state.wipe_credentials() {
         tracing::error!(error = %e, "cannot wipe every credential file");
     }
@@ -528,6 +537,7 @@ async fn poll_loop(
     shared: Arc<Shared>,
     on_disk: Kept,
     desired_tx: watch::Sender<Option<Arc<DesiredState>>>,
+    commands: Arc<Table>,
     wg_public: [u8; 32],
 ) {
     // Full snapshot first after every start.
@@ -539,7 +549,7 @@ async fn poll_loop(
         let client = shared.client();
         match client.desired(since, LONG_POLL_WAIT_S).await {
             Ok(Some(body)) => match validate::carry_accepted(&body, kept.as_deref(), Some(wg_public)) {
-                Ok((document, desired)) => {
+                Ok((document, mut desired)) => {
                     if let Err(e) = on_disk.write(&document) {
                         tracing::warn!(error = %e, "cannot cache the desired state");
                     }
@@ -551,6 +561,7 @@ async fn poll_loop(
                         postgres = desired.postgres.len(),
                         rejected = desired.rejected.len(),
                         operations = desired.operations.len(),
+                        commands = desired.commands.len(),
                         "desired state received"
                     );
                     for r in &desired.rejected {
@@ -572,7 +583,10 @@ async fn poll_loop(
                         c.last_error = None;
                         c.desired_generation = generation;
                     });
-                    desired_tx.send_replace(Some(Arc::new(desired)));
+                    let orders = std::mem::take(&mut desired.commands);
+                    let state = Arc::new(desired);
+                    desired_tx.send_replace(Some(state.clone()));
+                    commands.hand_over(Fresh { state, orders });
                     backoff.reset();
                 }
                 Err(e) => {
@@ -602,12 +616,18 @@ async fn poll_loop(
     }
 }
 
+/// Who is told what the control plane has taken.
+struct Accepts {
+    runs: ReportAcks,
+    commands: Arc<Table>,
+}
+
 async fn report_loop<N: NetworkDriver>(
     shared: Arc<Shared>,
     mut status_rx: watch::Receiver<NodeStatus>,
     network: Arc<N>,
     disk_path: std::path::PathBuf,
-    acks: ReportAcks,
+    accepts: Accepts,
     log_chunks: ChunkStore,
 ) {
     let mut sampler = UsageSampler::new(disk_path);
@@ -629,6 +649,13 @@ async fn report_loop<N: NetworkDriver>(
                 }
                 continue;
             }
+            // Somebody waits for the answer of a command.
+            () = accepts.commands.changed() => {
+                if !failing {
+                    next = Instant::now();
+                }
+                continue;
+            }
         }
         let status = status_rx.borrow_and_update().clone();
         let mesh = network.status().await;
@@ -637,7 +664,7 @@ async fn report_loop<N: NetworkDriver>(
             agent_version: crate::AGENT_VERSION.to_owned(),
             usage: sampler.sample(),
             instances: status.instances,
-            operations: status.operations,
+            operations: status.operations.into_iter().chain(accepts.commands.reports()).collect(),
             wireguard: WireguardReport { public_key: mesh.public_key, peers_up: mesh.peers_up },
             volumes: status.volumes,
             prefetch: status.prefetch,
@@ -650,7 +677,8 @@ async fn report_loop<N: NetworkDriver>(
         match shared.client().report(&report).await {
             Ok(response) => {
                 // Cron runs the control plane has now seen leave the report.
-                acks.accepted(&report.instances);
+                accepts.runs.accepted(&report.instances);
+                accepts.commands.accepted(&report.operations);
                 if !report.log_chunks.is_empty() {
                     let (store, ids) = (log_chunks.clone(), report.log_chunks);
                     let _ = tokio::task::spawn_blocking(move || store.confirmed(&ids)).await;
