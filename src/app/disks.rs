@@ -91,6 +91,11 @@ impl Job {
         format!("disks-{}", self.id)
     }
 
+    /// It reads what is stored, and nothing of this server.
+    fn is_check(&self) -> bool {
+        self.disks.is_empty()
+    }
+
     fn volumes(&self) -> Vec<String> {
         self.disks.iter().map(|disk| disk.volume_id.clone()).collect()
     }
@@ -185,8 +190,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
     pub async fn run(&self, id: &str, order: &Order) -> OpResult {
         let job = Job::of(id, order);
         // One at a time on a server, and those of the databases are among them. A restore does not
-        // wait: somebody waits for it.
-        let (_busy, _turn) = if job.restore {
+        // wait: somebody waits for it. Nobody waits for a check, which may take hours, so it takes
+        // nobody's turn.
+        let (_busy, _turn) = if job.is_check() {
+            (None, None)
+        } else if job.restore {
             (Some(self.ctx.budget.busy()), None)
         } else {
             (None, self.ctx.budget.background(false, false).await.ok())
@@ -199,7 +207,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
 
     /// Goes on with what an agent before this one began.
     pub async fn go_on(&self, job: &Job, _held: Option<Held>) -> OpResult {
-        let _busy = self.ctx.budget.busy();
+        let _busy = (!job.is_check()).then(|| self.ctx.budget.busy());
         self.attend(job).await
     }
 

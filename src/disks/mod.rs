@@ -120,6 +120,14 @@ pub enum Error {
 }
 
 impl Error {
+    /// An object is not what was stored, or came wrongly.
+    fn is_damage(&self) -> bool {
+        matches!(
+            self,
+            Self::NotABackup { .. } | Self::LaterFormat { .. } | Self::WrongKey { .. } | Self::Damaged { .. }
+        )
+    }
+
     /// For something that went wrong with a file, except when it is one of these errors on its way
     /// through a reader or a writer.
     pub fn disk(what: impl fmt::Display, source: io::Error) -> Self {

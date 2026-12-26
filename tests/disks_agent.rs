@@ -157,13 +157,19 @@ impl World {
         cgroup
     }
 
-    fn ask(&self, n: u8, kind: &str, more: Value) -> String {
+    fn order(&self, n: u8, kind: &str, more: Value) -> (String, Value) {
         let id = format!("0193ffff-5555-7000-8000-0000000000{n:02}");
         let mut params = params(self.at, SET);
         for (name, value) in more.as_object().into_iter().flatten() {
             params[name] = value.clone();
         }
-        self.cp.set_operations(&self.node, vec![json!({ "id": id, "kind": kind, "params": params })]);
+        let order = json!({ "id": id, "kind": kind, "params": params });
+        (id, order)
+    }
+
+    fn ask(&self, n: u8, kind: &str, more: Value) -> String {
+        let (id, order) = self.order(n, kind, more);
+        self.cp.set_operations(&self.node, vec![order]);
         id
     }
 
@@ -356,6 +362,35 @@ async fn a_backup_goes_on_while_the_agent_restarts() {
     assert_eq!((w.lists(), w.runtime.helpers().len(), w.names("run/disks").len()), (1, 0, 0));
     assert_eq!(ok(fs::read_to_string(cgroup.join("cgroup.freeze")), "a cgroup").trim(), "0");
     assert_eq!(w.runtime.running().iter().map(|c| c.starts).collect::<Vec<_>>(), [1]);
+    w.stop().await;
+}
+
+/// It may take hours to read everything that is stored: neither waits for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_goes_on_beside_a_backup() {
+    let mut w = World::new().await;
+    let volumes = [volume(41)];
+    w.runs(1, &volumes).await;
+    let of = disks(&[("films", volumes[0].clone())]);
+    ok(fs::write(w.data(&volumes[0]).join("film"), "a short one"), "a file");
+    let first = w.done(41, "disks.backup", backup(41, &of)).await;
+    // Some seconds, at the pace that a backup keeps.
+    ok(fs::write(w.data(&volumes[0]).join("long film"), noise(4, 200 * MIB)), "a file");
+    let (long, backup) = w.order(42, "disks.backup", backup(42, &of));
+    w.cp.set_operations(&w.node, vec![backup.clone()]);
+    let on_its_way = || {
+        let report = w.report();
+        let now = report["disks"].as_array()?.iter().find(|disks| disks["operation_id"] == long)?;
+        (now["done_bytes"].as_u64()? > 0).then_some(())
+    };
+    eventually("it is on its way", WAIT, on_its_way).await;
+    let (id, check) = w.order(43, "disks.check", json!({ "newest": true }));
+    w.cp.set_operations(&w.node, vec![backup, check]);
+    let checked = w.ended(&id).await;
+    assert_eq!((&checked["state"], &checked["result"]["backup_id"]), (&json!("succeeded"), &first["id"]), "{checked}");
+    let goes_on = w.report()["disks"].as_array().is_some_and(|disks| disks.iter().any(|d| d["operation_id"] == long));
+    assert!(goes_on, "the backup is not over: {}", w.report());
+    assert_eq!(w.ended(&long).await["state"], "succeeded");
     w.stop().await;
 }
 

@@ -78,6 +78,8 @@ struct Shelf {
     until: AtomicUsize,
     /// What fails has been done all the same, and only its answer was lost.
     lost: bool,
+    /// The answer to this call has a changed byte.
+    wrong: AtomicUsize,
     calls: AtomicUsize,
     stored: AtomicU64,
     /// How long it takes to store an object.
@@ -90,7 +92,8 @@ impl Shelf {
             ok(fs::create_dir_all(root.join(dir)), "the storage");
         }
         let (until, calls, stored) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(0), AtomicU64::new(0));
-        Self { root: root.to_owned(), until, lost: false, calls, stored, pause: Duration::ZERO }
+        let wrong = AtomicUsize::new(usize::MAX);
+        Self { root: root.to_owned(), until, lost: false, wrong, calls, stored, pause: Duration::ZERO }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -102,9 +105,10 @@ impl Shelf {
         self.until.store(self.calls.load(SeqCst).saturating_add(calls), SeqCst);
     }
 
-    fn call(&self) -> io::Result<()> {
-        let good = self.calls.fetch_add(1, SeqCst) < self.until.load(SeqCst);
-        if good { Ok(()) } else { Err(io::ErrorKind::ConnectionReset.into()) }
+    /// How many there were before.
+    fn call(&self) -> io::Result<usize> {
+        let before = self.calls.fetch_add(1, SeqCst);
+        if before < self.until.load(SeqCst) { Ok(before) } else { Err(io::ErrorKind::ConnectionReset.into()) }
     }
 
     /// The names of all objects.
@@ -125,7 +129,7 @@ impl Shelf {
 impl Store for Shelf {
     fn put(&self, name: &str, body: Body<'_>) -> io::Result<()> {
         std::thread::sleep(self.pause);
-        let answer = self.call();
+        let answer = self.call().map(|_| ());
         if answer.is_err() && !self.lost {
             return answer;
         }
@@ -150,10 +154,12 @@ impl Store for Shelf {
     }
 
     fn get(&self, name: &str, from: u64, length: usize, out: &mut Vec<u8>) -> io::Result<()> {
-        self.call()?;
+        let (is_wrong, before) = (self.call()? == self.wrong.load(SeqCst), out.len());
         let mut file = File::open(self.path(name))?;
         file.seek(SeekFrom::Start(from))?;
         file.take(length as u64).read_to_end(out)?;
+        let middle = before.midpoint(out.len());
+        out.iter_mut().skip(middle).take(usize::from(is_wrong)).for_each(|byte| *byte ^= 0x10);
         Ok(())
     }
 
@@ -1133,6 +1139,32 @@ fn found_in(w: &World, name: &str, what: &str) {
             assert!(e.to_string().contains(name), "{name}, {what}: {e}");
         }
     }
+}
+
+/// The storage has everything, and one of its answers has a changed byte, whichever it is.
+#[test]
+fn what_came_wrongly_is_asked_for_once_more() {
+    let mut w = World::new(&["data"]);
+    // Two packs, and more than one request for the first of them.
+    fill(&w, 51, 20);
+    let done = w.backup();
+    let (work, trees) = (w.dir.join("check"), w.trees());
+    let mut answers = 0;
+    loop {
+        // Without a list from before.
+        let _ = fs::remove_file(work.join("list"));
+        let first = w.shelf.calls.load(SeqCst);
+        w.shelf.wrong.store(first + answers, SeqCst);
+        let found = ok(check(&w.set(), None, &work), "a check");
+        assert_eq!((found.id, found.damaged), (done.id.clone(), vec![]), "answer {answers}");
+        if w.shelf.calls.load(SeqCst) <= first + answers {
+            break;
+        }
+        w.shelf.wrong.store(w.shelf.calls.load(SeqCst) + answers, SeqCst);
+        w.compare(&done.id, &trees);
+        answers += 1;
+    }
+    assert!(answers > 4, "{answers}");
 }
 
 /// Somebody deleted a pack, or a part of it: what lay in it is sent again from the disks.

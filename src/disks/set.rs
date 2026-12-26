@@ -30,6 +30,12 @@ pub struct Inventory {
     pub bytes: u64,
 }
 
+/// Once more when an object is not what was stored: something may have changed it on its way, and that is
+/// no reason to give a backup up.
+fn twice<T>(read: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
+    read().or_else(|e| if e.is_damage() { read() } else { Err(e) })
+}
+
 impl Set<'_> {
     /// One listing of the whole set.
     pub fn inventory(&self) -> Result<Inventory, Error> {
@@ -71,12 +77,14 @@ impl Set<'_> {
     }
 
     pub fn summary(&self, id: Id) -> Result<Summary, Error> {
-        let mut object = Vec::new();
-        self.read(&summary::name(id), |piece| {
-            object.extend_from_slice(piece);
-            Ok(())
-        })?;
-        Summary::open(object.as_slice(), self.key, id)
+        twice(|| {
+            let mut object = Vec::new();
+            self.read(&summary::name(id), |piece| {
+                object.extend_from_slice(piece);
+                Ok(())
+            })?;
+            Summary::open(object.as_slice(), self.key, id)
+        })
     }
 
     /// The list of a backup in `file`, from its beginning. It was read to its end once, so that
@@ -96,27 +104,31 @@ impl Set<'_> {
         }
         let broken = |e| Error::disk("a list", e);
         let options = || File::options().read(true).write(true).create(true).truncate(true).open(file);
-        let mut to = BufWriter::new(options().map_err(broken)?);
-        self.read(&object.name, |piece| to.write_all(piece).map_err(broken))?;
-        let mut file = to.into_inner().map_err(|e| broken(e.into_error()))?;
-        file.rewind().map_err(broken)?;
-        check(file)
+        twice(|| {
+            let mut to = BufWriter::new(options().map_err(broken)?);
+            self.read(&object.name, |piece| to.write_all(piece).map_err(broken))?;
+            let mut file = to.into_inner().map_err(|e| broken(e.into_error()))?;
+            file.rewind().map_err(broken)?;
+            check(file)
+        })
     }
 
     /// What is stored under this name is what this file has.
     pub fn is_stored(&self, name: &str, file: &File) -> Result<(), Error> {
         let damaged = |place| Error::Damaged { object: name.to_owned(), place };
-        let (mut at, mut same) = (0, Vec::new());
-        self.read(name, |piece| {
-            super::file::fill(file, at, piece.len(), &mut same)?;
-            if same != piece {
-                return Err(damaged(at));
-            }
-            at += piece.len() as u64;
-            Ok(())
-        })?;
         let length = file.metadata().map_err(|e| Error::disk("a list", e))?.len();
-        if at == length { Ok(()) } else { Err(damaged(at)) }
+        twice(|| {
+            let (mut at, mut same) = (0, Vec::new());
+            self.read(name, |piece| {
+                super::file::fill(file, at, piece.len(), &mut same)?;
+                if same != piece {
+                    return Err(damaged(at));
+                }
+                at += piece.len() as u64;
+                Ok(())
+            })?;
+            if at == length { Ok(()) } else { Err(damaged(at)) }
+        })
     }
 }
 
