@@ -1349,10 +1349,12 @@ async fn all_that_the_two_write_arrives_however_slow_the_other_is() {
         assert_eq!(node.code(at(3)).await, json!(129));
 
         // Commands that do not read yet: their clients wait, and the kernel holds little of what they sent.
-        let late = script("until [ -e /tmp/now ]; do sleep 0.1; done; cat >/dev/null");
+        let late = script("echo begun; until [ -e /tmp/now ]; do sleep 0.1; done; cat >/dev/null");
         let mut clients = tokio::task::JoinSet::new();
         for k in 40..45 {
             let mut client = node.client(streamed(at(k), n, late.clone(), &plain)).await;
+            // One that is not listed any more would not start.
+            client.sees("begun\n").await;
             clients.spawn(async move {
                 let piece = [b'x'; 32 * 1024];
                 for _ in 0..12 * MIB as usize / piece.len() {
