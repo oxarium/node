@@ -1,6 +1,7 @@
 //! Backups of the apps' disks (app-backups.md): directories go into a set and come back from it.
 //! The set lies in a directory here; what is asked of it is counted, and may go wrong.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -9,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,13 +19,14 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, geteuid};
 use oxarium_node::disks::backup::{self, App};
 use oxarium_node::disks::clean::{self, Keep};
+use oxarium_node::disks::dump::{About, Of, Setting, Stream};
 use oxarium_node::disks::object::Key;
 use oxarium_node::disks::pace::Progress;
-use oxarium_node::disks::restore;
+use oxarium_node::disks::restore::{self, Server, To};
 use oxarium_node::disks::set::Set;
 use oxarium_node::disks::store::{Body, Store};
 use oxarium_node::disks::summary::Summary;
-use oxarium_node::disks::{Disk, Error, Id};
+use oxarium_node::disks::{Database, Disk, Error, Id};
 use ring::digest::{SHA256, digest};
 
 #[path = "common/look.rs"]
@@ -217,7 +220,8 @@ fn id(seconds: u64, n: u64) -> Id {
 
 /// Nobody looks at how far they are.
 fn bring_back(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path) -> Result<restore::Restored, Error> {
-    restore::run(set, id, disks, work, 0, &Progress::default())
+    let to = To { disks, databases: &[], server: &mut Takes::default() };
+    restore::run(set, id, to, work, 0, &Progress::default())
 }
 
 fn check(set: &Set<'_>, id: Option<Id>, work: &Path) -> Result<restore::Found, Error> {
@@ -230,6 +234,7 @@ struct World {
     /// Goes with the test.
     _temp: Option<tempfile::TempDir>,
     disks: Vec<Disk>,
+    databases: Vec<Database>,
     shelf: Shelf,
     key: Key,
     /// The time by which ids are made.
@@ -248,7 +253,8 @@ impl World {
     /// One that is there already, for another process.
     fn at(dir: &Path, names: &[&str]) -> Self {
         let (disks, shelf) = (disks(&dir.join("disks"), names), Shelf::new(&dir.join("shelf")));
-        Self { dir: dir.to_owned(), _temp: None, disks, shelf, key: Key::new([7; 32]), now: BEGIN, ids: 0 }
+        let (key, databases) = (Key::new([7; 32]), Vec::new());
+        Self { dir: dir.to_owned(), _temp: None, disks, databases, shelf, key, now: BEGIN, ids: 0 }
     }
 
     fn set(&self) -> Set<'_> {
@@ -267,6 +273,7 @@ impl World {
             deployment_id: None,
             agent: "0.0.0",
             disks: &self.disks,
+            databases: &self.databases,
             based_on,
             key: &self.key,
             work: &self.work(),
@@ -1292,6 +1299,7 @@ fn the_reserve_of_the_server_is_left_alone() {
         deployment_id: None,
         agent: "0.0.0",
         disks: &w.disks,
+        databases: &[],
         based_on: None,
         key: &w.key,
         work: &w.work(),
@@ -1306,8 +1314,331 @@ fn the_reserve_of_the_server_is_left_alone() {
     w.compare(&done.id, &w.trees());
 
     let new = disks(&w.dir.join("restored"), &["data"]);
-    let back = |reserve| restore::run(&w.set(), None, &new, &w.work(), reserve, &Progress::default());
-    assert_eq!(back(u64::MAX).map(|_| ()).map_err(|e| e.code()), Err("no_room"));
+    let to = To { disks: &new, databases: &[], server: &mut Takes::default() };
+    let back = restore::run(&w.set(), None, to, &w.work(), u64::MAX, &Progress::default());
+    assert_eq!(back.map(|_| ()).map_err(|e| e.code()), Err("no_room"));
+}
+
+/// An app with databases: what its server gives of each of them, by their names.
+#[derive(Default)]
+struct Served {
+    databases: BTreeMap<String, Vec<u8>>,
+    /// As they were when the app stood still for the last time.
+    kept: BTreeMap<String, Vec<u8>>,
+    /// Gets the number of the stop, and so does each database.
+    note: Option<PathBuf>,
+    /// What its server says at the end of a dump.
+    fails: Option<&'static str>,
+    impatient: bool,
+    stops: usize,
+}
+
+impl Served {
+    fn new(databases: &[(&str, Vec<u8>)]) -> Self {
+        let databases = databases.iter().map(|(name, content)| ((*name).to_owned(), content.clone())).collect();
+        Self { databases, ..Self::default() }
+    }
+
+    fn database(&mut self, name: &str) -> &mut Vec<u8> {
+        self.databases.entry(name.to_owned()).or_default()
+    }
+}
+
+impl App for Served {
+    fn stand_still(&mut self) -> io::Result<Instant> {
+        self.stops += 1;
+        if let Some(note) = &self.note {
+            fs::write(note, self.stops.to_string())?;
+            self.databases.values_mut().for_each(|content| content.extend(format!(" {}", self.stops).bytes()));
+        }
+        self.kept = self.databases.clone();
+        Ok(Instant::now() + if self.impatient { Duration::ZERO } else { Duration::from_secs(60) })
+    }
+
+    fn go_on(&mut self) -> io::Result<bool> {
+        self.databases.values_mut().for_each(|content| content.extend(b", and on"));
+        self.note.as_ref().map_or(Ok(()), |note| fs::write(note, "and on"))?;
+        Ok(true)
+    }
+
+    fn dump(&mut self, name: &str) -> Result<Stream, Error> {
+        let content = self.kept.get(name).cloned().ok_or_else(|| Error::database(name, "it is not there"))?;
+        Ok(Stream { about: about(&content), content: Box::new(Drips(io::Cursor::new(content), Dice(3))) })
+    }
+
+    fn dumped(&mut self, name: &str) -> Result<(), Error> {
+        self.fails.map_or(Ok(()), |why| Err(Error::database(name, why)))
+    }
+}
+
+fn about(content: &[u8]) -> About {
+    let setting = Setting { of: Of::RoleInDatabase, name: "search_path".to_owned(), value: "app, public".to_owned() };
+    About {
+        server_version: 180_004,
+        bytes: 2 * content.len() as u64,
+        extensions: vec!["vector".to_owned()],
+        settings: vec![setting],
+    }
+}
+
+/// Gives as much as it has just now, as a pipe does.
+struct Drips(io::Cursor<Vec<u8>>, Dice);
+
+impl Read for Drips {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let most = 1 + self.1.below(buffer.len());
+        self.0.read(&mut buffer[..most])
+    }
+}
+
+/// What has arrived of a database: how it was called in the backup, what its dump does not say, and the dump.
+type Arrived = Rc<RefCell<BTreeMap<String, (String, Vec<u8>, Vec<u8>)>>>;
+
+/// A server that databases are brought back to.
+#[derive(Default)]
+struct Takes {
+    arrived: Arrived,
+    /// It takes no more than so many bytes of a dump, and says this then.
+    fails: Option<(usize, &'static str)>,
+}
+
+struct Taking {
+    arrived: Arrived,
+    name: String,
+    until: usize,
+}
+
+impl io::Write for Taking {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut arrived = self.arrived.borrow_mut();
+        let Some((_, _, dump)) = arrived.get_mut(&self.name) else { return Ok(0) };
+        let fits = bytes.len().min(self.until - dump.len());
+        if fits == 0 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        dump.extend_from_slice(&bytes[..fits]);
+        Ok(fits)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Server for Takes {
+    fn fill(&mut self, name: &str, was: &str, about: &[u8]) -> Result<Box<dyn io::Write>, Error> {
+        let before = self.arrived.borrow_mut().insert(name.to_owned(), (was.to_owned(), about.to_vec(), Vec::new()));
+        assert!(before.is_none(), "{name} comes twice");
+        let until = self.fails.map_or(usize::MAX, |(until, _)| until);
+        Ok(Box::new(Taking { arrived: self.arrived.clone(), name: name.to_owned(), until }))
+    }
+
+    fn filled(&mut self, name: &str) -> Result<(), Error> {
+        self.fails.map_or(Ok(()), |(_, why)| Err(Error::database(name, why)))
+    }
+}
+
+fn databases(names: &[&str]) -> Vec<Database> {
+    let database = |(n, name): (usize, &&str)| Database { name: (*name).to_owned(), database: format!("a_0000000{n}") };
+    names.iter().enumerate().map(database).collect()
+}
+
+/// Brings the databases with these names back from a backup.
+fn refill(w: &World, id: &str, names: &[&str], server: &mut Takes) -> Result<restore::Restored, Error> {
+    let to = To { disks: &[], databases: &databases(names), server };
+    restore::run(&w.set(), id.parse().ok(), to, &w.dir.join("refill"), 0, &Progress::default())
+}
+
+/// The databases of a backup are what they were.
+fn compare_databases(w: &World, id: &str, expected: &BTreeMap<String, Vec<u8>>) {
+    let (mut server, names) = (Takes::default(), expected.keys().map(String::as_str).collect::<Vec<_>>());
+    ok(refill(w, id, &names, &mut server), "a restore");
+    let arrived = server.arrived.borrow();
+    assert_eq!(arrived.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
+    for (name, (was, text, dump)) in arrived.iter() {
+        assert!(dump == &expected[name], "{name} of {id}: {} bytes, not {}", dump.len(), expected[name].len());
+        assert_eq!(ok(serde_json::from_slice::<About>(text), "about it"), about(dump));
+        assert!(w.databases.iter().any(|of| of.name == *name && of.database == *was), "{name} was {was}");
+    }
+}
+
+/// Rows come, change and go anywhere in a database, and all that follows them moves.
+#[test]
+fn of_a_database_only_what_changed_is_sent() {
+    let (mut w, mut dice) = (World::new(&[]), Dice(91));
+    w.databases = databases(&["log", "db"]);
+    let mut app = Served::new(&[("db", dice.bytes(24 * MIB)), ("log", dice.bytes(100))]);
+    let mut nights = Vec::new();
+    for night in 0..4 {
+        let done = ok(w.backup_with(None, &mut app), "a backup");
+        assert!(done.whole && done.stood_still_ms == 0 && app.stops == night + 1);
+        let trees: Vec<_> = done.trees.iter().map(|t| (t.kind.as_str(), t.name.as_str(), t.files)).collect();
+        assert_eq!(trees, [("postgres", "db", 2), ("postgres", "log", 2)]);
+        let (length, tree) = (app.kept["db"].len() as u64, &done.trees[0]);
+        assert_eq!((&*tree.volume_id, tree.disk_bytes), ("a_00000001", 2 * length));
+        assert!((length..length + 500).contains(&tree.bytes), "{} of {length}", tree.bytes);
+        println!("night {night}: {} bytes are new", done.new_bytes);
+        if night > 0 {
+            assert!(done.new_bytes < 600 * KIB as u64, "{} bytes in night {night}", done.new_bytes);
+        }
+        nights.push((done.id, app.kept.clone()));
+        let db = app.database("db");
+        db.splice(MIB..MIB, *b"some rows more");
+        db[10 * MIB..10 * MIB + 2000].fill(b'x');
+        db.drain(20 * MIB..20 * MIB + 1000);
+        w.now += DAY;
+    }
+    for (id, expected) in &nights {
+        compare_databases(&w, id, expected);
+    }
+    let left: Vec<_> = ok(fs::read_dir(w.work()), "the work").flatten().map(|entry| entry.file_name()).collect();
+    assert_eq!(left, ["list"]);
+}
+
+#[test]
+fn disks_and_databases_are_of_one_moment() {
+    let mut w = World::new(&["data"]);
+    w.databases = databases(&["db", "queue"]);
+    let mut app = Served::new(&[("db", Dice(92).bytes(MIB)), ("queue", Vec::new())]);
+    fill(&w, 93, 2);
+    app.note = Some(w.disks[0].path.join("note"));
+    let mut nights = Vec::new();
+    for _ in 0..3 {
+        let done = ok(w.backup_with(None, &mut app), "a backup");
+        assert!(done.whole);
+        nights.push((done.id, app.stops, app.kept.clone()));
+        w.now += DAY;
+    }
+    for (night, (id, stops, expected)) in nights.iter().enumerate() {
+        let new = disks(&w.dir.join(format!("new-{night}")), &["data"]);
+        // Neither is of any use without the other, but each can be asked for alone.
+        ok(bring_back(&w.set(), id.parse().ok(), &new, &w.dir.join("check")), "a restore");
+        assert_eq!(ok(fs::read_to_string(new[0].path.join("note")), "the note"), stops.to_string());
+        assert!(expected["queue"].ends_with(format!(" {stops}").as_bytes()));
+        compare_databases(&w, id, expected);
+        let (both, mut server) = (disks(&w.dir.join(format!("both-{night}")), &["data"]), Takes::default());
+        let to = To { disks: &both, databases: &databases(&["queue", "unknown"]), server: &mut server };
+        ok(restore::run(&w.set(), id.parse().ok(), to, &w.dir.join("check"), 0, &Progress::default()), "a restore");
+        assert_eq!(tree(&both[0].path), tree(&new[0].path));
+        assert_eq!(server.arrived.borrow().keys().collect::<Vec<_>>(), ["queue"]);
+    }
+}
+
+/// Its disks stay as they were, and it has no database any more: nothing says that it still had one.
+#[test]
+fn a_backup_does_not_have_the_database_of_the_one_before() {
+    let mut w = World::new(&["data"]);
+    w.databases = databases(&["db"]);
+    fill(&w, 94, 2);
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut app = Served::new(&[("db", Dice(95).bytes(3 * MIB))]);
+    ok(w.backup_with(None, &mut app), "a backup");
+    w.databases.clear();
+    w.now += DAY;
+    let without = w.backup();
+    assert_eq!(without.trees.iter().map(|tree| tree.kind.as_str()).collect::<Vec<_>>(), ["disk"]);
+    assert!(without.new_bytes < 5000, "{}", without.new_bytes);
+    let mut server = Takes::default();
+    ok(refill(&w, &without.id, &["db"], &mut server), "a restore");
+    assert!(server.arrived.borrow().is_empty());
+    // What the pack of both holds of the disk moves once, and then nothing changes any more.
+    w.now += DAY;
+    let moved = w.backup();
+    w.now += DAY;
+    assert_eq!(w.backup().list, moved.list, "nothing has changed since then");
+}
+
+#[test]
+fn a_database_that_does_not_come_ends_the_backup() {
+    let mut w = World::new(&["data"]);
+    fill(&w, 96, 1);
+    w.databases = databases(&["db"]);
+    let mut app = Served::new(&[("other", vec![1])]);
+    let code = |done: Result<Summary, Error>| done.map(|_| ()).map_err(|e| format!("{}: {e}", e.code()));
+    let missing = code(w.backup_with(None, &mut app));
+    assert_eq!(missing, Err("database: the database db: it is not there".to_owned()));
+    app.database("db").extend(Dice(97).bytes(20 * MIB));
+    app.fails = Some("no space left");
+    assert_eq!(code(w.backup_with(None, &mut app)), Err("database: the database db: no space left".to_owned()));
+    assert!(ok(w.set().inventory(), "a listing").summaries.is_empty());
+    app.fails = None;
+    let done = ok(w.backup_with(None, &mut app), "a backup");
+    app.kept.remove("other");
+    compare_databases(&w, &done.id, &app.kept);
+    w.compare(&done.id, &w.trees());
+}
+
+/// The server knows why it takes no more, and what is written only sees that nobody reads.
+#[test]
+fn a_server_that_takes_no_more_is_asked_why() {
+    let mut w = World::new(&[]);
+    w.databases = databases(&["db"]);
+    let mut app = Served::new(&[("db", Dice(98).bytes(40 * MIB))]);
+    let done = ok(w.backup_with(None, &mut app), "a backup");
+    for (until, all) in [(5 * MIB, false), (usize::MAX, true)] {
+        let mut server = Takes { fails: Some((until, "it says so")), ..Takes::default() };
+        let refused = refill(&w, &done.id, &["db"], &mut server).map(|_| ()).map_err(|e| (e.code(), e.to_string()));
+        assert_eq!(refused, Err(("database", "the database db: it says so".to_owned())));
+        assert_eq!(server.arrived.borrow()["db"].2.len() == app.kept["db"].len(), all);
+    }
+}
+
+#[test]
+fn one_changed_byte_in_a_database_is_found() {
+    let mut w = World::new(&[]);
+    w.databases = databases(&["db"]);
+    let mut app = Served::new(&[("db", Dice(99).bytes(20 * MIB))]);
+    let done = ok(w.backup_with(None, &mut app), "a backup");
+    assert!(done.packs.len() > 1);
+    for pack in &done.packs {
+        let path = w.shelf.path(&pack.name);
+        let good = ok(fs::read(&path), "a pack");
+        let mut bad = good.clone();
+        bad[good.len() / 2] ^= 0x10;
+        ok(fs::write(&path, &bad), "a pack");
+        found_in(&w, &pack.name, "a byte in the middle");
+        let mut server = Takes::default();
+        let refused = refill(&w, &done.id, &["db"], &mut server).map(|_| ()).map_err(|e| e.code());
+        assert_eq!(refused, Err("damaged"));
+        ok(fs::write(&path, &good), "a pack");
+    }
+    compare_databases(&w, &done.id, &app.kept);
+}
+
+/// What only databases of long ago had goes, and a pack with a little that is still needed does not stay
+/// for that.
+#[test]
+fn storage_does_not_fill_with_old_databases() {
+    let mut w = World::new(&[]);
+    w.databases = databases(&["db"]);
+    let mut dice = Dice(100);
+    let mut app = Served::new(&[("db", dice.bytes(20 * MIB))]);
+    let alone = ok(w.backup_with(None, &mut app), "a backup").packs.iter().map(|pack| pack.used).sum::<u64>();
+    let mut most = 0;
+    for _ in 0..30 {
+        let at = dice.below(18 * MIB);
+        let new = dice.bytes(2 * MIB);
+        app.database("db")[at..at + 2 * MIB].copy_from_slice(&new);
+        w.now += DAY;
+        let done = ok(w.backup_with(None, &mut app), "a backup");
+        most = most.max(ok(clean::run(&w.set(), Keep { days: 2, weeks: 0 }, w.now as i64), "deleting").bytes);
+        compare_databases(&w, &done.id, &app.kept);
+    }
+    println!("{alone} bytes are needed for one backup, {most} were stored at the most");
+    assert!(most < 3 * alone, "{most} of {alone}");
+}
+
+#[test]
+fn an_app_that_cannot_wait_has_its_databases_of_the_last_time_that_it_stood_still() {
+    let mut w = World::new(&["data"]);
+    w.databases = databases(&["db"]);
+    let mut app = Served::new(&[("db", b"at first".to_vec())]);
+    app.note = Some(w.disks[0].path.join("note"));
+    app.impatient = true;
+    let done = ok(w.backup_with(None, &mut app), "a backup");
+    assert_eq!((done.whole, app.stops), (false, 3));
+    assert_eq!(app.kept["db"], b"at first 1, and on 2, and on 3");
+    compare_databases(&w, &done.id, &app.kept);
 }
 
 /// A number of this process's status, in KiB.

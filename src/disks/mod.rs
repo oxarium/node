@@ -7,6 +7,7 @@
 //! - [`packs`]: new content on its way there, and what of the old is still there.
 //! - [`look`], [`file`], [`attributes`]: the disks, name by name, and what is in a file.
 //! - [`old`]: a list that a look goes along with.
+//! - [`dump`], [`cut`]: an app's databases, each of them a stream.
 //! - [`backup`], [`clean`], [`restore`]: what a set is for. They leave [`room`] for the others.
 //! - [`program`]: all of that as a program of its own, which does what an [`order`] says, at its
 //!   [`pace`], with a set in a [`bucket`].
@@ -22,6 +23,8 @@ mod attributes;
 pub mod backup;
 pub mod bucket;
 pub mod clean;
+mod cut;
+pub mod dump;
 mod file;
 pub mod list;
 mod look;
@@ -117,6 +120,11 @@ pub enum Error {
     NotEmpty {
         disk: String,
     },
+    /// Its server does not give a database, or does not take it.
+    Database {
+        name: String,
+        why: String,
+    },
 }
 
 impl Error {
@@ -145,6 +153,10 @@ impl Error {
         Self::Store { object: object.to_owned(), source }
     }
 
+    pub fn database(name: &str, why: impl fmt::Display) -> Self {
+        Self::Database { name: name.to_owned(), why: why.to_string() }
+    }
+
     /// As app-backups.md names it ("Server agent", failures).
     pub fn code(&self) -> &'static str {
         match self {
@@ -160,6 +172,7 @@ impl Error {
             Self::WrongKey { .. } => "wrong_key",
             Self::NoBackup => "no_backup",
             Self::NotEmpty { .. } => "not_empty",
+            Self::Database { .. } => "database",
         }
     }
 }
@@ -172,7 +185,7 @@ impl fmt::Display for Error {
             Self::NoRoom => f.write_str("there is not enough room on the server's disk"),
             Self::TooLarge { needs, free } => {
                 let (needs, free) = (size(*needs), size(*free));
-                write!(f, "the disks of this backup need {needs}, and the server has {free} for them")
+                write!(f, "what is in this backup needs {needs}, and the server has {free} for it")
             }
             Self::TooDeep => write!(f, "directories are nested deeper than {}", look::MAX_DEPTH),
             Self::Late => f.write_str("the app went on before all of its disks were seen"),
@@ -184,6 +197,7 @@ impl fmt::Display for Error {
             Self::Damaged { object, place } => write!(f, "{object} is damaged at byte {place}"),
             Self::NoBackup => f.write_str("there is no such backup"),
             Self::NotEmpty { disk } => write!(f, "the disk {disk} is not empty"),
+            Self::Database { name, why } => write!(f, "the database {name}: {why}"),
         }
     }
 }
@@ -209,6 +223,15 @@ impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         io::Error::other(error)
     }
+}
+
+/// One database of an app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Database {
+    /// The service of the compose file in whose place it is.
+    pub name: String,
+    /// What it is called in its server.
+    pub database: String,
 }
 
 /// One disk of an app.
@@ -243,7 +266,7 @@ mod tests {
         assert_eq!(Error::disk("a list", io::ErrorKind::StorageFull.into()).code(), "no_room");
         assert_eq!(Error::store("lists/x", io::ErrorKind::PermissionDenied.into()).code(), "storage_refused");
         let large = Error::TooLarge { needs: 14_260_000_000, free: 999_000_000 };
-        let said = "the disks of this backup need 14.2 GB, and the server has 999 MB for them";
+        let said = "what is in this backup needs 14.2 GB, and the server has 999 MB for it";
         assert_eq!((large.code(), large.to_string().as_str()), ("no_room", said));
     }
 }

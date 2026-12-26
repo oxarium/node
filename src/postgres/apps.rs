@@ -53,7 +53,8 @@ fn options() -> String {
 }
 
 /// Every role and every database with the name of an app's, and what the agent keeps right about it.
-/// The verifiers are secret.
+/// The verifiers are secret. A role that only stands in for a name while a database is brought back
+/// ([`super::dump`]) is not among them.
 const STATE: &str = "SELECT n.name, \
     r.rolcanlogin::text, \
     r.rolconnlimit::text, \
@@ -71,7 +72,7 @@ const STATE: &str = "SELECT n.name, \
     FROM (SELECT rolname AS name FROM pg_authid UNION SELECT datname FROM pg_database) n \
     LEFT JOIN pg_authid r ON r.rolname = n.name \
     LEFT JOIN pg_database d ON d.datname = n.name \
-    WHERE n.name ~ '^a_[a-z0-9]{8}$' ORDER BY 1";
+    WHERE n.name ~ '^a_[a-z0-9]{8}$' AND (d.oid IS NOT NULL OR r.rolcanlogin OR r.rolconnlimit <> 0) ORDER BY 1";
 
 /// The server's side of one name.
 #[derive(Debug, Default)]
@@ -255,7 +256,7 @@ enum Trouble {
 }
 
 /// `what` with the server's code, never with its words: they quote the statement.
-fn told(what: impl std::fmt::Display, e: &PgError) -> String {
+pub(super) fn told(what: impl std::fmt::Display, e: &PgError) -> String {
     match e.code() {
         Some(code) if code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()) => {
             format!("{what} (SQLSTATE {code}).")
@@ -379,7 +380,7 @@ async fn create_extensions(socket: &Path, app: &AppDatabase) -> Result<(), Troub
     result
 }
 
-async fn create_missing(own: &mut PgConn, extension: Extension) -> Result<(), PgError> {
+pub(super) async fn create_missing(own: &mut PgConn, extension: Extension) -> Result<(), PgError> {
     let there = format!("SELECT count(*) FROM pg_extension WHERE extname = {}", literal(extension.as_str()));
     if own.query_one(&there, SQL_TIMEOUT).await?.as_deref() == Some("0") {
         own.query(&create_extension(extension), SQL_TIMEOUT).await?;

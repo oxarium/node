@@ -4,17 +4,21 @@
 #[path = "common/bucket.rs"]
 mod bucket;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use bytes::Bytes;
 use oxarium_node::disks::bucket::{Bucket, Limits};
-use oxarium_node::disks::order::{CHECK, Order, Outcome, Places, RESTORE, Reply, Say};
+use oxarium_node::disks::dump::About;
+use oxarium_node::disks::order::{CHECK, Failed, Order, Outcome, Places, RESTORE, Reply, Say};
 use oxarium_node::disks::store::{Body, Store};
 use oxarium_node::postgres::spec::BackupStorage;
 use oxarium_node::secret::Secret;
@@ -117,32 +121,89 @@ fn a_bucket_gets_no_more_than_its_limit() {
 struct Agent {
     socket: PathBuf,
     heard: Arc<Mutex<Vec<Say>>>,
+    databases: Arc<Databases>,
+}
+
+/// Whoever has the other ends of the pipes.
+#[derive(Default)]
+struct Databases {
+    dir: PathBuf,
+    content: Mutex<BTreeMap<String, Vec<u8>>>,
+    at_work: Mutex<Option<JoinHandle<()>>>,
+    asked: Mutex<usize>,
+}
+
+impl Databases {
+    fn dump(self: &Arc<Self>, name: &str) -> Reply {
+        let Some(content) = lock(&self.content).get(name).cloned() else {
+            let failed = Failed { name: name.to_owned(), why: "nobody knows it".to_owned() };
+            return Reply { failed: Some(failed), ..Reply::default() };
+        };
+        // Somebody reads there already, or this would wait.
+        let mut pipe = ok(File::options().write(true).open(self.dir.join(name)), "a pipe");
+        let about = About { server_version: 180_004, bytes: content.len() as u64, ..About::default() };
+        let work = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            ok(pipe.write_all(&content), "a dump");
+        });
+        *lock(&self.at_work) = Some(work);
+        Reply { about: serde_json::to_value(about).ok(), ..Reply::default() }
+    }
+
+    fn fill(self: &Arc<Self>, name: &str) -> Reply {
+        let (this, name) = (self.clone(), name.to_owned());
+        let work = std::thread::spawn(move || {
+            // Whoever writes has to wait for that.
+            std::thread::sleep(Duration::from_millis(100));
+            let mut content = Vec::new();
+            ok(ok(File::open(this.dir.join(&name)), "a pipe").read_to_end(&mut content), "a dump");
+            lock(&this.content).insert(format!("new {name}"), content);
+        });
+        *lock(&self.at_work) = Some(work);
+        Reply::default()
+    }
+
+    /// The first time nobody knows.
+    fn end(&self) -> Reply {
+        let mut asked = lock(&self.asked);
+        *asked += 1;
+        if *asked % 2 == 1 {
+            return Reply { not_yet: true, ..Reply::default() };
+        }
+        let work = lock(&self.at_work).take();
+        assert!(work.is_some_and(|work| work.join().is_ok()));
+        Reply::default()
+    }
 }
 
 impl Agent {
     /// `restarts`: so often the line ends instead of an answer, and somebody else listens after that.
     fn new(dir: &Path, restarts: usize) -> Self {
         let (socket, heard) = (dir.join("socket"), Arc::new(Mutex::new(Vec::new())));
+        let databases = Arc::new(Databases { dir: dir.join("pipes"), ..Databases::default() });
         let restarts = Arc::new(Mutex::new(restarts));
         let listener = ok(UnixListener::bind(&socket), "a socket");
-        let of = heard.clone();
+        let of = (heard.clone(), databases.clone());
         std::thread::spawn(move || {
             for line in listener.incoming() {
                 let Ok(line) = line else { return };
-                let (heard, restarts) = (of.clone(), restarts.clone());
-                std::thread::spawn(move || Self::hear(&line, &heard, &restarts));
+                let ((heard, databases), restarts) = (of.clone(), restarts.clone());
+                std::thread::spawn(move || Self::hear(&line, &heard, &databases, &restarts));
             }
         });
-        Self { socket, heard }
+        Self { socket, heard, databases }
     }
 
-    fn hear(line: &UnixStream, heard: &Mutex<Vec<Say>>, restarts: &Mutex<usize>) {
+    fn hear(line: &UnixStream, heard: &Mutex<Vec<Say>>, databases: &Arc<Databases>, restarts: &Mutex<usize>) {
         for text in BufReader::new(line).lines() {
             let Ok(text) = text else { return };
             let say: Say = ok(serde_json::from_str(&text), &text);
             let reply = match &say {
-                Say::StandStill => Reply { for_ms: 10_000, stood_still: false },
-                Say::GoOn => Reply { for_ms: 0, stood_still: true },
+                Say::StandStill => Reply { for_ms: 10_000, ..Reply::default() },
+                Say::GoOn => Reply { stood_still: true, ..Reply::default() },
+                Say::Dump { name } => databases.dump(name),
+                Say::Fill { name, .. } => databases.fill(name),
+                Say::Dumped { .. } | Say::Filled { .. } => databases.end(),
                 Say::Progress(_) => {
                     lock(heard).push(say);
                     continue;
@@ -173,7 +234,7 @@ impl World {
     fn new() -> Self {
         let shop = Arc::new(Shop::default());
         let world = Self { temp: ok(tempfile::tempdir(), "a directory"), at: shop.open(), shop };
-        for disk in ["disks/db", "disks/files"] {
+        for disk in ["disks/db", "disks/files", "pipes"] {
             ok(fs::create_dir_all(world.path(disk)), "a disk");
         }
         world
@@ -195,8 +256,15 @@ impl World {
         }
         let order = ok(Order::parse(kind, &params), "an order");
         let disk = |disk: &oxarium_node::disks::order::Volume| self.path(disks).join(&disk.name);
+        let pipe = |database: &oxarium_node::disks::order::Database| {
+            let pipe = self.path("pipes").join(&database.name);
+            let _ = fs::remove_file(&pipe);
+            ok(nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU), "a pipe");
+            pipe
+        };
         let places = Places {
             disks: order.disks.iter().map(disk).collect(),
+            databases: order.databases.iter().map(pipe).collect(),
             work: self.path("work"),
             agent: agent.socket.clone(),
             reserve_bytes: 0,
@@ -267,6 +335,49 @@ fn the_program_does_what_its_order_says() {
     let far = |say: &Say| matches!(say, Say::Progress(point) if point.done_bytes > 0);
     println!("{} times it said how far it was: {heard:?}", heard.len());
     assert!(heard.iter().any(far));
+}
+
+/// Databases go through pipes, one after the other, and whoever has their other ends takes his time.
+#[test]
+fn databases_go_through_their_pipes() {
+    let world = World::new();
+    let agent = Agent::new(world.temp.path(), 0);
+    let of = |name: &str, n: u32| json!({ "name": name, "instance_id": "0193aaaa-bbbb-7ccc-8ddd-0000000000d1", "database": format!("a_{n:08}") });
+    let more = |more: Value| {
+        let mut all = json!({ "databases": [of("db", 1), of("queue", 2)] });
+        for (name, value) in more.as_object().into_iter().flatten() {
+            all[name] = value.clone();
+        }
+        all
+    };
+    let (db, queue) = (noise(8, 9 * MIB), noise(9, 10));
+    lock(&agent.databases.content).insert("db".to_owned(), db.clone());
+    let (none, _) = world.run("disks.backup", more(backup(1)), "disks", &agent);
+    assert_eq!(none, Outcome::Failed("database: the database queue: nobody knows it".to_owned()));
+    lock(&agent.databases.content).insert("queue".to_owned(), queue.clone());
+    ok(fs::write(world.path("disks/db/data"), b"on a disk"), "a file");
+    let done = world.done("disks.backup", more(backup(2)), "disks", &agent);
+    let trees = done["trees"].as_array().into_iter().flatten().map(|tree| (&tree["kind"], &tree["name"]));
+    let expected = [("disk", "db"), ("disk", "files"), ("postgres", "db"), ("postgres", "queue")];
+    let expected = expected.map(|(kind, name)| (json!(kind), json!(name)));
+    assert_eq!(trees.collect::<Vec<_>>(), expected.iter().map(|(kind, name)| (kind, name)).collect::<Vec<_>>());
+    let known = &done["backups"][0];
+    assert_eq!((&known["disks"], &known["databases"]), (&json!(["db", "files"]), &json!(["db", "queue"])));
+
+    for disk in ["new/db", "new/files"] {
+        ok(fs::create_dir_all(world.path(disk)), "a disk");
+    }
+    let restored = world.done(RESTORE, more(json!({ "newest": true })), "new", &agent);
+    assert_eq!((&restored["disks"], &restored["databases"]), (&json!(["db", "files"]), &json!(["db", "queue"])));
+    assert_eq!(restored["files"], json!(1), "of the disks");
+    let content = lock(&agent.databases.content);
+    assert!(content["new db"] == db && content["new queue"] == queue);
+    let heard = lock(&agent.heard);
+    let fill = heard.iter().find_map(|say| match say {
+        Say::Fill { name, was, about } if name == "queue" => Some((was.clone(), about["bytes"].clone())),
+        _ => None,
+    });
+    assert_eq!(fill, Some(("a_00000002".to_owned(), json!(10))));
 }
 
 /// Somebody writes all the time, and the agent goes away while the app is to stand still.

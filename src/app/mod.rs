@@ -13,7 +13,8 @@
 //!
 //! Modules: [`spec`] (validation), [`files`] (the hosts file), [`probe`]
 //! (readiness and health probes), [`pressure`] (who sleeps first when
-//! memory is short), [`still`] (nobody writes to a volume for a moment).
+//! memory is short), [`still`] (nobody writes to a volume for a moment),
+//! [`disks`] and [`dumps`] (backups of the volumes and of the databases).
 
 pub mod build;
 pub mod container;
@@ -21,6 +22,7 @@ pub mod crash;
 pub mod crawl;
 pub mod cron;
 pub mod disks;
+mod dumps;
 pub mod files;
 pub mod idle;
 pub mod instance;

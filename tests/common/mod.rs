@@ -687,11 +687,19 @@ impl Processes for FakeRuntime {
             return Err(StartError::new(NotStarted::NotRunning, "no running task"));
         }
         let key = (id.container_id.clone(), id.exec_id.clone());
+        let mounts = self.with(|s| s.containers.get(&id.container_id).map(|c| c.mounts.clone())).unwrap_or_default();
         let mut commands = self.commands();
         if commands.known.contains_key(&key) {
             return Err(StartError::new(NotStarted::Unknown, "already exists"));
         }
-        let beside = Beside { what: process.clone(), child: None, held: Vec::new(), stdin: None, ended: None };
+        // There is no container: `--option=/a/path/of/its` means the place where that really is.
+        let mut what = process.clone();
+        for BindMount { source, destination, .. } in &mounts {
+            for arg in &mut what.args {
+                *arg = arg.replace(&format!("={destination}/"), &format!("={}/", source.display()));
+            }
+        }
+        let beside = Beside { what, child: None, held: Vec::new(), stdin: None, ended: None };
         commands.known.insert(key, beside);
         Ok(())
     }

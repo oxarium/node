@@ -11,12 +11,13 @@
 //! tasks through its registry.
 //!
 //! Modules: [`spec`] (validation), [`sql`] and [`files`] (what is written),
-//! [`apps`] (the databases of a workspace's apps), [`wire`] (the protocol
-//! client), [`walg`] (backup tool commands), [`verify`] (the checks of a
-//! restored copy).
+//! [`apps`] (the databases of a workspace's apps), [`dump`] (those in the
+//! backups of their apps), [`wire`] (the protocol client), [`walg`] (backup
+//! tool commands), [`verify`] (the checks of a restored copy).
 
 pub mod apps;
 pub mod data_api;
+pub mod dump;
 pub mod files;
 pub mod instance;
 pub mod spec;
