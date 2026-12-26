@@ -1,4 +1,4 @@
-//! Storage drivers: persistent volumes of `postgres` instances.
+//! Storage drivers: persistent volumes of `postgres` instances and of apps.
 //!
 //! * [`dir::DirStorage`]: one directory per volume; usage is measured by
 //!   walking the tree and the quota is enforced by the Postgres supervisor
@@ -8,11 +8,13 @@
 //!   would have, so everything above the driver is identical.
 //!
 //! A volume directory belongs to the agent (root, 0700). Workloads only ever
-//! see a subdirectory of it (`pg/` for Postgres); `volume.json` next to it
-//! records the quota and the owning instance and is out of their reach.
+//! see a subdirectory of it (`pg/` for Postgres, `data/` for apps); `volume.json`
+//! next to it records the quota and the owning instance and is out of their reach.
 
+pub mod app;
 pub mod dir;
 pub mod disk;
+pub mod tree;
 pub mod zfs;
 
 use std::collections::HashMap;
@@ -23,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageError(pub String);
@@ -51,6 +53,9 @@ pub struct VolumeInfo {
 pub struct VolumeMeta {
     pub quota_bytes: Option<u64>,
     pub instance_id: Option<String>,
+    /// An app's volume: any number of its instances mount it, and it has no quota.
+    #[serde(default)]
+    pub app: bool,
 }
 
 pub const META_FILE: &str = "volume.json";
@@ -70,11 +75,21 @@ pub trait StorageDriver: Send + Sync + 'static {
         instance_id: &str,
     ) -> impl Future<Output = Result<VolumeInfo, StorageError>> + Send;
 
+    /// Creates an app's volume if missing and returns its directory. Its usage is not measured
+    /// here: that takes the longer the more files the app has.
+    fn prepare_app(&self, volume_id: &str) -> impl Future<Output = Result<PathBuf, StorageError>> + Send;
+
     /// Deletes the volume and its data. Idempotent.
     fn remove(&self, volume_id: &str) -> impl Future<Output = Result<(), StorageError>> + Send;
 
-    /// Every volume with its usage.
+    /// Every volume with its usage, without those of [`Self::list_apps`].
     fn list(&self) -> impl Future<Output = Result<Vec<VolumeInfo>, StorageError>> + Send;
+
+    /// The apps' volumes, for a driver that has to go through their files to measure them: an app
+    /// can have millions of them, and the databases' quotas do not wait for that.
+    fn list_apps(&self) -> impl Future<Output = Result<Vec<VolumeInfo>, StorageError>> + Send {
+        async { Ok(Vec::new()) }
+    }
 
     /// Where the volume is (or would be) mounted.
     fn path(&self, volume_id: &str) -> PathBuf;
@@ -133,9 +148,15 @@ pub(crate) fn read_meta(dir: &Path) -> VolumeMeta {
     std::fs::read(dir.join(META_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+/// Writes `volume.json`. A volume stays what it was made for: no app gets a database's files, and
+/// no database those that an app wrote.
 pub(crate) fn write_meta(dir: &Path, meta: &VolumeMeta) -> Result<(), StorageError> {
-    if read_meta(dir) == *meta {
+    let current = read_meta(dir);
+    if current == *meta {
         return Ok(());
+    }
+    if current.app != meta.app && current != VolumeMeta::default() {
+        return Err(StorageError(format!("it is {} volume", if current.app { "an app's" } else { "a database's" })));
     }
     let bytes = serde_json::to_vec(meta).map_err(|e| StorageError(e.to_string()))?;
     crate::state::write_atomic(&dir.join(META_FILE), &bytes).map_err(|e| StorageError(format!("volume.json: {e}")))
@@ -169,6 +190,13 @@ impl StorageDriver for AnyStorage {
         }
     }
 
+    async fn prepare_app(&self, volume_id: &str) -> Result<PathBuf, StorageError> {
+        match self {
+            Self::Dir(d) => d.prepare_app(volume_id).await,
+            Self::Zfs(z) => z.prepare_app(volume_id).await,
+        }
+    }
+
     async fn remove(&self, volume_id: &str) -> Result<(), StorageError> {
         match self {
             Self::Dir(d) => d.remove(volume_id).await,
@@ -180,6 +208,13 @@ impl StorageDriver for AnyStorage {
         match self {
             Self::Dir(d) => d.list().await,
             Self::Zfs(z) => z.list().await,
+        }
+    }
+
+    async fn list_apps(&self) -> Result<Vec<VolumeInfo>, StorageError> {
+        match self {
+            Self::Dir(d) => d.list_apps().await,
+            Self::Zfs(z) => z.list_apps().await,
         }
     }
 
@@ -211,17 +246,27 @@ pub struct VolumeUsage {
 /// How often the room left is measured while it is close to the reserve.
 const DISK_CLOSE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// After the apps' volumes were gone through there is a pause of at least this many times as
+/// long: measuring takes at most a fiftieth of the time, however many files there are.
+const WALK_PAUSE: u32 = 50;
+
+#[derive(Clone)]
 pub struct UsageMonitor {
     pub rx: watch::Receiver<Arc<VolumeUsage>>,
-    refresh: Arc<tokio::sync::Notify>,
+    /// The volumes of [`StorageDriver::list_apps`].
+    pub apps: watch::Receiver<Arc<Vec<VolumeInfo>>>,
+    /// One for each of the two tasks.
+    refresh: Arc<[Notify; 2]>,
 }
 
 impl UsageMonitor {
-    /// Starts the measuring task.
+    /// Starts the measuring tasks.
     pub fn spawn<S: StorageDriver>(storage: Arc<S>, interval: Duration) -> Self {
         let (tx, rx) = watch::channel(Arc::new(VolumeUsage::default()));
-        let refresh = Arc::new(tokio::sync::Notify::new());
+        let refresh: Arc<[Notify; 2]> = Arc::default();
         let notify = refresh.clone();
+        let (apps_tx, apps) = watch::channel(Arc::new(Vec::new()));
+        tokio::spawn(measure_apps(storage.clone(), interval, apps_tx, refresh.clone()));
         tokio::spawn(async move {
             // The volumes are listed every `interval` (and on demand); the room left also every
             // few seconds while it is close to the reserve.
@@ -263,15 +308,42 @@ impl UsageMonitor {
                 };
                 tokio::select! {
                     () = tokio::time::sleep(next) => {}
-                    () = notify.notified() => listed = None,
+                    () = notify[0].notified() => listed = None,
                 }
             }
         });
-        Self { rx, refresh }
+        Self { rx, apps, refresh }
     }
 
     pub fn refresh(&self) {
-        self.refresh.notify_one();
+        self.refresh.iter().for_each(Notify::notify_one);
+    }
+}
+
+async fn measure_apps<S: StorageDriver>(
+    storage: Arc<S>,
+    interval: Duration,
+    tx: watch::Sender<Arc<Vec<VolumeInfo>>>,
+    refresh: Arc<[Notify; 2]>,
+) {
+    while !tx.is_closed() {
+        let began = tokio::time::Instant::now();
+        match storage.list_apps().await {
+            Ok(list) => {
+                tx.send_if_modified(|current| {
+                    let changed = **current != list;
+                    if changed {
+                        *current = Arc::new(list);
+                    }
+                    changed
+                });
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot measure the volumes of apps"),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(interval.max(began.elapsed() * WALK_PAUSE)) => {}
+            () = refresh[1].notified() => {}
+        }
     }
 }
 

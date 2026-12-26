@@ -4,10 +4,12 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use super::{DiskSpace, StorageDriver, StorageError, VolumeInfo, VolumeMeta, read_meta, valid_volume_id, write_meta};
+use super::{
+    DiskSpace, StorageDriver, StorageError, VolumeInfo, VolumeMeta, read_meta, tree, valid_volume_id, write_meta,
+};
 
 pub struct DirStorage {
     root: PathBuf,
@@ -24,31 +26,63 @@ impl DirStorage {
         }
         Ok(self.root.join(id))
     }
+
+    /// The volumes of apps, or all the others, with their usage.
+    async fn measured(&self, apps: bool) -> Result<Vec<VolumeInfo>, StorageError> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<Vec<VolumeInfo>> {
+            let entries = match fs::read_dir(&root) {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+                Err(e) => return Err(e),
+            };
+            let mut out = Vec::new();
+            for entry in entries {
+                let entry = entry?;
+                let id = entry.file_name().to_string_lossy().into_owned();
+                if valid_volume_id(&id) && entry.file_type()?.is_dir() {
+                    let path = entry.path();
+                    let meta = read_meta(&path);
+                    if meta.app != apps {
+                        continue;
+                    }
+                    let used_bytes = match tree::usage(&path) {
+                        Ok(bytes) => bytes,
+                        // Deleted (`volume.delete`) while we listed.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    out.push(VolumeInfo {
+                        used_bytes,
+                        id,
+                        path,
+                        quota_bytes: meta.quota_bytes,
+                        instance_id: meta.instance_id,
+                    });
+                }
+            }
+            out.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(out)
+        })
+        .await
+        .map_err(|e| StorageError(e.to_string()))?
+        .map_err(err)
+    }
 }
 
-/// Disk usage of a tree without following symlinks or crossing devices.
-pub fn usage(path: &Path) -> io::Result<u64> {
-    let root_meta = fs::symlink_metadata(path)?;
-    let root_dev = root_meta.dev();
-    let mut total = root_meta.blocks().saturating_mul(512);
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            // Postgres removes files while we walk.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        for entry in entries {
-            let Ok(entry) = entry else { continue };
-            let Ok(meta) = entry.metadata() else { continue };
-            total = total.saturating_add(meta.blocks().saturating_mul(512));
-            if meta.is_dir() && meta.dev() == root_dev {
-                stack.push(entry.path());
+/// Creates the volume's directory if missing and writes what it is for.
+fn create(root: &Path, volume: &Path, meta: &VolumeMeta) -> Result<(), StorageError> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(root).map_err(err)?;
+    match fs::DirBuilder::new().mode(0o700).create(volume) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(volume).map_err(err)?.file_type().is_symlink() {
+                return Err(StorageError("volume path is a symlink".into()));
             }
         }
+        Err(e) => return Err(err(e)),
     }
-    Ok(total)
+    write_meta(volume, meta)
 }
 
 fn err(e: io::Error) -> StorageError {
@@ -68,21 +102,11 @@ impl StorageDriver for DirStorage {
         let path = self.checked_path(volume_id)?;
         let root = self.root.clone();
         let p = path.clone();
-        let meta = VolumeMeta { quota_bytes: Some(quota_bytes), instance_id: Some(instance_id.to_owned()) };
+        let meta = VolumeMeta { quota_bytes: Some(quota_bytes), instance_id: Some(instance_id.to_owned()), app: false };
         let m = meta.clone();
         tokio::task::spawn_blocking(move || -> Result<u64, StorageError> {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).map_err(err)?;
-            match fs::DirBuilder::new().mode(0o700).create(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if fs::symlink_metadata(&p).map_err(err)?.file_type().is_symlink() {
-                        return Err(StorageError("volume path is a symlink".into()));
-                    }
-                }
-                Err(e) => return Err(err(e)),
-            }
-            write_meta(&p, &m)?;
-            usage(&p).map_err(err)
+            create(&root, &p, &m)?;
+            tree::usage(&p).map_err(err)
         })
         .await
         .map_err(|e| StorageError(e.to_string()))?
@@ -95,54 +119,30 @@ impl StorageDriver for DirStorage {
         })
     }
 
+    async fn prepare_app(&self, volume_id: &str) -> Result<PathBuf, StorageError> {
+        let path = self.checked_path(volume_id)?;
+        let (root, volume) = (self.root.clone(), path.clone());
+        let meta = VolumeMeta { app: true, ..Default::default() };
+        tokio::task::spawn_blocking(move || create(&root, &volume, &meta))
+            .await
+            .map_err(|e| StorageError(e.to_string()))??;
+        Ok(path)
+    }
+
     async fn remove(&self, volume_id: &str) -> Result<(), StorageError> {
         let path = self.checked_path(volume_id)?;
-        tokio::task::spawn_blocking(move || match fs::remove_dir_all(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        })
-        .await
-        .map_err(|e| StorageError(e.to_string()))?
-        .map_err(err)
+        tokio::task::spawn_blocking(move || tree::remove_path(&path))
+            .await
+            .map_err(|e| StorageError(e.to_string()))?
+            .map_err(err)
     }
 
     async fn list(&self) -> Result<Vec<VolumeInfo>, StorageError> {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || -> io::Result<Vec<VolumeInfo>> {
-            let entries = match fs::read_dir(&root) {
-                Ok(e) => e,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-                Err(e) => return Err(e),
-            };
-            let mut out = Vec::new();
-            for entry in entries {
-                let entry = entry?;
-                let id = entry.file_name().to_string_lossy().into_owned();
-                if valid_volume_id(&id) && entry.file_type()?.is_dir() {
-                    let path = entry.path();
-                    let used_bytes = match usage(&path) {
-                        Ok(bytes) => bytes,
-                        // Deleted (`volume.delete`) while we listed.
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e),
-                    };
-                    let meta = read_meta(&path);
-                    out.push(VolumeInfo {
-                        used_bytes,
-                        id,
-                        path,
-                        quota_bytes: meta.quota_bytes,
-                        instance_id: meta.instance_id,
-                    });
-                }
-            }
-            out.sort_by(|a, b| a.id.cmp(&b.id));
-            Ok(out)
-        })
-        .await
-        .map_err(|e| StorageError(e.to_string()))?
-        .map_err(err)
+        self.measured(false).await
+    }
+
+    async fn list_apps(&self) -> Result<Vec<VolumeInfo>, StorageError> {
+        self.measured(true).await
     }
 
     fn path(&self, volume_id: &str) -> PathBuf {
@@ -204,11 +204,26 @@ mod tests {
         assert!(space.total_bytes > 0 && space.available_bytes <= space.total_bytes, "{space:?}");
     }
 
-    #[test]
-    fn a_vanished_tree_is_not_found() {
-        // `list` skips such a volume (deleted while it walked) on this kind.
+    #[tokio::test]
+    async fn the_volumes_of_apps_are_listed_apart_and_never_become_a_databases() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let kind = usage(&tmp.path().join("gone")).map_err(|e| e.kind());
-        assert_eq!(kind, Err(io::ErrorKind::NotFound));
+        let driver = DirStorage::new(tmp.path().join("volumes"));
+        let volume = driver.prepare_app("app-1").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fs::metadata(&volume).map(|m| m.permissions().mode() & 0o777).ok(), Some(0o700));
+        fs::write(volume.join("data"), vec![1u8; 10_000]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(driver.prepare_app("app-1").await.ok(), Some(volume));
+        driver.prepare("pg-1", 1 << 30, "i-1").await.unwrap_or_else(|e| panic!("{e}"));
+
+        let ids = |list: Vec<VolumeInfo>| list.into_iter().map(|v| v.id).collect::<Vec<_>>();
+        assert_eq!(driver.list().await.map(ids).ok(), Some(vec!["pg-1".to_owned()]));
+        let apps = driver.list_apps().await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(apps[0].used_bytes >= 10_000 && apps[0].quota_bytes.is_none() && apps[0].instance_id.is_none());
+        assert_eq!(ids(apps), ["app-1"]);
+
+        assert!(driver.prepare("app-1", 1 << 30, "i-1").await.is_err());
+        assert!(driver.prepare_app("pg-1").await.is_err());
+        assert!(driver.prepare_app("../pg-1").await.is_err());
+        driver.remove("app-1").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(driver.list_apps().await.map(|l| l.len()).ok(), Some(0));
     }
 }

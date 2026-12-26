@@ -1517,7 +1517,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             } else if now >= self.next_disk_check {
                 self.next_disk_check = now + BUILD_DISK_CHECK;
                 let workspace = build::workspace_dir(&self.ctx.build_dir, &self.id);
-                let used = tokio::task::spawn_blocking(move || crate::storage::dir::usage(&workspace))
+                let used = tokio::task::spawn_blocking(move || crate::storage::tree::usage(&workspace))
                     .await
                     .ok()
                     .and_then(Result::ok)

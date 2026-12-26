@@ -87,15 +87,21 @@ fn load_config(overrides: &Overrides) -> Result<Config, ExitCode> {
 }
 
 /// One current-thread runtime: the agent is I/O bound and small; blocking
-/// work (netns, files) goes to a few short-lived helper threads.
+/// work (netns, files) goes to a few short-lived helper threads. Three of them may be at work on the
+/// files of an app for minutes (measuring, copying, deleting): the others do not wait for them,
+/// and neither does the agent's end.
 fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, ExitCode> {
     match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(4)
+        .max_blocking_threads(8)
         .thread_keep_alive(Duration::from_secs(5))
         .build()
     {
-        Ok(rt) => Ok(rt.block_on(future)),
+        Ok(rt) => {
+            let output = rt.block_on(future);
+            rt.shutdown_timeout(Duration::from_secs(5));
+            Ok(output)
+        }
         Err(e) => {
             eprintln!("error: cannot start the async runtime: {e}");
             Err(ExitCode::from(exit_code::FAILURE))

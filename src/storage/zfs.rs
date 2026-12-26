@@ -110,6 +110,28 @@ impl<C: ZfsCommand> ZfsStorage<C> {
         let quota = fields.next().and_then(|v| v.parse::<u64>().ok()).filter(|q| *q > 0);
         Ok(Some((used, quota)))
     }
+
+    /// `zfs create` of a volume's dataset.
+    async fn create(&self, dataset: String, path: &Path, quota_bytes: Option<u64>) -> Result<(), StorageError> {
+        let mut options = vec!["compression=zstd".to_owned(), "recordsize=16k".to_owned(), "atime=off".to_owned()];
+        options.extend(quota_bytes.map(|quota| format!("quota={quota}")));
+        options.push(format!("mountpoint={}", path.display()));
+        let mut create = vec!["create".to_owned()];
+        create.extend(options.into_iter().flat_map(|option| ["-o".to_owned(), option]));
+        create.push(dataset);
+        self.zfs.run(create).await.map(drop)
+    }
+}
+
+/// Closes the mounted dataset to everybody but root and writes what it is for.
+async fn claim(path: PathBuf, meta: VolumeMeta) -> Result<(), StorageError> {
+    tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        write_meta(&path, &meta)
+    })
+    .await
+    .map_err(|e| StorageError(e.to_string()))?
 }
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -128,42 +150,16 @@ impl<C: ZfsCommand> StorageDriver for ZfsStorage<C> {
     async fn prepare(&self, volume_id: &str, quota_bytes: u64, instance_id: &str) -> Result<VolumeInfo, StorageError> {
         let dataset = self.dataset(volume_id)?;
         let path = self.path(volume_id);
-        let used = match self.get(&dataset).await? {
-            Some((used, quota)) => {
-                if quota != Some(quota_bytes) {
-                    self.zfs.run(vec!["set".into(), format!("quota={quota_bytes}"), dataset.clone()]).await?;
-                }
-                used
-            }
-            None => {
-                self.zfs
-                    .run(vec![
-                        "create".into(),
-                        "-o".into(),
-                        "compression=zstd".into(),
-                        "-o".into(),
-                        "recordsize=16k".into(),
-                        "-o".into(),
-                        "atime=off".into(),
-                        "-o".into(),
-                        format!("quota={quota_bytes}"),
-                        "-o".into(),
-                        format!("mountpoint={}", path.display()),
-                        dataset.clone(),
-                    ])
-                    .await?;
-                0
-            }
-        };
-        let p = path.clone();
-        let meta = VolumeMeta { quota_bytes: Some(quota_bytes), instance_id: Some(instance_id.to_owned()) };
-        tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
-            write_meta(&p, &meta)
-        })
-        .await
-        .map_err(|e| StorageError(e.to_string()))??;
+        let existing = self.get(&dataset).await?;
+        if existing.is_none() {
+            self.create(dataset.clone(), &path, Some(quota_bytes)).await?;
+        }
+        let meta = VolumeMeta { quota_bytes: Some(quota_bytes), instance_id: Some(instance_id.to_owned()), app: false };
+        claim(path.clone(), meta).await?;
+        let (used, quota) = existing.unwrap_or((0, Some(quota_bytes)));
+        if quota != Some(quota_bytes) {
+            self.zfs.run(vec!["set".into(), format!("quota={quota_bytes}"), dataset]).await?;
+        }
         Ok(VolumeInfo {
             id: volume_id.to_owned(),
             path,
@@ -171,6 +167,16 @@ impl<C: ZfsCommand> StorageDriver for ZfsStorage<C> {
             quota_bytes: Some(quota_bytes),
             instance_id: Some(instance_id.to_owned()),
         })
+    }
+
+    async fn prepare_app(&self, volume_id: &str) -> Result<PathBuf, StorageError> {
+        let dataset = self.dataset(volume_id)?;
+        let path = self.path(volume_id);
+        if self.get(&dataset).await?.is_none() {
+            self.create(dataset, &path, None).await?;
+        }
+        claim(path.clone(), VolumeMeta { app: true, ..Default::default() }).await?;
+        Ok(path)
     }
 
     async fn remove(&self, volume_id: &str) -> Result<(), StorageError> {
@@ -359,11 +365,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_apps_volume_is_the_same_dataset_without_a_quota() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let fake = leak(FakeZfs::default());
+        let zfs = ZfsStorage::new(fake, "tank/oxarium", tmp.path()).unwrap_or_else(|e| panic!("{e}"));
+        let id = "0193aaaa-bbbb-7ccc-8ddd-0000000000f2";
+        std::fs::create_dir_all(tmp.path().join(id)).unwrap_or_else(|e| panic!("{e}"));
+        for _ in 0..2 {
+            assert_eq!(zfs.prepare_app(id).await, Ok(tmp.path().join(id)));
+        }
+        let created: Vec<Vec<String>> = fake.calls().into_iter().filter(|c| c[0] == "create").collect();
+        assert_eq!(created.len(), 1, "made once");
+        assert!(created[0].contains(&"recordsize=16k".to_owned()));
+        assert!(!created[0].iter().any(|o| o.starts_with("quota=")), "{created:?}");
+        // `zfs list` measures it with the others.
+        let listed = zfs.list().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(listed.iter().map(|v| (v.id.as_str(), v.quota_bytes)).collect::<Vec<_>>(), [(id, None)]);
+        assert_eq!(zfs.list_apps().await, Ok(vec![]));
+        assert!(zfs.prepare(id, 1 << 30, "inst").await.is_err(), "no database gets it");
+        assert!(!fake.calls().iter().any(|c| c[0] == "set"), "nor its quota");
+    }
+
+    #[tokio::test]
     async fn names_are_validated_before_any_call() {
         let fake = leak(FakeZfs::default());
         let zfs = ZfsStorage::new(fake, "tank/oxarium", "/srv/volumes").unwrap_or_else(|e| panic!("{e}"));
         for bad in ["../x", "a/b", "A", "", "x;rm"] {
             assert!(zfs.prepare(bad, 1 << 30, "i").await.is_err());
+            assert!(zfs.prepare_app(bad).await.is_err());
             assert!(zfs.remove(bad).await.is_err());
         }
         assert!(fake.calls().is_empty());
