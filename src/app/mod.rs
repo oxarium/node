@@ -33,10 +33,12 @@ pub mod volumes;
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use time::OffsetDateTime;
 use tokio::sync::{Notify, watch};
 
+use self::volumes::VolumeLocks;
 use crate::protocol::types::{AppReport, InstanceState};
 use crate::validate::{ContainerSpec, RunState};
 
@@ -119,6 +121,8 @@ pub struct AppView {
     pub healthy: Option<bool>,
     pub address: Option<Ipv4Addr>,
     pub container_id: Option<String>,
+    /// Those that the container writes to.
+    pub volumes: Arc<[String]>,
     /// The port a woken client connects to (health port, else the first
     /// TCP port).
     pub port: Option<u16>,
@@ -156,9 +160,37 @@ pub enum AppOp {
 
 pub type OpResult = Result<serde_json::Value, String>;
 
-/// What the wake API needs of an instance.
+/// What others need of an instance: the wake API, and the commands in its container
+/// ([`crate::exec`]).
 #[derive(Clone)]
 pub struct WakeHandle {
     pub view: watch::Receiver<AppView>,
     pub wake: Arc<Notify>,
+    pub uses: Uses,
+    pub volume_locks: Arc<VolumeLocks>,
+}
+
+/// How many commands are open in an instance's container. While there is one it does not sleep.
+#[derive(Clone, Default)]
+pub struct Uses(Arc<AtomicUsize>);
+
+/// One of them, until it is dropped.
+pub struct Using(Uses);
+
+impl Uses {
+    /// To be called before the instance's phase is looked at: from then on it does not doze off.
+    pub fn enter(&self) -> Using {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Using(self.clone())
+    }
+
+    pub fn any(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+}
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }

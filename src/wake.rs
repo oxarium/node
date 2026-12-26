@@ -113,7 +113,7 @@ impl Registry {
         *self.prewarm.write().unwrap_or_else(|p| p.into_inner()) = Some(prewarm);
     }
 
-    fn prewarm(&self) {
+    pub(crate) fn prewarm(&self) {
         let prewarm = self.prewarm.read().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(prewarm) = prewarm {
             prewarm();
@@ -379,7 +379,13 @@ mod tests {
             ..Default::default()
         });
         let wake = Arc::new(Notify::new());
-        registry.insert(APP.into(), Target::App(app::WakeHandle { view: rx, wake: wake.clone() }));
+        let handle = app::WakeHandle {
+            view: rx,
+            wake: wake.clone(),
+            uses: Default::default(),
+            volume_locks: Default::default(),
+        };
+        registry.insert(APP.into(), Target::App(handle));
         (tx, wake)
     }
 

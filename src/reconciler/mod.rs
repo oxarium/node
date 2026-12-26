@@ -1715,7 +1715,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         let retiring = handoff.is_none();
         let spawned = app_instance::spawn(self.app_ctx.clone(), id.clone(), address, handoff, observed);
         if !retiring {
-            let handle = crate::app::WakeHandle { view: spawned.view.clone(), wake: spawned.wake.clone() };
+            let handle = crate::app::WakeHandle {
+                view: spawned.view.clone(),
+                wake: spawned.wake.clone(),
+                uses: spawned.uses.clone(),
+                volume_locks: self.app_ctx.volume_locks.clone(),
+            };
             self.registry.insert(id.clone(), Target::App(handle));
         }
         self.apps.insert(id, AppEntry { spawned, address, rules, retiring });

@@ -50,7 +50,7 @@ use super::probe::{self, Target};
 use super::spec::{AppSpec, CronSpec, Restart, run_hash, run_hash_matches, tcp_ports};
 use super::stack::Names;
 use super::volumes::{VolumeLocks, other_writer};
-use super::{AppDesired, AppOp, AppView, OpResult, Phase, files};
+use super::{AppDesired, AppOp, AppView, OpResult, Phase, Uses, files};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::{NetworkDriver, conntrack};
@@ -149,7 +149,7 @@ pub struct AppContext<R, N> {
     /// so base backups wait (#38).
     pub budget: crate::budget::Budget,
     pub storage: Arc<AnyStorage>,
-    pub volume_locks: VolumeLocks,
+    pub volume_locks: Arc<VolumeLocks>,
 }
 
 /// The reconciler's side of a running instance task.
@@ -158,6 +158,7 @@ pub struct Spawned {
     pub desired: watch::Sender<Option<AppDesired>>,
     pub ops: mpsc::Sender<(AppOp, oneshot::Sender<OpResult>)>,
     pub wake: Arc<Notify>,
+    pub uses: Uses,
     /// Runs the control plane accepted in a report.
     pub acks: mpsc::UnboundedSender<Vec<RunReport>>,
     pub task: JoinHandle<()>,
@@ -232,6 +233,7 @@ struct Actor<R, N> {
     ops: mpsc::Receiver<(AppOp, oneshot::Sender<OpResult>)>,
     acks: mpsc::UnboundedReceiver<Vec<RunReport>>,
     wake: Arc<Notify>,
+    uses: Uses,
     /// Asked to sleep now by the memory-pressure rule.
     sleep_now: Arc<Notify>,
     view_tx: watch::Sender<AppView>,
@@ -375,7 +377,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
     let (desired_tx, desired_rx) = watch::channel(desired.clone());
     let (ops_tx, ops_rx) = mpsc::channel(16);
     let (acks_tx, acks_rx) = mpsc::unbounded_channel();
-    let wake = Arc::new(Notify::new());
+    let (wake, uses) = (Arc::new(Notify::new()), Uses::default());
     let view = AppView {
         generation: desired.as_ref().map_or(0, |d| d.generation),
         address: Some(address),
@@ -402,6 +404,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         ops: ops_rx,
         acks: acks_rx,
         wake: wake.clone(),
+        uses: uses.clone(),
         sleep_now: Arc::new(Notify::new()),
         view_tx,
         kind: None,
@@ -459,7 +462,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         crawl_oom: false,
     };
     let task = tokio::spawn(actor.run(observed));
-    Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, acks: acks_tx, task }
+    Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, uses, acks: acks_tx, task }
 }
 
 /// A failure's message, and that the task could not be ended if so.
@@ -679,6 +682,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             healthy: if running { self.healthy } else { None },
             address: Some(self.address),
             container_id: self.container.as_ref().map(|c| c.id.clone()),
+            volumes: self.container.as_ref().map(|c| c.volumes.clone()).unwrap_or_default(),
             port,
             report,
             build: self
@@ -1528,8 +1532,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         let now = Instant::now();
         self.idle.observe(count, now);
+        let in_use = self.uses.any();
+        if in_use {
+            self.idle.touch(now);
+        }
         self.connections = count.unwrap_or(0);
-        if count != Some(0) {
+        if in_use || count != Some(0) {
             self.persisted.last_active_at = Some(self.ctx.clock.now());
         }
         if let Some(c) = &self.container
@@ -1554,9 +1562,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     async fn go_to_sleep(&mut self, app: &AppSpec, for_memory: bool) {
         let Some(c) = self.container.clone() else { return };
-        tracing::info!(instance = %self.id, for_memory, "putting idle app instance to sleep");
         self.set(Phase::Dozing, None);
         self.publish();
+        // Who comes from here on finds it dozing, and waits for it. Who came just before stays.
+        if self.uses.any() {
+            self.set(Phase::Running, None);
+            self.idle.touch(Instant::now());
+            return;
+        }
+        tracing::info!(instance = %self.id, for_memory, "putting idle app instance to sleep");
         self.ctx.pressure.remove(&self.id);
         self.about_to_end(app).await;
         let began = Instant::now();
