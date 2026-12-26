@@ -14,7 +14,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nix::errno::Errno;
 use nix::fcntl::readlinkat;
 use nix::sys::stat::{FileStat, SFlag, fstat};
-use nix::sys::statvfs::fstatvfs;
 use nix::unistd::syncfs;
 use time::OffsetDateTime;
 
@@ -25,6 +24,7 @@ use super::object::{self, Key};
 use super::old::{Old, Was};
 use super::pace::{Pace, Phase, Progress};
 use super::packs::{self, Packs};
+use super::room::Room;
 use super::set::{Inventory, LISTS, Set};
 use super::store::{Body, Store};
 use super::summary::{self, Object, Summary, TreeSummary};
@@ -44,8 +44,6 @@ const AGAIN: u64 = 1 << 30;
 const PART: usize = 256 << 10;
 /// A file that was written to in the second before a pass, or since, is read again by the next one.
 const YOUNG: Duration = Duration::from_secs(1);
-/// How much is written for the work before its room is looked at again.
-const ROOM: u64 = 64 << 20;
 
 pub struct Order<'a> {
     pub id: Id,
@@ -271,7 +269,7 @@ impl Run<'_> {
         let mut options = File::options();
         let file = options.read(true).write(true).create(true).truncate(true).open(self.order.work.join(name));
         let file = file.map_err(|e| Error::disk("a file for the work", e))?;
-        Ok(Work { file, reserve: self.order.reserve, room: 0 })
+        Ok(Work { file, room: Room::new(self.order.reserve) })
     }
 
     /// Writes to the disks what the kernel still holds back. From then on the first write to any part
@@ -519,25 +517,13 @@ impl Drop for Stopped<'_> {
 /// A file for the work. It leaves the reserve of its file system alone.
 struct Work {
     file: File,
-    reserve: u64,
-    /// So much may be written before the room is looked at again.
-    room: u64,
+    room: Room,
 }
 
 impl Write for Work {
     fn write(&mut self, content: &[u8]) -> io::Result<usize> {
-        let length = content.len() as u64;
-        if self.room < length {
-            let there = fstatvfs(&self.file)?;
-            let free = there.blocks_available() * there.fragment_size();
-            self.room = free.saturating_sub(self.reserve).min(ROOM.max(length));
-            if self.room < length {
-                return Err(io::ErrorKind::StorageFull.into());
-            }
-        }
-        let written = self.file.write(content)?;
-        self.room -= written as u64;
-        Ok(written)
+        self.room.take(&self.file, content.len() as u64)?;
+        self.file.write(content)
     }
 
     fn flush(&mut self) -> io::Result<()> {

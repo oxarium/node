@@ -211,7 +211,7 @@ fn id(seconds: u64, n: u64) -> Id {
 
 /// Nobody looks at how far they are.
 fn bring_back(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path) -> Result<restore::Restored, Error> {
-    restore::run(set, id, disks, work, &Progress::default())
+    restore::run(set, id, disks, work, 0, &Progress::default())
 }
 
 fn check(set: &Set<'_>, id: Option<Id>, work: &Path) -> Result<restore::Found, Error> {
@@ -1248,6 +1248,10 @@ fn the_reserve_of_the_server_is_left_alone() {
     w.now += DAY;
     let done = w.backup();
     w.compare(&done.id, &w.trees());
+
+    let new = disks(&w.dir.join("restored"), &["data"]);
+    let back = |reserve| restore::run(&w.set(), None, &new, &w.work(), reserve, &Progress::default());
+    assert_eq!(back(u64::MAX).map(|_| ()).map_err(|e| e.code()), Err("no_room"));
 }
 
 /// A number of this process's status, in KiB.

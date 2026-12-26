@@ -19,6 +19,7 @@ use super::list::{self, Block, Checked, DISK, Is, Node, Tree};
 use super::look::{self, DIRECTORY};
 use super::object::{self, Opener, SALT};
 use super::pace::{Phase, Progress};
+use super::room::Room;
 use super::set::Set;
 use super::summary::Summary;
 use super::{Disk, Error, Id, attributes};
@@ -245,7 +246,15 @@ pub struct Restored {
 }
 
 /// Fills these disks, which are empty, from a backup. One that the backup does not have stays empty.
-pub fn run(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path, progress: &Progress) -> Result<Restored, Error> {
+/// `reserve`: this much stays free on their file system.
+pub fn run(
+    set: &Set<'_>,
+    id: Option<Id>,
+    disks: &[Disk],
+    work: &Path,
+    reserve: u64,
+    progress: &Progress,
+) -> Result<Restored, Error> {
     progress.begin(Phase::Restoring, 0);
     let summary = find(set, id)?;
     progress.begin(Phase::Restoring, summary.bytes);
@@ -259,8 +268,8 @@ pub fn run(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path, progress:
         roots.push((disk, OwnedFd::from(File::open(&disk.path).map_err(broken)?)));
     }
     let (open, files, links) = (Vec::new(), Vec::new(), Vec::new());
-    let fetch = Fetch::new(set);
-    let mut restore = Restore { fetch, progress, open, skipped: 0, files, at: 0, links, left_out: 0 };
+    let (fetch, room) = (Fetch::new(set), Room::new(reserve));
+    let mut restore = Restore { fetch, room, progress, open, skipped: 0, files, at: 0, links, left_out: 0 };
     while let Some(is) = entries.entry().map_err(|e| list::error(&summary.list.name, e))? {
         match is {
             Is::Pack(pack) => restore.fetch.packs.push(pack),
@@ -280,6 +289,7 @@ pub fn run(set: &Set<'_>, id: Option<Id>, disks: &[Disk], work: &Path, progress:
 
 struct Restore<'a> {
     fetch: Fetch<'a>,
+    room: Room,
     progress: &'a Progress,
     /// The open directories of a tree, and what they are to become.
     open: Vec<(OwnedFd, Node)>,
@@ -414,10 +424,12 @@ impl Restore<'_> {
 
     /// Fetches and writes what the files wait for. `more`: there may be more for the last one.
     fn write(&mut self, more: bool) -> Result<(), Error> {
-        let (files, progress) = (&self.files, self.progress);
+        let (files, room, progress) = (&self.files, &self.room, self.progress);
         let put = |piece: &Piece, content: &[u8]| {
+            let (file, _) = &files[piece.file];
+            let there = room.take(file, content.len() as u64).and_then(|()| file.write_all_at(content, piece.at));
             progress.add(content.len() as u64);
-            files[piece.file].0.write_all_at(content, piece.at).map_err(|e| Error::disk("writing a file", e))
+            there.map_err(|e| Error::disk("writing a file", e))
         };
         self.fetch.all(&put, &Err)?;
         let last = if more { self.files.pop() } else { None };

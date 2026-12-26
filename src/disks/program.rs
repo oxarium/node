@@ -73,7 +73,8 @@ fn run(order: &Order, places: &Places) -> Result<Value, Error> {
         match &order.work {
             Work::Backup(backup) => back_up(backup, &set, &disks, places, progress),
             Work::Restore(id) => {
-                let Restored { summary, left_out } = restore::run(&set, *id, &disks, &places.work, progress)?;
+                let Restored { summary, left_out } =
+                    restore::run(&set, *id, &disks, &places.work, places.reserve_bytes, progress)?;
                 let back = |tree: &&TreeSummary| tree.kind == DISK && disks.iter().any(|disk| disk.name == tree.name);
                 let back: Vec<_> = summary.trees.iter().filter(back).collect();
                 Ok(json!({

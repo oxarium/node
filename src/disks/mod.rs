@@ -7,7 +7,7 @@
 //! - [`packs`]: new content on its way there, and what of the old is still there.
 //! - [`look`], [`file`], [`attributes`]: the disks, name by name, and what is in a file.
 //! - [`old`]: a list that a look goes along with.
-//! - [`backup`], [`clean`], [`restore`]: what a set is for.
+//! - [`backup`], [`clean`], [`restore`]: what a set is for. They leave [`room`] for the others.
 //! - [`program`]: all of that as a program of its own, which does what an [`order`] says, at its
 //!   [`pace`], with a set in a [`bucket`].
 //!
@@ -32,6 +32,7 @@ pub mod pace;
 mod packs;
 pub mod program;
 pub mod restore;
+mod room;
 pub mod set;
 pub mod store;
 pub mod summary;
@@ -155,7 +156,7 @@ impl fmt::Display for Error {
         match self {
             Self::Disk { what, source } => write!(f, "{what}: {source}"),
             Self::Store { object, source } => write!(f, "the backup storage, {object}: {source}"),
-            Self::NoRoom => f.write_str("there is no room left for the work on the server's disk"),
+            Self::NoRoom => f.write_str("there is not enough room on the server's disk"),
             Self::TooDeep => write!(f, "directories are nested deeper than {}", look::MAX_DEPTH),
             Self::Late => f.write_str("the app went on before all of its disks were seen"),
             Self::NotABackup { object } => write!(f, "{object} is not a part of a backup"),
