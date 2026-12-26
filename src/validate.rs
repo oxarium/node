@@ -381,9 +381,13 @@ pub struct Port {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HealthCheck {
+    /// Run in the container, in place of a request to `port`: it is well when this ends with 0
+    /// (app instances).
+    pub command: Option<Vec<String>>,
     /// `None`: the check is a TCP accept on `port`.
     pub http_path: Option<String>,
-    pub port: u16,
+    /// There is one unless there is a `command`.
+    pub port: Option<u16>,
     pub interval_s: u32,
     pub timeout_s: u32,
     pub failure_threshold: u32,
@@ -706,8 +710,11 @@ struct RawPort {
 #[serde(deny_unknown_fields)]
 struct RawHealth {
     #[serde(default)]
+    command: Option<Vec<String>>,
+    #[serde(default)]
     http_path: Option<String>,
-    port: u64,
+    #[serde(default)]
+    port: Option<u64>,
     #[serde(default)]
     interval_s: Option<u64>,
     #[serde(default)]
@@ -732,6 +739,18 @@ fn validate_argv(field: &str, list: Option<Vec<String>>) -> Result<Option<Vec<St
         }
     }
     Ok(Some(list))
+}
+
+/// Checks the name of a variable. In a container of a compose file it may be any that Docker takes
+/// from one: programs are set by names such as `discovery.type`.
+pub fn check_env_key(field: &str, key: &str, in_stack: bool) -> Result<(), ValidationError> {
+    let other = |c: char| c == '=' || c.is_whitespace() || c.is_control();
+    let (valid, rule) = if in_stack {
+        ((1..=256).contains(&key.len()) && !key.contains(other), "be 1 to 256 bytes without =, blanks and controls")
+    } else {
+        (valid_env_key(key), "match ^[A-Za-z_][A-Za-z0-9_]{0,255}$")
+    };
+    if valid { Ok(()) } else { Err(invalid(format!("{field} key {:?} must {rule}", truncate(key, 64)))) }
 }
 
 /// `^[A-Za-z_][A-Za-z0-9_]{0,255}$`
@@ -792,12 +811,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
     }
     let mut total = 0usize;
     for (key, value) in &env {
-        if !valid_env_key(key) {
-            return Err(invalid(format!(
-                "env key {:?} must match ^[A-Za-z_][A-Za-z0-9_]{{0,255}}$",
-                truncate(key, 64)
-            )));
-        }
+        check_env_key("env", key, raw.stack.is_some())?;
         if value.len() > MAX_ENV_VALUE_BYTES || value.contains('\0') {
             return Err(invalid(format!("env {key}: value too long or contains NUL")));
         }
@@ -843,7 +857,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
         ports.push(Port { name: p.name, container_port, protocol });
     }
 
-    let health_is_app = raw.health.as_ref().is_some_and(|h| h.start_timeout_s.is_some());
+    let health_is_app = raw.health.as_ref().is_some_and(|h| h.start_timeout_s.is_some() || h.command.is_some());
     let health = match raw.health {
         None => None,
         Some(h) => {
@@ -854,20 +868,34 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
             if !(1..=3600).contains(&start_timeout_s) {
                 return Err(invalid("health.start_timeout_s must be between 1 and 3600"));
             }
-            let port = port_number("health.port", h.port)?;
+            let command = validate_argv("health.command", h.command)?;
+            let alone = h.port.is_none() && h.http_path.is_none();
+            if command.as_ref().is_some_and(|command| command.is_empty() || !alone) {
+                return Err(invalid("health.command must not be empty, and has no port and no http_path beside it"));
+            }
+            let port = match h.port {
+                Some(port) => Some(port_number("health.port", port)?),
+                None if command.is_some() => None,
+                None => return Err(invalid("health needs a port or a command")),
+            };
             let interval_s = h.interval_s.unwrap_or(10);
             let timeout_s = h.timeout_s.unwrap_or(2);
             let failure_threshold = h.failure_threshold.unwrap_or(3);
             if !(1..=3600).contains(&interval_s) {
                 return Err(invalid("health.interval_s must be between 1 and 3600"));
             }
-            if !(1..=60).contains(&timeout_s) || timeout_s > interval_s {
+            if command.is_some() {
+                if !(1..=3600).contains(&timeout_s) {
+                    return Err(invalid("health.timeout_s of a command must be between 1 and 3600"));
+                }
+            } else if !(1..=60).contains(&timeout_s) || timeout_s > interval_s {
                 return Err(invalid("health.timeout_s must be between 1 and 60 and not exceed interval_s"));
             }
             if !(1..=100).contains(&failure_threshold) {
                 return Err(invalid("health.failure_threshold must be between 1 and 100"));
             }
             Some(HealthCheck {
+                command,
                 http_path: h.http_path,
                 port,
                 interval_s: interval_s as u32,
@@ -1676,7 +1704,7 @@ mod tests {
         let s = parse_container_spec(&spec()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(s.resources.memory_bytes, 33_554_432);
         assert_eq!(s.args.as_deref().map(<[String]>::len), Some(2));
-        assert_eq!(s.health.as_ref().map(|h| h.port), Some(8080));
+        assert_eq!(s.health.as_ref().and_then(|h| h.port), Some(8080));
         assert_eq!(s.sandbox, Sandbox::Runc);
     }
 

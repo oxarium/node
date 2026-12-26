@@ -75,6 +75,10 @@ struct RuntimeState {
     removed: HashMap<String, (u64, Duration)>,
     /// Starts still to come whose task ends at once.
     crash_at_start: u32,
+    /// What a health command answers. `None`: it does not end by itself.
+    answer: Option<Result<(), String>>,
+    /// Every health command that was run, and when.
+    checks: Vec<(tokio::time::Instant, String, Vec<String>)>,
     exit_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -92,6 +96,16 @@ impl FakeRuntime {
             Ok(mut s) => f(&mut s),
             Err(p) => f(&mut p.into_inner()),
         }
+    }
+
+    /// What health commands answer from now on. `None`: they do not end by themselves.
+    pub fn answer(&self, answer: Option<Result<(), &str>>) {
+        self.with(|s| s.answer = answer.map(|a| a.map_err(str::to_owned)));
+    }
+
+    /// The health commands that were run: when, in which container, and what.
+    pub fn checks(&self) -> Vec<(tokio::time::Instant, String, Vec<String>)> {
+        self.with(|s| s.checks.clone())
     }
 
     pub fn containers(&self) -> Vec<FakeContainer> {
@@ -337,6 +351,25 @@ impl RuntimeDriver for FakeRuntime {
             }
         });
         Ok(())
+    }
+
+    async fn health_check(
+        &self,
+        container_id: &str,
+        command: &[String],
+        timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        let answer = self.with(|s| {
+            s.checks.push((tokio::time::Instant::now(), container_id.to_owned(), command.to_vec()));
+            s.answer.clone()
+        });
+        match answer {
+            Some(answer) => answer.map_err(RuntimeError::Other),
+            None => {
+                tokio::time::sleep(timeout).await;
+                Err(RuntimeError::Other(format!("exec timed out after {}s", timeout.as_secs())))
+            }
+        }
     }
 
     async fn exec(&self, _container_id: &str, _request: ExecRequest) -> Result<ExecOutput, RuntimeError> {

@@ -2039,7 +2039,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
     fn schedule_health_checks(&mut self, desired: &DesiredState) {
         let now = Instant::now();
         for d in &desired.instances {
-            let Some(health) = d.spec.health.as_ref() else { continue };
+            let Some((health, port)) = d.spec.health.as_ref().and_then(|h| Some((h, h.port?))) else { continue };
             let Some(t) = self.trackers.get_mut(&d.id) else { continue };
             if t.state != InstanceState::Running || t.generation != d.generation {
                 continue;
@@ -2054,7 +2054,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             t.health.in_flight = true;
             let events = self.events_tx.clone();
             let (instance_id, generation, epoch) = (d.id.clone(), d.generation, t.health.epoch);
-            let (port, path) = (health.port, health.http_path.clone());
+            let path = health.http_path.clone();
             let timeout = Duration::from_secs(u64::from(health.timeout_s.max(1)));
             tokio::spawn(async move {
                 let result = match &path {

@@ -426,6 +426,16 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
         self.inner.exec(container_id, request).await
     }
 
+    async fn health_check(
+        &self,
+        container_id: &str,
+        command: &[String],
+        timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.health_check(container_id, command, timeout).await
+    }
+
     async fn start(&self, container_id: &str) -> Result<u32, RuntimeError> {
         let _busy = self.change().await?;
         self.inner.start(container_id).await
@@ -649,6 +659,9 @@ mod tests {
             tokio::time::sleep(self.exec_for).await;
             self.check()?;
             Ok(ExecOutput { exit_code: 0, stdout: String::new(), stderr: String::new() })
+        }
+        async fn health_check(&self, _id: &str, _command: &[String], _timeout: Duration) -> Result<(), RuntimeError> {
+            self.check()
         }
         async fn start(&self, _id: &str) -> Result<u32, RuntimeError> {
             self.check().map(|()| self.pid)

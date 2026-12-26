@@ -24,17 +24,15 @@ pub enum Target {
 }
 
 impl Target {
-    /// The health check of the spec; without one, the first TCP port.
+    /// The health check of the spec; without one, or with a command in its place, the first TCP
+    /// port.
     pub fn of(spec: &ContainerSpec) -> Self {
-        match &spec.health {
-            Some(h) => match &h.http_path {
-                Some(path) => Self::Http { port: h.port, path: path.clone() },
-                None => Self::Tcp { port: h.port },
-            },
-            None => match spec.ports.iter().find(|p| p.protocol == Protocol::Tcp) {
-                Some(p) => Self::Tcp { port: p.container_port },
-                None => Self::None,
-            },
+        let first = spec.ports.iter().find(|p| p.protocol == Protocol::Tcp).map(|p| p.container_port);
+        let health = spec.health.as_ref();
+        match (health.and_then(|h| h.port).or(first), health.and_then(|h| h.http_path.clone())) {
+            (Some(port), Some(path)) => Self::Http { port, path },
+            (Some(port), None) => Self::Tcp { port },
+            (None, _) => Self::None,
         }
     }
 
@@ -109,6 +107,9 @@ mod tests {
         let plain = spec(serde_json::json!({ "ports": ports }));
         assert_eq!(Target::of(&plain), Target::Tcp { port: 8080 });
         assert_eq!(Target::of(&plain).port(), Some(8080));
+        // A command says whether it is well; a router still needs its port.
+        let asked = spec(serde_json::json!({ "ports": ports, "health": { "command": ["true"] } }));
+        assert_eq!(Target::of(&asked).port(), Some(8080));
         let worker = spec(serde_json::json!({}));
         assert_eq!(Target::of(&worker), Target::None);
         assert_eq!(Target::of(&worker).port(), None);

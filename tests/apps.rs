@@ -768,6 +768,96 @@ async fn failed_health_checks_and_start_timeouts_restart_the_instance() {
     assert!(w.runtime.stops().iter().any(|c| c.contains(OTHER)), "the task that never got ready is stopped");
 }
 
+/// A service whose file says that a command tells how it is.
+fn asked(extra: Value) -> ContainerSpec {
+    let mut health = json!({ "command": ["/bin/check", "it"], "interval_s": 5, "failure_threshold": 2 });
+    if let (Some(health), Some(extra)) = (health.as_object_mut(), extra.as_object()) {
+        health.extend(extra.clone());
+    }
+    let ports = json!([{ "name": "main", "container_port": 5432, "protocol": "tcp" }]);
+    spec(json!({ "ports": ports, "health": health }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_health_command_says_when_an_app_is_ready_and_is_not_asked_all_the_time() {
+    let w = World::plain();
+    w.runtime.answer(Some(Err("exit code 1")));
+    let began = tokio::time::Instant::now();
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 40), 1, &asked(json!({})));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!((view(&s).phase, view(&s).healthy), (Phase::Starting, None));
+    let checks = w.runtime.checks();
+    let (_, container, command) = &checks[0];
+    assert_eq!((container.as_str(), command.join(" ")), (format!("i-{ID}-g1").as_str(), "/bin/check it".to_owned()));
+    // At 1, 2, 4 and 8 seconds, then every 5.
+    assert!((6..=7).contains(&checks.len()), "{checks:?}");
+    let first = checks[0].0.duration_since(began);
+    assert!(first >= Duration::from_secs(1) && first < Duration::from_secs(2), "{first:?}");
+
+    w.runtime.answer(Some(Ok(())));
+    let v = running(&s).await;
+    assert_eq!((v.healthy, v.port), (Some(true), Some(5432)));
+    let before = w.runtime.checks().len();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let checks = w.runtime.checks().len() - before;
+    assert!((18..=20).contains(&checks), "every 30 s, not every 5: {checks}");
+
+    w.runtime.answer(Some(Err("exit code 1")));
+    let v = within(&s, "unhealthy", Duration::from_secs(70), |v| v.phase == Phase::Restarting).await;
+    assert_eq!(v.message.as_deref(), Some("unhealthy: exit code 1; restarting in 1s"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_health_command_that_does_not_end_holds_nothing_up() {
+    let w = World::plain();
+    let slow = asked(json!({ "timeout_s": 3600, "start_timeout_s": 20 }));
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 41), 1, &slow);
+    let v = within(&s, "start timeout", Duration::from_secs(30), |v| v.phase == Phase::Restarting).await;
+    assert_eq!(v.message.as_deref(), Some("start_timeout: not ready within 20s; restarting in 1s"));
+    assert_eq!(w.runtime.checks().len(), 1, "one at a time");
+
+    // The next start asks anew, and while a ready one is asked the end of its task is seen.
+    w.runtime.answer(Some(Ok(())));
+    let cid = container_id(&running(&s).await);
+    w.runtime.answer(None);
+    let before = w.runtime.checks().len();
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(w.runtime.checks().len(), before + 1);
+    w.exit(&cid, 1);
+    let v = until(&s, "the exit", |v| v.phase == Phase::Restarting).await;
+    assert_eq!(v.message.as_deref(), Some("exited with code 1; restarting in 2s"));
+
+    // One that is never ready says why.
+    w.runtime.answer(Some(Err("no such program")));
+    let said = |v: &AppView| v.message.as_deref().is_some_and(|m| m.contains("no such program"));
+    let v = within(&s, "start timeout", Duration::from_secs(30), said).await;
+    assert_eq!(v.message.as_deref(), Some("start_timeout: not ready within 20s: no such program; restarting in 4s"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_app_that_was_starting_when_the_agent_ended_goes_on_starting() {
+    let w = World::plain();
+    let address = Ipv4Addr::new(10, 96, 7, 42);
+    let checked = asked(json!({}));
+    w.runtime.answer(Some(Err("exit code 1")));
+    let s = w.start(ID, address, 1, &checked);
+    until(&s, "starting", |v| v.phase == Phase::Starting).await;
+    s.task.abort();
+    let s = w.adopt(ID, address, 1, &checked).await;
+    until(&s, "still starting", |v| v.phase == Phase::Starting).await;
+    w.runtime.answer(Some(Ok(())));
+    assert_eq!(running(&s).await.healthy, Some(true));
+
+    // One that is ready stays so, and its first check comes at once.
+    s.task.abort();
+    let (before, now) = (w.runtime.checks().len(), tokio::time::Instant::now());
+    let s = w.adopt(ID, address, 1, &checked).await;
+    let v = until(&s, "well", |v| v.healthy == Some(true)).await;
+    assert_eq!((v.phase, v.restarts), (Phase::Running, 0));
+    assert!(w.runtime.checks().len() == before + 1 && now.elapsed() < Duration::from_secs(2));
+    assert_eq!(w.runtime.containers().iter().map(|c| c.starts).collect::<Vec<_>>(), vec![1]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_cron_instance_runs_once_per_due_minute() {
     let start = datetime!(2026-03-01 10:00:20 UTC);

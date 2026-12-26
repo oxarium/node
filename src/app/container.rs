@@ -609,6 +609,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stack_takes_names_of_variables_as_docker_does() {
+        let mut v = with("stack", json!({ "id": "one" }));
+        v["env"] = json!({ "discovery.type": "single-node", "CR_CONF_Database.Type": "mysql" });
+        v["secret_env"] = json!({ "xpack.security-key": "x" });
+        assert!(parse_container_spec(&v).is_ok());
+        let long = "x".repeat(257);
+        for name in ["", "a b", "a=b", "a\nb", "a\0b", "a\u{a0}b", long.as_str()] {
+            for member in ["env", "secret_env"] {
+                let mut wrong = v.clone();
+                wrong[member][name] = json!("x");
+                assert!(parse_container_spec(&wrong).is_err(), "{member}: {name:?}");
+            }
+        }
+        v["stack"] = json!(null);
+        let error = parse_container_spec(&v).err().map(|e| e.0).unwrap_or_default();
+        assert!(error.contains("must match ^[A-Za-z_][A-Za-z0-9_]{0,255}$"), "{error}");
+    }
+
+    #[test]
     fn a_stack_is_for_isolated_instances() {
         let mut open = with("stack", json!({ "id": "one", "names": ["db"] }));
         assert!(parse_container_spec(&open).is_ok());

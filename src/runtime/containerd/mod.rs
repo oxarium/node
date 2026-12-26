@@ -64,6 +64,12 @@ use self::direct::Direct;
 pub use self::direct::Launcher;
 
 const SIGTERM: u32 = 15;
+const SIGKILL: u32 = 9;
+const TIMED_OUT: &str = "containerd call timed out";
+/// How long a process that was started beside a container's first one has to be gone after SIGKILL.
+const EXEC_END: Duration = Duration::from_secs(10);
+/// A container has one health check at a time.
+const HEALTH_EXEC_ID: &str = "oxarium-health";
 const SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const PROCESS_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
 const RUNC_SHIM: &str = "io.containerd.runc.v2";
@@ -144,7 +150,18 @@ async fn with_timeout<T>(
 ) -> Result<T, RuntimeError> {
     match tokio::time::timeout(duration, fut).await {
         Ok(result) => result.map_err(status),
-        Err(_) => Err(RuntimeError::Unavailable("containerd call timed out".to_owned())),
+        Err(_) => Err(RuntimeError::Unavailable(TIMED_OUT.to_owned())),
+    }
+}
+
+/// Why one more process could not be started in a container, if that is what an error says.
+fn not_started(e: &RuntimeError) -> Option<&str> {
+    match e {
+        // `status` takes a program with "connect" in its name for a lost connection.
+        RuntimeError::Other(m) | RuntimeError::Unavailable(m) => {
+            m.split_once("runtime exec failed: ").map(|(_, why)| why)
+        }
+        _ => None,
     }
 }
 
@@ -624,6 +641,73 @@ impl Containerd {
             Some(signal) => self.kill_process(container_id, "", signal, false).await,
             None => self.kill(container_id, SIGTERM).await,
         }
+    }
+
+    /// Runs one more process in a container's task: its exit code. `None`: it did not end within
+    /// `timeout`, and was ended.
+    async fn run_in(
+        &self,
+        container_id: &str,
+        exec_id: &str,
+        process: &serde_json::Value,
+        [stdout, stderr]: [String; 2],
+        timeout: Duration,
+    ) -> Result<Option<u32>, RuntimeError> {
+        let process = serde_json::to_vec(process).map_err(|e| RuntimeError::Other(e.to_string()))?;
+        with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().exec(tasks::ExecProcessRequest {
+                container_id: container_id.to_owned(),
+                stdin: String::new(),
+                stdout,
+                stderr,
+                terminal: false,
+                spec: Some(Any { type_url: PROCESS_TYPE_URL.to_owned(), value: process }),
+                exec_id: exec_id.to_owned(),
+            }),
+        )
+        .await?;
+        let start = tasks::StartRequest { container_id: container_id.to_owned(), exec_id: exec_id.to_owned() };
+        if let Err(e) = with_timeout(CALL_TIMEOUT, self.tasks().start(start)).await {
+            self.delete_exec(container_id, exec_id).await;
+            return Err(e);
+        }
+        match self.wait_exec(container_id, exec_id, timeout).await {
+            Some(exit_code) => {
+                self.delete_exec(container_id, exec_id).await;
+                exit_code.map(Some)
+            }
+            None => {
+                self.end_exec(container_id, exec_id).await;
+                Ok(None)
+            }
+        }
+    }
+
+    /// `None`: it still runs.
+    async fn wait_exec(
+        &self,
+        container_id: &str,
+        exec_id: &str,
+        timeout: Duration,
+    ) -> Option<Result<u32, RuntimeError>> {
+        let mut client = self.tasks();
+        let wait =
+            client.wait(tasks::WaitRequest { container_id: container_id.to_owned(), exec_id: exec_id.to_owned() });
+        let ended = tokio::time::timeout(timeout, wait).await.ok()?;
+        Some(ended.map(|response| response.into_inner().exit_status).map_err(status))
+    }
+
+    async fn end_exec(&self, container_id: &str, exec_id: &str) {
+        let _ = self.kill_process(container_id, exec_id, SIGKILL, false).await;
+        let _ = self.wait_exec(container_id, exec_id, EXEC_END).await;
+        self.delete_exec(container_id, exec_id).await;
+    }
+
+    async fn delete_exec(&self, container_id: &str, exec_id: &str) {
+        let request =
+            tasks::DeleteProcessRequest { container_id: container_id.to_owned(), exec_id: exec_id.to_owned() };
+        let _ = with_timeout(CALL_TIMEOUT, self.tasks().delete_process(request)).await;
     }
 
     async fn kill(&self, container_id: &str, signal: u32) -> Result<(), RuntimeError> {
@@ -1146,66 +1230,46 @@ impl RuntimeDriver for Containerd {
             .map_err(|e| RuntimeError::Other(format!("cannot create {}: {e}", dir.display())))?;
         let stdout_path = dir.join(format!("{exec_id}.out"));
         let stderr_path = dir.join(format!("{exec_id}.err"));
-        let process = serde_json::to_vec(&spec::exec_process(&req)).map_err(|e| RuntimeError::Other(e.to_string()))?;
-        let cleanup = |paths: [&Path; 2]| {
-            for p in paths {
-                let _ = std::fs::remove_file(p);
-            }
-        };
-        with_timeout(
-            CALL_TIMEOUT,
-            self.tasks().exec(tasks::ExecProcessRequest {
-                container_id: container_id.to_owned(),
-                stdin: String::new(),
-                stdout: format!("file://{}", stdout_path.display()),
-                stderr: format!("file://{}", stderr_path.display()),
-                terminal: false,
-                spec: Some(Any { type_url: PROCESS_TYPE_URL.to_owned(), value: process }),
-                exec_id: exec_id.clone(),
-            }),
-        )
-        .await?;
-        let delete = |this: &Self| {
-            let mut client = this.tasks();
-            let request =
-                tasks::DeleteProcessRequest { container_id: container_id.to_owned(), exec_id: exec_id.clone() };
-            async move {
-                let _ = with_timeout(CALL_TIMEOUT, client.delete_process(request)).await;
-            }
-        };
-        if let Err(e) = with_timeout(
-            CALL_TIMEOUT,
-            self.tasks().start(tasks::StartRequest { container_id: container_id.to_owned(), exec_id: exec_id.clone() }),
-        )
-        .await
-        {
-            delete(self).await;
-            cleanup([&stdout_path, &stderr_path]);
-            return Err(e);
+        let stdio = [&stdout_path, &stderr_path].map(|path| format!("file://{}", path.display()));
+        let exit_code = self.run_in(container_id, &exec_id, &spec::exec_process(&req), stdio, req.timeout).await;
+        let [stdout, stderr] = [&stdout_path, &stderr_path].map(|path| {
+            let text = read_tail(path, req.max_output);
+            let _ = std::fs::remove_file(path);
+            text
+        });
+        let late = || RuntimeError::Other(format!("exec timed out after {}s", req.timeout.as_secs()));
+        Ok(ExecOutput { exit_code: exit_code?.ok_or_else(late)?, stdout, stderr })
+    }
+
+    async fn health_check(
+        &self,
+        container_id: &str,
+        command: &[String],
+        timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        let get = containers::GetContainerRequest { id: container_id.to_owned() };
+        let container = with_timeout(CALL_TIMEOUT, self.containers().get(get)).await?.into_inner().container;
+        let spec = container.and_then(|c| c.spec).unwrap_or_default().value;
+        let process = spec::own_process(&spec, command).map_err(|e| RuntimeError::Other(e.to_string()))?;
+        // Without files for it the shim gives it /dev/null.
+        let run = || self.run_in(container_id, HEALTH_EXEC_ID, &process, Default::default(), timeout);
+        let mut ended = run().await;
+        if matches!(&ended, Err(RuntimeError::Other(m)) if m.contains("AlreadyExists")) {
+            self.end_exec(container_id, HEALTH_EXEC_ID).await;
+            ended = run().await;
         }
-        let mut client = self.tasks();
-        let wait = client.wait(tasks::WaitRequest { container_id: container_id.to_owned(), exec_id: exec_id.clone() });
-        let outcome = tokio::time::timeout(req.timeout, wait).await;
-        let exit_code = match outcome {
-            Ok(Ok(response)) => Ok(response.into_inner().exit_status),
-            Ok(Err(e)) => Err(status(e)),
-            Err(_) => {
-                let _ = self.kill_process(container_id, &exec_id, 9, false).await;
-                let _ = tokio::time::timeout(Duration::from_secs(10), async {
-                    let mut client = self.tasks();
-                    let _ = client
-                        .wait(tasks::WaitRequest { container_id: container_id.to_owned(), exec_id: exec_id.clone() })
-                        .await;
-                })
-                .await;
-                Err(RuntimeError::Other(format!("exec timed out after {}s", req.timeout.as_secs())))
-            }
+        let unwell = match ended {
+            Ok(Some(0)) => return Ok(()),
+            Ok(Some(code)) => format!("its command ended with code {code}"),
+            Ok(None) => format!("its command did not end within {} s", timeout.as_secs()),
+            // containerd answered a moment ago.
+            Err(RuntimeError::Unavailable(m)) if m == TIMED_OUT => "the container does not answer".to_owned(),
+            Err(e) => match not_started(&e) {
+                Some(why) => format!("its command cannot start: {why}"),
+                None => return Err(e),
+            },
         };
-        delete(self).await;
-        let stdout = read_tail(&stdout_path, req.max_output);
-        let stderr = read_tail(&stderr_path, req.max_output);
-        cleanup([&stdout_path, &stderr_path]);
-        Ok(ExecOutput { exit_code: exit_code?, stdout, stderr })
+        Err(RuntimeError::Other(unwell))
     }
 
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
@@ -1660,6 +1724,14 @@ mod tests {
         containers: Vec<containers::Container>,
         /// The containers that were made, by id.
         made: Mutex<Vec<String>>,
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_not_a_containerd_that_is_away() {
+        let error = |m: &str| status(tonic::Status::unknown(m));
+        let missing = "failed to start exec \"x\": OCI runtime exec failed: exec: \"pg-connect\": not found";
+        assert_eq!(not_started(&error(missing)), Some("exec: \"pg-connect\": not found"));
+        assert_eq!(not_started(&error("transport error")), None);
     }
 
     #[test]

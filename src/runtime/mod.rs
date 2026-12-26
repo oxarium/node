@@ -359,6 +359,17 @@ pub trait RuntimeDriver: Send + Sync + 'static {
         request: ExecRequest,
     ) -> impl Future<Output = Result<ExecOutput, RuntimeError>> + Send;
 
+    /// Runs `command` in the running task as its first process runs (user, environment,
+    /// directory) and throws its output away. `Ok` when it ended with 0. It is ended after
+    /// `timeout`, and so is one that an agent before this one left. `Unavailable`: nothing was
+    /// learned about the container.
+    fn health_check(
+        &self,
+        container_id: &str,
+        command: &[String],
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
     /// Starts (or restarts) the container's task; returns its pid.
     fn start(&self, container_id: &str) -> impl Future<Output = Result<u32, RuntimeError>> + Send;
 

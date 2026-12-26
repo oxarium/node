@@ -425,6 +425,18 @@ pub fn build(
     Ok(spec)
 }
 
+/// The OCI `Process` of a container's first process, from the spec that it was made with, but
+/// with other arguments: the same user, environment, directory and rights.
+pub fn own_process(spec: &[u8], args: &[String]) -> Result<Value, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct Spec {
+        process: Value,
+    }
+    let Spec { mut process } = serde_json::from_slice(spec)?;
+    process["args"] = json!(args);
+    Ok(process)
+}
+
 /// OCI `Process` of an exec inside a running container: same hardening as
 /// the init process (no capabilities, `noNewPrivileges`).
 pub fn exec_process(request: &ExecRequest) -> Value {

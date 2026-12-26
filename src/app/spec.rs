@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use super::container::{Container, RawContainer};
 use super::cron::Schedule;
 use crate::secret::Secret;
-use crate::validate::{ContainerSpec, Ipv4Net, Protocol, ValidationError, parse_uuid, valid_domain, valid_env_key};
+use crate::validate::{ContainerSpec, Ipv4Net, Protocol, ValidationError, check_env_key, parse_uuid, valid_domain};
 
 pub const DEFAULT_STOP_GRACE_S: u32 = 10;
 pub const DEFAULT_CRON_TIMEOUT_S: u32 = 900;
@@ -195,6 +195,7 @@ pub(crate) fn parse_image_pull(value: &serde_json::Value) -> Result<ImagePull, V
 fn parse_secret_env(
     value: &serde_json::Value,
     env: &BTreeMap<String, String>,
+    in_stack: bool,
 ) -> Result<BTreeMap<String, Secret>, ValidationError> {
     let object = value.as_object().ok_or_else(|| invalid("secret_env must be an object of strings"))?;
     if object.len() > MAX_SECRET_ENV {
@@ -203,10 +204,7 @@ fn parse_secret_env(
     let mut out = BTreeMap::new();
     let mut total = 0usize;
     for (key, value) in object {
-        if !valid_env_key(key) {
-            let shown: String = key.chars().take(64).collect();
-            return Err(invalid(format!("secret_env key {shown:?} must match ^[A-Za-z_][A-Za-z0-9_]{{0,255}}$")));
-        }
+        check_env_key("secret_env", key, in_stack)?;
         let Some(value) = value.as_str() else {
             return Err(invalid(format!("secret_env {key}: the value must be a string")));
         };
@@ -261,7 +259,7 @@ pub fn parse_app_fields(
         return Err(invalid(format!("image_pull.registry is not the image's registry ({image_registry})")));
     }
     let secret_env = match &raw.secret_env {
-        Some(value) => parse_secret_env(value, env)?,
+        Some(value) => parse_secret_env(value, env, raw.container.stack.is_some())?,
         None => BTreeMap::new(),
     };
     let restart = match raw.restart.as_deref() {
@@ -656,6 +654,15 @@ pub mod tests {
             ("/schedule", json!({ "cron": "0 18 * * *", "timeout_s": 3601 })),
             ("/schedule", json!({ "cron": "0 18 * * *", "timeout_s": 0 })),
             ("/schedule", json!({ "cron": "0 18 * * *", "timezone": "Asia/Jakarta" })),
+            ("/health/port", json!(null)),
+            ("/health/command", json!(["true"])),
+            ("/health", json!({ "command": [] })),
+            ("/health", json!({ "command": "true" })),
+            ("/health", json!({ "command": ["true"], "port": 8080 })),
+            ("/health", json!({ "command": ["true"], "http_path": "/" })),
+            ("/health", json!({ "command": ["tr\u{0000}ue"] })),
+            ("/health", json!({ "command": ["true"], "timeout_s": 3601 })),
+            ("/health", json!({ "http_path": "/" })),
             ("/health/start_timeout_s", json!(0)),
             ("/health/start_timeout_s", json!(3601)),
             ("/health/grace", json!(1)),

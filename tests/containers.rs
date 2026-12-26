@@ -7,6 +7,8 @@
 //! - the user, the groups, the host name, the directory, the memory file systems and the signal
 //!   that a compose file gives are what the container has;
 //! - files that come with the spec are the container's user's to read and nobody's to change;
+//! - a health command runs as the container does, and one that does not end, or prints without
+//!   end, costs the node nothing;
 //! - the services of a stack talk to each other by name, and no other stack does.
 //!
 //! Needs root, cgroup v2, a containerd at `$OXA_TEST_CONTAINERD_SOCKET` whose PATH has runsc and
@@ -394,6 +396,73 @@ async fn files_of_the_spec_are_in_the_container_and_nowhere_else() {
     let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
     assert_eq!(read("said"), "for its user\n400 33\nin a volume\nrefused\n");
     assert_eq!(read("inside"), "", "the volume has the place, not what is mounted there");
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn a_health_command_tells_when_an_app_is_ready() {
+    let mut node = Node::start().await;
+    let checked = |n: u8, command: Value, extra: Value| {
+        let mut health = json!({ "command": command, "interval_s": 1, "timeout_s": 2, "start_timeout_s": 8 });
+        if let (Some(health), Some(extra)) = (health.as_object_mut(), extra.as_object()) {
+            health.extend(extra.clone());
+        }
+        let fields = json!({
+            "command": ["sh", "-c", "sleep 4; touch /tmp/up; echo up; exec sleep 3600"],
+            "env": { "OWN": "its word" },
+            "user": "www-data",
+            "working_dir": "/srv",
+            "stop_grace_s": 1,
+            "volumes": [volume(n, "/out")],
+            "health": health
+        });
+        app(n, 1, BUSYBOX, &fields)
+    };
+    // Ready after a while, and asked as the container's own user, in its directory.
+    let own = json!(["sh", "-c", "{ id -u; pwd; echo $OWN; } > /tmp/as; cat /tmp/as > /out/as; test -e /tmp/up"]);
+    // The agent ends while this one is asked. The next agent asks anew, and gets an answer.
+    let first = json!(["sh", "-c", "echo asked >> /out/asked; test -e /out/go || exec sleep 3600"]);
+    let long = json!({ "timeout_s": 3600, "start_timeout_s": 600 });
+    let began = Instant::now();
+    node.set(vec![
+        checked(1, own, json!({ "start_timeout_s": 60 })),
+        checked(2, json!(["sleep", "3600"]), json!({})),
+        checked(3, json!(["yes", "a line without end"]), json!({})),
+        checked(4, json!(["/no/such/program"]), json!({})),
+        checked(5, first, long),
+    ]);
+    let ready = node.running(1, 1, 120).await;
+    assert!(began.elapsed() > Duration::from_secs(4) && ready["healthy"] == true, "{ready}");
+    let read = |n: u8, name: &str| std::fs::read_to_string(node.data(n).join(name)).unwrap_or_default();
+    assert_eq!(read(1, "as"), "33\n/srv\nits word\n");
+    for (n, why) in [(2, "did not end within 2 s"), (3, "did not end within 2 s"), (4, "its command cannot start: ")] {
+        let id = id("aaaa", n);
+        let said = |m: &str| m.starts_with("start_timeout: ") && m.contains(why);
+        let message = node.until(why, 60, || {
+            let message = node.reported("instances", &id)?["message"].as_str()?.to_owned();
+            said(&message).then_some(message)
+        });
+        println!("{}", message.await);
+    }
+    // What it printed went nowhere.
+    let logs = std::fs::read_dir(&node.config.log_dir).into_iter().flatten().flatten();
+    let bytes: u64 = logs.filter_map(|entry| entry.metadata().ok()).map(|m| m.len()).sum();
+    assert!(bytes < 64 * 1024, "{bytes} bytes of logs");
+
+    node.until("the long one was asked", 30, || (read(5, "asked") == "asked\n").then_some(())).await;
+    ok(std::fs::write(node.data(5).join("go"), ""), "go");
+    let pids = (node.pid(1).await, node.pid(5).await);
+    node.restart().await;
+    for n in [1, 5] {
+        let id = id("aaaa", n);
+        let well = || node.reported("instances", &id).filter(|i| i["healthy"] == true && i["state"] == "running");
+        node.until("well for the next agent", 60, well).await;
+    }
+    let asked = std::fs::read_to_string(node.data(5).join("asked")).unwrap_or_default();
+    assert_eq!(asked, "asked\nasked\n");
+    assert!(pids.0.is_some() && pids.1.is_some());
+    assert_eq!((node.pid(1).await, node.pid(5).await), pids);
     node.end().await;
 }
 

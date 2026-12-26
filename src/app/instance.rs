@@ -34,7 +34,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::build::{self, BuildFailure, BuildReport, BuildSpec};
@@ -60,7 +60,7 @@ use crate::runtime::{
 use crate::secret::redact;
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver};
-use crate::validate::{DEFAULT_START_TIMEOUT_S, RunState, Sandbox};
+use crate::validate::{DEFAULT_START_TIMEOUT_S, HealthCheck, RunState, Sandbox};
 
 /// The CPU limit of a starting task is lifted for this long at most.
 const START_BOOST: Duration = Duration::from_secs(15);
@@ -68,6 +68,11 @@ const START_BOOST: Duration = Duration::from_secs(15);
 const START_SETTLE: Duration = Duration::from_secs(2);
 /// One readiness attempt's TCP handshake.
 const READY_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+/// A health command starts a process every time. The first one comes this long after the start.
+const COMMAND_FIRST: Duration = Duration::from_secs(1);
+/// Once it was well a command is not asked again before this has passed, however often a file
+/// wants it: a small server with many apps has other things to do.
+const COMMAND_GAP: Duration = Duration::from_secs(30);
 const PULL_BACKOFF_MIN: Duration = Duration::from_secs(2);
 const PULL_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// How often a task's state is read when no exit event arrived.
@@ -252,6 +257,12 @@ struct Actor<R, N> {
     next_sample: Instant,
     next_health: Option<Instant>,
     health_failures: u32,
+    /// The health command, while it runs.
+    checks: JoinSet<Result<(), String>>,
+    /// What the last one said, until the step that it brings.
+    answer: Option<Result<(), String>>,
+    /// Why the command did not find a starting instance ready, the last time.
+    unwell: Option<String>,
     running_since: Option<Instant>,
     stable: bool,
     task_started: Instant,
@@ -299,6 +310,28 @@ fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
 
 fn secs(n: u32) -> Duration {
     Duration::from_secs(u64::from(n))
+}
+
+/// From one health check of a ready instance to the next.
+fn health_gap(health: &HealthCheck) -> Duration {
+    let interval = secs(health.interval_s);
+    if health.command.is_some() { interval.max(COMMAND_GAP) } else { interval }
+}
+
+/// Runs a health command in a container, once.
+async fn health_command<R: RuntimeDriver>(
+    runtime: Arc<R>,
+    container_id: String,
+    command: Vec<String>,
+    timeout: Duration,
+) -> Result<(), String> {
+    loop {
+        match runtime.health_check(&container_id, &command, timeout).await {
+            // containerd is away: that says nothing about the app.
+            Err(RuntimeError::Unavailable(_)) => tokio::time::sleep(COMMAND_FIRST).await,
+            answer => return answer.map_err(|e| e.to_string()),
+        }
+    }
 }
 
 /// The grace of a container whose spec is not known any more.
@@ -367,6 +400,9 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         next_sample: now,
         next_health: None,
         health_failures: 0,
+        checks: JoinSet::new(),
+        answer: None,
+        unwell: None,
         running_since: None,
         stable: false,
         task_started: now,
@@ -458,6 +494,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     }
                 }
                 () = self.sleep_now.notified() => self.sleep_requested = true,
+                Some(answer) = self.checks.join_next() => {
+                    self.answer = Some(answer.unwrap_or_else(|e| Err(e.to_string())));
+                }
                 Ok(()) = self.exits.changed() => self.check_task = true,
                 () = tokio::time::sleep_until(deadline) => {}
             }
@@ -472,14 +511,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         match self.phase {
             Phase::Starting => {
-                at = at.min(self.next_probe).min(self.start_deadline).min(self.last_inspect + INSPECT_STARTING);
+                at = at.min(self.start_deadline).min(self.last_inspect + INSPECT_STARTING);
+                if self.checks.is_empty() {
+                    at = at.min(self.next_probe);
+                }
             }
             Phase::Running if self.kind == Some(Kind::Service) => {
                 at = at.min(self.next_sample).min(self.last_inspect + INSPECT_RUNNING);
                 if let Some(look) = self.next_crawl_check {
                     at = at.min(look);
                 }
-                if let Some(h) = self.next_health {
+                if let Some(h) = self.next_health
+                    && self.checks.is_empty()
+                {
                     at = at.min(h);
                 }
                 if !self.stable
@@ -530,6 +574,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return None;
         }
         d.spec.app.as_ref()?.cron.clone()
+    }
+
+    /// The health check of the spec if it is a command.
+    fn health_command(&self) -> Option<&HealthCheck> {
+        self.desired.as_ref()?.spec.health.as_ref().filter(|h| h.command.is_some())
     }
 
     fn is_build(&self) -> bool {
@@ -648,6 +697,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.idle = IdleTracker::new(now);
                 self.next_sample = now + Duration::from_secs(1);
                 self.last_inspect = now;
+                // It may have been on its way still. Its command knows, and is asked at once.
+                if let Some(health) = self.health_command() {
+                    let age = self.started_at.and_then(|at| Duration::try_from(self.ctx.clock.now() - at).ok());
+                    let age = age.unwrap_or_default();
+                    self.start_deadline = now + secs(health.start_timeout_s).saturating_sub(age);
+                    self.task_started = now.checked_sub(age).unwrap_or(now);
+                    self.next_health = Some(now);
+                }
             }
             Some((TaskStatus::Stopped { .. }, _)) => {
                 // Exited while no agent was watching: handled as an exit.
@@ -755,6 +812,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.pull_backoff.reset();
         self.permanent = false;
         self.files_dirty = true;
+        // It may have another health check.
+        self.checks = JoinSet::new();
+        self.answer = None;
         if self.phase == Phase::Failed || self.phase == Phase::Restarting {
             // A new spec may fix what failed.
             self.retry_at = None;
@@ -1039,7 +1099,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.check_task = false;
                 let start_timeout = d.spec.health.as_ref().map_or(DEFAULT_START_TIMEOUT_S, |h| h.start_timeout_s);
                 self.start_deadline = began + secs(start_timeout);
-                self.next_probe = Instant::now();
+                let command = d.spec.health.as_ref().is_some_and(|h| h.command.is_some());
+                self.next_probe = Instant::now() + if command { COMMAND_FIRST } else { Duration::ZERO };
+                // What the task before this one was asked ended with it.
+                self.checks = JoinSet::new();
+                (self.answer, self.unwell) = (None, None);
                 self.healthy = None;
                 self.waking = wake;
                 self.set(Phase::Starting, None);
@@ -1202,30 +1266,55 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let now = Instant::now();
         if now >= self.start_deadline {
             let timeout = self.start_deadline.saturating_duration_since(self.task_started).as_secs();
+            let why = self.unwell.take().map(|e| format!(": {e}")).unwrap_or_default();
             let ended = self.stop_task(app).await;
-            self.failure(and_ended(format!("start_timeout: not ready within {timeout}s"), ended)).await;
+            self.failure(and_ended(format!("start_timeout: not ready within {timeout}s{why}"), ended)).await;
             return;
         }
-        if now < self.next_probe {
+        if self.answer.is_none() && (now < self.next_probe || !self.checks.is_empty()) {
             return;
         }
-        let target = Target::of(&d.spec);
         let timeout = d.spec.health.as_ref().map_or(Duration::from_secs(2), |h| secs(h.timeout_s.max(1)));
-        match probe::check(&target, self.address, READY_CONNECT_TIMEOUT, timeout).await {
-            Ok(()) => self.ready(d).await,
-            Err(_) => {
-                // Tight at first (a wake is waiting), relaxed for slow starts.
-                let elapsed = self.task_started.elapsed();
-                let pause = if elapsed < Duration::from_secs(3) {
-                    Duration::from_millis(10)
-                } else if elapsed < Duration::from_secs(15) {
-                    Duration::from_millis(50)
-                } else {
-                    Duration::from_millis(250)
-                };
-                self.next_probe = Instant::now() + pause;
+        match self.ask(d, READY_CONNECT_TIMEOUT, timeout).await {
+            None => {}
+            Some(Ok(())) => self.ready(d).await,
+            Some(Err(e)) => {
+                self.next_probe = Instant::now() + self.probe_pause();
+                self.unwell = self.health_command().is_some().then_some(e);
             }
         }
+    }
+
+    /// From one look at a starting instance to the next.
+    fn probe_pause(&self) -> Duration {
+        let elapsed = self.task_started.elapsed();
+        if let Some(health) = self.health_command() {
+            // As long as it has been on its way, and no longer than the file says.
+            return elapsed.max(COMMAND_FIRST).min(secs(health.interval_s));
+        }
+        // Tight at first (a wake is waiting), relaxed for slow starts.
+        if elapsed < Duration::from_secs(3) {
+            Duration::from_millis(10)
+        } else if elapsed < Duration::from_secs(15) {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(250)
+        }
+    }
+
+    /// Asks the instance whether it is well. `None`: its health command runs now. That may take
+    /// long, so it does not hold up this task, and its answer brings the next step.
+    async fn ask(&mut self, d: &AppDesired, connect: Duration, timeout: Duration) -> Option<Result<(), String>> {
+        let answer = self.answer.take();
+        let Some(command) = d.spec.health.as_ref().and_then(|h| h.command.clone()) else {
+            return Some(probe::check(&Target::of(&d.spec), self.address, connect, timeout).await);
+        };
+        if answer.is_none()
+            && let Some(c) = &self.container
+        {
+            self.checks.spawn(health_command(self.ctx.runtime.clone(), c.id.clone(), command, timeout));
+        }
+        answer
     }
 
     async fn ready(&mut self, d: &AppDesired) {
@@ -1236,7 +1325,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.set(Phase::Running, None);
         self.healthy = d.spec.health.as_ref().map(|_| true);
         self.health_failures = 0;
-        self.next_health = d.spec.health.as_ref().map(|h| now + secs(h.interval_s));
+        self.next_health = d.spec.health.as_ref().map(|h| now + health_gap(h));
         self.running_since = Some(now);
         self.stable = false;
         self.idle.touch(now);
@@ -1277,17 +1366,29 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         match &d.spec.health {
             Some(health) => {
-                let due = *self.next_health.get_or_insert(now + secs(health.interval_s));
-                if due <= now {
+                let due = *self.next_health.get_or_insert(now + health_gap(health));
+                if self.answer.is_some() || (due <= now && self.checks.is_empty()) {
                     let timeout = secs(health.timeout_s.max(1));
-                    let result = probe::check(&Target::of(&d.spec), self.address, timeout, timeout).await;
-                    self.next_health = Some(Instant::now() + secs(health.interval_s));
+                    let result = self.ask(d, timeout, timeout).await;
+                    if result.is_some() {
+                        self.next_health = Some(Instant::now() + health_gap(health));
+                    }
                     match result {
-                        Ok(()) => {
+                        None => {}
+                        Some(Ok(())) => {
                             self.health_failures = 0;
                             self.healthy = Some(true);
                         }
-                        Err(e) => {
+                        // The agent before this one left it while it was starting.
+                        Some(Err(e))
+                            if health.command.is_some() && self.healthy.is_none() && now < self.start_deadline =>
+                        {
+                            self.unwell = Some(e);
+                            self.next_probe = Instant::now() + self.probe_pause();
+                            self.set(Phase::Starting, None);
+                            return;
+                        }
+                        Some(Err(e)) => {
                             self.health_failures += 1;
                             tracing::info!(instance = %self.id, failures = self.health_failures, error = %e, "health check failed");
                             if self.health_failures >= health.failure_threshold.max(1) {
