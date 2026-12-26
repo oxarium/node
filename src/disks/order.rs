@@ -27,6 +27,8 @@ pub const CHECK: &str = "disks.check";
 
 /// Disks of an app, at most.
 const DISKS: usize = 1024;
+/// How long the name of one is, at most. That of a folder of the container is its service and its path.
+const NAME: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backup {
@@ -158,7 +160,7 @@ fn id(name: &str, text: &str) -> Result<Id, String> {
 }
 
 fn checked(disks: Vec<Volume>) -> Result<Vec<Volume>, String> {
-    let named = |name: &str| (1..=255).contains(&name.len()) && !name.chars().any(char::is_control);
+    let named = |name: &str| (1..=NAME).contains(&name.len()) && !name.chars().any(char::is_control);
     let good = |disk: &Volume| named(&disk.name) && crate::storage::valid_volume_id(&disk.volume_id);
     if disks.is_empty() || disks.len() > DISKS || !disks.iter().all(good) {
         return Err(format!("params.disks must be 1 to {DISKS} disks, each with name and volume_id"));
@@ -311,6 +313,11 @@ mod tests {
         params
     }
 
+    /// One of its disks is a folder of a container.
+    fn disk(path: usize) -> Value {
+        json!({ "name": format!("web:/{}", "a".repeat(path)), "volume_id": "0193aaaa-bbbb-7ccc-8ddd-0000000000f3" })
+    }
+
     fn disks() -> Value {
         json!([{ "name": "db_data", "volume_id": "0193aaaa-bbbb-7ccc-8ddd-0000000000f1" },
                { "name": "wp", "volume_id": "0193aaaa-bbbb-7ccc-8ddd-0000000000f2" }])
@@ -319,7 +326,7 @@ mod tests {
     #[test]
     fn an_order_reaches_the_program_as_it_came() {
         let backup = json!({ "why": "night", "disks": disks(), "keep": { "days": 7, "weeks": 4 }, "based_on": ID });
-        let restore = json!({ "disks": disks() });
+        let restore = json!({ "disks": [disks()[0], disk(1023)] });
         for (kind, more) in [(BACKUP, backup), (RESTORE, restore), (CHECK, json!({}))] {
             let order = Order::parse(kind, &params(more)).unwrap();
             assert_eq!(order.kind(), kind);
@@ -352,6 +359,7 @@ mod tests {
             (json!({ "why": "No Reason" }), "params.why must be a word"),
             (json!({ "disks": [] }), "params.disks must be"),
             (json!({ "disks": twice }), "params.disks names a disk twice"),
+            (json!({ "disks": [disk(4096)] }), "params.disks must be"),
             (json!({ "encryption_key": SECRET }), "params.encryption_key must be"),
             (json!({ "encryption_key": [SECRET] }), "params are not those of disks.backup"),
             (json!({ "colour": "red" }), "params: unknown field `colour`"),

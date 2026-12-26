@@ -28,8 +28,9 @@ const AWAY: Duration = Duration::from_secs(600);
 /// How long it takes for an answer at most. It may have to end the app first. An agent that goes away
 /// is noticed at once.
 const ANSWER: Duration = Duration::from_secs(900);
-/// How many backups of a set the control plane hears of, the newest ones.
-const TOLD: usize = 200;
+/// So many bytes of a result are for the backups of the set that the control plane hears of, the newest
+/// ones.
+const TOLD: usize = 128 << 10;
 
 /// Reads the order, does it, and writes what came of it.
 pub fn main() -> ExitCode {
@@ -120,7 +121,7 @@ fn back_up(of: &Backup, set: &Set<'_>, disks: &[Disk], places: &Places, progress
     let mut result = without_packs(summary);
     match left {
         Ok(left) => {
-            let known = |of: Summary| {
+            let known = |of: &Summary| {
                 let disks = of.trees.iter().filter(|tree| tree.kind == DISK).map(|tree| tree.name.as_str());
                 json!({
                     "id": of.id, "why": of.why, "moment": written(of.moment), "whole": of.whole,
@@ -128,8 +129,12 @@ fn back_up(of: &Backup, set: &Set<'_>, disks: &[Disk], places: &Places, progress
                     "deployment_id": of.deployment_id,
                 })
             };
-            let older = left.backups.len().saturating_sub(TOLD);
-            result["backups"] = left.backups.into_iter().skip(older).map(known).collect();
+            let told = newest(left.backups.iter().map(known), TOLD);
+            let not_told = left.backups.len() - told.len();
+            if not_told > 0 {
+                result["not_told"] = not_told.into();
+            }
+            result["backups"] = told.into();
             result["stored_bytes"] = left.bytes.into();
         }
         Err(e) => {
@@ -139,6 +144,18 @@ fn back_up(of: &Backup, set: &Set<'_>, disks: &[Disk], places: &Places, progress
         }
     }
     Ok(result)
+}
+
+/// The last ones of `all` that take no more than `room` bytes together, in their order.
+fn newest(all: impl DoubleEndedIterator<Item = Value>, mut room: usize) -> Vec<Value> {
+    let fits = |of: &Value| {
+        let left = room.checked_sub(of.to_string().len() + 1);
+        room = left.unwrap_or(0);
+        left.is_some()
+    };
+    let mut last: Vec<Value> = all.rev().take_while(fits).collect();
+    last.reverse();
+    last
 }
 
 fn without_packs(summary: Summary) -> Value {
@@ -225,5 +242,22 @@ impl App for Agent<'_> {
     fn go_on(&mut self) -> io::Result<bool> {
         // An agent that went away has let the app go on when it came back.
         Ok(self.ask(&Say::GoOn).is_ok_and(|reply| reply.stood_still))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_backups_are_told_of_as_far_as_there_is_room() {
+        let all = || (10..15).map(Value::from);
+        assert_eq!(newest(all(), 100), all().collect::<Vec<_>>());
+        // Two bytes each, and one between them.
+        assert_eq!(newest(all(), 8), [13, 14]);
+        assert_eq!(newest(all(), 2), [0; 0]);
+        // Never one that is older than one that did not fit.
+        let long = Value::from("a".repeat(50));
+        assert_eq!(newest([Value::from(1), long, Value::from(3)].into_iter(), 40), [3]);
     }
 }
