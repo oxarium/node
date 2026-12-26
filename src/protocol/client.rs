@@ -30,6 +30,9 @@ use super::types::{
 
 /// Contract: max body 1 MiB.
 pub const MAX_BODY: usize = 1024 * 1024;
+/// But for the server's state. It is one document, with every app's variables for each of its instances: some hundred
+/// small projects are more than 1 MiB, and so is one app with 100 KiB of variables on ten instances.
+pub const MAX_STATE: usize = 8 * 1024 * 1024;
 /// Long-poll wait requested from the server (contract: 0–60, default 55).
 pub const LONG_POLL_WAIT_S: u64 = 55;
 const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(75);
@@ -222,6 +225,7 @@ impl ControlPlane {
         path_and_query: &str,
         body: Option<Vec<u8>>,
         timeout: Duration,
+        limit: usize,
     ) -> Result<(StatusCode, Bytes), ApiError> {
         let (content_type, body) = match body {
             Some(bytes) => {
@@ -232,9 +236,10 @@ impl ControlPlane {
             }
             None => (None, Full::new(Bytes::new()).boxed()),
         };
-        self.exchange(method, path_and_query, content_type, body, timeout).await
+        self.exchange(method, path_and_query, content_type, body, timeout, limit).await
     }
 
+    /// `limit`: how long the answer may be.
     async fn exchange(
         &self,
         method: Method,
@@ -242,6 +247,7 @@ impl ControlPlane {
         content_type: Option<&'static str>,
         body: Body,
         timeout: Duration,
+        limit: usize,
     ) -> Result<(StatusCode, Bytes), ApiError> {
         let uri = self.base.endpoint(path_and_query)?;
         let mut builder = Request::builder().method(method).uri(uri).header(header::ACCEPT, "application/json");
@@ -258,7 +264,7 @@ impl ControlPlane {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(|s| Duration::from_secs(s.min(3600)));
-            let collected = Limited::new(response.into_body(), MAX_BODY)
+            let collected = Limited::new(response.into_body(), limit)
                 .collect()
                 .await
                 .map_err(|e| ApiError::Decode(format!("response body: {e}")))?;
@@ -276,7 +282,7 @@ impl ControlPlane {
 
     async fn post_json<T: Serialize, R: DeserializeOwned>(&self, path: &str, body: &T) -> Result<R, ApiError> {
         let bytes = serde_json::to_vec(body).map_err(|e| ApiError::Decode(e.to_string()))?;
-        let (_, response) = self.send(Method::POST, path, Some(bytes), REQUEST_TIMEOUT).await?;
+        let (_, response) = self.send(Method::POST, path, Some(bytes), REQUEST_TIMEOUT, MAX_BODY).await?;
         serde_json::from_slice(&response).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
@@ -306,7 +312,7 @@ impl ControlPlane {
     pub async fn desired(&self, since: u64, wait: u64) -> Result<Option<Bytes>, ApiError> {
         let path = format!("/agent/v1/desired?since={since}&wait={}", wait.min(60));
         let timeout = if wait == 0 { REQUEST_TIMEOUT } else { LONG_POLL_TIMEOUT };
-        let (status, body) = self.send(Method::GET, &path, None, timeout).await?;
+        let (status, body) = self.send(Method::GET, &path, None, timeout, MAX_STATE).await?;
         match status {
             StatusCode::NO_CONTENT => Ok(None),
             StatusCode::OK => Ok(Some(body)),
@@ -328,7 +334,7 @@ impl ControlPlane {
     /// the channel; the request ends when the sender is dropped.
     pub async fn log_tail(&self, lines: tokio::sync::mpsc::Receiver<Bytes>) -> Result<(), ApiError> {
         let body = ChannelBody::new(lines, None).boxed();
-        self.exchange(Method::POST, "/agent/v1/logs/tail", Some("application/x-ndjson"), body, TAIL_TIMEOUT)
+        self.exchange(Method::POST, "/agent/v1/logs/tail", Some("application/x-ndjson"), body, TAIL_TIMEOUT, MAX_BODY)
             .await
             .map(drop)
     }

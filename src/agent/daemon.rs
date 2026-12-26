@@ -42,7 +42,7 @@ use crate::logs::{LogSettings, LogSink};
 use crate::metrics::UsageSampler;
 use crate::network::NetworkDriver;
 use crate::network::host::HostNetwork;
-use crate::protocol::client::LONG_POLL_WAIT_S;
+use crate::protocol::client::{LONG_POLL_WAIT_S, MAX_STATE};
 use crate::protocol::types::{Report, ServiceCertificateResponse, WireguardReport};
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
 use crate::reconciler::identity::CertificateIssuer;
@@ -58,7 +58,8 @@ use crate::wake::Registry;
 
 const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
-const MAX_DESIRED_BYTES: u64 = 1024 * 1024;
+/// The state as it is kept may be longer than it came: a refused entry is in it as it was accepted before.
+const MAX_DESIRED_BYTES: u64 = 2 * MAX_STATE as u64;
 const VOLUME_USAGE_INTERVAL: Duration = Duration::from_secs(60);
 /// Chunk ids in one report.
 const MAX_CONFIRMED_CHUNKS: usize = 256;

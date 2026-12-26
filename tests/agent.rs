@@ -785,6 +785,38 @@ fn app_instance(id: &str, generation: u64, extra: Value) -> Value {
     v
 }
 
+/// The state is one document for the whole server: where it grows long, everybody's changes must still arrive, and
+/// after a restart of the server without its console everybody's apps start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_of_more_than_a_mebibyte_is_taken_and_kept() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let agent = start_agent(&config, &runtime, &network);
+
+    // 240 KiB of variables each, less than what one app may have.
+    let variables: serde_json::Map<String, Value> =
+        (0..8).map(|n| (format!("LONG_{n}"), Value::from("x".repeat(30 * 1024)))).collect();
+    let apps: Vec<Value> = (1..=6)
+        .map(|n| {
+            app_instance(&format!("0193ffff-0000-7000-8000-00000000010{n}"), 1, json!({ "secret_env": variables }))
+        })
+        .collect();
+    assert!(serde_json::to_vec(&apps).is_ok_and(|text| text.len() > 1024 * 1024));
+    cp.set_instances(&node, apps);
+    eventually("every app runs", WAIT, || (runtime.running().len() == 6).then_some(())).await;
+
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+    cp.shutdown().await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let agent = start_agent(&config, &runtime, &network);
+    eventually("every app runs again", WAIT, || (runtime.running().len() == 6).then_some(())).await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_instances_report_run_prune_and_keep_their_secrets() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
