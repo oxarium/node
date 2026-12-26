@@ -4,8 +4,10 @@
 //! Everything here is synchronous file work; the daemon runs one
 //! [`Collector::tick`] at a time on the blocking pool, so a slow disk never
 //! holds the agent's only runtime thread. Memory does not grow with the
-//! output: a line is at most 16 KiB, what one tick collects for an instance
-//! is bounded by the per-minute allowance, and the rest is on disk.
+//! output: a line is at most 16 KiB, and the lines of one file wait in memory
+//! until they are a piece ([`PIECE`]) or the file has no more. Then they are
+//! written to the spool, and only then their place in the file is given back:
+//! an agent that ends between two pieces goes on with the second.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Read, Write};
@@ -17,12 +19,16 @@ use time::OffsetDateTime;
 
 use super::LogEvent;
 use super::chunk::{ChunkMeta, ChunkStore};
-use super::reader::FileTail;
+use super::reader::{FileTail, ReadOutcome};
 use crate::validate::parse_uuid;
 
 /// Contract: more than 1 MiB per minute per instance is dropped.
 pub const RATE_BYTES: u64 = 1024 * 1024;
 pub const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// A line counts as this much of it at least: an empty one takes 68 bytes in the chunk all the same.
+const LINE_COST: u64 = 16;
+/// The lines of an instance are written to its spool when they are this long.
+const PIECE: usize = 256 * 1024;
 /// Contract: a chunk is closed at 4 MiB. The spool is not compressed yet,
 /// so the chunk is never larger than that.
 pub const MAX_SPOOL_BYTES: u64 = 4 * 1024 * 1024;
@@ -168,7 +174,7 @@ impl Instance {
 
     /// One line of the instance's own output, subject to the allowance.
     fn output(&mut self, id: &str, kind: StreamKind, text: &[u8], wall_ns: i128, tail: Option<&mut Vec<u8>>) {
-        let cost = text.len() as u64 + 1;
+        let cost = (text.len() as u64 + 1).max(LINE_COST);
         if self.window_bytes + cost > RATE_BYTES {
             self.window_dropped += 1;
             self.dropped += 1;
@@ -199,17 +205,24 @@ fn spool_name(instance: &str) -> String {
 }
 
 /// Line count and first and last timestamp of a spool file a previous run
-/// left behind.
+/// left behind. A last line that it could not write to its end is cut off: it
+/// would break the chunk.
 fn scan_spool(path: &Path) -> io::Result<(u64, Option<String>, Option<String>)> {
-    let mut reader = io::BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?);
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let mut reader = io::BufReader::with_capacity(64 * 1024, &file);
     let mut line = Vec::new();
-    let (mut lines, mut first, mut last) = (0u64, None, None);
+    let (mut lines, mut first, mut last, mut whole) = (0u64, None, None, 0);
     loop {
         line.clear();
         // A line object is at most 16 KiB of text, escaped.
-        if (&mut reader).take(256 * 1024).read_until(b'\n', &mut line)? == 0 {
+        let read = (&mut reader).take(256 * 1024).read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            if read > 0 {
+                file.set_len(whole)?;
+            }
             break;
         }
+        whole += read as u64;
         let ts = line
             .strip_prefix(b"{\"ts\":\"")
             .and_then(|rest| rest.get(..30))
@@ -224,6 +237,120 @@ fn scan_spool(path: &Path) -> io::Result<(u64, Option<String>, Option<String>)> 
         }
     }
     Ok((lines, first, last))
+}
+
+/// Where the lines of a pass go.
+struct Spools<'a> {
+    dir: &'a Path,
+    store: &'a ChunkStore,
+    now: Instant,
+    warned: &'a mut bool,
+}
+
+impl Spools<'_> {
+    /// Reads the next piece of an instance's file, at most `budget` bytes, and keeps it: its lines go to the spool,
+    /// then their place in the file is given back. An agent that is killed between two pieces goes on with the second;
+    /// between these two calls, it would read the piece once more: rather twice than not at all.
+    fn piece(
+        &mut self,
+        inst: &mut Instance,
+        stream: &mut Stream,
+        budget: u64,
+        buf: &mut [u8],
+        wall_ns: i128,
+        mut tail: Option<&mut Vec<u8>>,
+    ) -> io::Result<ReadOutcome> {
+        let (id, kind) = (stream.instance.as_str(), stream.kind);
+        let mut bytes = 0;
+        loop {
+            let step = (budget - bytes).min(buf.len() as u64);
+            let read =
+                stream.tail.read(step, buf, |line, _cut| inst.output(id, kind, line, wall_ns, tail.as_deref_mut()));
+            let more = match &read {
+                Ok(outcome) => {
+                    bytes += outcome.bytes;
+                    outcome.bytes > 0 && outcome.backlog > 0 && bytes < budget
+                }
+                Err(_) => false,
+            };
+            if more && inst.pending.len() < PIECE {
+                continue;
+            }
+            self.write(id, inst);
+            stream.tail.release();
+            return read.map(|outcome| ReadOutcome { bytes, backlog: outcome.backlog });
+        }
+    }
+
+    /// Appends an instance's lines to its spool, and closes it when it is as long as a chunk may be.
+    fn write(&mut self, id: &str, inst: &mut Instance) {
+        if inst.pending.is_empty() {
+            return;
+        }
+        let path = self.dir.join(spool_name(id));
+        let mut as_before = true;
+        let written =
+            std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&path).and_then(|mut spool| {
+                let length = spool.metadata()?.len();
+                // Half a line would break the chunk: what is there of these goes again.
+                spool.write_all(&inst.pending).inspect_err(|_| as_before = spool.set_len(length).is_ok())
+            });
+        inst.opened.get_or_insert(self.now);
+        match written {
+            Ok(()) => {
+                inst.spool_bytes += inst.pending.len() as u64;
+                inst.lines += inst.pending_lines;
+            }
+            Err(e) => {
+                // A full or broken disk: the lines are gone, and counted.
+                inst.dropped += inst.pending_lines;
+                if !as_before {
+                    inst.dropped += inst.lines;
+                    inst.lines = 0;
+                    inst.spool_bytes = 0;
+                    let _ = std::fs::remove_file(&path);
+                }
+                if !*self.warned {
+                    *self.warned = true;
+                    tracing::warn!(error = %e, "cannot write the log spool; instance output is being dropped");
+                }
+            }
+        }
+        inst.pending.clear();
+        inst.pending_lines = 0;
+        if inst.pending.capacity() > 64 * 1024 {
+            inst.pending = Vec::new();
+        }
+        if inst.spool_bytes >= MAX_SPOOL_BYTES {
+            self.close(id, inst);
+        }
+    }
+
+    /// Closes an instance's spool into a chunk.
+    fn close(&self, id: &str, inst: &mut Instance) {
+        if inst.lines > 0
+            && let Some(first) = inst.first_ns
+        {
+            let meta = ChunkMeta {
+                instance_id: id.to_owned(),
+                first_ts: format_ts(first),
+                last_ts: format_ts(inst.last_ns),
+                lines: inst.lines,
+                bytes: 0,
+                dropped_lines: inst.dropped,
+                chunk_id: None,
+            };
+            if let Err(e) = self.store.close(&self.dir.join(spool_name(id)), meta) {
+                tracing::warn!(instance = %id, error = %e, "cannot close a log chunk; its lines are lost");
+            }
+            inst.dropped = 0;
+        }
+        // Drops with no line to carry them wait for the next chunk.
+        inst.spool_bytes = 0;
+        inst.lines = 0;
+        inst.first_ns = None;
+        inst.opened = None;
+    }
 }
 
 impl Collector {
@@ -307,8 +434,8 @@ impl Collector {
         }
     }
 
-    /// One pass: read what is new, add the agent's own events, append to
-    /// the spools, close the chunks that are due. Lines of the instances in
+    /// One pass: read what is new piece by piece, append it to the spools
+    /// with the agent's own events, close the chunks that are due. Lines of the instances in
     /// `tails` are also appended to `tail_out` (with their instance id).
     pub fn tick(
         &mut self,
@@ -343,17 +470,25 @@ impl Collector {
             inst.push(&event.instance_id, "system", event.line.as_bytes(), event.at.unix_timestamp_nanos(), tail);
         }
 
-        let Self { streams, instances, buf, .. } = self;
+        let Self { streams, instances, buf, spool_dir, store, warned_spool, .. } = self;
+        let mut spools = Spools { dir: spool_dir, store, now, warned: warned_spool };
         let mut finished = Vec::new();
         for (name, stream) in streams.iter_mut() {
             let inst = instances.entry(stream.instance.clone()).or_insert_with(|| Instance::new(now));
-            let id = stream.instance.as_str();
-            let kind = stream.kind;
-            let tailed = tails.contains(id);
+            let mut tail = tails.contains(&stream.instance).then_some(&mut *tail_out);
             let last = stream.gone || !stream.seen;
-            let read = stream.tail.read(READ_BUDGET, buf, |line, _cut| {
-                inst.output(id, kind, line, wall_ns, tailed.then_some(&mut *tail_out));
-            });
+            let mut bytes = 0;
+            let read = loop {
+                match spools.piece(inst, stream, READ_BUDGET - bytes, buf, wall_ns, tail.as_deref_mut()) {
+                    Ok(piece) => {
+                        bytes += piece.bytes;
+                        if piece.bytes == 0 || piece.backlog == 0 || bytes >= READ_BUDGET {
+                            break Ok(ReadOutcome { bytes, backlog: piece.backlog });
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
             match read {
                 Ok(outcome) => {
                     if outcome.backlog > 0 {
@@ -376,9 +511,10 @@ impl Collector {
             }
             if last || stream.quiet >= QUIET_TICKS {
                 stream.quiet = 0;
-                stream.tail.flush_partial(|line, _| {
-                    inst.output(id, kind, line, wall_ns, tailed.then_some(&mut *tail_out));
-                });
+                let (id, kind) = (stream.instance.as_str(), stream.kind);
+                stream.tail.flush_partial(|line, _| inst.output(id, kind, line, wall_ns, tail.as_deref_mut()));
+                spools.write(id, inst);
+                stream.tail.release();
             }
             if last {
                 finished.push(name.clone());
@@ -397,71 +533,15 @@ impl Collector {
         self.instances.retain(|id, inst| open.contains(id.as_str()) || !inst.idle());
     }
 
-    /// Appends this tick's lines to the spools and closes what is due.
+    /// Appends the lines that no file brought to the spools, and closes what is due.
     fn flush(&mut self, now: Instant) {
-        for (id, inst) in &mut self.instances {
-            let path = self.spool_dir.join(spool_name(id));
-            if !inst.pending.is_empty() {
-                let written = std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .and_then(|mut f| f.write_all(&inst.pending));
-                match written {
-                    Ok(()) => {
-                        inst.spool_bytes += inst.pending.len() as u64;
-                        inst.lines += inst.pending_lines;
-                        inst.opened.get_or_insert(now);
-                    }
-                    Err(e) => {
-                        // A full or broken disk: the lines are gone, and
-                        // counted. A half-written line would break the
-                        // chunk, so the spool starts over.
-                        inst.dropped += inst.pending_lines + inst.lines;
-                        inst.lines = 0;
-                        inst.spool_bytes = 0;
-                        inst.opened.get_or_insert(now);
-                        let _ = std::fs::remove_file(&path);
-                        if !self.warned_spool {
-                            self.warned_spool = true;
-                            tracing::warn!(error = %e, "cannot write the log spool; instance output is being dropped");
-                        }
-                    }
-                }
-                inst.pending.clear();
-                inst.pending_lines = 0;
-                if inst.pending.capacity() > 64 * 1024 {
-                    inst.pending = Vec::new();
-                }
+        let Self { instances, spool_dir, store, warned_spool, chunk_age, .. } = self;
+        let mut spools = Spools { dir: spool_dir, store, now, warned: warned_spool };
+        for (id, inst) in instances {
+            spools.write(id, inst);
+            if inst.opened.is_some_and(|at| now.duration_since(at) >= *chunk_age) {
+                spools.close(id, inst);
             }
-            let due = inst.opened.is_some_and(|at| now.duration_since(at) >= self.chunk_age)
-                || inst.spool_bytes >= MAX_SPOOL_BYTES;
-            if !due {
-                continue;
-            }
-            if inst.lines > 0
-                && let Some(first) = inst.first_ns
-            {
-                let meta = ChunkMeta {
-                    instance_id: id.clone(),
-                    first_ts: format_ts(first),
-                    last_ts: format_ts(inst.last_ns),
-                    lines: inst.lines,
-                    bytes: 0,
-                    dropped_lines: inst.dropped,
-                    chunk_id: None,
-                };
-                if let Err(e) = self.store.close(&path, meta) {
-                    tracing::warn!(instance = %id, error = %e, "cannot close a log chunk; its lines are lost");
-                }
-                inst.dropped = 0;
-            }
-            // Drops with no line to carry them wait for the next chunk.
-            inst.spool_bytes = 0;
-            inst.lines = 0;
-            inst.first_ns = None;
-            inst.opened = None;
         }
     }
 
@@ -645,9 +725,97 @@ mod tests {
         assert!(meta.blocks() * 512 <= 64 * 1024, "{} bytes still allocated", meta.blocks() * 512);
         f.tick_at(61, &[], &[]);
         let chunks = f.chunk_lines();
+        let sum = |count: fn(&ChunkMeta) -> u64| chunks.iter().map(|(meta, _)| count(meta)).sum::<u64>();
+        // With the line that says how many were dropped.
+        assert_eq!((chunks.len(), sum(|meta| meta.lines)), (2, 65_536 + 1));
+        assert!(sum(|meta| meta.dropped_lines) >= 196_608 + 32_768, "{}", sum(|meta| meta.dropped_lines));
+        // A chunk is closed at 4 MiB, a piece more or less; such a line takes 83 bytes.
+        assert!(chunks.iter().all(|(meta, _)| meta.lines * 83 <= MAX_SPOOL_BYTES + 2 * PIECE as u64));
+    }
+
+    #[test]
+    fn a_short_line_counts_as_sixteen_bytes() {
+        let mut f = fixture(Duration::from_secs(60));
+        f.append(&name(A, 1, STDOUT_SUFFIX), &b"\n".repeat(100_000));
+        // Lines of sixteen bytes and more count as they are: a whole minute's worth.
+        f.append(&name(B, 1, STDOUT_SUFFIX), &[b"x".repeat(63), b"\n".to_vec()].concat().repeat(16 * 1024));
+        f.tick_at(0, &[], &[]);
+        f.tick_at(61, &[], &[]);
+        f.collector.close_all(f.start + Duration::from_secs(62));
+        let lines_of = |id: &str| -> (u64, u64) {
+            let of = f.store.waiting().into_iter().filter(|c| c.meta.instance_id == id);
+            of.fold((0, 0), |(lines, dropped), c| (lines + c.meta.lines, dropped + c.meta.dropped_lines))
+        };
+        // With the line that says how many were dropped.
+        assert_eq!(lines_of(A), (65_536 + 1, 100_000 - 65_536));
+        assert_eq!(lines_of(B), (16 * 1024, 0));
+    }
+
+    #[test]
+    fn an_agent_that_ends_between_two_pieces_has_every_line_once() {
+        let mut f = fixture(Duration::from_secs(60));
+        let file = name(A, 1, STDOUT_SUFFIX);
+        let texts: Vec<String> = (0..20_000).map(|i| format!("line {i}")).collect();
+        f.append(&file, format!("{}\n", texts.join("\n")).as_bytes());
+        f.collector.scan();
+        let Collector { streams, spool_dir, store, buf, warned_spool, .. } = &mut f.collector;
+        let mut spools = Spools { dir: spool_dir, store, now: f.start, warned: warned_spool };
+        let mut inst = Instance::new(f.start);
+        let stream = streams.get_mut(&file).unwrap_or_else(|| panic!("the file is not followed"));
+        let piece = spools
+            .piece(&mut inst, stream, READ_BUDGET, buf, f.wall.unix_timestamp_nanos(), None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(piece.backlog > 0 && inst.lines > 0 && inst.pending.is_empty(), "{piece:?}");
+        // It ends here, in the middle of a line of the next piece.
+        let mut spool = std::fs::OpenOptions::new()
+            .append(true)
+            .open(f.spool.join(spool_name(A)))
+            .unwrap_or_else(|e| panic!("{e}"));
+        spool.write_all(b"{\"ts\":\"2026-12-11T14:40:00.0").unwrap_or_else(|e| panic!("{e}"));
+        f.collector = Collector::open(&f.logs, &f.spool, f.store.clone(), Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{e}"));
+        f.tick_at(1, &[], &[]);
+        f.collector.close_all(f.start + Duration::from_secs(2));
+        let chunks = f.chunk_lines();
+        assert_eq!((chunks.len(), chunks[0].0.lines), (2, inst.lines));
+        let read = chunks.iter().flat_map(|(_, lines)| lines.iter().map(|l| l["line"].as_str().unwrap_or("")));
+        assert!(read.eq(texts.iter().map(String::as_str)), "every line once, in its order");
+    }
+
+    #[test]
+    fn a_line_longer_than_a_piece_is_cut_once() {
+        let mut f = fixture(Duration::from_secs(60));
+        let file = name(A, 1, STDOUT_SUFFIX);
+        // Three quarters of a MiB without an end, and the signs that take the most room in the spool.
+        f.append(&file, &[b"x".repeat(3 * PIECE + 5), b"\nnext\n".to_vec()].concat());
+        f.append(&file, &[b"\x01".repeat(16 * 1024), b"\n".to_vec()].concat().repeat(20));
+        f.append(&file, b"last\n");
+        f.tick_at(0, &[], &[]);
+        f.collector.close_all(f.start + Duration::from_secs(1));
+        let chunks = f.chunk_lines();
+        let lines: Vec<&str> =
+            chunks.iter().flat_map(|(_, lines)| lines.iter().map(|l| l["line"].as_str().unwrap_or(""))).collect();
+        assert_eq!(lines.len(), 23);
+        assert!(lines[0].len() == 16 * 1024 && lines[0].bytes().all(|b| b == b'x'));
+        assert_eq!((lines[1], lines[22]), ("next", "last"));
+        assert!(lines[2..22].iter().all(|l| l.len() == 16 * 1024 && l.bytes().all(|b| b == 1)));
+        assert_eq!(chunks.iter().map(|(meta, _)| meta.dropped_lines).sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn lines_that_a_full_disk_refuses_are_counted() {
+        let mut f = fixture(Duration::from_secs(60));
+        f.append(&name(A, 1, STDOUT_SUFFIX), b"one\ntwo\n");
+        std::os::unix::fs::symlink("/dev/full", f.spool.join(spool_name(A))).unwrap_or_else(|e| panic!("{e}"));
+        f.tick_at(0, &[], &[]);
+        // There is room again.
+        f.append(&name(A, 1, STDOUT_SUFFIX), b"three\n");
+        f.tick_at(1, &[], &[]);
+        f.tick_at(61, &[], &[]);
+        let chunks = f.chunk_lines();
         assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].0.lines, 65536);
-        assert!(chunks[0].0.dropped_lines >= 196_608 + 32_768, "{}", chunks[0].0.dropped_lines);
+        assert_eq!((chunks[0].0.lines, chunks[0].0.dropped_lines), (1, 2));
+        assert_eq!(chunks[0].1[0]["line"], "three");
     }
 
     #[test]

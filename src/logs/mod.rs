@@ -4,9 +4,9 @@
 //!   log directory. The instance never waits for the agent: what the agent
 //!   does not read in time stays in the file, within the size cap.
 //! * [`collect`] follows the files ([`reader`]), stamps every line, applies
-//!   the limits (16 KiB per line, 1 MiB per minute per instance), spools
-//!   the lines per instance on disk and closes chunks ([`chunk`]) at 60 s
-//!   or 4 MiB.
+//!   the limits (16 KiB per line, 1 MiB per minute per instance, of which a
+//!   line takes 16 bytes at least), spools the lines per instance on disk and
+//!   closes chunks ([`chunk`]) at 60 s or 4 MiB.
 //! * The uploader asks the control plane for an upload URL per chunk
 //!   (`POST /agent/v1/logs/chunks`), `PUT`s the chunk to storage
 //!   ([`upload`]) and the reporter confirms it in the next report
