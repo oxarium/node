@@ -14,13 +14,10 @@ use tokio::time::{Instant, timeout_at};
 use tonic::Code;
 
 use super::{
-    CALL_TIMEOUT, Containerd, PROCESS_TYPE_URL, RUNSC_SHIM, TIMED_OUT, containers, spec, start_time, status,
-    task_state, tasks, timestamp, with_timeout,
+    CALL_TIMEOUT, Containerd, PROCESS_TYPE_URL, TIMED_OUT, containers, spec, start_time, status, task_state, tasks,
+    timestamp, with_timeout,
 };
 use crate::runtime::{ExecProcess, NotStarted, ProcessId, Processes, RuntimeError, StartError, TaskStatus, Window};
-
-/// "The window of your terminal has another size."
-const SIGWINCH: u32 = 28;
 
 /// The shim waits for a while for children that hold the output of an ended process.
 const FORGET_TIMEOUT: Duration = Duration::from_secs(60);
@@ -226,11 +223,9 @@ impl Processes for Containerd {
             width: window.cols.into(),
             height: window.rows.into(),
         };
-        with_timeout(CALL_TIMEOUT, self.tasks().resize_pty(request)).await?;
-        // The host's kernel tells whoever is in front in the terminal. gVisor's tells nobody, so there
-        // the command itself at least is told. Only there: some servers take it for the order to end.
-        let (runtime, ..) = self.runtime_and_kind(&id.container_id).await?;
-        if runtime.as_deref() == Some(RUNSC_SHIM) { self.signal_process(id, SIGWINCH).await } else { Ok(()) }
+        // Whoever is in front in the terminal is told of it. Under gVisor too: what stands for the command
+        // on the host has the terminal, and passes on what the kernel tells it.
+        with_timeout(CALL_TIMEOUT, self.tasks().resize_pty(request)).await.map(|_| ())
     }
 
     async fn close_stdin(&self, id: &ProcessId) -> Result<(), RuntimeError> {
