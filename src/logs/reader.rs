@@ -1,12 +1,12 @@
 //! Follows one log file written by a shim.
 //!
 //! The shim appends the instance's output to a regular file; the agent
-//! reads what is new and gives the space back with a hole punched over the
-//! part it has consumed, so the file is the queue of unread output: an
-//! agent restart resumes at the first byte that still holds data, with no
-//! offsets to persist, and the disk use of a file stays near what was
-//! written since the last read. Where the filesystem cannot punch holes
-//! the file is truncated once it was read to its end.
+//! reads what is new and, once it has kept those lines, gives the space back
+//! with a hole punched over the part it has consumed, so the file is the
+//! queue of unread output: an agent restart resumes at the first byte that
+//! still holds data, with no offsets to persist, and the disk use of a file
+//! stays near what was written since the last read. Where the filesystem
+//! cannot punch holes the file is truncated once it was read to its end.
 
 use std::fs::File;
 use std::io;
@@ -83,7 +83,8 @@ impl FileTail {
     }
 
     /// Reads at most `budget` new bytes and calls `line` for every complete
-    /// line (without its newline; `true` when it was cut at 16 KiB).
+    /// line (without its newline; `true` when it was cut at 16 KiB). They
+    /// stay in the file until [`FileTail::release`].
     pub fn read(&mut self, budget: u64, buf: &mut [u8], mut line: impl FnMut(&[u8], bool)) -> io::Result<ReadOutcome> {
         let len = self.file.metadata()?.len();
         if len < self.offset {
@@ -112,7 +113,6 @@ impl FileTail {
             }
             self.feed(data, &mut line);
         }
-        self.release(len);
         Ok(ReadOutcome { bytes: read, backlog: len.saturating_sub(self.offset) })
     }
 
@@ -175,27 +175,28 @@ impl FileTail {
         self.partial.clear();
         // The rest of the line the jump landed in is not a line of its own.
         self.discarding = skipped > 0;
-        self.release(len);
+        self.release();
         skipped
     }
 
-    /// Gives consumed space back to the filesystem.
-    fn release(&mut self, len: u64) {
+    /// Gives the space of the lines that were read back to the filesystem: call it when they are kept. A line without
+    /// its end stays, so that a new agent reads it from its beginning.
+    pub fn release(&mut self) {
         if self.punch {
             // Whole blocks are freed, the consumed part of the last block
             // is zeroed: a later `open` finds that block and skips the zeros.
-            if self.offset > self.punched {
-                let (Ok(start), Ok(length)) = (i64::try_from(self.punched), i64::try_from(self.offset - self.punched))
-                else {
+            let place = self.offset.saturating_sub(self.partial.len() as u64);
+            if place > self.punched {
+                let (Ok(start), Ok(length)) = (i64::try_from(self.punched), i64::try_from(place - self.punched)) else {
                     return;
                 };
                 let flags = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE;
                 match fallocate(self.file.as_fd(), flags, start, length) {
-                    Ok(()) => self.punched = self.offset,
+                    Ok(()) => self.punched = place,
                     Err(_) => self.punch = false,
                 }
             }
-        } else if self.offset >= TRUNCATE_AT && self.offset >= len && self.partial.is_empty() {
+        } else if self.offset >= TRUNCATE_AT && self.partial.is_empty() {
             // The shim appends (`O_APPEND`): it continues at the new end.
             // Output written between the size check and the truncation is
             // lost; hole punching, where it works, has no such window.
@@ -223,6 +224,7 @@ mod tests {
         let outcome = tail
             .read(budget, &mut buf, |l, cut| out.push((String::from_utf8_lossy(l).into_owned(), cut)))
             .unwrap_or_else(|e| panic!("{e}"));
+        tail.release();
         (out, outcome)
     }
 
@@ -310,6 +312,17 @@ mod tests {
         // Everything consumed: nothing is read twice.
         let mut empty = FileTail::open(&path).unwrap_or_else(|e| panic!("{e}"));
         assert!(lines(&mut empty, u64::MAX).0.is_empty());
+        // A line without its end, and one that was read and not kept: the next agent reads both from their beginning.
+        append(&path, b"kept\nhalf of a li");
+        assert_eq!(lines(&mut empty, u64::MAX).0, vec![("kept".to_owned(), false)]);
+        append(&path, b"ne\n");
+        let mut buf = vec![0u8; 8192];
+        let mut read = 0;
+        empty.read(u64::MAX, &mut buf, |_, _| read += 1).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read, 1);
+        drop(empty);
+        let mut last = FileTail::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(lines(&mut last, u64::MAX).0, vec![("half of a line".to_owned(), false)]);
     }
 
     #[test]
