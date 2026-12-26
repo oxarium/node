@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
 
-use super::spec::{BackupMode, BackupSpec, BackupStorage, InitSpec, PostgresSpec, RestoreTarget};
+use super::spec::{BackupMode, BackupSpec, BackupStorage, DbKind, InitSpec, PostgresSpec, RestoreTarget};
 use super::verify::READER;
 use crate::state::write_atomic_owned;
 use crate::validate::Ipv4Net;
@@ -277,6 +277,9 @@ pub fn archive_timeout_s(spec: &PostgresSpec) -> u32 {
 ///
 /// A copy that is checked lets its reader ([`super::verify`]) in over the
 /// socket too.
+///
+/// In an instance of the kind `apps` an app's role gets into the database of
+/// its own name and into no other, whatever an owner may have granted.
 pub fn pg_hba(spec: &PostgresSpec, allow: &[Ipv4Net], routers: &[Ipv4Net], locked: bool) -> String {
     let mut out = String::from(
         "# Managed by oxarium-node. Changes are overwritten.\n\
@@ -306,6 +309,14 @@ pub fn pg_hba(spec: &PostgresSpec, allow: &[Ipv4Net], routers: &[Ipv4Net], locke
     out.push_str(
         "host all authenticator,oxa_service 0.0.0.0/0 reject\nhost all authenticator,oxa_service ::/0 reject\n",
     );
+    if spec.kind == DbKind::Apps {
+        if !locked {
+            for net in routers {
+                let _ = writeln!(out, "host sameuser /^a_[a-z0-9]{{8}}$ {net} scram-sha-256");
+            }
+        }
+        out.push_str("host all /^a_[a-z0-9]{8}$ 0.0.0.0/0 reject\nhost all /^a_[a-z0-9]{8}$ ::/0 reject\n");
+    }
     if !locked {
         for net in allow {
             let _ = writeln!(out, "host main all {net} scram-sha-256");
@@ -520,7 +531,7 @@ mod tests {
     }
 
     use crate::postgres::spec::parse_postgres_spec;
-    use crate::postgres::spec::tests::{ENC_KEY, S3_SECRET, sample};
+    use crate::postgres::spec::tests::{ENC_KEY, S3_SECRET, apps_sample, sample};
 
     #[test]
     fn the_planner_counts_on_three_quarters_of_the_limit() {
@@ -597,6 +608,24 @@ mod tests {
         let locked = pg_hba(&spec, &[router], &[router], true);
         assert!(locked.contains("host all authenticator,oxa_service 0.0.0.0/0 reject"));
         assert!(!locked.contains("host main authenticator"));
+    }
+
+    /// The first matching line decides: an app's role into the database of its name, and nowhere else.
+    #[test]
+    fn hba_admits_an_app_to_its_own_database_only() {
+        let router: Ipv4Net = "10.90.0.3/32".parse().unwrap_or_else(|e| panic!("{e}"));
+        let hba = |v: serde_json::Value, locked: bool| {
+            let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
+            pg_hba(&spec, &[router], &[router], locked)
+        };
+        let open = hba(apps_sample(serde_json::json!([])), false);
+        let own = open.find("host sameuser /^a_[a-z0-9]{8}$ 10.90.0.3/32 scram-sha-256");
+        let none = open.find("host all /^a_[a-z0-9]{8}$ 0.0.0.0/0 reject");
+        let main = open.find("host main all 10.90.0.3/32 scram-sha-256");
+        assert!(own.is_some() && own < none && none < main, "{open}");
+        let locked = hba(apps_sample(serde_json::json!([])), true);
+        assert!(!locked.contains("scram-sha-256") && locked.contains("host all /^a_[a-z0-9]{8}$ ::/0 reject"));
+        assert!(!hba(sample(), false).contains("a_["), "a project's file stays as it was");
     }
 
     #[test]
