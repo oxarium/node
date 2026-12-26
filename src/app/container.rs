@@ -66,13 +66,16 @@ impl File {
 }
 
 /// The app that a container belongs to: its containers on this node reach each other on every
-/// port and by their names. What has one comes from a compose file, and what its image says of
-/// the user and the stop signal means what it means in Docker.
+/// port and by their names. What has one comes from a compose file ([`Container::of_compose`]),
+/// unless it only joins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stack {
     pub id: String,
     /// What the others call this container.
     pub names: Vec<String>,
+    /// A service of the project's own code that gets into the network. Everything else about it is
+    /// as without a stack.
+    pub joins: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,7 +87,8 @@ pub struct Container {
     /// Groups that the user is in besides, names or numbers.
     pub groups: Vec<String>,
     pub working_dir: Option<String>,
-    /// Asks its first process to end. `None`: the image's in a stack, else SIGTERM to all of them.
+    /// Asks its first process to end. `None`: the image's in one of a compose file, else SIGTERM to all
+    /// of them.
     pub stop_signal: Option<u32>,
     /// What `/dev/shm` holds at most.
     pub shm_bytes: Option<u64>,
@@ -125,6 +129,11 @@ impl RawContainer {
             || self.files.is_some()
             || self.stack.is_some()
     }
+
+    /// See [`Container::of_compose`].
+    pub fn of_compose(&self) -> bool {
+        self.stack.as_ref().is_some_and(RawStack::of_compose)
+    }
 }
 
 #[derive(Deserialize)]
@@ -133,6 +142,8 @@ pub struct RawStack {
     id: String,
     #[serde(default)]
     names: Option<Vec<String>>,
+    #[serde(default)]
+    joins: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -273,6 +284,12 @@ fn parse_files(value: &Value, places: &mut Places) -> Result<Vec<File>, Validati
     Ok(files)
 }
 
+impl RawStack {
+    pub fn of_compose(&self) -> bool {
+        self.joins != Some(true)
+    }
+}
+
 fn parse_stack(raw: RawStack) -> Result<Stack, ValidationError> {
     if !valid_group(&raw.id) {
         return Err(invalid("stack.id must be 1-64 characters of [A-Za-z0-9._:-]"));
@@ -281,9 +298,13 @@ fn parse_stack(raw: RawStack) -> Result<Stack, ValidationError> {
     if let Some(name) = names.iter().find(|name| !valid_host_name(name)) {
         return Err(invalid(format!("stack.names: {:?} is not a host name", shown(name))));
     }
+    let joins = raw.joins.unwrap_or_default();
+    if joins && !names.is_empty() {
+        return Err(invalid("stack.names: one that joins has none"));
+    }
     names.sort_unstable();
     names.dedup();
-    Ok(Stack { id: raw.id, names })
+    Ok(Stack { id: raw.id, names, joins })
 }
 
 impl Container {
@@ -350,11 +371,17 @@ impl Container {
         self.volumes.iter().any(|v| !v.read_only)
     }
 
+    /// Whether it comes from a compose file: what its image says of the user and the stop signal
+    /// means what it means in Docker.
+    pub fn of_compose(&self) -> bool {
+        self.stack.as_ref().is_some_and(|stack| !stack.joins)
+    }
+
     /// Its part of [`super::spec::run_hash`]. Nothing of it: nothing is added, and a container
-    /// that was made before these fields keeps its hash. Of the stack only that there is one: its
-    /// id and its names change in place.
+    /// that was made before these fields keeps its hash. Of the stack only that it comes from one:
+    /// the id and the names change in place, and so does it for one that joins.
     pub fn hash_into(&self, h: &mut Sha256) {
-        if self.stack.is_some() {
+        if self.of_compose() {
             put(h, b"stack");
         }
         for (field, value) in [("hostname", &self.hostname), ("user", &self.user), ("working_dir", &self.working_dir)] {
@@ -467,7 +494,11 @@ mod tests {
                 ],
                 volumes: vec![],
                 files: [file("/a", 0o500, ""), file("/b", 0o444, "aGk=")].into(),
-                stack: Some(Stack { id: "env:1".to_owned(), names: vec!["WP_db".to_owned(), "db".to_owned()] }),
+                stack: Some(Stack {
+                    id: "env:1".to_owned(),
+                    names: vec!["WP_db".to_owned(), "db".to_owned()],
+                    joins: false,
+                }),
             }
         );
         let hi = container(&parse(&v)).files[1].bytes().unwrap_or_else(|e| panic!("{e}"));
@@ -606,6 +637,8 @@ mod tests {
         }
         let renamed = run_hash(&parse(&with("stack", json!({ "id": "two", "names": ["db"] }))));
         assert_eq!(Some(&renamed), seen.last(), "names change in place");
+        let joins = run_hash(&parse(&with("stack", json!({ "id": "one", "joins": true }))));
+        assert_eq!(joins, seen[0], "it gets into the network as it is");
     }
 
     #[test]
@@ -622,9 +655,28 @@ mod tests {
                 assert!(parse_container_spec(&wrong).is_err(), "{member}: {name:?}");
             }
         }
-        v["stack"] = json!(null);
-        let error = parse_container_spec(&v).err().map(|e| e.0).unwrap_or_default();
-        assert!(error.contains("must match ^[A-Za-z_][A-Za-z0-9_]{0,255}$"), "{error}");
+        for not_of_compose in [json!(null), json!({ "id": "one", "joins": true })] {
+            for (env, secret_env) in [(json!({ "a.b": "1" }), json!({})), (json!({}), json!({ "a.b": "1" }))] {
+                let mut v = with("stack", not_of_compose.clone());
+                (v["env"], v["secret_env"]) = (env, secret_env);
+                let error = parse_container_spec(&v).err().map(|e| e.0).unwrap_or_default();
+                assert!(error.contains("must match ^[A-Za-z_][A-Za-z0-9_]{0,255}$"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_that_joins_a_stack_is_as_without_one() {
+        let of = |stack: serde_json::Value| container(&parse(&with("stack", stack))).clone();
+        let joins = of(json!({ "id": "one", "joins": true }));
+        assert_eq!(joins.stack, Some(Stack { id: "one".to_owned(), names: vec![], joins: true }));
+        assert!(!joins.of_compose() && !Container::default().of_compose());
+        for stack in [json!({ "id": "one" }), json!({ "id": "one", "names": ["db"], "joins": false })] {
+            assert!(of(stack).of_compose());
+        }
+        let named = with("stack", json!({ "id": "one", "names": ["db"], "joins": true }));
+        let error = parse_container_spec(&named).err().map(|e| e.0);
+        assert_eq!(error.as_deref(), Some("stack.names: one that joins has none"));
     }
 
     #[test]

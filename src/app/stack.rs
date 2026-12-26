@@ -46,7 +46,7 @@ mod tests {
     use super::*;
 
     fn stack(id: &str, names: &[&str]) -> Stack {
-        Stack { id: id.to_owned(), names: names.iter().map(|n| (*n).to_owned()).collect() }
+        Stack { id: id.to_owned(), names: names.iter().map(|n| (*n).to_owned()).collect(), joins: names.is_empty() }
     }
 
     fn at(last: u8) -> Ipv4Addr {
@@ -56,6 +56,7 @@ mod tests {
     #[test]
     fn a_name_leads_to_the_newest_that_is_ready() {
         let (web, db, other) = (stack("one", &["web"]), stack("one", &["db", "wp_db"]), stack("two", &["db"]));
+        let joins = stack("one", &[]);
         let of = |ready: [bool; 2]| {
             let member = |stack, instance, address, ready| Member { stack, instance, address: at(address), ready };
             names(vec![
@@ -63,6 +64,7 @@ mod tests {
                 member(&db, "b", 6, ready[0]),
                 member(&db, "c", 7, ready[1]),
                 member(&other, "d", 8, true),
+                member(&joins, "e", 9, true),
             ])
         };
         let one = |db| {
@@ -81,7 +83,7 @@ mod tests {
         let stacks: Vec<Stack> = (0..20)
             .map(|i| {
                 let names: Vec<String> = (0..32).map(|n| format!("{i}-{n}-{}", "x".repeat(200))).collect();
-                Stack { id: "one".to_owned(), names }
+                Stack { id: "one".to_owned(), names, joins: false }
             })
             .collect();
         let member = |stack| Member { stack, instance: "a", address: at(5), ready: true };

@@ -197,7 +197,7 @@ pub(crate) fn parse_image_pull(value: &serde_json::Value) -> Result<ImagePull, V
 fn parse_secret_env(
     value: &serde_json::Value,
     env: &BTreeMap<String, String>,
-    in_stack: bool,
+    of_compose: bool,
 ) -> Result<BTreeMap<String, Secret>, ValidationError> {
     let object = value.as_object().ok_or_else(|| invalid("secret_env must be an object of strings"))?;
     if object.len() > MAX_SECRET_ENV {
@@ -206,7 +206,7 @@ fn parse_secret_env(
     let mut out = BTreeMap::new();
     let mut total = 0usize;
     for (key, value) in object {
-        check_env_key("secret_env", key, in_stack)?;
+        check_env_key("secret_env", key, of_compose)?;
         let Some(value) = value.as_str() else {
             return Err(invalid(format!("secret_env {key}: the value must be a string")));
         };
@@ -261,7 +261,7 @@ pub fn parse_app_fields(
         return Err(invalid(format!("image_pull.registry is not the image's registry ({image_registry})")));
     }
     let secret_env = match &raw.secret_env {
-        Some(value) => parse_secret_env(value, env, raw.container.stack.is_some())?,
+        Some(value) => parse_secret_env(value, env, raw.container.of_compose())?,
         None => BTreeMap::new(),
     };
     let restart = match raw.restart.as_deref() {
@@ -661,6 +661,7 @@ pub mod tests {
             ("/stack", json!({ "id": "one", "names": ["x".repeat(254)] })),
             ("/stack", json!({ "id": "one", "names": vec!["db"; 33] })),
             ("/stack", json!({ "id": "one", "aliases": [] })),
+            ("/stack", json!({ "id": "one", "joins": "yes" })),
             ("/schedule", json!("0 18 * * *")),
             ("/schedule", json!({ "cron": "61 * * * *" })),
             ("/schedule", json!({ "cron": "0 18 * * *", "timeout_s": 3601 })),
