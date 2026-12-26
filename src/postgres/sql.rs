@@ -472,12 +472,22 @@ pub const PENDING_RESTART: &str =
 pub const TERMINATE_TENANTS: &str = "SELECT count(pg_terminate_backend(pid))::text FROM pg_stat_activity \
     WHERE backend_type = 'client backend' AND usename IS DISTINCT FROM 'postgres' AND pid <> pg_backend_pid()";
 
-pub const QUOTA_ON: &str = "ALTER DATABASE main SET default_transaction_read_only = on";
-pub const QUOTA_OFF: &str = "ALTER DATABASE main RESET default_transaction_read_only";
-/// Whether [`QUOTA_ON`] is in force. It is part of the database: a backup brings it back.
-pub const QUOTA_STATE: &str = "SELECT EXISTS (SELECT 1 FROM pg_db_role_setting s \
-    JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = 'main' AND s.setrole = 0 \
-    AND 'default_transaction_read_only=on' = ANY (s.setconfig))::text";
+/// Makes every database that tenants write to read-only: `main`, and the apps' own in an instance of
+/// the kind `apps`.
+pub const QUOTA_ON: &str = "DO $do$ DECLARE r record; BEGIN \
+    FOR r IN SELECT datname FROM pg_database WHERE datname = 'main' OR datname ~ '^a_[a-z0-9]{8}$' LOOP \
+        EXECUTE format('ALTER DATABASE %I SET default_transaction_read_only = on', r.datname); \
+    END LOOP; END $do$";
+pub const QUOTA_OFF: &str = "DO $do$ DECLARE r record; BEGIN \
+    FOR r IN SELECT datname FROM pg_database WHERE datname = 'main' OR datname ~ '^a_[a-z0-9]{8}$' LOOP \
+        EXECUTE format('ALTER DATABASE %I RESET default_transaction_read_only', r.datname); \
+    END LOOP; END $do$";
+/// Whether [`QUOTA_ON`] is in force: `on`, `off`, or `some` when the databases do not agree. It is
+/// part of each database: a backup brings it back.
+pub const QUOTA_STATE: &str = "SELECT CASE count(*) FILTER (WHERE q.ro) WHEN 0 THEN 'off' WHEN count(*) THEN 'on' \
+    ELSE 'some' END FROM (SELECT EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE s.setdatabase = d.oid \
+        AND s.setrole = 0 AND 'default_transaction_read_only=on' = ANY (s.setconfig)) AS ro \
+    FROM pg_database d WHERE d.datname = 'main' OR d.datname ~ '^a_[a-z0-9]{8}$') q";
 
 /// `postgres.system_migration`: one transaction, recorded by name.
 /// Returns (check, apply) — the check runs first on the same session.

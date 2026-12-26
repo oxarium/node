@@ -735,18 +735,19 @@ where
     again
 }
 
-/// Makes `main` read-only (`over`) or writable, unless it is so already; `before` is what the
-/// instance reported until now. Returns whether anything changed.
+/// Makes `main` and the apps' databases read-only (`over`) or writable, unless they are so already;
+/// `before` is what the instance reported until now. Returns whether anything changed.
 ///
 /// A session keeps the default it began with, and a router keeps sessions for as long as somebody
 /// uses them. So the tenant's end both ways: otherwise a busy app could not write after the
 /// database could.
 pub(super) async fn tell_quota(c: &mut PgConn, over: bool, before: bool) -> Result<bool, PgError> {
-    let is = c.query_one(sql::QUOTA_STATE, SQL_TIMEOUT).await?.as_deref() == Some("true");
-    if is != over {
+    let is = c.query_one(sql::QUOTA_STATE, SQL_TIMEOUT).await?;
+    let told = is.as_deref() == Some(if over { "on" } else { "off" });
+    if !told {
         c.query(if over { sql::QUOTA_ON } else { sql::QUOTA_OFF }, SQL_TIMEOUT).await?;
     }
-    let changed = is != over || before != over;
+    let changed = !told || before != over;
     if changed {
         c.query(sql::TERMINATE_TENANTS, SQL_TIMEOUT).await?;
     }
