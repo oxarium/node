@@ -336,14 +336,34 @@ pub struct PostgresReport {
     pub cpu_millis: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
+    /// The apps' databases, for an instance of the kind `apps` only: those of the spec, and those
+    /// that the server has without it. One of the spec that is missing here has not been made yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<Vec<AppDatabaseReport>>,
 }
 
 impl PostgresReport {
     /// Whether `new` differs in more than the usage numbers.
     pub fn notable_change(&self, new: &Self) -> bool {
-        let strip = |r: &Self| Self { cpu_millis: None, memory_bytes: None, ..r.clone() };
+        let strip = |r: &Self| {
+            let mut r = Self { cpu_millis: None, memory_bytes: None, ..r.clone() };
+            r.apps.iter_mut().flatten().for_each(|a| a.bytes_used = None);
+            r
+        };
         strip(self) != strip(new)
     }
+}
+
+/// One app's database in an instance of the kind `apps`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppDatabaseReport {
+    pub name: String,
+    /// `ready`, `locked` (nobody gets in, everything stays) or `failed` (tried again).
+    pub state: String,
+    pub bytes_used: Option<u64>,
+    /// One sentence without values, for `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// A backup download copy's `pg_dump` and upload (fleet-protocol "Backup
@@ -542,6 +562,22 @@ mod tests {
         assert!(old.notable_change(&other));
         let json = serde_json::to_value(PostgresReport::default()).unwrap_or_default();
         assert!(json.get("cpu_millis").is_none(), "omitted while unknown: {json}");
+    }
+
+    #[test]
+    fn an_apps_size_is_no_reason_for_a_report_and_its_state_is() {
+        let json = serde_json::to_value(PostgresReport::default()).unwrap_or_default();
+        assert!(json.get("apps").is_none(), "for the kind apps only: {json}");
+        let report = |state: &str, bytes_used: Option<u64>| {
+            let app = AppDatabaseReport { name: "a_7hq2m4xk".into(), state: state.into(), bytes_used, message: None };
+            PostgresReport { apps: Some(vec![app]), ..PostgresReport::default() }
+        };
+        let old = report("ready", None);
+        assert!(!old.notable_change(&report("ready", Some(8_000_000))));
+        assert!(old.notable_change(&report("locked", None)));
+        assert!(PostgresReport::default().notable_change(&old));
+        let json = serde_json::to_value(&old).unwrap_or_default();
+        assert_eq!(json["apps"], serde_json::json!([{ "name": "a_7hq2m4xk", "state": "ready", "bytes_used": null }]));
     }
 
     #[test]
