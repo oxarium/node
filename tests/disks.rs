@@ -1,12 +1,12 @@
 //! Backups of the apps' disks (app-backups.md): directories go into a set and come back from it.
 //! The set lies in a directory here; what is asked of it is counted, and may go wrong.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fmt::{Display, Write as _};
+use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -26,6 +26,11 @@ use oxarium_node::disks::summary::Summary;
 use oxarium_node::disks::{Disk, Error, Id};
 use ring::digest::{SHA256, digest};
 
+#[path = "common/look.rs"]
+mod look;
+
+use look::{differences, tree};
+
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 const DAY: u64 = 86_400;
@@ -37,10 +42,6 @@ const PART: &str = "OXARIUM_TEST_PART";
 
 fn ok<T, E: Display>(r: Result<T, E>, what: &str) -> T {
     r.unwrap_or_else(|e| panic!("{what}: {e}"))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    data_encoding::HEXLOWER.encode(bytes)
 }
 
 /// Numbers that look like chance and are the same each time.
@@ -200,84 +201,6 @@ impl App for Nobody {
     fn go_on(&mut self) -> io::Result<bool> {
         Ok(true)
     }
-}
-
-/// Everything about a tree that has to come back: what stands at each of its names.
-fn tree(root: &Path) -> BTreeMap<String, String> {
-    let (mut all, mut first) = (BTreeMap::new(), HashMap::new());
-    look(root, "", &mut all, &mut first);
-    all
-}
-
-/// A name as it can be printed.
-fn shown(name: &[u8]) -> String {
-    let mut shown = String::new();
-    for b in name {
-        if (32..127).contains(b) {
-            shown.push(char::from(*b));
-        } else {
-            let _ = write!(shown, "\\x{b:02x}");
-        }
-    }
-    shown
-}
-
-fn look(path: &Path, name: &str, all: &mut BTreeMap<String, String>, first: &mut HashMap<u64, String>) {
-    let stat = ok(path.symlink_metadata(), name);
-    let kind = stat.file_type();
-    let attributes = attributes(path);
-    let common = |kind: &str| {
-        let (mode, uid, gid) = (stat.mode() & 0o7777, stat.uid(), stat.gid());
-        format!("{kind}\t{mode:o}\t{uid}:{gid}\t{}.{:09}\t{attributes}", stat.mtime(), stat.mtime_nsec())
-    };
-    let what = if kind.is_file() {
-        if let Some(first) = first.get(&stat.ino()).filter(|_| stat.nlink() > 1) {
-            format!("{}\t{}\t{first}", common("same"), stat.len())
-        } else {
-            first.insert(stat.ino(), name.to_owned());
-            format!("{}\t{}\t{}", common("file"), stat.len(), hex(digest(&SHA256, &ok(fs::read(path), name)).as_ref()))
-        }
-    } else if kind.is_symlink() {
-        format!("{}\t{}", common("symlink"), shown(ok(fs::read_link(path), name).as_os_str().as_bytes()))
-    } else if kind.is_fifo() {
-        common("fifo")
-    } else if kind.is_dir() {
-        let entries = ok(fs::read_dir(path), name).map(|entry| ok(entry, name).file_name());
-        let mut names: Vec<_> = entries.collect();
-        names.sort();
-        for below in names {
-            let shown = shown(below.as_bytes());
-            let shown = if name.is_empty() { shown } else { format!("{name}/{shown}") };
-            look(&path.join(below), &shown, all, first);
-        }
-        common("directory")
-    } else {
-        return;
-    };
-    all.insert(name.to_owned(), what);
-}
-
-fn attributes(path: &Path) -> String {
-    let mut names = vec![0; 4096];
-    let Ok(length) = rustix::fs::llistxattr(path, names.as_mut_slice()) else { return "-".to_owned() };
-    let mut all = Vec::new();
-    for name in names[..length].split(|b| *b == 0).filter(|name| !name.is_empty()) {
-        if !name.starts_with(b"user.") && !name.starts_with(b"system.posix_acl_") {
-            continue;
-        }
-        let mut value = vec![0; 4096];
-        let length = ok(rustix::fs::lgetxattr(path, name, value.as_mut_slice()), "an attribute");
-        all.push(format!("{}={}", shown(name), hex(&value[..length])));
-    }
-    all.sort();
-    if all.is_empty() { "-".to_owned() } else { all.join(",") }
-}
-
-/// The first few names at which two trees differ.
-fn differences(expected: &BTreeMap<String, String>, found: &BTreeMap<String, String>) -> Vec<String> {
-    let names = expected.keys().chain(found.keys().filter(|name| !expected.contains_key(*name)));
-    let differ = names.filter(|name| expected.get(*name) != found.get(*name));
-    differ.take(5).map(|name| format!("{name:?}\n  {:?}\n  {:?}", expected.get(name), found.get(name))).collect()
 }
 
 fn id(seconds: u64, n: u64) -> Id {
@@ -677,6 +600,41 @@ impl App for Busy<'_> {
     fn go_on(&mut self) -> io::Result<bool> {
         self.held = None;
         Ok(true)
+    }
+}
+
+/// It keeps what it knows to itself until it ends.
+struct Keeps {
+    known: usize,
+    root: PathBuf,
+}
+
+impl App for Keeps {
+    fn ends(&self) -> bool {
+        true
+    }
+
+    fn stand_still(&mut self) -> io::Result<Instant> {
+        self.known += 1;
+        fs::write(self.root.join("known"), self.known.to_string())?;
+        Ok(Instant::now() + Duration::from_secs(60))
+    }
+
+    fn go_on(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+}
+
+#[test]
+fn an_app_that_ends_for_its_backup_does_so_every_time() {
+    let mut w = World::new(&["data"]);
+    ok(fs::write(w.disks[0].path.join("world"), Dice(9).bytes(3 * MIB)), "a file");
+    let mut app = Keeps { known: 0, root: w.disks[0].path.clone() };
+    for night in 1..=3 {
+        let done = ok(w.backup_with(None, &mut app), "a backup");
+        assert_eq!((done.whole, app.known), (true, night), "nobody else writes to it");
+        w.compare(&done.id, &w.trees());
+        w.now += DAY;
     }
 }
 

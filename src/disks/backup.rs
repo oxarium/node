@@ -67,6 +67,12 @@ pub struct Order<'a> {
 
 /// Who writes to the disks.
 pub trait App {
+    /// It does not wait but ends, and has things that it writes only then. So it ends for every backup,
+    /// also when nobody was seen to write.
+    fn ends(&self) -> bool {
+        false
+    }
+
     /// Nobody writes from now on. Until when, at most.
     fn stand_still(&mut self) -> io::Result<Instant>;
 
@@ -190,7 +196,8 @@ impl Run<'_> {
         for path in leftovers {
             fs::remove_file(path).map_err(|e| Error::disk("a draft", e))?;
         }
-        if !draft.changed {
+        let mut quiet = !draft.changed;
+        if quiet && !app.ends() {
             // Nobody wrote anything since the last backup.
             let moment = draft.moment;
             return match last {
@@ -201,8 +208,12 @@ impl Run<'_> {
         for _ in 0..TRIES {
             let mut before = u64::MAX;
             for _ in 1..PASSES {
+                if quiet {
+                    break;
+                }
                 draft = self.along(draft, None)?.ok_or(Error::Late)?;
-                if !draft.changed {
+                quiet = !draft.changed;
+                if quiet && !app.ends() {
                     // Nobody wrote anything since this look began.
                     let moment = draft.moment;
                     return self.store(draft, moment, true, Duration::ZERO);
@@ -226,6 +237,7 @@ impl Run<'_> {
                 Some(looked) if stood_still => return self.store(looked, moment, true, since.elapsed()),
                 _ => list,
             };
+            quiet = false;
         }
         // It writes more than can be read while it waits. What the last pass has seen is the backup.
         let moment = draft.moment;

@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 
 use super::backup::{self, App};
 use super::bucket::{Bucket, Limits};
+use super::list::DISK;
 use super::order::{Backup, Order, Outcome, Places, Reply, Say, Work};
 use super::pace::{Pace, Phase, Progress};
 use super::restore::{self, Restored};
 use super::set::Set;
-use super::summary::Summary;
+use super::summary::{Summary, TreeSummary};
 use super::{Disk, Error, clean};
 
 /// In a second: from the disks while the app runs, and to or from the storage, when nobody waits.
@@ -27,6 +28,8 @@ const AWAY: Duration = Duration::from_secs(600);
 /// How long it takes for an answer at most. It may have to end the app first. An agent that goes away
 /// is noticed at once.
 const ANSWER: Duration = Duration::from_secs(900);
+/// How many backups of a set the control plane hears of, the newest ones.
+const TOLD: usize = 200;
 
 /// Reads the order, does it, and writes what came of it.
 pub fn main() -> ExitCode {
@@ -70,11 +73,13 @@ fn run(order: &Order, places: &Places) -> Result<Value, Error> {
             Work::Backup(backup) => back_up(backup, &set, &disks, places, progress),
             Work::Restore(id) => {
                 let Restored { summary, left_out } = restore::run(&set, *id, &disks, &places.work, progress)?;
-                let trees: Vec<_> = summary.trees.iter().map(|tree| tree.name.as_str()).collect();
+                let back = |tree: &&TreeSummary| tree.kind == DISK && disks.iter().any(|disk| disk.name == tree.name);
+                let back: Vec<_> = summary.trees.iter().filter(back).collect();
                 Ok(json!({
-                    "backup_id": summary.id, "moment": written(summary.moment), "disks": trees,
-                    "files": summary.trees.iter().map(|tree| tree.files).sum::<u64>(),
-                    "bytes": summary.bytes, "left_out": left_out,
+                    "backup_id": summary.id, "moment": written(summary.moment),
+                    "disks": back.iter().map(|tree| tree.name.as_str()).collect::<Vec<_>>(),
+                    "files": back.iter().map(|tree| tree.files).sum::<u64>(),
+                    "bytes": back.iter().map(|tree| tree.bytes).sum::<u64>(), "left_out": left_out,
                 }))
             }
             Work::Check(id) => {
@@ -108,7 +113,7 @@ fn back_up(of: &Backup, set: &Set<'_>, disks: &[Disk], places: &Places, progress
         pace: Some(&pace),
         progress,
     };
-    let summary = backup::run(&order, set.store, &mut Agent::new(&places.agent))?;
+    let summary = backup::run(&order, set.store, &mut Agent::new(&places.agent, of.stop_app))?;
     progress.begin(Phase::Deleting, 0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let left = clean::run(set, of.keep, i64::try_from(now).unwrap_or(i64::MAX));
@@ -116,12 +121,15 @@ fn back_up(of: &Backup, set: &Set<'_>, disks: &[Disk], places: &Places, progress
     match left {
         Ok(left) => {
             let known = |of: Summary| {
+                let disks = of.trees.iter().filter(|tree| tree.kind == DISK).map(|tree| tree.name.as_str());
                 json!({
                     "id": of.id, "why": of.why, "moment": written(of.moment), "whole": of.whole,
-                    "bytes": of.bytes, "new_bytes": of.new_bytes, "deployment_id": of.deployment_id,
+                    "disks": disks.collect::<Vec<_>>(), "bytes": of.bytes, "new_bytes": of.new_bytes,
+                    "deployment_id": of.deployment_id,
                 })
             };
-            result["backups"] = left.backups.into_iter().map(known).collect();
+            let older = left.backups.len().saturating_sub(TOLD);
+            result["backups"] = left.backups.into_iter().skip(older).map(known).collect();
             result["stored_bytes"] = left.bytes.into();
         }
         Err(e) => {
@@ -172,12 +180,14 @@ fn say(to: &mut UnixStream, what: &Say) -> io::Result<()> {
 /// The agent, who can stop the app for a moment.
 struct Agent<'a> {
     socket: &'a Path,
+    /// The app ends for its backup.
+    ends: bool,
     line: Option<BufReader<UnixStream>>,
 }
 
 impl<'a> Agent<'a> {
-    fn new(socket: &'a Path) -> Self {
-        Self { socket, line: None }
+    fn new(socket: &'a Path, ends: bool) -> Self {
+        Self { socket, ends, line: None }
     }
 
     fn ask(&mut self, what: &Say) -> io::Result<Reply> {
@@ -196,6 +206,10 @@ impl<'a> Agent<'a> {
 }
 
 impl App for Agent<'_> {
+    fn ends(&self) -> bool {
+        self.ends
+    }
+
     fn stand_still(&mut self) -> io::Result<Instant> {
         let since = Instant::now();
         loop {

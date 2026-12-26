@@ -48,6 +48,12 @@ pub fn mem_available() -> Option<u64> {
     (available > 0).then_some(available)
 }
 
+/// `MemTotal` of the node, in bytes.
+pub fn mem_total() -> Option<u64> {
+    let (total, _) = parse_meminfo(&read_small(Path::new("/proc/meminfo"))?);
+    (total > 0).then_some(total)
+}
+
 fn read_small(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;

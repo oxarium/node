@@ -20,6 +20,7 @@ pub mod container;
 pub mod crash;
 pub mod crawl;
 pub mod cron;
+pub mod disks;
 pub mod files;
 pub mod idle;
 pub mod instance;

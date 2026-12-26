@@ -5,6 +5,8 @@
 //! never executed again, whatever the control plane lists. If the agent
 //! dies mid-operation, the `running` entry becomes `failed` (`interrupted`)
 //! at the next start instead of being retried: at most once, never twice.
+//! One whose work goes on without the agent stays `running`
+//! ([`crate::app::disks`]).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -37,13 +39,13 @@ pub struct OperationLog {
 }
 
 impl OperationLog {
-    /// Loads the log; interrupted operations are finalised as failed.
-    pub fn load(state: StateDir) -> io::Result<Self> {
+    /// Loads the log; interrupted operations are finalised as failed, but not those that go on.
+    pub fn load(state: StateDir, goes_on: impl Fn(&str) -> bool) -> io::Result<Self> {
         let entries: BTreeMap<String, Entry> = state.read_json_opt(&state.operations_path())?.unwrap_or_default();
         let mut log = Self { state, entries };
         let mut changed = false;
-        for entry in log.entries.values_mut() {
-            if entry.state == OperationState::Running {
+        for (id, entry) in &mut log.entries {
+            if entry.state == OperationState::Running && !goes_on(id) {
                 entry.state = OperationState::Failed;
                 entry.message = Some("interrupted: the agent restarted while the operation was running".to_owned());
                 entry.updated_at = OffsetDateTime::now_utc();
@@ -62,6 +64,10 @@ impl OperationLog {
 
     pub fn contains(&self, id: &str) -> bool {
         self.entries.contains_key(id)
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|entry| entry.state == OperationState::Running)
     }
 
     /// Records `running`; must succeed before the operation executes.
@@ -137,19 +143,22 @@ mod tests {
     fn interrupted_operations_are_never_rerun() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let state = StateDir::open(tmp.path().join("s")).unwrap_or_else(|e| panic!("{e}"));
-        let mut log = OperationLog::load(state.clone()).unwrap_or_else(|e| panic!("{e}"));
+        let mut log = OperationLog::load(state.clone(), |_| false).unwrap_or_else(|e| panic!("{e}"));
         log.begin("op-1").unwrap_or_else(|e| panic!("{e}"));
         log.begin("op-2").unwrap_or_else(|e| panic!("{e}"));
+        log.begin("op-3").unwrap_or_else(|e| panic!("{e}"));
         log.finish("op-2", true, None, serde_json::json!({})).unwrap_or_else(|e| panic!("{e}"));
         drop(log);
 
-        // "Crash" and reload: op-1 was running.
-        let log = OperationLog::load(state).unwrap_or_else(|e| panic!("{e}"));
+        // "Crash" and reload: op-1 was running, and op-3 still is.
+        let log = OperationLog::load(state, |id| id == "op-3").unwrap_or_else(|e| panic!("{e}"));
         assert!(log.contains("op-1") && log.contains("op-2"));
+        assert_eq!(["op-1", "op-2", "op-3"].map(|id| log.is_running(id)), [false, false, true]);
         let reports = log.reports(&["op-1".to_owned(), "op-2".to_owned()]);
-        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.len(), 3);
         assert_eq!(reports[0].state, OperationState::Failed);
         assert!(reports[0].message.as_deref().is_some_and(|m| m.starts_with("interrupted")));
         assert_eq!(reports[1].state, OperationState::Succeeded);
+        assert_eq!(reports[2].state, OperationState::Running);
     }
 }

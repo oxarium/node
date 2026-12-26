@@ -487,6 +487,14 @@ pub struct OperationReport {
     pub result: serde_json::Value,
 }
 
+/// How far an operation on the disks of an app is (app-backups.md "Server agent").
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DisksReport {
+    pub operation_id: String,
+    #[serde(flatten)]
+    pub point: crate::disks::pace::Point,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WireguardReport {
     pub public_key: String,
@@ -502,6 +510,9 @@ pub struct Report {
     pub operations: Vec<OperationReport>,
     pub wireguard: WireguardReport,
     pub volumes: Vec<VolumeReport>,
+    /// The operations on the disks of apps that are being done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DisksReport>,
     /// Ids of log chunks uploaded since the last accepted report.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log_chunks: Vec<String>,
