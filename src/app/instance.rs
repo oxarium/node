@@ -193,6 +193,10 @@ struct Persisted {
     oneoff_done: Option<u64>,
     last_exit: Option<LastExit>,
     exit_code: Option<u32>,
+    /// What the container of a service ran that has come to its end ([`Restart::OnFailure`]).
+    ended: Option<String>,
+    /// The agent itself has told such a service to end: that is not its end.
+    told: bool,
     #[serde(with = "time::serde::rfc3339::option")]
     last_active_at: Option<OffsetDateTime>,
     /// Failure times (unix seconds) of the crash-loop window.
@@ -1127,6 +1131,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 if restarted {
                     self.persisted.restarts = self.persisted.restarts.saturating_add(1);
                 }
+                let told = std::mem::take(&mut self.persisted.told);
+                let ended = self.persisted.ended.take().is_some();
                 self.setup_backoff.reset();
                 self.task_started = began;
                 self.last_inspect = Instant::now();
@@ -1143,7 +1149,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.set(Phase::Starting, None);
                 tracing::info!(instance = %self.id, container = %c.id, pid, wake, "app instance started");
                 self.ctx.logs.system(&self.id, if wake { "woke" } else { "started" });
-                if restarted {
+                if restarted || told || ended {
                     self.save().await;
                 }
                 true
@@ -1287,6 +1293,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
             return;
         }
+        if self.has_ended(d, app) {
+            if self.phase != Phase::Stopped {
+                self.set(Phase::Stopped, None);
+            }
+            return;
+        }
         match self.phase {
             Phase::Running => self.supervise(d, app).await,
             Phase::Starting => self.await_ready(d, app).await,
@@ -1320,7 +1332,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.inspect_due(INSPECT_STARTING)
             && let Some(code) = self.task_exit().await
         {
-            self.service_exited(code).await;
+            self.service_exited(app, code).await;
             return;
         }
         let now = Instant::now();
@@ -1422,7 +1434,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.inspect_due(INSPECT_RUNNING)
             && let Some(code) = self.task_exit().await
         {
-            self.service_exited(code).await;
+            self.service_exited(app, code).await;
             return;
         }
         let now = Instant::now();
@@ -1546,6 +1558,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.set(Phase::Dozing, None);
         self.publish();
         self.ctx.pressure.remove(&self.id);
+        self.about_to_end(app).await;
         let began = Instant::now();
         match self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await {
             Ok(()) => {
@@ -1572,12 +1585,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// that the task could not be ended; the next start tries again
     /// ([`Self::start`]).
     async fn stop_task(&mut self, app: &AppSpec) -> Result<(), String> {
+        self.about_to_end(app).await;
         let Some(c) = &self.container else { return Ok(()) };
         let _moving = self.moving().await;
         self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await.map_err(|e| {
             tracing::warn!(instance = %self.id, error = %e, "cannot stop the task");
             format!("the task could not be ended: {e}")
         })
+    }
+
+    /// Before the agent ends a task of a service that may come to an end. It is written down: whoever finds the task
+    /// ended, a later agent too, must not take that for its end.
+    async fn about_to_end(&mut self, app: &AppSpec) {
+        if app.restart == Restart::OnFailure && !self.persisted.told {
+            self.persisted.told = true;
+            self.save().await;
+        }
+    }
+
+    /// Whether it has come to its end, and is still to run what it ran then.
+    fn has_ended(&self, d: &AppDesired, app: &AppSpec) -> bool {
+        let ended = self.persisted.ended.as_deref();
+        app.restart == Restart::OnFailure && ended.is_some_and(|hash| run_hash_matches(hash, &d.spec))
     }
 
     /// The crawl rule ([`crawl`]), when a look is due: `true` when the task
@@ -1616,10 +1645,25 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
-    async fn service_exited(&mut self, code: Option<u32>) {
+    async fn service_exited(&mut self, app: &AppSpec, code: Option<u32>) {
         let last = self.record_exit(code).await;
         if last == Some(LastExit::Oom) {
             tracing::warn!(instance = %self.id, "app instance was killed for exceeding its memory limit");
+        }
+        if last.is_none()
+            && app.restart == Restart::OnFailure
+            && !self.persisted.told
+            && let Some(c) = &self.container
+        {
+            tracing::info!(instance = %self.id, "app instance has come to its end");
+            self.persisted.ended = Some(c.hash.clone());
+            self.persisted.failures.clear();
+            self.crash.reset();
+            self.crash_latched = None;
+            self.clear_running();
+            self.set(Phase::Stopped, None);
+            self.save().await;
+            return;
         }
         self.failure(describe_exit(last, code)).await;
     }
@@ -2051,6 +2095,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 let Some(c) = self.container.clone() else { return Err("instance_not_running".to_owned()) };
                 tracing::info!(instance = %self.id, "restarting app instance (operation)");
+                self.about_to_end(&app).await;
                 let moving = self.moving().await;
                 let stopped = self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await;
                 drop(moving);
@@ -2109,6 +2154,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.set(Phase::Stopping, None);
             self.publish();
             tracing::info!(instance = %self.id, "stopping app instance (desired state: stopped)");
+            self.about_to_end(app).await;
             let _moving = self.moving().await;
             if let Err(e) = self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await {
                 tracing::warn!(instance = %self.id, error = %e, "cannot stop the instance; retrying");

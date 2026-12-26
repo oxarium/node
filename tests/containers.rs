@@ -9,6 +9,7 @@
 //! - files that come with the spec are the container's user's to read and nobody's to change;
 //! - a health command runs as the container does, and one that does not end, or prints without
 //!   end, costs the node nothing;
+//! - a service that may come to an end is started again until it has, and then by no agent;
 //! - the services of a stack talk to each other by name, and no other stack does;
 //! - the disks of an app that writes all the time are saved as they were at one moment, by a program
 //!   that has them and little else of the node, and come back on others.
@@ -489,6 +490,25 @@ async fn a_health_command_tells_when_an_app_is_ready() {
     assert_eq!(asked, "asked\nasked\n");
     assert!(pids.0.is_some() && pids.1.is_some());
     assert_eq!((node.pid(1).await, node.pid(5).await), pids);
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn a_service_that_may_end_is_started_again_until_it_has() {
+    let mut node = Node::start().await;
+    // The first try fails.
+    let work = "echo try >> /data/tries; [ $(wc -l < /data/tries) -ge 2 ]";
+    let extra = json!({ "command": ["/bin/sh", "-c", work], "restart": "on_failure", "volumes": [volume(1, "/data")] });
+    node.set(vec![app(1, 1, BUSYBOX, &extra)]);
+    let ended = |node: &Node| node.reported("instances", &id("aaaa", 1)).filter(|i| i["state"] == "stopped");
+    let i = node.until("it has ended", 120, || ended(&node)).await;
+    assert_eq!((&i["app"]["exit_code"], &i["restarts"], &i["message"]), (&json!(0), &json!(1), &Value::Null), "{i}");
+
+    node.restart().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(ended(&node).is_some() && node.pid(1).await.is_none());
+    assert_eq!(ok(std::fs::read_to_string(node.data(1).join("tries")), "its tries"), "try\ntry\n");
     node.end().await;
 }
 

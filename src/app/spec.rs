@@ -50,6 +50,8 @@ pub enum Restart {
     /// A service: restarted whenever it exits.
     #[default]
     Always,
+    /// A service that may come to an end: exit code 0 is one, and after any other it is restarted.
+    OnFailure,
     /// A one-off: runs once per generation, then reports its exit code.
     Never,
 }
@@ -264,8 +266,9 @@ pub fn parse_app_fields(
     };
     let restart = match raw.restart.as_deref() {
         None | Some("always") => Restart::Always,
+        Some("on_failure") => Restart::OnFailure,
         Some("never") => Restart::Never,
-        Some(_) => return Err(invalid("restart must be always or never")),
+        Some(_) => return Err(invalid("restart must be always, on_failure or never")),
     };
     let stop_grace_s = match raw.stop_grace_s {
         Some(v) => range("stop_grace_s", v, 1, MAX_STOP_GRACE_S)?,
@@ -446,6 +449,7 @@ pub fn run_hash(spec: &ContainerSpec) -> String {
         h.update([u8::from(p.protocol == Protocol::Udp)]);
     }
     put(&mut h, spec.sandbox.as_str().as_bytes());
+    // What happens after an exit is no reason for a new container.
     let restart = spec.app.as_ref().map_or(Restart::Always, |a| a.restart);
     h.update([u8::from(restart == Restart::Never)]);
     if let Some(build) = spec.app.as_ref().and_then(|a| a.build.as_ref()) {
@@ -588,9 +592,17 @@ pub mod tests {
         let app = parse(&cron).app.unwrap_or_else(|| panic!("not an app"));
         assert_eq!(app.cron.as_ref().map(|c| c.timeout_s), Some(DEFAULT_CRON_TIMEOUT_S));
         assert!(app.runs_to_completion());
-        let mut once = plain;
+        let mut once = plain.clone();
         once["restart"] = json!("never");
-        assert!(parse(&once).app.is_some_and(|a| a.runs_to_completion()));
+        let once = parse(&once);
+        assert!(once.app.as_ref().is_some_and(|a| a.runs_to_completion()));
+        let mut seeder = plain;
+        seeder["restart"] = json!("on_failure");
+        let seeder = parse(&seeder);
+        assert!(seeder.app.as_ref().is_some_and(|a| a.restart == Restart::OnFailure && !a.runs_to_completion()));
+        // Only a one-off needs a container of its own.
+        assert_eq!(run_hash(&seeder), run_hash(&parse(&one)));
+        assert_ne!(run_hash(&seeder), run_hash(&once));
     }
 
     #[test]

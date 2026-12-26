@@ -1,8 +1,9 @@
 //! App instance supervision against in-memory runtime and network
 //! drivers: start with secrets and pull credentials, hosts updated in
 //! place, replacement only for what needs a new container, crash backoff
-//! and crash loops, OOM, one-offs, health checks, sleep and wake, the
-//! memory-pressure rule, cron runs, stop and removal.
+//! and crash loops, OOM, one-offs, services that may come to an end, health
+//! checks, sleep and wake, the memory-pressure rule, cron runs, stop and
+//! removal.
 
 mod common;
 
@@ -646,6 +647,95 @@ async fn a_one_off_reports_its_exit_code_and_runs_once_per_generation() {
     tokio::time::sleep(Duration::from_secs(60)).await;
     let (_, c) = w.runtime.container(ID).unwrap_or_else(|| panic!("no container"));
     assert_eq!(c.starts, 1);
+}
+
+/// Something that fills a database, say: it is started again until it has done its work, and then never.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_may_end_runs_until_it_has() {
+    let w = World::plain();
+    let address = Ipv4Addr::new(10, 96, 7, 26);
+    let seeder = spec(json!({ "restart": "on_failure" }));
+    let starts = || w.runtime.container(ID).map(|(_, c)| c.starts);
+    let s = w.start(ID, address, 1, &seeder);
+    let cid = container_id(&running(&s).await);
+    // The database does not answer yet.
+    w.exit(&cid, 1);
+    until(&s, "restarting", |v| v.phase == Phase::Restarting).await;
+    assert_eq!(running(&s).await.restarts, 1);
+    // The server goes down before the work is done.
+    s.task.abort();
+    let _ = s.task.await;
+    w.runtime.delete_task(&cid).await.unwrap_or_else(|e| panic!("{e}"));
+    let s = w.adopt(ID, address, 1, &seeder).await;
+    running(&s).await;
+    w.exit(&cid, 0);
+    let v = until(&s, "its end", |v| v.phase == Phase::Stopped).await;
+    assert_eq!((v.state, v.report.exit_code, v.report.last_exit), (InstanceState::Stopped, Some(0), None));
+    assert_eq!((v.message, v.healthy, v.restarts), (None, None, 1));
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(starts(), Some(3));
+    assert_eq!(op(&s, AppOp::Restart).await, Err("instance_not_running".to_owned()));
+
+    // Neither another agent nor the server's next start begins it again, nor a generation that needs no new container.
+    s.task.abort();
+    let s = w.adopt(ID, address, 1, &seeder).await;
+    until(&s, "still at its end", |v| v.phase == Phase::Stopped && v.report.exit_code == Some(0)).await;
+    s.desired.send_replace(Some(desired(2, &seeder)));
+    until(&s, "the same again", |v| v.generation == 2 && v.phase == Phase::Stopped).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(starts(), Some(3));
+
+    // The next version has work to do, and ends while no agent looks.
+    let mut next = seeder.clone();
+    next.env.insert("VERSION".to_owned(), "2".to_owned());
+    s.desired.send_replace(Some(desired(3, &next)));
+    let v = until(&s, "the next version", |v| v.generation == 3 && v.phase == Phase::Running).await;
+    s.task.abort();
+    let _ = s.task.await;
+    w.exit(&container_id(&v), 0);
+    let s = w.adopt(ID, address, 3, &next).await;
+    until(&s, "its end again", |v| v.phase == Phase::Stopped && v.report.exit_code == Some(0)).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(starts(), Some(1));
+
+    // Whoever wants it to run all the time gets that.
+    next = spec(json!({}));
+    next.env.insert("VERSION".to_owned(), "2".to_owned());
+    s.desired.send_replace(Some(desired(4, &next)));
+    until(&s, "it runs", |v| v.generation == 4 && v.phase == Phase::Running).await;
+}
+
+/// The agent ends such a service for a backup, for a restart, or to save memory. Many programs leave with code 0 then.
+#[tokio::test(start_paused = true)]
+async fn what_the_agent_ends_has_not_come_to_its_end() {
+    const VOLUME: &str = "0193cccc-0000-7000-8000-0000000000ac";
+    let w = World::plain();
+    let worker = spec(json!({ "restart": "on_failure", "volumes": [{ "id": VOLUME, "path": "/data" }] }));
+    let s = w.start(ID, LOCAL, 1, &worker);
+    let cid = container_id(&running(&s).await);
+    let rest = w.ctx.volume_locks.rest(vec![VOLUME.to_owned()]);
+    until(&s, "it rests", |v| v.phase == Phase::Pending).await;
+    drop(rest);
+    assert_eq!(running(&s).await.restarts, 0);
+
+    // It takes longer to end than the agent waits.
+    w.runtime.refuse_stops(1);
+    assert!(op(&s, AppOp::Restart).await.is_err());
+    w.exit(&cid, 0);
+    until(&s, "it is started again", |v| v.phase == Phase::Restarting).await;
+    assert_eq!(running(&s).await.restarts, 1);
+    // And so long that another agent finds it ended.
+    w.runtime.refuse_stops(1);
+    assert!(op(&s, AppOp::Restart).await.is_err());
+    s.task.abort();
+    let _ = s.task.await;
+    w.exit(&cid, 0);
+    let s = w.adopt(ID, LOCAL, 1, &worker).await;
+    until(&s, "it is started again", |v| v.phase == Phase::Restarting).await;
+    running(&s).await;
+
+    w.exit(&cid, 0);
+    until(&s, "its end", |v| v.phase == Phase::Stopped).await;
 }
 
 #[tokio::test]
