@@ -1,0 +1,29 @@
+name: red
+on:
+  push:
+    branches: [bench/rc43-red]
+permissions:
+  contents: read
+env:
+  RUST_VERSION: "1.100.1"
+jobs:
+  red:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: PostgreSQL 18 (binaries only, no cluster)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg /etc/postgresql-common/createcluster.d
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/no-main.conf >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql-18
+      - name: The new tests without the repair
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
+        run: cargo test --locked --test agent -- --ignored --test-threads=1 a_copy_
