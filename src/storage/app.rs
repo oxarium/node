@@ -24,7 +24,7 @@ use nix::sys::stat::{Mode, fchmod, fstat, mkdirat};
 use nix::sys::statvfs::fstatvfs;
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, linkat, syncfs, unlinkat};
 
-use super::{disk_reserve, tree};
+use super::{META_FILE, VolumeMeta, disk_reserve, read_meta, tree};
 
 const DATA: &CStr = c"data";
 const COPYING: &CStr = c"copying";
@@ -33,6 +33,46 @@ const COPIED: &CStr = c"copied";
 /// What a container mounts of a volume.
 pub fn data_dir(volume: &Path) -> PathBuf {
     volume.join("data")
+}
+
+/// Makes a volume ready to be filled from a backup: `data/` is there and holds nothing. What an
+/// earlier try left goes; what an app wrote does not, and is a refusal. No container gets the volume
+/// before [`end_restore`]. For a volume that has its `volume.json` already.
+pub fn begin_restore(volume: &Path) -> io::Result<()> {
+    let meta = read_meta(volume);
+    let directory = tree::open_dir(volume)?;
+    let data = match tree::open_child(&directory, DATA) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        data => Some(data?),
+    };
+    if !meta.app || !meta.restoring && data.is_some_and(|data| !tree::is_empty(&data).unwrap_or(false)) {
+        return Err(io::ErrorKind::DirectoryNotEmpty.into());
+    }
+    set_restoring(volume, meta, true)?;
+    for name in [DATA, COPYING, COPIED] {
+        tree::remove(&directory, name)?;
+    }
+    // Its owner and mode are in the backup.
+    mkdirat(&directory, DATA, Mode::S_IRWXU)?;
+    Ok(())
+}
+
+/// Everything is back: containers may have the volume. `filled`: the backup has it. If not, it is as
+/// one that was made just now.
+pub fn end_restore(volume: &Path, filled: bool) -> io::Result<()> {
+    let meta = read_meta(volume);
+    if meta.restoring && !filled {
+        tree::remove(&tree::open_dir(volume)?, DATA)?;
+    }
+    set_restoring(volume, meta, false)
+}
+
+fn set_restoring(volume: &Path, meta: VolumeMeta, restoring: bool) -> io::Result<()> {
+    if meta.restoring == restoring {
+        return Ok(());
+    }
+    let meta = serde_json::to_vec(&VolumeMeta { restoring, ..meta })?;
+    crate::state::write_atomic(&volume.join(META_FILE), &meta)
 }
 
 /// Makes a volume ready for a container. `image` is the directory that the container's image has
@@ -163,7 +203,8 @@ mod tests {
         fn fill(&self, with_image: bool) {
             let image = with_image.then(|| ok(tree::open_dir(&self.image)));
             ok(fill(&self.volume, image.as_ref(), self.owner));
-            assert_eq!(names(&self.volume), ["data"], "nothing is left beside the data");
+            let left: Vec<_> = names(&self.volume).into_iter().filter(|name| name != "volume.json").collect();
+            assert_eq!(left, ["data"], "nothing is left beside the data");
         }
 
         fn mode(&self) -> u32 {
@@ -239,6 +280,37 @@ mod tests {
         assert_eq!(names(&w.data.join("wp-content")), ["mine"]);
         assert_eq!(ok(fs::read_to_string(w.data.join("index.php"))), "mine");
         assert_eq!(w.mode(), 0o1777);
+    }
+
+    #[test]
+    fn a_volume_is_filled_from_a_backup_before_a_container_gets_it() {
+        let w = world();
+        let app = VolumeMeta { app: true, ..Default::default() };
+        let claim = || crate::storage::write_meta(&w.volume, &app).map_err(|e| e.0);
+        ok(claim());
+        ok(begin_restore(&w.volume));
+        assert_eq!((names(&w.data).len(), w.mode()), (0, 0o700));
+        assert!(claim().is_err_and(|e| e.contains("backup")));
+        // The agent ended meanwhile. What came back of the files is not all, and goes.
+        ok(fs::write(w.data.join("half"), "half"));
+        ok(begin_restore(&w.volume));
+        assert_eq!(names(&w.data).len(), 0);
+        ok(fs::write(w.data.join("whole"), "whole"));
+        ok(end_restore(&w.volume, true));
+        ok(end_restore(&w.volume, false));
+        ok(claim());
+        // The app's now, and nobody's to replace.
+        let refused = begin_restore(&w.volume).map_err(|e| e.kind());
+        assert_eq!(refused, Err(io::ErrorKind::DirectoryNotEmpty));
+        assert_eq!(names(&w.data), ["whole"]);
+        ok(claim());
+        // One that the backup does not have begins as any other.
+        let w = world();
+        ok(crate::storage::write_meta(&w.volume, &app));
+        ok(begin_restore(&w.volume));
+        ok(end_restore(&w.volume, false));
+        w.fill(true);
+        w.is_filled();
     }
 
     #[test]

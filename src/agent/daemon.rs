@@ -22,6 +22,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -34,6 +35,7 @@ use tokio::time::Instant;
 use super::AgentError;
 use super::kept::Kept;
 use super::status::{self, LocalStatus};
+use crate::app::still::let_go_on;
 use crate::backoff::Backoff;
 use crate::config::Config;
 use crate::config::StorageKind;
@@ -57,6 +59,7 @@ use crate::tls::NodeCertResolver;
 use crate::validate::{self, DesiredState};
 use crate::wake::Registry;
 
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const VOLUME_USAGE_INTERVAL: Duration = Duration::from_secs(60);
@@ -253,6 +256,8 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
             state.node_path().display()
         )));
     }
+    // An agent that ended while an app stood still for its backup has left it so.
+    let_go_on(&Path::new(CGROUP_ROOT).join("oxarium"));
     prepare_dirs(&config)?;
     let wg_text = state.read_limited(&state.wireguard_key_path(), 4096).map_err(state_err("WireGuard key"))?;
     let wg = WireguardKey::from_base64(String::from_utf8_lossy(&wg_text).trim())
@@ -266,10 +271,11 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         log_dir: config.log_dir.clone(),
         run_dir: config.run_dir.clone(),
         shim_search_path: config.shim_search_path.clone(),
-        cgroup_root: "/sys/fs/cgroup".into(),
+        cgroup_root: CGROUP_ROOT.into(),
         insecure_registries: config.insecure_registries.clone(),
         registry_hosts_dir: config.registry_hosts_dir.clone(),
         direct_runc: config.direct_runc.clone(),
+        program: std::env::current_exe().map_err(|e| AgentError::Runtime(format!("the agent's own program: {e}")))?,
     })
     .map_err(|e| AgentError::Runtime(e.to_string()))?;
     let unit = Systemd::new(&config.containerd_unit)
@@ -635,6 +641,7 @@ async fn report_loop<N: NetworkDriver>(
             wireguard: WireguardReport { public_key: mesh.public_key, peers_up: mesh.peers_up },
             volumes: status.volumes,
             prefetch: status.prefetch,
+            disks: status.disks,
             // Uploaded chunks are confirmed here; they leave the node when
             // this report is accepted.
             log_chunks: log_chunks.uploaded(MAX_CONFIRMED_CHUNKS),

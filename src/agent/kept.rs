@@ -1,7 +1,8 @@
 //! The desired state on disk (`desired.json`), by which a server goes on without its control
-//! plane. It is the document as it came, but for what the files of apps hold
-//! (`spec.files[].content`): that is sealed with a key made from the node's own, so that a copy of
-//! this file alone does not tell it.
+//! plane. It is the document as it came, but for two things. What the files of apps hold
+//! (`spec.files[].content`) is sealed with a key made from the node's own, so that a copy of this
+//! file alone does not tell it. And the operations on the disks of apps are not in it: they carry
+//! the keys to an app's backups, and none begins without the control plane.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -67,12 +68,14 @@ impl Kept {
     }
 }
 
-/// The document with the content of its files put through `with` (`None`: as it is). `None`: it
-/// has no files. Only instances with files are looked into; the rest is long, and stays as it is.
+/// The document with the content of its files put through `with` (`None`: as it is), and without the
+/// operations on disks. `None`: it has neither. Only instances with files are looked into; the rest is
+/// long, and stays as it is.
 fn change(document: &[u8], with: impl Fn(&str) -> io::Result<Option<String>>) -> io::Result<Option<Vec<u8>>> {
     const FILES: &str = "\"files\"";
+    const DISKS: &str = "\"disks.";
     let text = std::str::from_utf8(document).map_err(io::Error::other)?;
-    if !text.contains(FILES) {
+    if !text.contains(FILES) && !text.contains(DISKS) {
         return Ok(None);
     }
     let top: BTreeMap<String, &RawValue> = serde_json::from_str(text)?;
@@ -81,6 +84,12 @@ fn change(document: &[u8], with: impl Fn(&str) -> io::Result<Option<String>>) ->
         out.push(if i == 0 { b'{' } else { b',' });
         serde_json::to_writer(&mut out, name)?;
         out.push(b':');
+        if name == "operations" && value.get().contains(DISKS) {
+            let mut entries: Vec<Value> = serde_json::from_str(value.get())?;
+            entries.retain(|entry| !entry["kind"].as_str().is_some_and(|kind| kind.starts_with("disks.")));
+            serde_json::to_writer(&mut out, &entries)?;
+            continue;
+        }
         if name != "instances" {
             out.extend_from_slice(value.get().as_bytes());
             continue;
@@ -180,6 +189,19 @@ mod tests {
             read["instances"][1]["spec"]["files"],
             json!([{ "path": "/a", "content": SEALED }, 7, { "content": 7 }])
         );
+    }
+
+    #[test]
+    fn the_keys_to_backups_are_not_on_disk() {
+        let dir = ok(tempfile::tempdir());
+        let kept = kept(&dir, "key");
+        let other = json!({ "id": "1", "kind": "image.prune", "params": { "keep": ["disks.backup"] } });
+        let backup = json!({ "id": "2", "kind": "disks.backup", "params": { "encryption_key": "hunter2" } });
+        let state = json!({ "generation": 7, "instances": [], "operations": [other, backup] });
+        ok(kept.write(&ok(serde_json::to_vec(&state))));
+        assert!(!on_disk(&kept).contains("hunter2"));
+        let read: Value = ok(serde_json::from_slice(&ok(kept.read())));
+        assert_eq!(read, json!({ "generation": 7, "instances": [], "operations": [other] }));
     }
 
     #[test]

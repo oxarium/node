@@ -24,9 +24,21 @@ Exit codes: 0 ok, 1 failure, 2 usage, 3 node revoked (credentials wiped).
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Join { server: String, token: String, ca_pin: String, overrides: Overrides },
-    Run { overrides: Overrides },
-    Status { json: bool, overrides: Overrides },
+    Join {
+        server: String,
+        token: String,
+        ca_pin: String,
+        overrides: Overrides,
+    },
+    Run {
+        overrides: Overrides,
+    },
+    Status {
+        json: bool,
+        overrides: Overrides,
+    },
+    /// A backup, a restore or a check of an app's disks: the agent starts it, nobody else needs it.
+    Disks,
     Version,
     Help,
 }
@@ -93,6 +105,7 @@ pub fn parse(args: &[String], env_token: Option<String>) -> Result<Command, Stri
         }
         "run" => Ok(Command::Run { overrides }),
         "status" => Ok(Command::Status { json, overrides }),
+        "disks" => Ok(Command::Disks),
         "version" | "--version" | "-V" => Ok(Command::Version),
         "help" | "--help" | "-h" => Ok(Command::Help),
         other => Err(format!("unknown command {other:?}")),
@@ -126,6 +139,8 @@ mod tests {
         assert!(parse(&args(&["join", "--server"]), None).is_err());
         assert_eq!(parse(&[], None), Ok(Command::Help));
         assert_eq!(parse(&args(&["version"]), None), Ok(Command::Version));
+        assert_eq!(parse(&args(&["disks"]), None), Ok(Command::Disks));
+        assert!(parse(&args(&["disks", "all"]), None).is_err());
         assert!(matches!(parse(&args(&["status", "--json"]), None), Ok(Command::Status { json: true, .. })));
     }
 }

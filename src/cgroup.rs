@@ -108,9 +108,12 @@ pub fn cpu_weight(cpu_millis: u32, router: bool) -> u64 {
 /// the weight itself. A failure is a warning: the task runs with weight 100.
 pub fn set_cpu_weight(cgroup_dir: Option<&Path>, cpu_millis: u32, router: bool) {
     let Some(dir) = cgroup_dir else { return };
-    let weight = cpu_weight(cpu_millis, router);
-    if let Err(e) = std::fs::write(dir.join("cpu.weight"), weight.to_string()) {
-        tracing::warn!(cgroup = %dir.display(), weight, error = %e, "cannot set the CPU weight of a task");
+    write_cpu_weight(dir, cpu_weight(cpu_millis, router));
+}
+
+pub fn write_cpu_weight(cgroup_dir: &Path, weight: u64) {
+    if let Err(e) = std::fs::write(cgroup_dir.join("cpu.weight"), weight.to_string()) {
+        tracing::warn!(cgroup = %cgroup_dir.display(), weight, error = %e, "cannot set the CPU weight of a task");
     }
 }
 
@@ -199,6 +202,32 @@ pub fn kill_all(cgroup_dir: &Path) -> std::io::Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Lets no process of the cgroup and of the cgroups below it run any more, or lets them go on
+/// (`cgroup.freeze`). One that is gone has none.
+pub fn freeze(cgroup_dir: &Path, frozen: bool) -> std::io::Result<()> {
+    match std::fs::write(cgroup_dir.join("cgroup.freeze"), if frozen { "1" } else { "0" }) {
+        Err(e) if is_gone(&e) => Ok(()),
+        written => written,
+    }
+}
+
+/// Whether the cgroup is to be frozen. The processes stop a little later ([`is_frozen`]).
+pub fn wants_frozen(cgroup_dir: &Path) -> bool {
+    std::fs::read_to_string(cgroup_dir.join("cgroup.freeze")).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Whether every process of the cgroup has stopped, or it has none.
+pub fn is_frozen(cgroup_dir: &Path) -> bool {
+    match std::fs::read_to_string(cgroup_dir.join("cgroup.events")) {
+        Ok(events) => field(&events, "frozen") == Some(1) || field(&events, "populated") == Some(0),
+        Err(e) => is_gone(&e),
+    }
+}
+
+fn is_gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(nix::errno::Errno::ENODEV as i32)
 }
 
 /// The processes of the cgroup and of the cgroups below it.

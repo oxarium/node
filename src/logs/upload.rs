@@ -126,21 +126,7 @@ impl Uploader {
     fn client(&self) -> Result<&PutClient, PutError> {
         self.client
             .get_or_init(|| {
-                let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-                let tls = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-                    .map_err(|e| e.to_string())?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                let mut http = HttpConnector::new();
-                http.enforce_http(false);
-                http.set_connect_timeout(Some(Duration::from_secs(10)));
-                http.set_nodelay(true);
-                let connector = hyper_rustls::HttpsConnectorBuilder::new()
-                    .with_tls_config(tls)
-                    .https_or_http()
-                    .enable_http1()
-                    .wrap_connector(http);
+                let connector = crate::tls::web_connector().map_err(|e| e.to_string())?;
                 Ok(Client::builder(TokioExecutor::new())
                     .pool_idle_timeout(Duration::from_secs(15))
                     .pool_max_idle_per_host(1)

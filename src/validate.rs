@@ -1096,6 +1096,8 @@ pub enum OperationKind {
     ImagePrune {
         keep: Vec<String>,
     },
+    /// Saves, restores or checks an app's disks ([`crate::disks`]).
+    Disks(Box<crate::disks::order::Order>),
     /// Reported `failed` (`unsupported_operation`), never run.
     Unsupported(String),
     /// Known kind with bad parameters: reported `failed`, never run.
@@ -1578,6 +1580,10 @@ pub fn parse_operation_kind(kind: &str, params: &serde_json::Value) -> Operation
         }
         "volume.delete" => match uuid_param(params, "volume_id", &[]) {
             Ok(volume_id) => OperationKind::VolumeDelete { volume_id },
+            Err(e) => OperationKind::Invalid(e),
+        },
+        "disks.backup" | "disks.restore" | "disks.check" => match crate::disks::order::Order::parse(kind, params) {
+            Ok(order) => OperationKind::Disks(Box::new(order)),
             Err(e) => OperationKind::Invalid(e),
         },
         other => OperationKind::Unsupported(truncate(other, 64)),

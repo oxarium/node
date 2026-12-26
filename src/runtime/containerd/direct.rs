@@ -1,4 +1,5 @@
-//! Containers run by runc directly, without a containerd shim.
+//! Containers run by runc directly, without a containerd shim: the routers, and the agent's own helpers
+//! ([`crate::runtime::Helper`]).
 //!
 //! Each task of the runc shim is a resident Go process: about 10 MiB, 3.5 of
 //! them its own. Host-network system workloads (the routers: one per node,
@@ -12,6 +13,7 @@
 //!   `<run_dir>/runc` (both on tmpfs, like containerd's own state).
 //! * The root filesystem is the container's snapshot, mounted on the
 //!   bundle's `rootfs` by the agent and unmounted when the task is deleted.
+//!   A helper has an empty one.
 //! * stdout and stderr go to the log collector's files, as under the shim.
 //! * Exits: the task is no child of the agent (runc detaches it), so its
 //!   exit status is not known; a watcher checks the pids of the running
@@ -65,6 +67,23 @@ pub enum Launcher {
     /// that. This lends the agent no power it lacks: it drives containerd,
     /// which runs anything as root.
     Systemd(PathBuf),
+}
+
+/// The files that a task reads from and writes to.
+#[derive(Clone, Copy)]
+pub struct Streams<'a> {
+    pub stdin: Option<&'a Path>,
+    /// Both are appended to.
+    pub stdout: &'a Path,
+    pub stderr: &'a Path,
+}
+
+impl Launcher {
+    /// For an agent that was not told: through systemd where it runs the server.
+    pub fn found() -> Self {
+        // As `sd_booted` finds out.
+        if Path::new("/run/systemd/system").is_dir() { Self::Systemd("systemd-run".into()) } else { Self::Agent }
+    }
 }
 
 pub struct Direct {
@@ -180,10 +199,18 @@ fn mount_rootfs(mounts: &[Mount], target: &Path) -> io::Result<()> {
 
 /// Whether something is mounted exactly on `path` (`/proc/self/mountinfo`).
 fn is_mount_point(path: &Path) -> bool {
-    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return false };
-    let wanted = path.to_string_lossy();
+    mount_points().any(|at| at == path)
+}
+
+/// Whether something is mounted on `path` or below it.
+fn has_mounts(path: &Path) -> bool {
+    mount_points().any(|at| at.starts_with(path))
+}
+
+fn mount_points() -> impl Iterator<Item = PathBuf> {
+    let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     // Field 5 is the mount point (octal escapes for spaces; our paths have none).
-    info.lines().any(|line| line.split(' ').nth(4) == Some(wanted.as_ref()))
+    info.lines().filter_map(|line| line.split(' ').nth(4)).map(PathBuf::from).collect::<Vec<_>>().into_iter()
 }
 
 fn tail(bytes: &[u8]) -> String {
@@ -206,17 +233,19 @@ impl Direct {
     }
 
     /// A runc command. One that changes a task (`changes`) runs through the
-    /// launcher; `logs`: the files its stdout and stderr append to, else
-    /// they are piped to the agent.
-    fn command(&self, changes: bool, logs: Option<[&Path; 2]>) -> Result<tokio::process::Command, RuntimeError> {
+    /// launcher; without `streams` its output is piped to the agent.
+    fn command(&self, changes: bool, streams: Option<Streams<'_>>) -> Result<tokio::process::Command, RuntimeError> {
         let mut command = match (&self.launcher, changes) {
             (Launcher::Systemd(systemd_run), true) => {
                 let mut command = tokio::process::Command::new(systemd_run);
                 command.args(["--quiet", "--wait", "--collect", "--description=oxarium runc"]);
-                match logs {
-                    Some([out, err]) => {
-                        command.arg(format!("--property=StandardOutput=append:{}", out.display()));
-                        command.arg(format!("--property=StandardError=append:{}", err.display()));
+                match streams {
+                    Some(Streams { stdin, stdout, stderr }) => {
+                        if let Some(stdin) = stdin {
+                            command.arg(format!("--property=StandardInput=file:{}", stdin.display()));
+                        }
+                        command.arg(format!("--property=StandardOutput=append:{}", stdout.display()));
+                        command.arg(format!("--property=StandardError=append:{}", stderr.display()));
                     }
                     None => {
                         command.arg("--pipe");
@@ -231,21 +260,21 @@ impl Direct {
         // its spec only, as under the shim.
         command.env_clear().env("PATH", RUNC_PATH);
         command.arg("--root").arg(&self.root).stdin(Stdio::null()).kill_on_drop(true);
-        let direct_logs = match (&self.launcher, changes) {
-            (Launcher::Systemd(_), true) => None,
-            _ => logs,
-        };
-        match direct_logs {
-            Some([out, err]) => {
-                let append =
-                    |path: &Path| fs::OpenOptions::new().append(true).open(path).map_err(|e| other("log file", e));
-                command.stdout(append(out)?).stderr(append(err)?);
+        match (&self.launcher, streams) {
+            (_, None) => {
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
             }
-            None if logs.is_some() => {
+            // systemd opens them.
+            (Launcher::Systemd(_), Some(_)) if changes => {
                 command.stdout(Stdio::null()).stderr(Stdio::null());
             }
-            None => {
-                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            (_, Some(Streams { stdin, stdout, stderr })) => {
+                if let Some(stdin) = stdin {
+                    command.stdin(fs::File::open(stdin).map_err(|e| other("input file", e))?);
+                }
+                let append =
+                    |path: &Path| fs::OpenOptions::new().append(true).open(path).map_err(|e| other("log file", e));
+                command.stdout(append(stdout)?).stderr(append(stderr)?);
             }
         }
         Ok(command)
@@ -327,15 +356,14 @@ impl Direct {
         self.watched.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     }
 
-    /// Starts the task: mounts the root filesystem, writes the spec, runs
-    /// `runc run --detach` with the log files as stdout and stderr.
+    /// Starts the task: mounts the root filesystem (`None`: it stays empty),
+    /// writes the spec, runs `runc run --detach` with these files.
     pub async fn start(
         &self,
         id: &str,
         spec: &[u8],
-        mounts: &[Mount],
-        stdout: &Path,
-        stderr: &Path,
+        root: Option<&[Mount]>,
+        streams: Streams<'_>,
     ) -> Result<u32, RuntimeError> {
         if let Some(task) = self.state(id).await? {
             if matches!(task.status, TaskStatus::Running | TaskStatus::Paused) {
@@ -357,13 +385,15 @@ impl Direct {
         if is_mount_point(&rootfs) {
             let _ = nix::mount::umount2(&rootfs, MntFlags::MNT_DETACH);
         }
-        mount_rootfs(mounts, &rootfs).map_err(io("root filesystem"))?;
+        if let Some(mounts) = root {
+            mount_rootfs(mounts, &rootfs).map_err(io("root filesystem"))?;
+        }
         let started = async {
             fs::write(bundle.join("config.json"), spec).map_err(io("bundle spec"))?;
             let pid_file = bundle.join("pid");
             let log = bundle.join("runc.log");
             let _ = fs::remove_file(&pid_file);
-            let mut command = self.command(true, Some([stdout, stderr]))?;
+            let mut command = self.command(true, Some(streams))?;
             command
                 .arg("--log")
                 .arg(&log)
@@ -443,6 +473,10 @@ impl Direct {
         let rootfs = bundle.join("rootfs");
         if is_mount_point(&rootfs) {
             nix::mount::umount2(&rootfs, MntFlags::MNT_DETACH).map_err(|e| other("unmount root filesystem", e))?;
+        }
+        if has_mounts(&bundle) {
+            // It would be deleted with the bundle, whosever it is.
+            return Err(RuntimeError::Other(format!("something is mounted in the bundle of {id}")));
         }
         match fs::remove_dir_all(&bundle) {
             Ok(()) => Ok(()),

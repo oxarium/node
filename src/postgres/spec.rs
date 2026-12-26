@@ -498,7 +498,7 @@ struct RawBackup {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawStorage {
+pub(crate) struct RawStorage {
     endpoint: String,
     region: String,
     bucket: String,
@@ -807,6 +807,43 @@ fn parse_target(value: Option<serde_json::Value>) -> Result<RestoreTarget, Valid
     }
 }
 
+/// `at`: what the messages call it. They never include secret values.
+pub(crate) fn parse_storage(at: &str, s: RawStorage) -> Result<BackupStorage, ValidationError> {
+    let wrong = |what: &str| Err(invalid(format!("{at}.{what}")));
+    if !valid_endpoint(&s.endpoint) {
+        return wrong("endpoint must be http(s)://host[:port]");
+    }
+    if !valid_region(&s.region) {
+        return wrong("region is invalid");
+    }
+    if !valid_bucket(&s.bucket) {
+        return wrong("bucket is not a valid bucket name");
+    }
+    if !valid_prefix(&s.prefix) {
+        return wrong("prefix must be path segments ending with '/'");
+    }
+    if !valid_access_key_id(&s.access_key_id) {
+        return wrong("access_key_id is invalid");
+    }
+    if !valid_secret_text(&s.secret_access_key) {
+        return wrong("secret_access_key is invalid");
+    }
+    Ok(BackupStorage {
+        endpoint: s.endpoint.trim_end_matches('/').to_owned(),
+        region: s.region,
+        bucket: s.bucket,
+        prefix: s.prefix,
+        access_key_id: s.access_key_id,
+        secret_access_key: Secret::new(s.secret_access_key),
+        force_path_style: s.force_path_style,
+    })
+}
+
+/// Base64 of 32 bytes.
+pub(crate) fn valid_encryption_key(s: &str) -> bool {
+    s.len() <= 64 && data_encoding::BASE64.decode(s.as_bytes()).is_ok_and(|key| key.len() == 32)
+}
+
 fn parse_backup(raw: RawBackup) -> Result<BackupSpec, ValidationError> {
     let mode = match raw.mode.as_str() {
         "daily" => BackupMode::Daily,
@@ -821,46 +858,12 @@ fn parse_backup(raw: RawBackup) -> Result<BackupSpec, ValidationError> {
         .ok()
         .filter(|r| (1..=100).contains(r))
         .ok_or_else(|| invalid("backup.retain_full must be between 1 and 100"))?;
-    let s = raw.storage;
-    if !valid_endpoint(&s.endpoint) {
-        return Err(invalid("backup.storage.endpoint must be http(s)://host[:port]"));
-    }
-    if !valid_region(&s.region) {
-        return Err(invalid("backup.storage.region is invalid"));
-    }
-    if !valid_bucket(&s.bucket) {
-        return Err(invalid("backup.storage.bucket is not a valid bucket name"));
-    }
-    if !valid_prefix(&s.prefix) {
-        return Err(invalid("backup.storage.prefix must be path segments ending with '/'"));
-    }
-    if !valid_access_key_id(&s.access_key_id) {
-        return Err(invalid("backup.storage.access_key_id is invalid"));
-    }
-    // Messages never include secret values.
-    if !valid_secret_text(&s.secret_access_key) {
-        return Err(invalid("backup.storage.secret_access_key is invalid"));
-    }
-    let key_ok = raw.encryption_key.len() <= 64
-        && data_encoding::BASE64.decode(raw.encryption_key.as_bytes()).is_ok_and(|k| k.len() == 32);
-    if !key_ok {
+    let storage = parse_storage("backup.storage", raw.storage)?;
+    if !valid_encryption_key(&raw.encryption_key) {
         return Err(invalid("backup.encryption_key must be base64 of 32 bytes"));
     }
-    Ok(BackupSpec {
-        mode,
-        base_backup_interval_h,
-        retain_full,
-        storage: BackupStorage {
-            endpoint: s.endpoint.trim_end_matches('/').to_owned(),
-            region: s.region,
-            bucket: s.bucket,
-            prefix: s.prefix,
-            access_key_id: s.access_key_id,
-            secret_access_key: Secret::new(s.secret_access_key),
-            force_path_style: s.force_path_style,
-        },
-        encryption_key: Secret::new(raw.encryption_key),
-    })
+    let encryption_key = Secret::new(raw.encryption_key);
+    Ok(BackupSpec { mode, base_backup_interval_h, retain_full, storage, encryption_key })
 }
 
 fn parse_workspace(raw: RawWorkspace) -> Result<Vec<ProjectAccess>, ValidationError> {

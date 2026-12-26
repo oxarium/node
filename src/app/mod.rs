@@ -13,13 +13,14 @@
 //!
 //! Modules: [`spec`] (validation), [`files`] (the hosts file), [`probe`]
 //! (readiness and health probes), [`pressure`] (who sleeps first when
-//! memory is short).
+//! memory is short), [`still`] (nobody writes to a volume for a moment).
 
 pub mod build;
 pub mod container;
 pub mod crash;
 pub mod crawl;
 pub mod cron;
+pub mod disks;
 pub mod files;
 pub mod idle;
 pub mod instance;
@@ -27,6 +28,7 @@ pub mod pressure;
 pub mod probe;
 pub mod spec;
 pub mod stack;
+pub mod still;
 pub mod volumes;
 
 use std::net::Ipv4Addr;

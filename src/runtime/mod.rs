@@ -256,6 +256,21 @@ pub struct Created {
     pub gid: u32,
 }
 
+/// The agent's own program at work in a container of its own. Of the server it has the network and what
+/// is mounted, and of root's rights those that other people's files take.
+#[derive(Clone, Debug)]
+pub struct Helper {
+    pub id: String,
+    pub args: Vec<String>,
+    /// What it reads from its standard input.
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub errors: PathBuf,
+    pub mounts: Vec<BindMount>,
+    /// With what the kernel remembers of the files that it reads.
+    pub memory_bytes: u64,
+}
+
 /// A short-lived process inside a running container (WAL-G commands of a
 /// Postgres instance). Never built from control-plane strings.
 #[derive(Clone, Debug)]
@@ -400,6 +415,20 @@ pub trait RuntimeDriver: Send + Sync + 'static {
         keep_digests: &HashSet<String>,
         in_use: &HashSet<String>,
     ) -> impl Future<Output = Result<u64, RuntimeError>> + Send;
+
+    /// Starts a helper. It goes on when the agent ends.
+    fn start_helper(&self, _helper: &Helper) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        async { Err(RuntimeError::Invalid("unsupported_operation: the runtime has no helpers".to_owned())) }
+    }
+
+    fn helper_runs(&self, _id: &str) -> impl Future<Output = Result<bool, RuntimeError>> + Send {
+        async { Ok(false) }
+    }
+
+    /// Ends a helper, if it still runs, and removes what there is of it. Idempotent.
+    fn end_helper(&self, _id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        async { Ok(()) }
+    }
 
     /// cgroup v2 directory of a container, for usage numbers.
     fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf>;

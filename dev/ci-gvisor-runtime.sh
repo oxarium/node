@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# For the CI job "gVisor on a real kernel": containerd, gVisor and the CNI plugins in the versions
+# For the CI job "gVisor on a real kernel": containerd, runc, gVisor and the CNI plugins in the versions
 # the self-host installer pins (read from it, checked by its sums), in DIR, and a containerd of
 # their own with its own root, state and socket (DIR/containerd.sock), so the runner's Docker is
 # not touched.
@@ -12,11 +12,13 @@ installer="$here/../dist/selfhost/oxarium-install"
 pin() { sed -n "s/^$1=//p" "$installer"; }
 containerd_version=$(pin CONTAINERD_VERSION)
 containerd_sha256=$(pin CONTAINERD_SHA256)
+runc_version=$(pin RUNC_VERSION)
+runc_sha256=$(pin RUNC_SHA256)
 gvisor_release=$(pin GVISOR_RELEASE)
 gvisor_sha512=$(pin GVISOR_SHA512)
 cni_version=$(pin CNI_VERSION)
 cni_sha256=$(pin CNI_SHA256)
-[ -n "$containerd_version" ] && [ -n "$gvisor_release" ] && [ -n "$cni_version" ] ||
+[ -n "$containerd_version" ] && [ -n "$runc_version" ] && [ -n "$gvisor_release" ] && [ -n "$cni_version" ] ||
   { echo "no pins in $installer" >&2; exit 1; }
 
 tmp=$(mktemp -d)
@@ -31,6 +33,10 @@ curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/containerd.tgz"
 echo "$containerd_sha256  $tmp/containerd.tgz" | sha256sum -c -
 tar -C "$tmp" -xzf "$tmp/containerd.tgz"
 install -m 0755 "$tmp"/bin/* "$dir/bin/"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/runc" \
+  "https://github.com/opencontainers/runc/releases/download/v$runc_version/runc.amd64"
+echo "$runc_sha256  $tmp/runc" | sha256sum -c -
+install -m 0755 "$tmp/runc" "$dir/bin/runc"
 curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/gvisor.tar.zst" "https://storage.googleapis.com/gvisor/releases/release/$gvisor_release/x86_64/gvisor.tar.zstd"
 echo "$gvisor_sha512  $tmp/gvisor.tar.zst" | sha512sum -c -
 mkdir -p "$tmp/gvisor" && tar -C "$tmp/gvisor" --zstd -xf "$tmp/gvisor.tar.zst"

@@ -117,6 +117,14 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
           OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
         run: cargo test --locked --test agent -- --ignored --test-threads=1 a_copy_
+      # The backups of the apps' disks: owners that only root can give, what the first release has
+      # stored, and 200,000 files in 64 MiB of memory (only this test binary runs under sudo).
+      - name: Backups of the apps' disks
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: >-
+          cargo test --locked --test disks -- --include-ignored --test-threads=1 --nocapture
+          whatever_is_on_a_disk stored_backups two_hundred
       # The firewall on a real kernel: a restarted agent leaves its rules in place until the
       # instances' rules are known, rules that another program deletes are back at once, and what a
       # Data API instance and the instances of a stack reach, seen from inside them (network
@@ -154,9 +162,16 @@ jobs:
           OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
           OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
         run: cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture
+      # The agent runs its own program in containers that have no library.
+      - name: The agent as servers have it
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
+          cargo build --locked --target x86_64-unknown-linux-musl --bin oxarium-node
       - name: Containers of apps
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_PROGRAM: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/debug/oxarium-node
           OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
           OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
           OXA_TEST_CNI_DIR: ${{ runner.temp }}/gvisor-runtime/cni

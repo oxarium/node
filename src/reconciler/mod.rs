@@ -20,7 +20,8 @@
 //! * Instances not listed are stopped and removed with their network.
 //! * Crashes restart with exponential backoff (1 s → 5 min, reset after
 //!   a minute of stable running); failed health checks restart the task.
-//! * Operations run at most once per id ([`operations::OperationLog`]).
+//! * Operations run at most once per id ([`operations::OperationLog`]). Those on the disks of apps
+//!   ([`crate::app::disks`]) go on while the agent restarts.
 //! * `postgres` instances are supervised by one task each
 //!   ([`crate::postgres::instance`]); the reconciler allocates their
 //!   addresses, applies their firewall rules before they start, hands them
@@ -46,6 +47,7 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use self::addresses::{Addresses, NoAddress};
@@ -53,6 +55,7 @@ use self::ahead::Ahead;
 use self::identity::{CertificateIssuer, Identities};
 use self::operations::OperationLog;
 use crate::app::container::{Stack, Volume};
+use crate::app::disks::{self, Job, Jobs};
 use crate::app::instance::{self as app_instance, AppContext, Clock};
 use crate::app::pressure::Pressure;
 use crate::app::spec::{tcp_ports, udp_ports};
@@ -63,7 +66,8 @@ use crate::network::{AppRules, InstanceRules, NetworkDriver, PostgresIngress, Re
 use crate::postgres::instance::{self as pg_instance, PgContext, Spawned};
 use crate::postgres::{OpResult, PgDesired, PgOp, WakeHandle};
 use crate::protocol::types::{
-    InstanceReport, InstanceState, OperationReport, PrefetchReport, RunReport, RunState as RunOutcome, VolumeReport,
+    DisksReport, InstanceReport, InstanceState, OperationReport, PrefetchReport, RunReport, RunState as RunOutcome,
+    VolumeReport,
 };
 use crate::runtime::{
     BindMount, CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
@@ -254,11 +258,13 @@ pub struct NodeStatus {
     pub runtime_error: Option<String>,
     pub volumes: Vec<VolumeReport>,
     pub prefetch: Option<Vec<PrefetchReport>>,
+    pub disks: Vec<DisksReport>,
 }
 
 impl NodeStatus {
     /// Whether `new` differs in more than the usage numbers of app
-    /// instances (those travel with the next periodic report).
+    /// instances and how far operations on disks are (those travel with
+    /// the next periodic report).
     fn notable_change(&self, new: &Self) -> bool {
         self.observed_generation != new.observed_generation
             || self.operations != new.operations
@@ -432,6 +438,11 @@ pub struct Reconciler<R, N> {
     /// Workloads of kind postgres seen in the last pass (volume labels).
     pg_observed_volumes: HashSet<String>,
     app_ctx: Arc<AppContext<R, N>>,
+    jobs: Arc<Jobs<R, N>>,
+    /// Operations that an agent before this one began, until they are taken over.
+    left: Vec<Job>,
+    /// Those that this one waits for. They end with the reconciler.
+    waits: JoinSet<()>,
     apps: BTreeMap<String, AppEntry>,
     /// Why a desired app instance has no task yet.
     app_waiting: BTreeMap<String, String>,
@@ -449,7 +460,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         status_tx: watch::Sender<NodeStatus>,
         services: Services,
     ) -> std::io::Result<Self> {
-        let ops = OperationLog::load(state.clone())?;
+        let left = disks::left(&settings.run_dir);
+        let ops = OperationLog::load(state.clone(), |id| left.iter().any(|job| job.id() == id))?;
         let (exits_tx, exits_rx) = watch::channel(0u64);
         let pg_changed = Arc::new(Notify::new());
         let puller = Arc::new(Puller::new(runtime.clone()));
@@ -547,6 +559,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             pg_changed,
             exits_tx,
             pg_observed_volumes: HashSet::new(),
+            jobs: Arc::new(Jobs::new(app_ctx.clone())),
+            left,
+            waits: JoinSet::new(),
             app_ctx,
             apps: BTreeMap::new(),
             app_waiting: BTreeMap::new(),
@@ -564,6 +579,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
     /// before a desired state is known (from the cache or the control
     /// plane): an unknown state never removes workloads.
     pub async fn run(mut self) {
+        self.take_over();
         let Ok(first) = self.desired_rx.wait_for(Option::is_some).await.map(|d| d.clone()) else { return };
         if let Some(first) = first {
             self.desired = first;
@@ -628,6 +644,31 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
         }
     }
 
+    /// Goes on with the operations of the agent before this one, before a container is made or a
+    /// volume deleted.
+    fn take_over(&mut self) {
+        self.jobs.clear_work(&self.left);
+        for job in std::mem::take(&mut self.left) {
+            if !self.ops.is_running(job.id()) {
+                self.jobs.forget(job.id());
+                continue;
+            }
+            tracing::info!(operation = %job.id(), "going on with an operation");
+            let (jobs, held) = (self.jobs.clone(), self.jobs.hold(&job));
+            self.when_done(job.id().to_owned(), async move { jobs.go_on(&job, held).await });
+        }
+    }
+
+    /// The result of an operation that goes on beside the passes becomes an event.
+    fn when_done(&mut self, id: String, result: impl Future<Output = OpResult> + Send + 'static) {
+        while self.waits.try_join_next().is_some() {}
+        let events = self.events_tx.clone();
+        self.waits.spawn(async move {
+            let result = result.await;
+            let _ = events.send(Event::OperationDone { id, result }).await;
+        });
+    }
+
     fn next_wake(&self) -> Instant {
         let mut wake = Instant::now() + self.settings.resync_interval;
         for t in self.trackers.values() {
@@ -682,8 +723,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                     Err(message) => (false, Some(message), serde_json::json!({})),
                 };
                 tracing::info!(operation = %id, ok, message = message.as_deref().unwrap_or(""), "operation finished");
-                if let Err(e) = self.ops.finish(&id, ok, message, result) {
-                    tracing::error!(operation = %id, error = %e, "cannot record operation result");
+                match self.ops.finish(&id, ok, message, result) {
+                    Ok(()) => self.jobs.forget(&id),
+                    Err(e) => tracing::error!(operation = %id, error = %e, "cannot record operation result"),
                 }
             }
             Event::Retired { container_id } => {
@@ -1392,6 +1434,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
                 }
                 OperationKind::Invalid(message) => Err(format!("invalid_operation: {message}")),
                 _ if expired => Err("deadline_exceeded".to_owned()),
+                OperationKind::Disks(order) => {
+                    if self.begin_operation(&op.id) {
+                        let (jobs, id, order) = (self.jobs.clone(), op.id.clone(), order.clone());
+                        self.when_done(op.id.clone(), async move { jobs.run(&id, &order).await });
+                    }
+                    continue;
+                }
                 OperationKind::InstanceRestart { instance_id } if self.apps.contains_key(instance_id) => {
                     match self.dispatch_app(&op.id, instance_id, AppOp::Restart) {
                         Some(result) => result,
@@ -2280,6 +2329,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             runtime_error: self.runtime_error.clone(),
             volumes,
             prefetch: self.ahead.report(&desired.prefetch),
+            disks: self.jobs.points(),
         };
         // Usage numbers of apps are stored for the next periodic report;
         // only a real change announces itself.
@@ -2330,6 +2380,7 @@ pub async fn fence<R: RuntimeDriver, N: NetworkDriver>(
     network: &N,
     settings: &Settings,
 ) -> Result<(), String> {
+    disks::end_all(runtime, &settings.run_dir).await;
     let workloads = runtime.list().await.map_err(|e| format!("cannot list containers: {e}"))?;
     join_all(workloads.iter().map(|w| remove_workload(runtime, network, settings, w))).await;
     let left = runtime.list().await.map(|l| l.len()).unwrap_or(usize::MAX);

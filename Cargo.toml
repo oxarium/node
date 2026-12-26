@@ -17,7 +17,7 @@ expect_used = "deny"
 
 [package]
 name = "oxarium-node"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -49,7 +49,8 @@ http-body-util = "0.1.5"
 bytes = "1.12.2"
 tower-service = "0.3.3"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+# TLS 1.2 is for buckets only, as in the console: a storage that has no newer one works for all backups.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "ring"] }
 
@@ -85,6 +86,10 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 # Log chunks: zstd frames (pure Rust encoder, streaming, no C toolchain);
 # web PKI roots for the upload to object storage.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
+# Backups of the apps' disks: the C library, since the encoder above would send 1.4 to 2.2 times as
+# much each night; and extended attributes, which `nix` does not have.
+zstd = { version = "0.14.5", default-features = false }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
 webpki-roots = "1.0.12"
 
 # Crypto helpers.
@@ -109,6 +114,10 @@ strip = true
 debug = false
 panic = "abort"
 
+# Compresses whole disks, and in tests too.
+[profile.release.package.zstd-sys]
+opt-level = 3
+
 [lints]
 workspace = true
 
@@ -118,4 +127,8 @@ workspace = true
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.zstd-sys]
+opt-level = 3
 debug = false

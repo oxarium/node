@@ -26,6 +26,7 @@
 //! converges in place. The persisted state (`<state>/apps/<id>.json`, mode
 //! 0600) holds no part of the spec.
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +34,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{
+    Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch,
+};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
@@ -86,6 +89,7 @@ const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
 /// How often a container looks again whether the one that writes to its volume has ended.
 const VOLUME_RETRY: Duration = Duration::from_secs(1);
 const VOLUME_WAIT: &str = "waiting for its other version to end: both write to the same volume";
+const RESTS: &str = "ended for a backup of its volumes, starts again after it";
 /// A shared connection count may be this old.
 const SAMPLE_MAX_AGE: Duration = Duration::from_secs(5);
 /// Runs kept for the report until the control plane accepted them.
@@ -211,6 +215,8 @@ struct Current {
     generation: u64,
     /// The uid and gid it runs as.
     user: (u32, u32),
+    /// Those that it writes to.
+    volumes: Arc<[String]>,
 }
 
 struct Actor<R, N> {
@@ -226,6 +232,7 @@ struct Actor<R, N> {
     sleep_now: Arc<Notify>,
     view_tx: watch::Sender<AppView>,
     exits: watch::Receiver<u64>,
+    resting: watch::Receiver<BTreeSet<String>>,
     kind: Option<Kind>,
     container: Option<Current>,
     /// How long the current container has to end by itself, also when the instance goes.
@@ -257,8 +264,8 @@ struct Actor<R, N> {
     next_sample: Instant,
     next_health: Option<Instant>,
     health_failures: u32,
-    /// The health command, while it runs.
-    checks: JoinSet<Result<(), String>>,
+    /// The health command, while it runs, and for how long it could not ([`VolumeLocks::ask`]).
+    checks: JoinSet<(Duration, Result<(), String>)>,
     /// What the last one said, until the step that it brings.
     answer: Option<Result<(), String>>,
     /// Why the command did not find a starting instance ready, the last time.
@@ -342,6 +349,11 @@ async fn health_command<R: RuntimeDriver>(
     }
 }
 
+/// The volumes that a container writes to.
+fn written(w: &ObservedWorkload) -> Arc<[String]> {
+    w.app.volumes.iter().filter(|v| !v.read_only).map(|v| v.id.clone()).collect()
+}
+
 /// The grace of a container whose spec is not known any more.
 fn stop_grace(w: &ObservedWorkload) -> Duration {
     w.app.stop_grace_s.map_or(DEFAULT_STOP_GRACE, secs)
@@ -378,6 +390,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
     let actor = Actor {
         id,
         exits: ctx.exits.clone(),
+        resting: ctx.volume_locks.resting(),
         ctx,
         address,
         desired_rx,
@@ -503,9 +516,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 () = self.sleep_now.notified() => self.sleep_requested = true,
                 Some(answer) = self.checks.join_next() => {
-                    self.answer = Some(answer.unwrap_or_else(|e| Err(e.to_string())));
+                    let (waited, answer) = answer.unwrap_or_else(|e| (Duration::ZERO, Err(e.to_string())));
+                    self.start_deadline += waited;
+                    self.answer = Some(answer);
                 }
                 Ok(()) = self.exits.changed() => self.check_task = true,
+                Ok(()) = self.resting.changed() => {}
                 () = tokio::time::sleep_until(deadline) => {}
             }
         }
@@ -692,6 +708,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             hash: current.spec_hash.clone(),
             generation: current.key.generation,
             user: current.user.unwrap_or_default(),
+            volumes: written(&current),
         });
         let now = Instant::now();
         match current.task.as_ref().map(|t| (t.status, t.pid)) {
@@ -971,6 +988,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             builder = Some(BuilderProfile { cpu_weight: b.cpu_weight });
             pids_limit = b.pids;
         }
+        let written = app.container.volumes.iter().filter(|v| !v.read_only).map(|v| v.id.clone()).collect();
         let (mut volumes, mut holds) = (Vec::new(), Vec::new());
         for volume in &app.container.volumes {
             let prepared = match self.ctx.volume_locks.hold(&volume.id) {
@@ -1011,13 +1029,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         match self.ctx.runtime.create(&request).await {
             Ok(created) => {
                 let user = (created.uid, created.gid);
-                self.container = Some(Current { id: container_id, hash, generation: d.generation, user });
+                self.container =
+                    Some(Current { id: container_id, hash, generation: d.generation, user, volumes: written });
                 true
             }
             Err(e) => {
                 let message = format!("create failed: {e}");
                 let permanent = e.is_permanent();
-                if let Err(e) = self.remove_container(&container_id, Duration::from_secs(1)).await {
+                if let Err(e) = self.remove_container(&container_id, &[], Duration::from_secs(1)).await {
                     tracing::warn!(container = %container_id, error = %e, "cleanup of a failed create");
                 }
                 if permanent {
@@ -1053,6 +1072,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             None
         };
         self.ctx.pressure.make_room(&self.id, self.memory_need(d)).await;
+        let _moving = self.moving().await;
         // A task of this container that is still there (a stop that did not
         // end it) is ended and deleted first, and only then is its network
         // touched: never under a living sandbox. One that cannot be ended
@@ -1168,6 +1188,21 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         Some(turn)
     }
 
+    /// Held while the container starts or ends, and not while it waits for another one: neither happens
+    /// while its volumes are read as they are at one moment.
+    async fn moving(&self) -> Vec<OwnedRwLockReadGuard<()>> {
+        match &self.container {
+            Some(c) => self.ctx.volume_locks.moving(&c.volumes).await,
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether the service is to end for a while ([`super::volumes::Rest`]).
+    fn rests(&self) -> bool {
+        let resting = self.resting.borrow();
+        !resting.is_empty() && self.container.iter().any(|c| c.volumes.iter().any(|id| resting.contains(id)))
+    }
+
     /// Ends and deletes a task of the container that is still there.
     async fn end_previous(&self, container_id: &str) -> Result<(), RuntimeError> {
         match self.ctx.runtime.inspect(container_id).await? {
@@ -1241,6 +1276,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     // Services
 
     async fn step_service(&mut self, d: &AppDesired, app: &AppSpec) {
+        if self.rests() {
+            if matches!(self.phase, Phase::Running | Phase::Starting) {
+                tracing::info!(instance = %self.id, "ending app instance for a backup of its volumes");
+                if self.stop_task(app).await.is_ok() {
+                    self.clear_running();
+                    self.retry_at = None;
+                    self.set(Phase::Pending, Some(RESTS.to_owned()));
+                }
+            }
+            return;
+        }
         match self.phase {
             Phase::Running => self.supervise(d, app).await,
             Phase::Starting => self.await_ready(d, app).await,
@@ -1320,13 +1366,22 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// long, so it does not hold up this task, and its answer brings the next step.
     async fn ask(&mut self, d: &AppDesired, connect: Duration, timeout: Duration) -> Option<Result<(), String>> {
         let answer = self.answer.take();
+        let volumes = self.container.as_ref().map(|c| c.volumes.clone()).unwrap_or_default();
         let Some(command) = d.spec.health.as_ref().and_then(|h| h.command.clone()) else {
-            return Some(probe::check(&Target::of(&d.spec), self.address, connect, timeout).await);
+            let target = Target::of(&d.spec);
+            let check = || probe::check(&target, self.address, connect, timeout);
+            let (waited, answer) = self.ctx.volume_locks.ask(&volumes, check).await;
+            self.start_deadline += waited;
+            return Some(answer);
         };
         if answer.is_none()
             && let Some(c) = &self.container
         {
-            self.checks.spawn(health_command(self.ctx.runtime.clone(), c.id.clone(), command, timeout));
+            let (ctx, id) = (self.ctx.clone(), c.id.clone());
+            self.checks.spawn(async move {
+                let check = || health_command(ctx.runtime.clone(), id.clone(), command.clone(), timeout);
+                ctx.volume_locks.ask(&volumes, check).await
+            });
         }
         answer
     }
@@ -1427,6 +1482,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let sleep_after = self.sleep_after(d, app);
         let requested = std::mem::take(&mut self.sleep_requested);
         if sleep_after.is_some() && (requested || self.idle.should_sleep(sleep_after, Instant::now())) {
+            let _moving = self.moving().await;
             // Decided on a fresh count, never on a shared older one.
             self.sample(d, app, Duration::ZERO).await;
             let idle = self.idle.idle_since().is_some();
@@ -1517,6 +1573,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// ([`Self::start`]).
     async fn stop_task(&mut self, app: &AppSpec) -> Result<(), String> {
         let Some(c) = &self.container else { return Ok(()) };
+        let _moving = self.moving().await;
         self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await.map_err(|e| {
             tracing::warn!(instance = %self.id, error = %e, "cannot stop the task");
             format!("the task could not be ended: {e}")
@@ -1994,11 +2051,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 let Some(c) = self.container.clone() else { return Err("instance_not_running".to_owned()) };
                 tracing::info!(instance = %self.id, "restarting app instance (operation)");
-                self.ctx
-                    .runtime
-                    .stop(&c.id, secs(app.stop_grace_s))
-                    .await
-                    .map_err(|e| format!("restart_failed: {e}"))?;
+                let moving = self.moving().await;
+                let stopped = self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await;
+                drop(moving);
+                stopped.map_err(|e| format!("restart_failed: {e}"))?;
                 self.clear_running();
                 self.crash.reset();
                 self.crash_latched = None;
@@ -2053,6 +2109,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.set(Phase::Stopping, None);
             self.publish();
             tracing::info!(instance = %self.id, "stopping app instance (desired state: stopped)");
+            let _moving = self.moving().await;
             if let Err(e) = self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await {
                 tracing::warn!(instance = %self.id, error = %e, "cannot stop the instance; retrying");
                 self.retry_at = Some(Instant::now() + Duration::from_secs(5));
@@ -2072,8 +2129,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.save().await;
     }
 
-    async fn remove_container(&self, container_id: &str, grace: Duration) -> Result<(), String> {
+    /// `volumes`: those that it writes to.
+    async fn remove_container(&self, container_id: &str, volumes: &[String], grace: Duration) -> Result<(), String> {
+        let moving = self.ctx.volume_locks.moving(volumes).await;
         self.ctx.runtime.remove(container_id, grace).await.map_err(|e| format!("remove failed: {e}"))?;
+        drop(moving);
         if let Err(e) = self.ctx.network.detach(container_id, Some(self.address)).await {
             tracing::warn!(container = container_id, error = %e, "cannot detach the app network");
         }
@@ -2089,7 +2149,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     async fn remove_current(&mut self, grace: Duration) -> Result<(), String> {
         if let Some(c) = self.container.clone() {
-            self.remove_container(&c.id, grace).await?;
+            self.remove_container(&c.id, &c.volumes, grace).await?;
             self.container = None;
             self.files_dirty = true;
         }
@@ -2100,7 +2160,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let stale = std::mem::take(&mut self.stale);
         for w in stale {
             tracing::info!(instance = %self.id, container = %w.container_id, "removing previous app container");
-            if let Err(e) = self.remove_container(&w.container_id, stop_grace(&w)).await {
+            if let Err(e) = self.remove_container(&w.container_id, &written(&w), stop_grace(&w)).await {
                 tracing::warn!(container = %w.container_id, error = %e, "cannot remove previous container; retrying");
                 self.stale.push(w);
             }
@@ -2118,12 +2178,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.ctx.pressure.remove(&self.id);
         self.boost = None;
-        let mut containers: Vec<_> = self.stale.iter().map(|w| (w.container_id.clone(), stop_grace(w))).collect();
-        if let Some(c) = &self.container {
-            containers.push((c.id.clone(), self.stop_grace));
-        }
-        for (id, grace) in containers {
-            if let Err(e) = self.remove_container(&id, grace).await {
+        let stale = self.stale.iter().map(|w| (w.container_id.clone(), written(w), stop_grace(w)));
+        let current = self.container.iter().map(|c| (c.id.clone(), c.volumes.clone(), self.stop_grace));
+        for (id, volumes, grace) in stale.chain(current).collect::<Vec<_>>() {
+            if let Err(e) = self.remove_container(&id, &volumes, grace).await {
                 tracing::warn!(container = %id, error = %e, "cannot remove app container; retrying");
                 self.retry_at = Some(Instant::now() + Duration::from_secs(5));
                 return;
