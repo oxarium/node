@@ -1166,23 +1166,17 @@ async fn a_shell_in_a_terminal_follows_its_window() {
         client.says(json!({ "resize": { "cols": 91, "rows": 17 } })).await;
         client.types(&sized(17, 91, "resi''zed")).await;
         client.sees("resized").await;
-        // Who sits in front there is told of it. Not under gVisor: only the shell itself is.
+        // Whoever sits in front there is told of it.
         let program = "sh -c 'trap \"echo to''ld; exit\" WINCH; echo wai''ts; while :; do sleep 0.1; done'\n";
         client.types(program).await;
         client.sees("waits").await;
         client.says(json!({ "resize": { "cols": 100, "rows": 30 } })).await;
-        if sandbox == "runc" {
-            client.sees("told").await;
-        } else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            client.types("\u{3}").await;
-        }
+        client.sees("told").await;
         client.types("echo slee''ps; sleep 300\n").await;
         client.sees("sleeps").await;
         client.types("\u{3}").await;
         client.types("echo code=$?\n").await;
         client.sees("code=130").await;
-        println!("{sandbox}: a program was told of the new size: {}", client.has("told"));
         // Ctrl-D is for whoever reads at that moment: the shell, when it has asked for the next line.
         client.types("PS1='ne''xt '; (exit 7)\n").await;
         client.sees("next ").await;
