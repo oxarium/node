@@ -489,7 +489,8 @@ refused "an extension that is not in the image" 'not available' as_app umami "CR
 # A kept setting can be read by every app in the server; Postgres takes none from an app that it does not know.
 refused "a secret as a setting" 'permission denied to set parameter' as_app umami "ALTER DATABASE ${NAME[umami]} SET \"app.jwt_secret\" = 'x'"
 [ "$(as_app umami "SHOW temp_file_limit")" = 128MB ] || fail "temp_file_limit: $(as_app umami "SHOW temp_file_limit")"
-refused "more temporary files than that" 'temporary file size exceeds' as_app umami "SELECT count(*) FROM generate_series(1, 8000000)"
+# A row of it is 14 bytes there, so this is 160 MiB.
+refused "more temporary files than that" 'temporary file size exceeds' as_app umami "SELECT count(*) FROM generate_series(1, 12000000)"
 refused "a higher limit of its own" 'permission denied to set parameter' as_app umami "SET temp_file_limit = -1"
 pass "8: 20 extensions by the app itself, vector by the agent, pg_stat_statements by nobody; no secret among the settings; 128 MiB of temporary files for a statement"
 
