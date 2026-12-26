@@ -23,7 +23,7 @@ use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, Ne
 use oxarium_node::runtime::{
     BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, MountedVolume, NotStarted,
     ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskState,
-    TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
+    TaskStatus, VolumeMount, Window, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use tokio::sync::{mpsc, oneshot};
@@ -109,6 +109,8 @@ struct Commands {
     known: BTreeMap<(String, String), Beside>,
     /// The ids of all that were started, in order.
     started: Vec<String>,
+    /// The sizes that their terminals got, in order.
+    sizes: Vec<(String, Window)>,
     missing: HashSet<String>,
     silent: Option<Silent>,
 }
@@ -133,7 +135,9 @@ struct Beside {
 impl Beside {
     fn start(&mut self) -> io::Result<()> {
         let end = |path: &Path, read: bool| OpenOptions::new().read(read).write(!read).open(path);
-        for path in [&self.what.stdout, &self.what.stderr] {
+        // There is no real terminal. But one has one stream.
+        let stderr = if self.what.terminal.is_some() { &self.what.stdout } else { &self.what.stderr };
+        for path in [&self.what.stdout, stderr] {
             // Fails when nobody reads; the shim would wait, and so would the test.
             OpenOptions::new().write(true).custom_flags(OFlag::O_NONBLOCK.bits()).open(path)?;
         }
@@ -147,9 +151,9 @@ impl Beside {
             command.stdin(end(path, true)?);
             self.stdin = Some(end(path, false)?);
         }
-        let (stdout, stderr) = (end(&self.what.stdout, false)?, end(&self.what.stderr, false)?);
-        self.held = vec![end(&self.what.stdout, true)?, end(&self.what.stderr, true)?];
-        self.child = Some(command.stdout(stdout).stderr(stderr).spawn()?);
+        command.stdout(end(&self.what.stdout, false)?).stderr(end(stderr, false)?);
+        self.held = vec![end(&self.what.stdout, true)?, end(stderr, true)?];
+        self.child = Some(command.spawn()?);
         Ok(())
     }
 
@@ -206,6 +210,13 @@ impl FakeRuntime {
     /// The ids of the commands that were not forgotten yet.
     pub fn known_commands(&self) -> Vec<String> {
         self.commands().known.keys().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// Columns and rows that the terminal of a command got, in order.
+    pub fn sizes(&self, id: &str) -> Vec<(u16, u16)> {
+        let commands = self.commands();
+        let own = commands.sizes.iter().filter(|(other, _)| other == id);
+        own.map(|(_, window)| (window.cols, window.rows)).collect()
     }
 
     /// No container has these programs.
@@ -729,6 +740,14 @@ impl Processes for FakeRuntime {
         sent.flatten().ok_or_else(|| RuntimeError::NotFound(id.exec_id.clone()))
     }
 
+    async fn resize_process(&self, id: &ProcessId, window: Window) -> Result<(), RuntimeError> {
+        if self.command(id, Beside::status) != Some(TaskStatus::Running) {
+            return Err(RuntimeError::NotFound(id.exec_id.clone()));
+        }
+        self.commands().sizes.push((id.exec_id.clone(), window));
+        Ok(())
+    }
+
     async fn close_stdin(&self, id: &ProcessId) -> Result<(), RuntimeError> {
         self.command(id, |beside| beside.stdin = None).ok_or_else(|| RuntimeError::NotFound(id.exec_id.clone()))
     }
@@ -913,48 +932,4 @@ pub fn captured_logs() -> String {
     LOGS.get()
         .map(|b| String::from_utf8_lossy(&b.lock().unwrap_or_else(PoisonError::into_inner)).into_owned())
         .unwrap_or_default()
-}
-
-/// A runtime with one thread, as the agent's program has it, for an agent that ends as a process
-/// that is killed: in the middle of whatever it does.
-pub struct Mortal {
-    pub handle: tokio::runtime::Handle,
-    lives: Option<(oneshot::Sender<()>, std::thread::JoinHandle<()>)>,
-}
-
-impl Mortal {
-    pub fn start() -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-        let runtime = runtime.unwrap_or_else(|e| panic!("a runtime: {e}"));
-        let handle = runtime.handle().clone();
-        let (kill, killed) = oneshot::channel::<()>();
-        let thread = std::thread::spawn(move || {
-            let _ = runtime.block_on(killed);
-            runtime.shutdown_timeout(Duration::from_secs(20));
-        });
-        Self { handle, lives: Some((kill, thread)) }
-    }
-}
-
-impl Drop for Mortal {
-    fn drop(&mut self) {
-        if let Some((kill, thread)) = self.lives.take() {
-            drop(kill);
-            let _ = tokio::task::block_in_place(|| thread.join());
-        }
-    }
-}
-
-/// Polls `check` every 50 ms until it returns `Some` or `timeout` passes.
-pub async fn eventually<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Some(v) = check() {
-            return v;
-        }
-        if tokio::time::Instant::now() > deadline {
-            panic!("timed out waiting for: {what}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }

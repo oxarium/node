@@ -352,6 +352,7 @@ async fn begin<R: Processes>(
         stdin: command.stdin.is_some().then(|| folder.stdin()),
         stdout: folder.stdout(),
         stderr: folder.stderr(),
+        terminal: None,
     };
     if let Err(e) = ctx.runtime.make_process(process, &what).await {
         return Err(undo(ctx, process, e).await);

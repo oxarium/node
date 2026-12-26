@@ -12,8 +12,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::image::ProcessConfig;
-use crate::runtime::{BindMount, CreateRequest, ExecRequest, Helper, RuntimeError, VolumeMount, WorkloadNetwork};
-use crate::secret::Secret;
+use crate::runtime::{
+    BindMount, CreateRequest, ExecProcess, ExecRequest, Helper, RuntimeError, VolumeMount, Window, WorkloadNetwork,
+};
 use crate::validate::ServiceIdentity;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -507,13 +508,21 @@ pub fn own_process(spec: &[u8], args: &[String]) -> Result<Value, serde_json::Er
     Ok(process)
 }
 
-/// As [`own_process`], with variables beside those of the container, or in their place.
-pub fn process_with(spec: &[u8], args: &[String], env: &[(String, Secret)]) -> Result<Value, serde_json::Error> {
-    let mut process = own_process(spec, args)?;
+/// As [`own_process`], with variables beside those of the container, or in their place, and in a
+/// terminal if it is to have one.
+pub fn process_with(spec: &[u8], what: &ExecProcess) -> Result<Value, serde_json::Error> {
+    let mut process = own_process(spec, &what.args)?;
     let mut all = process["env"].as_array().cloned().unwrap_or_default();
     let name = |entry: &Value| entry.as_str().and_then(|entry| Some(entry.split_once('=')?.0.to_owned()));
-    all.retain(|entry| name(entry).is_none_or(|name| !env.iter().any(|(other, _)| *other == name)));
-    all.extend(env.iter().map(|(name, value)| json!(format!("{name}={}", value.expose()))));
+    all.retain(|entry| name(entry).is_none_or(|name| !what.env.iter().any(|(other, _)| *other == name)));
+    all.extend(what.env.iter().map(|(name, value)| json!(format!("{name}={}", value.expose()))));
+    if let Some(Window { cols, rows }) = what.terminal {
+        process["terminal"] = json!(true);
+        process["consoleSize"] = json!({ "width": cols, "height": rows });
+        if !all.iter().any(|entry| name(entry).as_deref() == Some("TERM")) {
+            all.push(json!("TERM=xterm-256color"));
+        }
+    }
     process["env"] = Value::Array(all);
     Ok(process)
 }
@@ -541,6 +550,7 @@ mod tests {
 
     use super::*;
     use crate::runtime::WorkloadKey;
+    use crate::secret::Secret;
     use crate::validate::{ContainerSpec, NetworkMode, Resources, Sandbox};
 
     #[test]
@@ -552,13 +562,30 @@ mod tests {
         }, "root": { "path": "rootfs" } });
         let env = [("WORD", "of the command"), ("NEW", "a=b")];
         let env = env.map(|(name, value)| (name.to_owned(), Secret::new(value.to_owned())));
-        let args = ["sh".to_owned(), "-c".to_owned()];
-        let made = process_with(own.to_string().as_bytes(), &args, &env).unwrap_or_else(|e| panic!("{e}"));
+        let args = vec!["sh".to_owned(), "-c".to_owned()];
+        let (stdout, stderr) = ("/run/out".into(), "/run/err".into());
+        let mut what = ExecProcess { args, env: env.to_vec(), stdin: None, stdout, stderr, terminal: None };
+        let made =
+            |what: &ExecProcess| process_with(own.to_string().as_bytes(), what).unwrap_or_else(|e| panic!("{e}"));
+        let all = |more: &[&str]| {
+            let all = ["PATH=/usr/bin", "WORDS=stay", "FLAG", "WORD=of the command", "NEW=a=b"];
+            json!([&all[..], more].concat())
+        };
         let mut expected = own["process"].clone();
-        expected["args"] = json!(args);
-        expected["env"] = json!(["PATH=/usr/bin", "WORDS=stay", "FLAG", "WORD=of the command", "NEW=a=b"]);
-        assert_eq!(made, expected);
-        assert!(process_with(b"{}", &args, &env).is_err());
+        expected["args"] = json!(["sh", "-c"]);
+        expected["env"] = all(&[]);
+        assert_eq!(made(&what), expected);
+        assert!(process_with(b"{}", &what).is_err());
+
+        // In a terminal it knows of which kind that is, unless somebody has said so.
+        what.terminal = Some(Window { cols: 120, rows: 40 });
+        expected["terminal"] = json!(true);
+        expected["consoleSize"] = json!({ "width": 120, "height": 40 });
+        expected["env"] = all(&["TERM=xterm-256color"]);
+        assert_eq!(made(&what), expected);
+        what.env.push(("TERM".to_owned(), Secret::new("dumb".to_owned())));
+        expected["env"] = all(&["TERM=dumb"]);
+        assert_eq!(made(&what), expected);
     }
 
     fn image() -> ProcessConfig {

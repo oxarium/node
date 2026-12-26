@@ -22,7 +22,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 
-pub use self::process::{ExecProcess, NotStarted, ProcessId, Processes, StartError};
+pub use self::process::{ExecProcess, NotStarted, ProcessId, Processes, StartError, Window};
 use crate::secret::Secret;
 use crate::validate::{ContainerSpec, ImageRef, Sandbox};
 

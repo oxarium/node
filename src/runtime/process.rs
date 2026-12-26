@@ -17,6 +17,13 @@ pub struct ProcessId {
     pub exec_id: String,
 }
 
+/// The size of a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// What to start, with the user, the directory and the rights of the container's first process.
 #[derive(Clone)]
 pub struct ExecProcess {
@@ -26,7 +33,10 @@ pub struct ExecProcess {
     /// A named pipe, as the other two. `None`: there is nothing to read.
     pub stdin: Option<PathBuf>,
     pub stdout: PathBuf,
+    /// Not used with a terminal: all that is written there is one stream.
     pub stderr: PathBuf,
+    /// It runs in a terminal of this size.
+    pub terminal: Option<Window>,
 }
 
 /// Why a process did not start. All but the last say that it did not run.
@@ -89,7 +99,10 @@ pub trait Processes: Send + Sync + 'static {
 
     fn signal_process(&self, id: &ProcessId, signal: u32) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
-    /// Nothing more comes for it to read.
+    /// Its terminal has another size from now on, and whoever wants to know is told so.
+    fn resize_process(&self, id: &ProcessId, window: Window) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// Nothing more comes for it to read. Not for one in a terminal, which would hang up.
     fn close_stdin(&self, id: &ProcessId) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// Forgets one that has ended or never started; the latter cannot start any more. Idempotent.

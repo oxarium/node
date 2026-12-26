@@ -39,7 +39,7 @@ use tokio::time::Instant;
 use super::containerd::start_time;
 use super::{
     CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, NotStarted, ObservedWorkload, ProcessId,
-    Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskStatus,
+    Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskStatus, Window,
 };
 use crate::validate::{ImageRef, Sandbox};
 
@@ -397,6 +397,11 @@ impl<R: RuntimeDriver + Processes, U: Unit> Processes for Idle<R, U> {
         self.inner.signal_process(id, signal).await
     }
 
+    async fn resize_process(&self, id: &ProcessId, window: Window) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.resize_process(id, window).await
+    }
+
     async fn close_stdin(&self, id: &ProcessId) -> Result<(), RuntimeError> {
         let _busy = self.change().await?;
         self.inner.close_stdin(id).await
@@ -711,6 +716,9 @@ mod tests {
             self.check().map(|()| 0)
         }
         async fn signal_process(&self, _id: &ProcessId, _signal: u32) -> Result<(), RuntimeError> {
+            self.check()
+        }
+        async fn resize_process(&self, _id: &ProcessId, _window: Window) -> Result<(), RuntimeError> {
             self.check()
         }
         async fn close_stdin(&self, _id: &ProcessId) -> Result<(), RuntimeError> {
