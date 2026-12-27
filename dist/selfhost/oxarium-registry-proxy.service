@@ -1,8 +1,12 @@
 [Unit]
 Description=Oxarium image registry: the socket's proxy, ends 60 s after the last connection
 Documentation=https://github.com/oxarium/oxarium/blob/main/docs/install.md
-Requires=oxarium-registry.socket oxarium-registry.service
+Requires=oxarium-registry.socket
+# It ends with the registry, however that ends: the next connection starts both again.
+BindsTo=oxarium-registry.service
 After=oxarium-registry.socket oxarium-registry.service
+# As often as somebody comes: past a limit systemd closes the socket until somebody opens it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

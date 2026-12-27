@@ -12,6 +12,9 @@ Group=oxarium-registry
 ExecCondition=+/bin/sh -c '! systemctl is-active -q oxarium-registry.service'
 ExecStartPre=+/bin/systemctl stop oxarium-registry.socket
 ExecStartPre=+/bin/sh -c '! systemctl is-active -q oxarium-registry.service'
+# What pushes that broke off left behind, after a day. The registry clears it only while it runs, and
+# that is never for long here. Before the first push there is no such directory.
+ExecStartPre=-/usr/bin/find /var/lib/oxarium/registry/docker/registry/v2/repositories -path */_uploads/* -prune -mmin +1440 -exec /bin/rm -rf {} +
 ExecStart=/usr/local/bin/oxarium-registry garbage-collect /etc/oxarium-registry/config.yml
 ExecStopPost=+/bin/systemctl start oxarium-registry.socket
 StateDirectory=oxarium/registry
