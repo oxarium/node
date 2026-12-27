@@ -17,6 +17,7 @@ use common::{FakeNetwork, FakeRuntime, eventually};
 use oxarium_node::app::instance::{AppContext, Clock, Spawned, spawn};
 use oxarium_node::app::pressure::Pressure;
 use oxarium_node::app::{AppDesired, AppOp, AppView, OpResult, Phase};
+use oxarium_node::network::Flows;
 use oxarium_node::protocol::types::{InstanceState, LastExit, RunState as RunOutcome};
 use oxarium_node::runtime::{ObservedWorkload, Puller, RuntimeDriver, WorkloadKind};
 use oxarium_node::state::StateDir;
@@ -754,6 +755,13 @@ async fn an_idle_service_sleeps_and_a_wake_starts_it_again() {
     assert_eq!(v.port, Some(port));
     let v = until(&s, "connections counted", |v| v.report.connections == 2).await;
     assert!(v.report.last_active_at.is_some());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(view(&s).phase, Phase::Running);
+
+    // Visitors who are gone before a look can meet them: awake as long, and
+    // none of them is reported as connected.
+    w.network.set_flows(LOCAL, port, Flows { open: 0, ended: 1 });
+    until(&s, "nobody connected", |v| v.report.connections == 0).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(view(&s).phase, Phase::Running);
 

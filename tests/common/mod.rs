@@ -20,7 +20,7 @@ use nix::fcntl::OFlag;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use oxarium_fakecp::Stream;
-use oxarium_node::network::{Connections, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
+use oxarium_node::network::{Connections, Flows, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
     BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, MountedVolume, NotStarted,
     ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskState,
@@ -794,7 +794,7 @@ pub struct FakeNetwork {
     pub rules_history: Mutex<Vec<(u64, InstanceRules)>>,
     /// Containers whose network was detached, in order.
     pub detached: Mutex<Vec<String>>,
-    /// Open connections by (address, port); `None` = cannot be counted.
+    /// Connections by (address, port); `None` = cannot be counted.
     pub connections: Mutex<Option<Connections>>,
 }
 
@@ -830,8 +830,13 @@ impl FakeNetwork {
 
     /// Sets the number of open connections to `address:port`.
     pub fn set_connections(&self, address: Ipv4Addr, port: u16, count: u32) {
+        self.set_flows(address, port, Flows { open: count, ended: 0 });
+    }
+
+    /// Sets what the connections to `address:port` are.
+    pub fn set_flows(&self, address: Ipv4Addr, port: u16, flows: Flows) {
         if let Ok(mut g) = self.connections.lock() {
-            g.get_or_insert_with(Connections::new).insert((address, port), count);
+            g.get_or_insert_with(Connections::new).insert((address, port), flows);
         }
     }
 }

@@ -53,7 +53,7 @@ use super::volumes::{VolumeLocks, other_writer};
 use super::{AppDesired, AppOp, AppView, OpResult, Phase, Uses, files};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
-use crate::network::{NetworkDriver, conntrack};
+use crate::network::{Flows, NetworkDriver, conntrack};
 use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunState as RunOutcome};
 use crate::reconciler::support;
 use crate::runtime::{
@@ -1514,11 +1514,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         app.sleep_after_s.filter(|_| !tcp_ports(&d.spec).is_empty()).map(secs)
     }
 
-    /// Counts the open connections and reads the usage numbers.
+    /// Counts the connections and reads the usage numbers.
     async fn sample(&mut self, d: &AppDesired, app: &AppSpec, max_age: Duration) {
         let ports = tcp_ports(&d.spec);
-        let count = if ports.is_empty() {
-            Some(0)
+        let flows = if ports.is_empty() {
+            Some(Flows::default())
         } else {
             match self.ctx.network.connections(max_age).await {
                 Ok(all) => Some(conntrack::count_for(&all, self.address, &ports)),
@@ -1531,13 +1531,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         };
         let now = Instant::now();
-        self.idle.observe(count, now);
+        let visitors = flows.map(|flows| flows.open + flows.ended);
+        self.idle.observe(visitors, now);
         let in_use = self.uses.any();
         if in_use {
             self.idle.touch(now);
         }
-        self.connections = count.unwrap_or(0);
-        if in_use || count != Some(0) {
+        self.connections = flows.map_or(0, |flows| flows.open);
+        if in_use || visitors != Some(0) {
             self.persisted.last_active_at = Some(self.ctx.clock.now());
         }
         if let Some(c) = &self.container
