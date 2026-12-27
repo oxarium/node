@@ -1334,7 +1334,7 @@ async fn a_build_runs_once_with_its_profile_and_reports_the_builder_status() {
     let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
     // The profile: runc, the build user, the limits of the spec.
     assert_eq!((c.sandbox, c.user, c.pids_limit), (Sandbox::Runc, Some((1000, 1000)), 512));
-    assert_eq!(c.builder.map(|b| b.cpu_weight), Some(10));
+    assert_eq!((c.builder.map(|b| b.cpu_weight), c.repeatable), (Some(10), true));
     assert!(c.env.is_empty() && c.secret_env.is_empty(), "the spec travels in a file, not in the environment");
     let destinations: Vec<&str> = c.mounts.iter().map(|m| m.destination.as_str()).collect();
     assert_eq!(destinations, ["/run/oxarium/build", "/workspace"]);

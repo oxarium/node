@@ -766,6 +766,7 @@ async fn a_copy_is_checked_until_it_has_a_report_and_not_again() {
     let first = start_mortal_agent(&config, &runtime, &network);
     eventually("the first agent counts", COPY_WAIT, || server.counts()).await;
     assert!(network.attached().is_empty(), "it is checked with a network");
+    assert!(runtime.container(id).is_some_and(|(_, c)| c.repeatable), "an app would end before it");
     let first_start = started();
     first.shutdown_background();
     let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'oxarium_reader'";
@@ -838,7 +839,8 @@ async fn a_backup_that_is_left_out_is_told() {
     let network = Arc::new(FakeNetwork::default());
     let first = start_mortal_agent(&config, &runtime, &network);
     let started = || runtime.container(id).filter(|(_, c)| c.first_start.is_some());
-    let (container, _) = eventually("its container runs", COPY_WAIT, started).await;
+    let (container, database) = eventually("its container runs", COPY_WAIT, started).await;
+    assert!(!database.repeatable, "it would end before an app");
     first.shutdown_background();
 
     // As an agent that told nobody leaves a database that sleeps, shortly before its next turn.

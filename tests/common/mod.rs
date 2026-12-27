@@ -54,6 +54,7 @@ pub struct FakeContainer {
     pub locked_down: bool,
     pub pids_limit: u32,
     pub builder: Option<oxarium_node::runtime::BuilderProfile>,
+    pub repeatable: bool,
     /// When its task first started ([`step`]).
     pub first_start: Option<u64>,
 }
@@ -375,6 +376,7 @@ impl FakeRuntime {
                 locked_down: true,
                 pids_limit: 0,
                 builder: None,
+                repeatable: false,
                 first_start: None,
             };
             s.containers.insert(key.container_id(), container);
@@ -491,6 +493,7 @@ impl RuntimeDriver for FakeRuntime {
                 locked_down: r.locked_down,
                 pids_limit: r.pids_limit,
                 builder: r.builder,
+                repeatable: r.repeatable,
                 first_start: None,
             });
         });

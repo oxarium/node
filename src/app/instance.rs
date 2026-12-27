@@ -1031,6 +1031,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             user,
             locked_down: false,
             volume: None,
+            repeatable: builder.is_some(),
             builder,
         };
         tracing::info!(instance = %self.id, generation = d.generation, address = %self.address, image = %d.spec.image, "creating app instance");

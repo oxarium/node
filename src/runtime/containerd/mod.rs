@@ -1633,7 +1633,8 @@ struct OomUnified {
 
 impl OomRules {
     /// Those of a container with this spec. A container can be older than the agent, and its spec then says what
-    /// another agent thought of its place: only for an app, which may be a build, is it asked.
+    /// another agent thought of its place: it is asked only for an app, which may be a build, and for a Postgres, which
+    /// may be a copy to look at a backup.
     fn of(kind: WorkloadKind, spec: &[u8]) -> Self {
         let OomSpec { process, mounts, linux } = serde_json::from_slice(spec).unwrap_or_default();
         // It has a service identity, and the server's network instead of one of its own.
@@ -1641,6 +1642,7 @@ impl OomRules {
             && !linux.namespaces.iter().any(|n| n.r#type == "network");
         let score_adj = match kind {
             WorkloadKind::App => process.score_adj,
+            WorkloadKind::Postgres if process.score_adj == Some(spec::OOM_SCORE_ADJ_REPEATABLE) => process.score_adj,
             WorkloadKind::Postgres => Some(spec::OOM_SCORE_ADJ_DATABASE),
             WorkloadKind::Container if is_router => Some(spec::OOM_SCORE_ADJ_ROUTER),
             WorkloadKind::Container => Some(spec::OOM_SCORE_ADJ),
@@ -2191,6 +2193,7 @@ mod tests {
             locked_down: false,
             volume: None,
             builder: None,
+            repeatable: false,
         };
         let (large, usual) = (
             request(&large, "0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeee1"),

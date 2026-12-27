@@ -1248,6 +1248,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             locked_down: data,
             volume: None,
             builder: None,
+            repeatable: false,
         };
         tracing::info!(instance = %d.id, generation = d.generation, address = ?address, image = %d.spec.image, "creating instance");
         let created = match self.runtime.create(&request).await {

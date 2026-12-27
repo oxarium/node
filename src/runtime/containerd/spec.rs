@@ -235,11 +235,11 @@ impl ProcessIdentity {
     }
 }
 
-/// Whom the kernel ends first when memory runs out (fleet-protocol.md "Fit on a `system` node"): a build, then an app,
-/// then a database, and a router last, because everybody's connections go through it. All of them go before the
-/// platform (the control plane runs at -300 outside containerd). It is no strict order: 100 points weigh as much as a
-/// tenth of the memory that ran out.
-pub const OOM_SCORE_ADJ_BUILD: i32 = 700;
+/// Whom the kernel ends first when memory runs out (fleet-protocol.md "Fit on a `system` node"): what can be done
+/// again later, then an app, then a database, and a router last, because everybody's connections go through it. All of
+/// them go before the platform (the control plane runs at -300 outside containerd). It is no strict order: 100 points
+/// weigh as much as a tenth of the memory that ran out.
+pub const OOM_SCORE_ADJ_REPEATABLE: i32 = 700;
 pub const OOM_SCORE_ADJ: i32 = 500;
 pub const OOM_SCORE_ADJ_DATABASE: i32 = 200;
 pub const OOM_SCORE_ADJ_ROUTER: i32 = 0;
@@ -247,7 +247,7 @@ pub const OOM_SCORE_ADJ_ROUTER: i32 = 0;
 pub fn oom_score_adj(request: &CreateRequest) -> i32 {
     use crate::runtime::WorkloadKind;
     match request.kind {
-        _ if request.builder.is_some() => OOM_SCORE_ADJ_BUILD,
+        _ if request.repeatable => OOM_SCORE_ADJ_REPEATABLE,
         WorkloadKind::Container if request.spec.identity.is_some_and(ServiceIdentity::is_router) => {
             OOM_SCORE_ADJ_ROUTER
         }
@@ -668,6 +668,7 @@ mod tests {
             locked_down: false,
             volume: None,
             builder: None,
+            repeatable: false,
         };
         let spec =
             build(&request, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
@@ -911,23 +912,26 @@ mod tests {
             locked_down: false,
             volume: None,
             builder: None,
+            repeatable: false,
         };
         let place = |request: &CreateRequest, expected: i32| {
             let user = ProcessIdentity::new(1000, 1000);
             let mut spec = build(request, &image(), &user, "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(spec["process"]["oomScoreAdj"], expected, "{:?} {:?}", request.kind, request.spec.identity);
-            // An agent before this one may have made it, by rules of its own.
-            if request.kind != WorkloadKind::App {
+            // An agent before this one may have made it, by rules of its own. Of what can be done again only the
+            // spec tells.
+            if request.kind != WorkloadKind::App && !request.repeatable {
                 spec["process"]["oomScoreAdj"] = json!(300);
             }
             let stored = serde_json::to_vec(&spec).unwrap_or_default();
             assert_eq!(super::super::OomRules::of(request.kind, &stored).score_adj, Some(expected));
         };
         place(&request, 500);
-        request.builder = Some(BuilderProfile { cpu_weight: 10 });
+        (request.builder, request.repeatable) = (Some(BuilderProfile { cpu_weight: 10 }), true);
         place(&request, 700);
-        request.builder = None;
-        request.kind = WorkloadKind::Postgres;
+        (request.builder, request.kind) = (None, WorkloadKind::Postgres);
+        place(&request, 700);
+        request.repeatable = false;
         place(&request, 200);
         request.kind = WorkloadKind::Container;
         place(&request, 500);

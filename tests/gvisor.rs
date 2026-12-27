@@ -197,6 +197,7 @@ impl Sandbox {
             locked_down: false,
             volume: None,
             builder: None,
+            repeatable: false,
         };
         // A container of an earlier run that did not end.
         let _ = runtime.remove(&id, Duration::from_secs(1)).await;
@@ -287,18 +288,20 @@ async fn a_sandbox_holds_to_its_spec_at_an_oom() {
 async fn each_kind_of_container_has_its_place_when_memory_runs_out() {
     let app = Sandbox::start("places", SLEEP, 128 * MIB).await;
     let mut all = vec![(500, app.id.clone())];
-    for n in 0..3u8 {
+    for n in 0..4u8 {
         let mut request = app.request.clone();
         request.key = WorkloadKey::new(format!("0193dddd-0000-7000-8002-{n:012x}"), 1);
         request.spec.sandbox = validate::Sandbox::Runc;
         let score = match n {
             0 => {
-                request.builder = Some(BuilderProfile { cpu_weight: 10 });
+                (request.builder, request.repeatable) = (Some(BuilderProfile { cpu_weight: 10 }), true);
                 700
             }
-            1 => {
+            // A database, and a copy of one to look at its backup.
+            1 | 2 => {
                 (request.kind, request.locked_down) = (WorkloadKind::Postgres, true);
-                200
+                request.repeatable = n == 2;
+                if request.repeatable { 700 } else { 200 }
             }
             _ => {
                 request.kind = WorkloadKind::Container;

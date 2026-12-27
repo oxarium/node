@@ -231,6 +231,9 @@ pub struct CreateRequest {
     pub volume: Option<String>,
     /// The profile of a `build` instance instead of the usual hardening.
     pub builder: Option<BuilderProfile>,
+    /// What it does can be done again later: a build, or a look at a backup in a copy of the database. When memory
+    /// runs out, it goes first.
+    pub repeatable: bool,
 }
 
 /// How the builder image (BuildKit rootless) runs: as an unprivileged user
