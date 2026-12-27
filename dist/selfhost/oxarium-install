@@ -2547,6 +2547,17 @@ platform_key_notice() {
   fi
 }
 
+# Runs a backup, shows what it says, and keeps why there is none: whoever pressed the button in the console sees only
+# the installer's last line.
+PLATFORM_WHY=""
+platform_told() { # command...
+  PLATFORM_WHY=""
+  if "$@" 2>&1 | tee "$TMP/platform-backup"; then return 0; fi
+  PLATFORM_WHY=$(sed -n 's/^platform-backup: //p' "$TMP/platform-backup" | tail -n 1)
+  return 1
+}
+no_upgrade() { die "no upgrade without a platform backup, and there is none: ${PLATFORM_WHY:-journalctl says why} (--no-backup upgrades without one)"; }
+
 # Before an upgrade (a migration cannot be undone): the timer stops, a backup is made, and only
 # then does the new release start. No backup, no upgrade, unless --no-backup says so.
 platform_backup_before_upgrade() { # old_version no_backup(true/false)
@@ -2565,14 +2576,12 @@ platform_backup_before_upgrade() { # old_version no_backup(true/false)
   platform_wait_idle
   if bucket_elsewhere; then
     log "platform backup before the upgrade (to the bucket)"
-    platform_run "$PLATFORM_KEY" --now ||
-      die "the platform backup failed: no upgrade (journalctl; --no-backup upgrades without one)"
+    platform_told platform_run "$PLATFORM_KEY" --now || no_upgrade
   else
     local target
     target="$PLATFORM_BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$1.oxp"
     log "platform backup before the upgrade ($target)"
-    platform_backup_to "$PLATFORM_KEY" "$target" ||
-      die "the platform backup failed: no upgrade (--no-backup upgrades without one)"
+    platform_told platform_backup_to "$PLATFORM_KEY" "$target" || no_upgrade
     # The last two stay.
     find "$PLATFORM_BACKUP_DIR" -maxdepth 1 -name '*.oxp' -type f -printf '%T@ %p\n' | sort -rn | tail -n +3 |
       cut -d' ' -f2- | while IFS= read -r f; do rm -f -- "$f"; done
