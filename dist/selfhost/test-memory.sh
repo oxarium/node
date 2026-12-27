@@ -58,3 +58,9 @@ is "what is left once it has 4 GB" "$(memory_left)" 1604
 mem_mb() { echo 964; }
 is "what is left with 1 GB again" "$(memory_left)" -1340
 echo "ok: with the memory that the server has now"
+mem_mb() { echo 1974; }
+platform_db "ALTER TABLE nodes ADD COLUMN workload_memory_bytes bigint"
+is "what is left where the agent says nothing of it" "$(memory_left)" -330
+platform_db "UPDATE nodes SET workload_memory_bytes = 1530::bigint << 20"
+is "what is left of what all containers may hold" "$(memory_left)" -518
+echo "ok: with what all containers may hold together, where the agent says so"

@@ -1918,10 +1918,12 @@ http_router_held_back() {
     ! grep -qxF "$HTTP_ROUTER_GREW" "$ETC/backend.env" && [ "$(mem_mb)" -ge "$HTTP_ROUTER_WHOLE_FROM" ]
 }
 # What the server's memory still has for new work, in MiB, counted as the scheduler counts it (fleet-protocol.md "Fit
-# on a `system` node"): less the platform's reserve, a quarter of what may sleep, half of an app that does not. The
-# memory is what the machine has now: the database may still say what it had when it joined.
+# on a `system` node"): a quarter of what may sleep, half of an app that does not, out of what the agent lets all
+# containers have together. Where nobody says that, all but the platform's reserve, of what the machine has now: the
+# database may still say what it had when it joined.
 memory_left() {
-  platform_db "SELECT ($(mem_mb)::bigint * 1048576 - 268435456 - COALESCE(sum(i.memory_bytes * CASE
+  platform_db "SELECT (COALESCE((to_jsonb(n) ->> 'workload_memory_bytes')::bigint,
+      $(mem_mb)::bigint * 1048576 - 268435456) - COALESCE(sum(i.memory_bytes * CASE
       WHEN w.name IN ('db-router', 'http-router') THEN 0
       WHEN i.kind <> 'build' AND jsonb_typeof(i.spec -> 'sleep_after_s') = 'number' THEN 0.25
       WHEN i.kind = 'container' AND jsonb_typeof(i.spec -> 'service') = 'object' THEN 0.5
