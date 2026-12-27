@@ -210,7 +210,9 @@ fn kind(line: &str) -> Kind {
     // `12 | const a = 1`, `^^^^`, `at render (/app/page.js:1:2)`
     let code = lower.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ').starts_with(['|', '│']);
     let frame = starts(&["at "]) && lower.contains(['(', '/', ':', '<']);
-    if !lower.contains(char::is_alphabetic) || code || frame || starts(&["warn", "npm warn", "npm notice"]) {
+    // `ERROR (node:18) ExperimentalWarning: …`: some tools print all that Node says as errors of theirs.
+    let warned = lower.split_once("(node:").is_some_and(|(_, rest)| rest.contains("warning:"));
+    if !lower.contains(char::is_alphabetic) || code || frame || warned || starts(&["warn", "npm warn", "npm notice"]) {
         return Kind::Nothing;
     }
     // Nuxt's `[error] ✗ Build failed in 411ms`
@@ -490,6 +492,18 @@ This is most likely unintended because it can break your application at runtime.
             of(&build(printed)),
             "Error: [vite]: Rolldown failed to resolve import \"no-such-package\" from \"/app/app/app.vue\"."
         );
+        // What Node.js only warns of, printed as if it were an error.
+        let printed = "ERROR  (node:18) ExperimentalWarning: SQLite is an experimental feature\n\
+                       ERROR  Cannot find module '#content/server'";
+        assert_eq!(of(&build(printed)), "ERROR Cannot find module '#content/server'");
+    }
+
+    #[test]
+    fn the_last_attempt_counts() {
+        let printed = "Error: POSTGRES_URL environment variable is not set\n\
+                       The code asks for the address of its database while it is built: once more, with one that leads nowhere.\n\
+                       Error: Neither apiKey nor config.authenticator provided";
+        assert_eq!(of(&build(printed)), "Error: Neither apiKey nor config.authenticator provided");
     }
 
     #[test]
