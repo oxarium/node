@@ -7,7 +7,9 @@
 //!   grace time and 2 s;
 //! - a sandbox that crawls at its memory limit is seen by the crawl rule
 //!   (or killed by the kernel as a whole) and ended at once;
-//! - one that the kernel ended is deleted as soon as it is seen gone.
+//! - one that the kernel ended is deleted as soon as it is seen gone;
+//! - what ends at once says its own exit code, and a command that is not there
+//!   is told.
 //!
 //! And what the agent asks of this containerd: all containers are listed,
 //! however long their specs are together.
@@ -18,8 +20,10 @@
 //! the installer pins.
 
 use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use oxarium_node::app::crawl::Crawl;
@@ -105,6 +109,16 @@ struct Sandbox {
 impl Sandbox {
     /// A gVisor app container running `script` under `memory` bytes, started.
     async fn start(name: &str, script: &str, memory: u64) -> Self {
+        let sandbox = Self::created(name, &["python3", "-c", script], memory, Vec::new()).await;
+        let began = Instant::now();
+        ok(sandbox.runtime.start(&sandbox.id).await, "start");
+        println!("{name}: start took {} ms", began.elapsed().as_millis());
+        sandbox
+    }
+
+    /// One that will run `command`.
+    async fn created(name: &str, command: &[&str], memory: u64, mounts: Vec<BindMount>) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         let socket =
             std::env::var("OXA_TEST_CONTAINERD_SOCKET").unwrap_or_else(|_| "/run/containerd/containerd.sock".into());
         let shims = std::env::var("OXA_TEST_SHIM_DIR").unwrap_or_else(|_| "/usr/local/bin".into());
@@ -134,11 +148,13 @@ impl Sandbox {
         );
         assert!(runtime.sandbox_available(oxarium_node::validate::Sandbox::Gvisor), "no runsc shim");
         let image: ImageRef = ok(IMAGE.parse(), "image reference");
-        ok(runtime.pull(&image, None).await, "pull");
+        if !ok(runtime.image_ready(&image).await, "image") {
+            ok(runtime.pull(&image, None).await, "pull");
+        }
         let spec = ok(
             parse_container_spec(&json!({
                 "image": IMAGE,
-                "command": ["python3", "-c", script],
+                "command": command,
                 "args": null,
                 "env": {},
                 "resources": { "cpu_millis": 1000, "memory_bytes": memory },
@@ -150,7 +166,9 @@ impl Sandbox {
             "spec",
         );
         let netns = Netns::new(&format!("oxa-gvisor-{name}"));
-        let key = WorkloadKey::new(format!("0193dddd-0000-7000-8000-{:012x}", u64::from(std::process::id())), 1);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let key =
+            WorkloadKey::new(format!("0193dddd-0000-7000-{:04x}-{:012x}", 0x8000 | number, std::process::id()), 1);
         let id = key.container_id();
         let request = CreateRequest {
             key,
@@ -161,7 +179,7 @@ impl Sandbox {
             etc_dir: etc,
             pids_limit: 256,
             kind: WorkloadKind::App,
-            mounts: Vec::<BindMount>::new(),
+            mounts,
             volumes: Vec::new(),
             user: Some((65534, 65534)),
             locked_down: false,
@@ -171,14 +189,20 @@ impl Sandbox {
         // A container of an earlier run that did not end.
         let _ = runtime.remove(&id, Duration::from_secs(1)).await;
         ok(runtime.create(&request).await, "create");
-        let began = Instant::now();
-        ok(runtime.start(&id).await, "start");
-        println!("{name}: start took {} ms", began.elapsed().as_millis());
         Self { runtime, id, request, _netns: netns, _dir: dir }
     }
 
     fn cgroup(&self) -> PathBuf {
         self.runtime.cgroup_dir(&self.id).unwrap_or_else(|| panic!("no cgroup"))
+    }
+
+    /// Starts it, and says how it has ended.
+    async fn run(&self) -> Option<TaskStatus> {
+        ok(self.runtime.start(&self.id).await, "start");
+        assert!(ok(self.runtime.wait_stopped(&self.id, Duration::from_secs(30)).await, "wait"), "it has not ended");
+        let status = ok(self.runtime.inspect(&self.id).await, "inspect").and_then(|w| w.task).map(|t| t.status);
+        ok(self.runtime.delete_task(&self.id).await, "delete");
+        status
     }
 
     async fn running(&self) -> bool {
@@ -258,6 +282,60 @@ async fn every_container_is_listed_however_long_the_specs_are() {
     ids.sort();
     assert_eq!(found, ids);
     sandbox.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn fifty_jobs_with_nothing_to_do_all_end_with_0() {
+    let mut jobs = Vec::new();
+    for n in 0..5 {
+        jobs.push(Sandbox::created(&format!("job-{n}"), &["true"], 128 * MIB, Vec::new()).await);
+    }
+    let began = Instant::now();
+    let ends = futures_util::future::join_all(jobs.iter().map(|job| async move {
+        let mut ends = Vec::new();
+        for _ in 0..10 {
+            ends.push(job.run().await);
+        }
+        ends
+    }));
+    let ends: Vec<_> = ends.await.into_iter().flatten().collect();
+    println!("jobs: 50 in {} ms", began.elapsed().as_millis());
+    for job in jobs {
+        job.remove().await;
+    }
+    let other: Vec<_> = ends.iter().filter(|end| **end != Some(TaskStatus::Stopped { exit_code: 0 })).collect();
+    assert!(other.is_empty(), "{} of {}: {other:?}", other.len(), ends.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn what_ends_at_once_says_its_own_exit_code() {
+    let told = ok(tempfile::tempdir(), "tempdir");
+    ok(std::fs::set_permissions(told.path(), std::fs::Permissions::from_mode(0o755)), "mode");
+    let mount = BindMount { source: told.path().into(), destination: "/told".into(), read_only: true };
+    let command = ["sh", "-c", "read -r code < /told/code || exit 99; exit $code"];
+    let sandbox = Sandbox::created("code", &command, 128 * MIB, vec![mount]).await;
+    // Never that of the start before.
+    for exit_code in [3, 0, 128, 255, 0, 1] {
+        let code = told.path().join("code");
+        ok(std::fs::write(&code, format!("{exit_code}\n")), "code");
+        // The agent's umask is not for the app.
+        ok(std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o644)), "mode");
+        assert_eq!(sandbox.run().await, Some(TaskStatus::Stopped { exit_code }));
+    }
+    sandbox.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_command_that_is_not_there_is_told() {
+    let sandbox = Sandbox::created("missing", &["/no/such/program"], 128 * MIB, Vec::new()).await;
+    let began = Instant::now();
+    let why = sandbox.runtime.start(&sandbox.id).await.map_or_else(|e| e.to_string(), |_| "it has started".into());
+    println!("missing: told after {} ms: {why}", began.elapsed().as_millis());
+    sandbox.remove().await;
+    assert!(why.contains("no such file or directory"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

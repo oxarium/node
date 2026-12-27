@@ -19,6 +19,7 @@ mod direct;
 pub mod image;
 mod processes;
 mod rootfs;
+mod sentry;
 pub mod spec;
 
 use std::collections::{HashMap, HashSet};
@@ -48,6 +49,7 @@ use self::api::containerd::types::transfer::{ImageStore, OciRegistry, RegistryRe
 use self::api::containerd::v1::types::Status as ProcStatus;
 use self::channel::UdsChannel;
 use self::image::{ImageConfig, ImageUser, Resolved, Whom};
+use self::sentry::ExitCodes;
 
 /// The kernel's start time of a live process (`None` once it is gone).
 pub(crate) use self::direct::start_time;
@@ -130,6 +132,7 @@ pub struct Containerd {
     fills: tokio::sync::Mutex<()>,
     ending: processes::Ending,
     starts: Named<tokio::sync::Mutex<()>>,
+    exit_codes: ExitCodes,
 }
 
 fn status(e: tonic::Status) -> RuntimeError {
@@ -273,6 +276,7 @@ impl Containerd {
             fills: Default::default(),
             ending: Default::default(),
             starts: Default::default(),
+            exit_codes: Default::default(),
         })
     }
 
@@ -545,6 +549,7 @@ impl Containerd {
     /// it just keeps the runtime's books right. A task without a cgroup of
     /// its own is killed by the runtime alone, as before.
     async fn kill_now(&self, container_id: &str) -> Result<(), RuntimeError> {
+        self.exit_codes.forget(container_id);
         let by_kernel = match self.own_cgroup(container_id) {
             Some(dir) => crate::cgroup::kill_all(&dir).unwrap_or_else(|e| {
                 tracing::warn!(container = container_id, error = %e, "cannot kill the task's cgroup; asking the runtime");
@@ -664,10 +669,23 @@ impl Containerd {
         )
         .await
         {
-            Ok(response) => Ok(response.into_inner().process.map(|p| task_state(&p))),
+            Ok(response) => Ok(response.into_inner().process.map(|p| self.state_of(container_id, &p))),
             Err(RuntimeError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// As the shim tells it, with the exit code of a sandbox that it has come too late for.
+    fn state_of(&self, container_id: &str, process: &api::containerd::v1::types::Process) -> TaskState {
+        let mut state = task_state(process);
+        if state.status == (TaskStatus::Stopped { exit_code: sentry::NOT_KNOWN })
+            && let Some(exit_code) = self.exit_codes.of(container_id)
+            // What the kernel has ended did not end by itself, whatever its sandbox says.
+            && self.own_cgroup(container_id).and_then(|dir| crate::cgroup::oom_kills(&dir)) == Some(0)
+        {
+            state.status = TaskStatus::Stopped { exit_code };
+        }
+        state
     }
 
     /// The container's own signal goes to its first process, as Docker sends it: the others may
@@ -769,10 +787,11 @@ impl Containerd {
         signal: u32,
         all: bool,
     ) -> Result<(), RuntimeError> {
-        if exec_id.is_empty()
-            && let Some(direct) = self.direct_task(container_id)
-        {
-            return direct.kill(container_id, signal, all).await;
+        if exec_id.is_empty() {
+            self.exit_codes.forget(container_id);
+            if let Some(direct) = self.direct_task(container_id) {
+                return direct.kill(container_id, signal, all).await;
+            }
         }
         match with_timeout(
             CALL_TIMEOUT,
@@ -975,7 +994,8 @@ impl RuntimeDriver for Containerd {
                 .await?
                 .into_inner()
                 .tasks;
-        let mut by_id: HashMap<String, TaskState> = processes.iter().map(|p| (p.id.clone(), task_state(p))).collect();
+        let mut by_id: HashMap<String, TaskState> =
+            processes.iter().map(|p| (p.id.clone(), self.state_of(&p.id, p))).collect();
         if let Some(direct) = &self.direct {
             by_id.extend(direct.list().await?);
         }
@@ -1191,15 +1211,25 @@ impl RuntimeDriver for Containerd {
             result => result?,
         };
         let pid = created.into_inner().pid;
+        // Before the start: a sandbox that ends at once takes no connection any more.
+        let sentry = if gvisor {
+            self.exit_codes.connect(&sentry::socket(&self.config.namespace, container_id), container_id).await
+        } else {
+            None
+        };
         if let Err(e) = with_timeout(
             CALL_TIMEOUT,
             self.tasks().start(tasks::StartRequest { container_id: container_id.to_owned(), exec_id: String::new() }),
         )
         .await
         {
+            drop(sentry);
             let _ = self.kill_now(container_id).await;
             let _ = self.remove_task(container_id).await;
             return Err(e);
+        }
+        if let Some(sentry) = sentry {
+            self.exit_codes.learn(sentry);
         }
         self.hold_to_spec(container_id, rules);
         Ok(pid)
@@ -1334,6 +1364,7 @@ impl RuntimeDriver for Containerd {
 
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
         self.stop(container_id, timeout).await?;
+        self.exit_codes.remove(container_id);
         match with_timeout(
             CALL_TIMEOUT,
             self.containers().delete(containers::DeleteContainerRequest { id: container_id.to_owned() }),
