@@ -19,6 +19,7 @@ use std::time::Duration;
 use bucket::{Fault, KEY, SECRET, Shop, lock, noise, ok, params};
 use cluster::Cluster;
 use common::{FakeNetwork, FakeRuntime, eventually};
+use http::Method;
 use oxarium_fakecp::{Handle, Options};
 use oxarium_node::agent::daemon::run_with;
 use oxarium_node::agent::join::{JoinArgs, join};
@@ -356,8 +357,8 @@ async fn a_backup_goes_on_while_the_agent_restarts() {
     let mut w = World::new().await;
     let volumes = [volume(11)];
     let cgroup = w.runs(1, &volumes).await;
-    // Some seconds, at the pace that a backup keeps.
     ok(fs::write(w.data(&volumes[0]).join("film"), noise(2, 200 * MIB)), "a file");
+    w.shop.holds(Method::PUT, 2);
     let id = w.ask(11, "disks.backup", backup(11, &disks(&[("films", volumes[0].clone())])));
     let on_its_way = || {
         let report = w.report();
@@ -371,6 +372,7 @@ async fn a_backup_goes_on_while_the_agent_restarts() {
     w.stop().await;
     assert_eq!(w.runtime.helpers(), [format!("disks-{id}")]);
     w.start();
+    w.shop.goes_on();
     let ended = w.ended(&id).await;
     assert_eq!((&ended["state"], &ended["result"]["whole"]), (&json!("succeeded"), &json!(true)), "{ended}");
     assert_eq!((w.lists(), w.runtime.helpers().len(), w.names("run/disks").len()), (1, 0, 0));
@@ -388,8 +390,8 @@ async fn a_check_goes_on_beside_a_backup() {
     let of = disks(&[("films", volumes[0].clone())]);
     ok(fs::write(w.data(&volumes[0]).join("film"), "a short one"), "a file");
     let first = w.done(41, "disks.backup", backup(41, &of)).await;
-    // Some seconds, at the pace that a backup keeps.
     ok(fs::write(w.data(&volumes[0]).join("long film"), noise(4, 200 * MIB)), "a file");
+    w.shop.holds(Method::PUT, 2);
     let (long, backup) = w.order(42, "disks.backup", backup(42, &of));
     w.cp.set_operations(&w.node, vec![backup.clone()]);
     let on_its_way = || {
@@ -404,6 +406,7 @@ async fn a_check_goes_on_beside_a_backup() {
     assert_eq!((&checked["state"], &checked["result"]["backup_id"]), (&json!("succeeded"), &first["id"]), "{checked}");
     let goes_on = w.report()["disks"].as_array().is_some_and(|disks| disks.iter().any(|d| d["operation_id"] == long));
     assert!(goes_on, "the backup is not over: {}", w.report());
+    w.shop.goes_on();
     assert_eq!(w.ended(&long).await["state"], "succeeded");
     w.stop().await;
 }
@@ -530,13 +533,13 @@ async fn an_apps_database_is_saved_and_comes_back_with_its_disks() {
 #[ignore = "needs root and PostgreSQL 18 (OXA_TEST_PG_BIN)"]
 async fn a_database_goes_on_its_way_while_the_agent_restarts() {
     let mut w = World::new().await;
-    // Some seconds, at the pace that a backup keeps.
     let (server, _) = with_a_database(&w, 200_000).await;
     let on_its_way = |w: &World, id: &str| {
         let report = w.report();
         let now = report["disks"].as_array()?.iter().find(|disks| disks["operation_id"] == id)?;
         (now["done_bytes"].as_u64()? > 5 << 20).then_some(())
     };
+    w.shop.holds(Method::PUT, 2);
     let id = w.ask(
         61,
         "disks.backup",
@@ -547,21 +550,25 @@ async fn a_database_goes_on_its_way_while_the_agent_restarts() {
     w.stop().await;
     assert_eq!(w.runtime.known_commands(), [format!("dump-{id}-0")]);
     w.start();
+    w.shop.goes_on();
     let saved = w.ended(&id).await;
     assert_eq!((&saved["state"], &saved["result"]["whole"]), (&json!("succeeded"), &json!(true)), "{saved}");
 
     let restore = |n: u8| json!({ "newest": true, "databases": database(if n == 62 { TWO } else { "a_ccccccc3" }) });
     w.cp.set_instances(&w.node, vec![shared(2, &[ONE, TWO, "a_ccccccc3"]), app(1, &[volume(1)])]);
+    w.shop.holds(Method::GET, 8);
     let id = w.ask(62, "disks.restore", restore(62));
     eventually("a restore is on its way", WAIT, || on_its_way(&w, &id)).await;
     w.stop().await;
     w.start();
+    w.shop.goes_on();
     let restored = w.ended(&id).await;
     assert_eq!(restored["state"], "succeeded", "{restored}");
     let rows = "SELECT count(*) || md5(string_agg(text, '' ORDER BY n)) FROM rows";
     assert_eq!(server.ask(TWO, rows), server.ask(ONE, rows));
 
     // The one who writes into the pipe is killed: what reads there does not wait for ever.
+    w.shop.holds(Method::GET, 8);
     let id = w.ask(63, "disks.restore", restore(63));
     eventually("another is on its way", WAIT, || on_its_way(&w, &id)).await;
     w.runtime.kill_helper(&format!("disks-{id}"));
