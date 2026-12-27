@@ -50,7 +50,7 @@ use crate::metrics::UsageSampler;
 use crate::network::NetworkDriver;
 use crate::network::host::HostNetwork;
 use crate::protocol::client::LONG_POLL_WAIT_S;
-use crate::protocol::types::{Report, ServiceCertificateResponse, WireguardReport};
+use crate::protocol::types::{Capacity, Report, ServiceCertificateResponse, WireguardReport};
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
 use crate::reconciler::identity::CertificateIssuer;
 use crate::reconciler::{self, NodeStatus, Reconciler, ReportAcks, Services, Settings};
@@ -483,16 +483,20 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
     };
     tracing::info!(node = %node.node_id, server = %node.server_url, version = crate::AGENT_VERSION, "agent started");
 
+    // Measured once, and one number for both: what the console may give out here, and what all containers together are held
+    // to. The host of a virtual machine may take some of its memory back for a while, and that makes no other server of
+    // it. One that was made larger or smaller has been started again, and this agent with it.
+    let capacity = crate::metrics::capacity(&config.disk_path, config.server_reserve_bytes);
     let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
-        tokio::spawn(pressure.watch(config.server_reserve_bytes, alarms)),
+        tokio::spawn(pressure.watch(capacity.workload_memory_bytes, alarms)),
         tokio::spawn(exec),
         tokio::spawn(poll_loop(shared.clone(), kept, desired_tx, commands.clone(), wg_public)),
         tokio::spawn(report_loop(
             shared.clone(),
             status_rx.clone(),
             network.clone(),
-            (config.disk_path.clone(), config.server_reserve_bytes),
+            (config.disk_path.clone(), capacity),
             Accepts { runs: acks, commands },
             log_store,
         )),
@@ -663,13 +667,10 @@ async fn report_loop<N: NetworkDriver>(
     shared: Arc<Shared>,
     mut status_rx: watch::Receiver<NodeStatus>,
     network: Arc<N>,
-    (disk_path, server_reserve): (std::path::PathBuf, Option<u64>),
+    (disk_path, capacity): (std::path::PathBuf, Capacity),
     accepts: Accepts,
     log_chunks: ChunkStore,
 ) {
-    // Measured once. The host of a virtual machine may take some of its memory back for a while, and that makes no other
-    // server of it. One that was made larger or smaller has been started again, and this agent with it.
-    let capacity = crate::metrics::capacity(&disk_path, server_reserve);
     let mut sampler = UsageSampler::new(disk_path);
     let mut interval = DEFAULT_REPORT_INTERVAL;
     let mut backoff = Backoff::control_plane();

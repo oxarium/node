@@ -1572,7 +1572,7 @@ async fn when_all_containers_together_have_no_more_memory_the_app_that_took_more
     keeps(&all, LIMIT / 2, LIMIT - 4096);
     let percent = Arc::new(AtomicU64::new(20));
     let writer = stall(all.clone(), percent.clone());
-    let watch = tokio::spawn(w.ctx.pressure.clone().watch(Some(0), Alarms::start()));
+    let watch = tokio::spawn(w.ctx.pressure.clone().watch(None, Alarms::start()));
     let none = || std::fs::read_to_string(all.join("memory.max")).ok().filter(|limit| limit == "max");
     eventually("this server has no limit", WAIT, none).await;
     write(&all, "memory.high", LIMIT.to_string());

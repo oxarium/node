@@ -189,12 +189,12 @@ impl Pressure {
         Some(left.map_or(server, |left| left.min(server)))
     }
 
-    /// Gives all containers together their limit, and looks after them for as long as the agent runs.
-    pub async fn watch(self, reserve: Option<u64>, alarms: Alarms) {
-        let (Some(all), Some(total)) = (&self.all, crate::metrics::mem_total()) else { return };
-        let may_hold = cgroup::all_may_hold(total, reserve);
+    /// Holds all containers together to so much (`None`: they have no limit together), and looks after them for as long as
+    /// the agent runs.
+    pub async fn watch(self, may_hold: Option<u64>, alarms: Alarms) {
+        let Some(all) = &self.all else { return };
         let mut limit = limit_all(all, may_hold).await;
-        tracing::info!(total, ?may_hold, ?limit, "the memory of all containers together");
+        tracing::info!(?may_hold, ?limit, "the memory of all containers together");
         let at_their_limit = Arc::new(Notify::new());
         let (mut used_up, mut crawl, mut closely) = (UsedUp::default(), Crawl::default(), false);
         let mut kept = None::<Instant>;
@@ -506,11 +506,10 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let all = dir.path().join("all");
-        let watch = tokio::spawn(Pressure::new(0).within(Some(all.clone())).watch(Some(4096), Alarms::start()));
-        let total = crate::metrics::mem_total().unwrap_or_default();
-        assert_eq!(limit(&all).await, total - 4096);
+        let watch = tokio::spawn(Pressure::new(0).within(Some(all.clone())).watch(Some(256 << 20), Alarms::start()));
+        assert_eq!(limit(&all).await, 256 << 20);
         std::fs::remove_dir_all(&all).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(limit(&all).await, total - 4096);
+        assert_eq!(limit(&all).await, 256 << 20);
         watch.abort();
     }
 

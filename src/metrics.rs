@@ -83,13 +83,14 @@ pub fn disk_usage(path: &Path) -> (u64, u64) {
 
 /// `reserve`: what all containers together leave to the server ([`crate::cgroup::all_may_hold`]).
 pub fn capacity(disk_path: &Path, reserve: Option<u64>) -> Capacity {
-    let memory = mem_total().unwrap_or(0);
+    let memory = mem_total();
     let (used, avail) = disk_usage(disk_path);
     Capacity {
         cpu_millis: cpu_count() * 1000,
-        memory_bytes: memory,
+        memory_bytes: memory.unwrap_or(0),
         disk_bytes: used + avail,
-        workload_memory_bytes: crate::cgroup::all_may_hold(memory, reserve),
+        // Nobody is held to a part of what could not be read.
+        workload_memory_bytes: memory.and_then(|memory| crate::cgroup::all_may_hold(memory, reserve)),
     }
 }
 
