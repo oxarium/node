@@ -27,7 +27,10 @@ pub const BUILD_ENV_SECRET: &str = "oxarium_build_env";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Longest piece of output handled as one line.
 const MAX_LINE: u64 = 8 * 1024;
-const TAIL_LINES: usize = 40;
+/// What is wrong often stands far above the end: below it come stacks, hints and the other errors.
+const TAIL_LINES: usize = 400;
+/// Stands in front of the reason when the disk was full.
+pub const NO_SPACE: &str = "no space left: ";
 
 /// Where BuildKit keeps its files (all under the workspace) and where the
 /// secrets are (a tmpfs when the instance has one).
@@ -238,7 +241,7 @@ impl Output {
         self.tail.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
     }
 
-    fn push(&self, line: &str) {
+    pub fn push(&self, line: &str) {
         if line.contains("exporting to image") || line.contains("pushing layers") {
             self.exporting.store(true, Ordering::Relaxed);
         }
@@ -379,7 +382,7 @@ pub fn oom_kills(memory_events: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// The line of a failed build's output that says why.
+/// The line of a failed build's output in which BuildKit says why. `reason` has the words of the program in it.
 pub fn failure_line(tail: &[String]) -> String {
     // BuildKit's words, and those of the programs that a step runs.
     let no_space = tail.iter().any(|l| l.to_ascii_lowercase().contains("no space left on device"));
@@ -391,7 +394,7 @@ pub fn failure_line(tail: &[String]) -> String {
         .or_else(|| tail.last())
         .cloned()
         .unwrap_or_else(|| "the build ended without output".to_owned());
-    if no_space { format!("no space left: {line}") } else { line }
+    if no_space { format!("{NO_SPACE}{line}") } else { line }
 }
 
 #[cfg(test)]
@@ -555,7 +558,7 @@ mod tests {
         let quiet = Output::default();
         relay(&b"step\n"[..], "", &redactor, &quiet);
         assert!(!quiet.exporting());
-        for i in 0..100 {
+        for i in 0..TAIL_LINES + 9 {
             quiet.push(&format!("line {i}"));
         }
         assert_eq!(quiet.tail().len(), TAIL_LINES);

@@ -33,6 +33,7 @@ mod php;
 mod plan;
 mod port;
 mod python;
+mod reason;
 mod redact;
 mod rust;
 mod spec;
@@ -58,6 +59,8 @@ const DEFAULT_DISK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MEMORY_EVENTS: &str = "/sys/fs/cgroup/memory.events";
 /// What the agent sends to the control plane when the spec has no address for it.
 const ARTIFACTS: &str = "artifacts.tar.zst";
+/// The end of a build's output, where a variable is looked for that it lacks.
+const LAST_LINES: usize = 40;
 /// The argument of the second half.
 const SOURCE_IS_THERE: &str = "source-is-there";
 
@@ -188,9 +191,23 @@ fn main() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     std::process::exit(match arguments.as_slice() {
         [word, directory] if word == "plan" => show(&places, Path::new(directory)),
+        [word] if word == "why" => why(),
         [word] if word == SOURCE_IS_THERE => run(&places, true),
         _ => run(&places, false),
     });
+}
+
+/// `oxarium-build why`: what a deployment would say of the failed build whose output comes in. For `builder/try`.
+fn why() -> i32 {
+    let (redactor, output) = (Redactor::new(Vec::new()), buildkit::Output::default());
+    for line in std::io::stdin().lines().map_while(Result::ok) {
+        let line = redactor.line(line.trim_end_matches('\r'));
+        if !line.is_empty() {
+            output.push(&line);
+        }
+    }
+    println!("{}", redactor.detail(&reason::of(&output.tail())));
+    0
 }
 
 /// `oxarium-build plan <directory>`: prints what would be built from a
@@ -553,7 +570,10 @@ impl Build<'_> {
         drop(secrets);
         if !status.success() {
             let tail = output.tail();
-            let missed = plan::missed_by(&plan.unseen, &tail);
+            let why = reason::of(&tail);
+            let mut last = tail.get(tail.len().saturating_sub(LAST_LINES)..).unwrap_or_default().to_vec();
+            last.push(why.clone());
+            let missed = plan::missed_by(&plan.unseen, &last);
             if !missed.is_empty() {
                 self.reporter.log(&format!(
                     "the code reads {}, which builds do not see (variables of the project say which builds see)",
@@ -561,7 +581,7 @@ impl Build<'_> {
                 ));
                 set(&|s| s.build_env.clone_from(&missed));
             }
-            return Err(self.classify(oom_before, format!("service {name}: {}", buildkit::failure_line(&tail))));
+            return Err(self.classify(oom_before, format!("service {name}: {why}")));
         }
         self.reporter.update(|s| s.phase = Phase::Pushing);
         let digest =
