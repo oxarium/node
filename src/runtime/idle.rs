@@ -17,6 +17,8 @@
 //!   ([`RuntimeDriver::checks_alone`]);
 //! * every call that changes something starts containerd first, and so does
 //!   [`RuntimeDriver::prewarm`] (the first sign of a wake);
+//! * an app that has taken the server's memory keeps containerd from starting:
+//!   when the agent ends that app, it does so through its cgroup;
 //! * image GC waits for the next start.
 //!
 //! After every start, the exit channel fires, so the reconciler runs a full
@@ -38,7 +40,7 @@ use tokio::time::Instant;
 use super::containerd::start_time;
 use super::{
     CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, NotStarted, ObservedWorkload, ProcessId,
-    Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskStatus, Window,
+    Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskStatus, Window, WorkloadKind,
 };
 use crate::inotify::Changes;
 use crate::validate::{ImageRef, Sandbox};
@@ -135,6 +137,14 @@ enum Phase {
     Down(Snapshot),
 }
 
+/// The app that has taken the server's memory.
+struct Hungry {
+    container_id: String,
+    /// What it holds, and what the server has left.
+    held: u64,
+    left: u64,
+}
+
 enum Read<'a, T> {
     Cached(T),
     Live(Busy<'a>),
@@ -156,6 +166,21 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// A container that is to end, for as long as the call for it waits and works.
+struct ToEnd<'a> {
+    all: &'a StdMutex<Vec<String>>,
+    container_id: &'a str,
+}
+
+impl Drop for ToEnd<'_> {
+    fn drop(&mut self) {
+        let mut all = lock(self.all);
+        if let Some(i) = all.iter().position(|id| id == self.container_id) {
+            all.swap_remove(i);
+        }
+    }
+}
+
 fn lock<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -173,6 +198,10 @@ pub struct Idle<R, U> {
     /// Images `image_ready` found (nothing removes one while containerd is
     /// stopped: GC waits for it).
     ready_images: StdMutex<HashSet<ImageRef>>,
+    /// Containers that somebody waits to end.
+    to_end: StdMutex<Vec<String>>,
+    /// When an app kept containerd from starting, the last time, and which one.
+    kept_down: StdMutex<Option<(Instant, String)>>,
     exits: StdMutex<Option<mpsc::Sender<()>>>,
     starts: AtomicU64,
     stops: AtomicU64,
@@ -191,6 +220,8 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
             busy: AtomicUsize::new(0),
             last_change: StdMutex::new(Instant::now()),
             ready_images: StdMutex::new(HashSet::new()),
+            to_end: StdMutex::new(Vec::new()),
+            kept_down: StdMutex::new(None),
             exits: StdMutex::new(None),
             starts: AtomicU64::new(0),
             stops: AtomicU64::new(0),
@@ -307,20 +338,15 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
     }
 
     async fn start_locked(&self, phase: &mut Phase) -> Result<(), RuntimeError> {
-        if matches!(phase, Phase::Up) {
-            return Ok(());
-        }
-        let began = Instant::now();
-        self.unit.start().await.map_err(|e| RuntimeError::Unavailable(format!("cannot start containerd: {e}")))?;
-        // containerd answers once it has loaded its shims.
-        loop {
-            match self.inner.list().await {
-                Ok(_) => break,
-                Err(e) if began.elapsed() >= START_TIMEOUT => {
-                    return Err(RuntimeError::Unavailable(format!("containerd does not answer after its start: {e}")));
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        let Phase::Down(snapshot) = phase else { return Ok(()) };
+        let mut began = Instant::now();
+        if let Err(e) = self.start_unit(began).await {
+            // Under the same lock: without memory every further step takes minutes.
+            if !self.end_hungry(snapshot, &e) {
+                return Err(e);
             }
+            began = Instant::now();
+            self.start_unit(began).await?;
         }
         *phase = Phase::Up;
         self.starts.fetch_add(1, Ordering::SeqCst);
@@ -328,6 +354,20 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
         tracing::info!(duration_ms = began.elapsed().as_millis() as u64, "containerd started");
         self.resync();
         Ok(())
+    }
+
+    async fn start_unit(&self, began: Instant) -> Result<(), RuntimeError> {
+        self.unit.start().await.map_err(|e| RuntimeError::Unavailable(format!("cannot start containerd: {e}")))?;
+        // containerd answers once it has loaded its shims.
+        loop {
+            match self.inner.list().await {
+                Ok(_) => return Ok(()),
+                Err(e) if began.elapsed() >= START_TIMEOUT => {
+                    return Err(RuntimeError::Unavailable(format!("containerd does not answer after its start: {e}")));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
     }
 
     fn enter_locked(&self, change: bool) -> Busy<'_> {
@@ -343,6 +383,40 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
         let mut phase = self.phase.lock().await;
         self.start_locked(&mut phase).await?;
         Ok(self.enter_locked(true))
+    }
+
+    /// The app that holds more memory than any other app and more than the server has left.
+    fn hungry(&self, snapshot: &Snapshot) -> Option<Hungry> {
+        let apps = snapshot.workloads.iter().filter(|w| w.kind == WorkloadKind::App);
+        let (held, container_id) = apps
+            .filter_map(|app| {
+                let cgroup = self.inner.cgroup_dir(&app.container_id)?;
+                Some((crate::cgroup::memory_held(&cgroup)?, &app.container_id))
+            })
+            .max_by_key(|(held, _)| *held)?;
+        let left = crate::metrics::mem_available()?;
+        (held > left).then(|| Hungry { container_id: container_id.clone(), held, left })
+    }
+
+    /// containerd did not start (`why`). An app that has taken the server's memory keeps it from that, and only the
+    /// app's own end gives the memory back. If somebody waits to end it, its processes are ended here, through its
+    /// cgroup, whoever has asked for containerd. `false`: nothing was ended.
+    fn end_hungry(&self, snapshot: &Snapshot, why: &RuntimeError) -> bool {
+        let Some(app) = self.hungry(snapshot) else { return false };
+        let ended = lock(&self.to_end).contains(&app.container_id) && self.inner.kill_first(&app.container_id);
+        let (container, held, left) = (&app.container_id, app.held, app.left);
+        if ended {
+            tracing::warn!(%container, held, left, error = %why, "ended an app that had taken the server's memory, without containerd");
+        } else {
+            tracing::warn!(%container, held, left, error = %why, "an app has taken the server's memory: containerd does not start");
+        }
+        *lock(&self.kept_down) = Some((Instant::now(), app.container_id));
+        ended
+    }
+
+    fn to_end<'a>(&'a self, container_id: &'a str) -> ToEnd<'a> {
+        lock(&self.to_end).push(container_id.to_owned());
+        ToEnd { all: &self.to_end, container_id }
     }
 
     /// Before a read: the snapshot's answer while containerd is stopped and
@@ -503,8 +577,19 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
     }
 
     async fn stop(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        let _to_end = self.to_end(container_id);
         let _busy = self.change().await?;
         self.inner.stop(container_id, timeout).await
+    }
+
+    async fn stop_unwell(&self, container_id: &str, timeout: Duration, since: Instant) -> Result<bool, RuntimeError> {
+        let _to_end = self.to_end(container_id);
+        let busy = self.change().await;
+        if lock(&self.kept_down).as_ref().is_some_and(|(at, app)| *at > since && app != container_id) {
+            return Ok(false);
+        }
+        let _busy = busy?;
+        self.inner.stop(container_id, timeout).await.map(|()| true)
     }
 
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
@@ -646,11 +731,16 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
-    use crate::runtime::{TaskState, WorkloadKey, WorkloadKind};
+    use crate::runtime::{TaskState, WorkloadKey};
 
     const ID: &str = "i-0193aaaa-bbbb-7ccc-8ddd-000000000001-g1";
     /// One whose health is checked without containerd.
     const ALONE: &str = "i-0193aaaa-bbbb-7ccc-8ddd-000000000002-g1";
+    /// What runs beside it in the tests of a server without memory: another app, and a database.
+    const OTHER: &str = "i-0193aaaa-bbbb-7ccc-8ddd-000000000003-g1";
+    const DATABASE: &str = "i-0193aaaa-bbbb-7ccc-8ddd-000000000004-g1";
+    /// The page cache of each of them there.
+    const CACHE: u64 = 1 << 61;
 
     /// containerd as the wrapper sees it: answers only while `up`.
     struct Fake {
@@ -660,6 +750,7 @@ mod tests {
         status: StdMutex<TaskStatus>,
         cgroups: PathBuf,
         exec_for: Duration,
+        beside: StdMutex<Vec<(&'static str, WorkloadKind)>>,
         /// Whether containerd was there, each time that the kernel was to end something.
         kills: StdMutex<Vec<bool>>,
     }
@@ -682,7 +773,7 @@ mod tests {
                 address: None,
                 spec_hash: String::new(),
                 task: Some(TaskState { pid: self.pid, status: *lock(&self.status), exited_at: None }),
-                kind: WorkloadKind::Container,
+                kind: WorkloadKind::App,
                 user: None,
                 volume: None,
                 app: Default::default(),
@@ -732,7 +823,11 @@ mod tests {
         async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
             self.check()?;
             self.lists.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![self.workload()])
+            let mut all = vec![self.workload()];
+            for &(id, kind) in lock(&self.beside).iter() {
+                all.push(ObservedWorkload { container_id: id.into(), kind, task: None, ..self.workload() });
+            }
+            Ok(all)
         }
         async fn image_ready(&self, _image: &ImageRef) -> Result<bool, RuntimeError> {
             self.check().map(|()| true)
@@ -773,9 +868,9 @@ mod tests {
         async fn stop(&self, _id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
             self.check()
         }
-        fn kill_first(&self, _id: &str) -> bool {
+        fn kill_first(&self, id: &str) -> bool {
             lock(&self.kills).push(self.up.load(Ordering::SeqCst));
-            true
+            std::fs::write(self.cgroups.join(id).join("cgroup.kill"), "1").is_ok()
         }
         async fn remove(&self, _id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
             self.check()
@@ -793,12 +888,22 @@ mod tests {
 
     struct FakeUnit {
         up: Arc<AtomicBool>,
+        /// It does not start before the processes of this cgroup are killed, and needs that long to say so.
+        waits_for: Arc<StdMutex<Option<(PathBuf, Duration)>>>,
+        /// How often it was to start.
+        tries: Arc<AtomicUsize>,
         refuses: AtomicBool,
     }
 
     impl Unit for FakeUnit {
         async fn start(&self) -> Result<(), String> {
+            self.tries.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(20)).await;
+            let waits_for = lock(&self.waits_for).clone();
+            if let Some((_, takes)) = waits_for.filter(|(cgroup, _)| !cgroup.join("cgroup.kill").exists()) {
+                tokio::time::sleep(takes).await;
+                return Err("timed out".into());
+            }
             if self.refuses.load(Ordering::SeqCst) {
                 return Err("timed out".to_owned());
             }
@@ -817,7 +922,34 @@ mod tests {
         up: Arc<AtomicBool>,
         child: Child,
         events: PathBuf,
+        waits_for: Arc<StdMutex<Option<(PathBuf, Duration)>>>,
+        tries: Arc<AtomicUsize>,
         _dir: tempfile::TempDir,
+    }
+
+    impl Setup {
+        /// containerd does not start before the task is killed.
+        fn keep_down(&self, takes: Duration) {
+            *lock(&self.waits_for) = Some((self.fake.cgroups.join(ID), takes));
+        }
+
+        /// The container holds this much, beside its page cache.
+        fn holds(&self, id: &str, bytes: u64) {
+            let dir = self.fake.cgroups.join(id);
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+            let stat = format!("anon {bytes}\nfile {CACHE}\nshmem 0\n");
+            for (file, text) in [("memory.current", (CACHE + bytes).to_string()), ("memory.stat", stat)] {
+                std::fs::write(dir.join(file), text).unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+
+        fn tries(&self) -> usize {
+            self.tries.load(Ordering::SeqCst)
+        }
+
+        fn killed(&self, id: &str) -> bool {
+            self.fake.cgroups.join(id).join("cgroup.kill").exists()
+        }
     }
 
     impl Drop for Setup {
@@ -846,10 +978,14 @@ mod tests {
             status: StdMutex::new(TaskStatus::Running),
             cgroups: dir.path().to_path_buf(),
             exec_for,
+            beside: StdMutex::default(),
             kills: StdMutex::default(),
         });
-        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone(), refuses: AtomicBool::new(false) }, Some(AFTER));
-        Setup { idle, fake, up, child, events, _dir: dir }
+        let (waits_for, tries) = (Arc::default(), Arc::default());
+        let refuses = AtomicBool::new(false);
+        let unit = FakeUnit { up: up.clone(), waits_for: Arc::clone(&waits_for), tries: Arc::clone(&tries), refuses };
+        let idle = Idle::new(fake.clone(), unit, Some(AFTER));
+        Setup { idle, fake, up, child, events, waits_for, tries, _dir: dir }
     }
 
     async fn until(what: &str, f: impl Fn() -> bool) {
@@ -941,6 +1077,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_app_that_has_taken_the_memory_is_ended_without_it() {
+        let s = setup(Duration::ZERO);
+        *lock(&s.fake.beside) = vec![(OTHER, WorkloadKind::App), (DATABASE, WorkloadKind::Postgres)];
+        until("stopped", || s.idle.counts().1 == 1).await;
+        // All of them hold more than a machine has.
+        s.holds(ID, 2 << 58);
+        s.holds(OTHER, 1 << 58);
+        s.holds(DATABASE, 3 << 58);
+        s.keep_down(Duration::ZERO);
+        // The others are left alone.
+        for other in [OTHER, DATABASE] {
+            assert!(s.idle.stop(other, Duration::ZERO).await.is_err());
+        }
+        assert_eq!(s.idle.counts(), (0, 1));
+        assert_eq!(s.idle.stop(ID, Duration::ZERO).await, Ok(()));
+        assert_eq!([ID, OTHER, DATABASE].map(|id| s.killed(id)), [true, false, false]);
+        // containerd runs again, and the call has gone through it.
+        assert!(s.up.load(Ordering::SeqCst));
+        assert_eq!(s.idle.counts(), (1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_start_that_fails_ends_the_hungry_app_and_the_one_beside_it_goes_on() {
+        for queue in [[ID, OTHER], [OTHER, ID]] {
+            let s = setup(Duration::ZERO);
+            *lock(&s.fake.beside) = vec![(OTHER, WorkloadKind::App)];
+            until("stopped", || s.idle.counts().1 == 1).await;
+            s.holds(ID, 2 << 58);
+            s.holds(OTHER, 1 << 58);
+            // As long as on a server that stands still.
+            s.keep_down(Duration::from_secs(500));
+            let failing_since = Instant::now();
+            let stop = |id, since| s.idle.stop_unwell(id, Duration::ZERO, since);
+            let ended = tokio::join!(stop(queue[0], failing_since), stop(queue[1], failing_since));
+            assert_eq!(ended, (Ok(queue[0] == ID), Ok(queue[1] == ID)));
+            assert_eq!([ID, OTHER].map(|id| s.killed(id)), [true, false]);
+            assert_eq!(s.tries(), 2, "one start that failed, and the one after that end");
+            assert!(failing_since.elapsed() < Duration::from_secs(501));
+            // What had failed before that end does not count, what fails after it does.
+            assert_eq!(stop(OTHER, failing_since).await, Ok(false));
+            assert_eq!(stop(OTHER, Instant::now()).await, Ok(true));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_app_whose_end_nobody_wants_is_not_ended_for_its_memory() {
+        let s = setup(Duration::ZERO);
+        *lock(&s.fake.beside) = vec![(OTHER, WorkloadKind::App)];
+        until("stopped", || s.idle.counts().1 == 1).await;
+        s.holds(ID, 2 << 58);
+        s.holds(OTHER, 1 << 58);
+        s.keep_down(Duration::from_secs(30));
+        assert_eq!(s.idle.stop_unwell(OTHER, Duration::ZERO, Instant::now()).await, Ok(false));
+        assert!(s.idle.signal(ID, 15).await.is_err());
+        // Nor one whose end was wanted, once that call is over.
+        assert!(tokio::time::timeout(Duration::from_secs(1), s.idle.stop(ID, Duration::ZERO)).await.is_err());
+        assert!(s.idle.signal(ID, 15).await.is_err());
+        assert_eq!([ID, OTHER].map(|id| s.killed(id)), [false, false]);
+    }
+
+    #[tokio::test]
+    async fn an_app_is_not_killed_while_there_is_memory_or_containerd_runs() {
+        let s = setup(Duration::ZERO);
+        until("stopped", || s.idle.counts().1 == 1).await;
+        // It does not start, and this app is not the reason.
+        s.holds(ID, 1 << 20);
+        s.keep_down(Duration::ZERO);
+        assert!(s.idle.stop_unwell(ID, Duration::ZERO, Instant::now()).await.is_err());
+        assert!(s.idle.stop(ID, Duration::ZERO).await.is_err());
+        assert!(!s.killed(ID));
+        // It starts: a large app gets its time to stop as well.
+        s.holds(ID, 2 << 58);
+        *lock(&s.waits_for) = None;
+        assert_eq!(s.idle.stop(ID, Duration::ZERO).await, Ok(()));
+        assert!(!s.killed(ID));
+    }
+
+    #[tokio::test]
     async fn the_first_sign_of_a_wake_starts_it() {
         let s = setup(Duration::ZERO);
         until("stopped", || s.idle.counts().1 == 1).await;
@@ -1007,9 +1221,19 @@ mod tests {
             status: StdMutex::new(TaskStatus::Running),
             cgroups: PathBuf::from("/nonexistent"),
             exec_for: Duration::ZERO,
+            beside: StdMutex::default(),
             kills: StdMutex::default(),
         });
-        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone(), refuses: AtomicBool::new(false) }, None);
+        let idle = Idle::new(
+            fake.clone(),
+            FakeUnit {
+                up: up.clone(),
+                waits_for: Arc::default(),
+                tries: Arc::default(),
+                refuses: AtomicBool::new(false),
+            },
+            None,
+        );
         idle.prewarm();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(idle.list().await.map(|l| l.len()), Ok(1));

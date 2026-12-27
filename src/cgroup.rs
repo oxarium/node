@@ -328,6 +328,11 @@ pub struct MemoryLook {
     pub memory_us: Option<u64>,
 }
 
+/// What the processes of a cgroup hold ([`MemoryLook::own`]). `None` when it is gone.
+pub fn memory_held(cgroup_dir: &Path) -> Option<u64> {
+    memory_look(cgroup_dir).map(|look| look.own)
+}
+
 /// [`MemoryLook`] of a cgroup: three small files. `None` when it is gone.
 pub fn memory_look(cgroup_dir: &Path) -> Option<MemoryLook> {
     const OWN: [&str; 7] = ["anon", "shmem", "slab_unreclaimable", "kernel_stack", "pagetables", "percpu", "sock"];
@@ -492,6 +497,17 @@ mod tests {
         assert_eq!(oom_group(root), Some(true));
         write(&root.join("memory.oom.group"), "0\n");
         assert_eq!(oom_group(root), Some(false));
+    }
+
+    #[test]
+    fn what_a_task_holds_is_without_its_page_cache() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let root = dir.path();
+        let write = |name: &str, v: &str| std::fs::write(root.join(name), v).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(memory_held(root), None, "no cgroup");
+        write("memory.current", "300\n");
+        write("memory.stat", "anon 180\nfile 120\nshmem 20\n");
+        assert_eq!(memory_held(root), Some(200));
     }
 
     #[test]
