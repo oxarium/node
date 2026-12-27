@@ -212,7 +212,7 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<(PathBuf, Found), Fail> {
         return Ok((root, found));
     }
     let failed = |detail: String| Fail::new(Failure::DetectionFailed, format!("service {name}: {detail}"));
-    let found = match detect::detect(checkout, &root) {
+    let mut found = match detect::detect(checkout, &root) {
         // Which of several programs it is, `build` says.
         Err(_) if m.build.is_some() && checkout.has_file(&root, "go.mod") => {
             Some(detect::named(checkout, &root, Builder::Go))
@@ -222,13 +222,15 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<(PathBuf, Found), Fail> {
         }
         found => found.map_err(failed)?,
     };
-    if let Some(found) = found {
-        return Ok((root, found));
-    }
-    let nothing = || failed(format!("no known framework in {written:?}"));
+    let starts = |found: &Found| found.start.is_some() || !matches!(found.builder, Builder::Node | Builder::Bun);
+    let runs = found.as_ref().is_some_and(|found| m.start.is_some() || starts(found));
+    let nothing = |found: Option<Found>| {
+        // It is known, and does not say how it starts.
+        found.map(|found| (root.clone(), found)).ok_or_else(|| failed(format!("no known framework in {written:?}")))
+    };
     // Nobody said where the service lies: it may be the one app of the repository, a directory below.
-    if !matches!(written, "." | "./") {
-        return Err(nothing());
+    if runs || !matches!(written, "." | "./") {
+        return nothing(found.take());
     }
     let mut below = Vec::new();
     for (directory, is_dir) in checkout.entries(&root) {
@@ -251,8 +253,12 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<(PathBuf, Found), Fail> {
                 || matches!(found.builder, Builder::Dockerfile | Builder::Nextjs)
         })
         .collect();
+    // The packages that apps stand on have a file of a usual name too, and nobody starts it.
+    if apps.iter().any(|(_, found)| !found.guessed) {
+        apps.retain(|(_, found)| !found.guessed);
+    }
     match apps.len() {
-        0 => Err(nothing()),
+        0 => nothing(found.take()),
         1 => {
             let (path, found) = apps.remove(0);
             Ok((root.join(path), found))
@@ -892,6 +898,16 @@ port = 9000
             let found = unnamed(&files).unwrap();
             assert_eq!((found.builder, found.framework), (Builder::Node, Some("Hono")), "{files:?}");
         }
+        // The top starts nothing, or only says how all of it is developed.
+        let top = r#"{"scripts": {"test": "jest", "dev": "turbo dev"}, "devDependencies": {"turbo": "2"}}"#;
+        let one = [("package.json", top), ("apps/web/package.json", NODE), ("apps/web/index.js", "")];
+        assert_eq!(unnamed(&one).unwrap().framework, Some("Hono"));
+        let alone = unnamed(&[("package.json", top), ("docs/README.md", "")]).unwrap_err();
+        assert_eq!(alone.failure, Failure::StartCommandRequired);
+        // A package that the app stands on has a file of a usual name, and nobody starts that.
+        let library = r#"{"name": "@shop/api", "main": "src/index.js"}"#;
+        let files = [one[0], one[1], ("packages/api/package.json", library), ("packages/api/src/index.js", "")];
+        assert_eq!(unnamed(&files).unwrap().framework, Some("Hono"));
         // Which of two it is, nobody can know: it says what is there.
         let two = unnamed(&[("api/go.mod", "module x"), ("web/package.json", NODE)]).unwrap_err();
         assert_eq!(two.failure, Failure::DetectionFailed);

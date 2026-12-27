@@ -910,7 +910,7 @@ fn known(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Found, St
     let file = main.chain(usual).find(|file| runs(file) && checkout.has_file(dir, file));
     if let Some(file) = file {
         let runtime = if bun { "bun" } else { "node" };
-        return Ok(server(name, "", command(&format!("{runtime} {file}"))));
+        return Ok(Found { guessed: true, ..server(name, "", command(&format!("{runtime} {file}"))) });
     }
     // Something that only builds: its pages are looked for when they are there.
     if package.script("build").is_some() || checkout.has_file(dir, "index.html") {

@@ -82,6 +82,8 @@ pub struct Found {
     pub keep: Option<&'static str>,
     /// What its scripts do to the tables of its database, before each release.
     pub release: Option<String>,
+    /// Nobody says that it starts so: a file of a usual name is there, as a package for others has it too.
+    pub guessed: bool,
     /// More that the builder's Dockerfile asks for.
     pub args: Vec<(&'static str, String)>,
 }
@@ -97,6 +99,7 @@ impl Found {
             spa: false,
             keep: None,
             release: None,
+            guessed: false,
             args: Vec::new(),
         }
     }
