@@ -140,10 +140,8 @@ impl Checkout {
     }
 
     /// The names in a directory of the checkout, and whether each is a
-    /// directory itself, in their order. Links are left out, and what no
-    /// source lies in.
-    pub fn entries(&self, base: &Path) -> Vec<(String, bool)> {
-        const NO_SOURCE: [&str; 6] = ["node_modules", "vendor", "venv", "__pycache__", "tests", "test"];
+    /// directory itself, in their order. Links are left out.
+    fn list(&self, base: &Path) -> Vec<(String, bool)> {
         if !base.starts_with(&self.root) {
             return Vec::new();
         }
@@ -153,10 +151,22 @@ impl Checkout {
                 let kind = entry.file_type().ok().filter(|kind| kind.is_file() || kind.is_dir())?;
                 Some((entry.file_name().into_string().ok()?, kind.is_dir()))
             })
-            .filter(|(name, _)| !name.starts_with('.') && !NO_SOURCE.contains(&name.as_str()))
             .collect();
         names.sort_unstable();
         names
+    }
+
+    /// The same without what no source lies in.
+    pub fn entries(&self, base: &Path) -> Vec<(String, bool)> {
+        const NO_SOURCE: [&str; 6] = ["node_modules", "vendor", "venv", "__pycache__", "tests", "test"];
+        let mut names = self.list(base);
+        names.retain(|(name, _)| !name.starts_with('.') && !NO_SOURCE.contains(&name.as_str()));
+        names
+    }
+
+    /// The names of its files, those too that begin with a dot.
+    pub fn file_names(&self, base: &Path) -> Vec<String> {
+        self.list(base).into_iter().filter(|(_, is_dir)| !is_dir).map(|(name, _)| name).collect()
     }
 
     /// Files under `base` whose names end so, by their paths from there: at

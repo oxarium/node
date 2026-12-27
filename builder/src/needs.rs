@@ -188,6 +188,25 @@ const EXAMPLES: [&str; 10] = [
     "sample.env",
 ];
 
+/// `env-example-relational`, `.env.prod.sample`: an example of a `.env` under a name of its own.
+fn is_an_example(name: &str) -> bool {
+    const NONE: [&str; 13] =
+        ["md", "js", "mjs", "ts", "json", "yml", "yaml", "py", "sh", "test", "testing", "e2e", "ci"];
+    let name = name.to_ascii_lowercase();
+    let has = |words: &[&str]| name.split(['.', '-', '_']).any(|word| words.contains(&word));
+    has(&["env", "dotenv"]) && has(&["example", "sample", "template", "dist"]) && !has(&NONE)
+}
+
+/// The example of a `.env` that lies in a folder. Of several with names of their own the one that its Dockerfile takes.
+fn example(checkout: &Checkout, dir: &Path, dockerfile: Option<&str>) -> Option<String> {
+    text(checkout, dir, &EXAMPLES).or_else(|| {
+        let mut names = checkout.file_names(dir);
+        names.retain(|name| is_an_example(name));
+        names.sort_by_key(|name| (!dockerfile.is_some_and(|text| text.contains(name.as_str())), name.len()));
+        text(checkout, dir, &[names.first()?])
+    })
+}
+
 /// The lines of a `.env`: names and what stands behind them.
 pub fn lines(text: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
@@ -202,6 +221,7 @@ pub fn lines(text: &str) -> Vec<(String, String)> {
         let value = value.trim();
         let value = match value.chars().next() {
             Some(quote @ ('"' | '\'' | '`')) => value[1..].split(quote).next().unwrap_or_default(),
+            Some('#') => "",
             _ => value.split(" #").next().unwrap_or_default().trim_end(),
         };
         found.push((name.to_owned(), value.to_owned()));
@@ -301,6 +321,34 @@ fn kind_in(part: &str, value: &str) -> Option<&'static str> {
     found.map(|(kind, ..)| *kind)
 }
 
+/// `CELERY_BROKER_URL=redis://…`: its example says what an address of any other name leads to. One for tests, or for the
+/// copy that Prisma compares with, is not wanted here.
+fn by_example(name: &str, value: &str) -> Option<(Option<&'static str>, &'static str)> {
+    let is_one = ["URL", "URI", "DSN"].iter().any(|end| name.ends_with(end)) && value.contains("://");
+    let is_wanted = !name.split('_').any(|word| matches!(word, "TEST" | "TESTING" | "SHADOW" | "OLD" | "LEGACY"));
+    let kind = kind_in("url", value).filter(|kind| *kind != "sqlite" && is_one && is_wanted)?;
+    Some((Some(kind), "url"))
+}
+
+/// What stands for a part of an address while something is built. It leads nowhere.
+pub fn stand_in(kind: &str, part: &str) -> Option<String> {
+    let (scheme, port) = match kind {
+        "postgres" => ("postgresql", 5432),
+        "mysql" => ("mysql", 3306),
+        "mongodb" => ("mongodb", 27017),
+        "redis" => ("redis", 6379),
+        _ => return None,
+    };
+    Some(match part {
+        "host" => "127.0.0.1".to_owned(),
+        "port" => port.to_string(),
+        "user" | "password" | "name" => "build".to_owned(),
+        "url" | "direct_url" if kind == "redis" => format!("{scheme}://127.0.0.1:{port}"),
+        "url" | "direct_url" => format!("{scheme}://build:build@127.0.0.1:{port}/build"),
+        part => part.strip_prefix("type:")?.to_owned(),
+    })
+}
+
 /// Whether what stands in an example might open something: it is not repeated.
 fn is_private(name: &str, value: &str) -> bool {
     let word = |part: &str| name.split('_').any(|word| word == part);
@@ -376,7 +424,7 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
     let Project { checkout, dir, builder, framework, start, .. } = project;
     let mut needs = Needs::default();
     let runs = builder.runtime() == "container";
-    let example = |dir: &Path| text(checkout, dir, &EXAMPLES);
+    let example = |dir: &Path| example(checkout, dir, project.dockerfile);
     let mut listed = lines(&example(dir).or_else(|| whole.and_then(example)).unwrap_or_default());
     if framework == Some("Symfony") {
         // Its own defaults, which it reads itself: what is empty there has to come from somewhere.
@@ -394,7 +442,7 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
     if framework == Some("Strapi") {
         needs.secrets.insert("ENCRYPTION_KEY".to_owned(), "hex:16");
     }
-    let known = match builder {
+    let mut known = match builder {
         _ if !runs => Known::default(),
         Builder::Php => php::needs(checkout, dir, framework),
         Builder::Python => python::needs(checkout, dir, framework, start),
@@ -413,7 +461,7 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
             None => Known::default(),
         },
     };
-    needs.secrets.extend(known.secrets);
+    needs.secrets.append(&mut known.secrets);
 
     // Its database: what its example says, else what it has a driver for.
     let all = || listed.iter().map(|(name, value)| (name.as_str(), value.as_str()));
@@ -422,13 +470,15 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         _ => None,
     });
     let main = own.or_else(|| known.speaks.iter().copied().find(|kind| *kind != "redis"));
+    // Or what the names beside it speak of: an empty `DATABASE_URL` and a `POSTGRES_PASSWORD`.
+    let main = main.or_else(|| all().filter_map(|(name, _)| part_of(name)?.0).find(|kind| *kind != "redis"));
     // Its example lists Redis whether it is used or not.
     let without_redis =
         framework == Some("Laravel") && !all().any(|(name, value)| value == "redis" && !name.starts_with("REDIS_"));
     let mut kinds: BTreeMap<&'static str, Names> = BTreeMap::new();
     let code = read.iter().filter(|name| named(name).is_none()).map(|name| (name.as_str(), ""));
     for (name, value) in all().chain(code).filter(|_| runs) {
-        let Some((whose, part)) = part_of(name) else { continue };
+        let Some((whose, part)) = part_of(name).or_else(|| by_example(name, value)) else { continue };
         let Some(kind) = whose.or(main).filter(|kind| *kind != "redis" || !without_redis) else { continue };
         let word = value.len() <= 40 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b));
         let part = match part {
@@ -729,8 +779,44 @@ mod tests {
             file.sentences()[0],
             "it keeps its data in a file, which needs a disk at /data; DATABASE_URL says where the file is"
         );
+        // Any other name, by what its example leads to; not one for tests, or for the copy that Prisma compares with.
+        let example = "CELERY_BROKER_URL=redis://localhost:6379/0\nSHADOW_DATABASE_URL=postgres://a@b/c\n\
+             ANALYTICS_DSN=postgres://a@b/c\nAPI_URL=https://example.com";
+        let found = of(pg, example, "");
+        assert_eq!(names(&found.addons["redis"]), [("CELERY_BROKER_URL", "url")]);
+        assert_eq!(names(found.database.as_ref().unwrap()), [("ANALYTICS_DSN", "url")]);
+        assert_eq!(asked(&found), [("SHADOW_DATABASE_URL", ""), ("API_URL", "https://example.com")]);
+        // An empty address, and beside it a name that says whose it is.
+        let found = of("{}", "DATABASE_URL=\nPOSTGRES_PASSWORD=\nMEILI_HOST=", "");
+        assert_eq!(names(found.database.as_ref().unwrap()), [("POSTGRES_PASSWORD", "password")]);
+        assert_eq!(asked(&found), [("MEILI_HOST", "")]);
         // One beside PostgreSQL is for its tests, or for an earlier time.
         assert_eq!(of(pg, "DATABASE_URL=postgres://a@b/c\nOLD=file:./dev.db", "").disk, None);
+    }
+
+    #[test]
+    fn an_example_with_a_name_of_its_own() {
+        for name in ["env-example-relational", ".env.prod.sample", "dotenv.template", ".env-dist"] {
+            let found = of(Builder::Node, None, None, &[("package.json", "{}"), (name, "JWT_SECRET=")]);
+            assert_eq!(keys(&found), ["JWT_SECRET"], "{name}");
+        }
+        for name in ["env.example.md", ".env.test.example", "env.sample.ts", "environment.example", ".env"] {
+            assert!(!is_an_example(name), "{name}");
+        }
+        // Of two the one that its Dockerfile takes.
+        let (_tmp, checkout) = dir(&[("env-example-document", "A=1"), ("env-example-relational", "B=1")]);
+        let takes = Some("COPY env-example-relational .env");
+        assert_eq!(example(&checkout, checkout.root(), takes).as_deref(), Some("B=1"));
+        assert_eq!(example(&checkout, checkout.root(), None).as_deref(), Some("A=1"));
+    }
+
+    #[test]
+    fn what_stands_for_an_address_while_it_is_built() {
+        let stands = |kind, part| stand_in(kind, part).unwrap_or_default();
+        assert_eq!(stands("postgres", "url"), "postgresql://build:build@127.0.0.1:5432/build");
+        assert_eq!(stands("redis", "url"), "redis://127.0.0.1:6379");
+        assert_eq!((stands("mysql", "port"), stands("mysql", "type:mysql")), ("3306".to_owned(), "mysql".to_owned()));
+        assert_eq!(stand_in("sqlite", "url"), None);
     }
 
     #[test]
