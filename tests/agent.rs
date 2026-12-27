@@ -1476,7 +1476,9 @@ async fn what_a_build_leaves_behind_is_there_before_the_build_is_done() {
     // Its builder leaves this much behind and ends well.
     let leaves = async |n: u8, bytes: usize| {
         let (id, _) = build(n);
-        let (container, spec) = eventually("the builder runs", WAIT, || runtime.container(&id)).await;
+        // Not only made: before its start the agent writes down that it has started it.
+        let runs = || runtime.container(&id).filter(|(container, _)| runtime.task_running(container));
+        let (container, spec) = eventually("the builder runs", WAIT, runs).await;
         let dir = &spec.mounts[0].source;
         std::fs::write(dir.join("artifacts.tar.zst"), vec![n; bytes]).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.join("status.json"), r#"{"phase":"done"}"#).unwrap_or_else(|e| panic!("{e}"));
