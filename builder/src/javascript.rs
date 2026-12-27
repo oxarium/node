@@ -27,9 +27,9 @@ pub struct Package {
     /// Without the empty ones.
     scripts: BTreeMap<String, String>,
     main: Option<String>,
-    /// `packageManager`.
+    /// `packageManager`, else that of `devEngines`.
     manager: Option<String>,
-    /// `volta.node`, else `engines.node`.
+    /// `volta.node`, else `engines.node`, else that of `devEngines`.
     node: Option<String>,
 }
 
@@ -52,8 +52,15 @@ pub fn package(checkout: &Checkout, dir: &Path) -> Option<Package> {
         tools: strings("devDependencies"),
         scripts: strings("scripts"),
         main: one("/main"),
-        manager: one("/packageManager"),
-        node: one("/volta/node").or_else(|| one("/engines/node")),
+        manager: one("/packageManager").or_else(|| {
+            let (name, version) = (one("/devEngines/packageManager/name")?, one("/devEngines/packageManager/version"));
+            // A range here, and mostly one version: of a range its first number.
+            let version = version.unwrap_or_default();
+            let first = || first_number(&version).map(|major| major.to_string());
+            let version = plain_version(&version).map(str::to_owned).or_else(first).unwrap_or_default();
+            Some(format!("{name}@{version}"))
+        }),
+        node: one("/volta/node").or_else(|| one("/engines/node")).or_else(|| one("/devEngines/runtime/version")),
     })
 }
 
@@ -1433,6 +1440,10 @@ mod tests {
         let yarn = r#"{"packageManager": "yarn@4.9.1"}"#;
         assert_eq!(manager(yarn, &[("yarn.lock", berry)]), is("yarn", "@yarnpkg/cli-dist@4.9.1"));
         assert_eq!(manager("{}", &[("bun.lock", "")]), is("bun", ""));
+        let tool = r#"{"devEngines": {"packageManager": {"name": "pnpm", "version": "11.1.2", "onFail": "download"}}}"#;
+        assert_eq!(manager(tool, &[("pnpm-lock.yaml", "")]), is("pnpm", "pnpm@11.1.2"));
+        let range = r#"{"devEngines": {"packageManager": {"name": "pnpm", "version": "^11"}}}"#;
+        assert_eq!(manager(range, &[("pnpm-lock.yaml", "")]), is("pnpm", "pnpm@11"));
         // Nothing but a version reaches the command line of the build.
         let bad = r#"{"packageManager": "pnpm@9; curl x"}"#;
         assert_eq!(manager(bad, &[("pnpm-lock.yaml", "")]), is("pnpm", "pnpm@10"));
@@ -1464,6 +1475,8 @@ mod tests {
             assert_eq!(node(asked), want, "{asked}");
         }
         assert_eq!(tools_of("{}", &[(".nvmrc", "v22.3.0\n")], None).node, 22);
+        let tool = r#"{"devEngines": {"runtime": {"name": "node", "version": "^22.4.0"}}}"#;
+        assert_eq!(tools_of(tool, &[], None).node, 22);
         assert_eq!(tools_of(r#"{"engines": {"node": "22"}}"#, &[(".nvmrc", "lts/*")], None).node, 22);
     }
 

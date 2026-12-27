@@ -319,6 +319,7 @@ COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
     for name in npm npx corepack; do ln -s "$(ls /usr/local/lib/node_modules/$name/bin/$name-cli.js /usr/local/lib/node_modules/npm/bin/$name-cli.js /usr/local/lib/node_modules/corepack/dist/$name.js 2>/dev/null | head -n 1)" "/usr/local/bin/$name"; done; \
     set -a; if [ -f /run/oxarium/build.env ]; then . /run/oxarium/build.env; fi; set +a; \
+    if grep -q '"devEngines"' package.json; then export npm_config_force=true npm_config_loglevel=error; fi; \
     if [ -f pnpm-lock.yaml ]; then corepack enable pnpm && pnpm install --frozen-lockfile; \
     elif [ -f yarn.lock ]; then corepack enable yarn && yarn install --frozen-lockfile; \
     elif [ -f bun.lock ] || [ -f bun.lockb ]; then npm install --global --no-audit --no-fund bun && bun install --frozen-lockfile; \
@@ -333,6 +334,8 @@ ARG BUILD=""
 ARG ASSETS=none
 RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
     set -a; if [ -f /run/oxarium/build.env ]; then . /run/oxarium/build.env; fi; set +a; \
+    if [ -f artisan ]; then export APP_KEY="${APP_KEY:-$KEY_OF_THE_BUILD}"; fi; \
+    if grep -qs '"devEngines"' package.json; then export npm_config_force=true npm_config_loglevel=error; fi; \
     if [ -n "$BUILD" ]; then sh -c "$BUILD"; elif [ "$ASSETS" = npm ]; then npm run build; fi && \
     rm -rf node_modules && \
     if [ -f artisan ] && [ -d public ] && [ ! -e public/storage ]; then ln -s ../storage/app/public public/storage; fi && \
