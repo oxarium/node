@@ -18,7 +18,9 @@
 //! (build steps run user code): it is bounded, reduced to the known fields
 //! and has the secret values removed before it is reported ([`Hidden`]).
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -26,7 +28,8 @@ use data_encoding::BASE64;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
-use super::spec::{AppSpec, Isolation, Restart};
+use super::spec::{AppSpec, Isolation, Restart, parse_hosts};
+use crate::identity::parse_cert_chain_pem;
 use crate::protocol::client::ApiError;
 use crate::secret::{Secret, redact};
 use crate::validate::{
@@ -57,6 +60,7 @@ const MAX_URL_BYTES: usize = 8 * 1024;
 /// Of a private key, and of a server's.
 const MAX_KEY_BYTES: usize = 16 * 1024;
 const MAX_HOST_KEYS: usize = 16;
+const MAX_CA_BYTES: usize = 64 * 1024;
 /// Who shows a token when the spec names nobody: GitHub's name for the token of an app.
 const APP_USER: &str = "x-access-token";
 const MIN_BUILD_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
@@ -96,6 +100,8 @@ const FIELDS: &[&str] = &[
     "cache",
     "static_base",
     "artifacts_url",
+    "ca",
+    "hosts",
     "max_image_bytes",
     "resources",
     "weights",
@@ -379,6 +385,21 @@ fn parse_variables(spec: &Object) -> Result<Vec<Secret>, ValidationError> {
     Ok(private)
 }
 
+/// How a build finds a server that not everybody finds: the certificates that it trusts beside the usual ones are for
+/// the builder, and the names, which lead elsewhere than the DNS says, for its hosts file.
+fn parse_hosts_and_ca(spec: &Object) -> Result<BTreeMap<String, Ipv4Addr>, ValidationError> {
+    if has(spec, "ca") {
+        let ca = spec["ca"].as_str().filter(|ca| ca.len() <= MAX_CA_BYTES);
+        if !ca.is_some_and(|ca| parse_cert_chain_pem(ca).is_ok()) {
+            return Err(invalid("ca must be certificates in PEM, 64 KiB at most"));
+        }
+    }
+    let hosts = spec.get("hosts").cloned().unwrap_or_default();
+    let hosts: Option<BTreeMap<String, String>> =
+        serde_json::from_value(hosts).map_err(|_| invalid("hosts must be names with an address each"))?;
+    parse_hosts(hosts.unwrap_or_default())
+}
+
 /// Checks a `build` spec and turns it into the container the supervisor
 /// runs. No error quotes a value of a secret field.
 pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, ValidationError> {
@@ -428,6 +449,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
     if !brings_artifacts {
         credentials.push(http_url(spec, "spec", "artifacts_url")?);
     }
+    let hosts = parse_hosts_and_ca(spec)?;
     number(spec, "spec", "max_image_bytes", 1, u64::MAX)?;
 
     let resources = object(
@@ -488,6 +510,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
                 ingress_from: Vec::new(),
                 egress_routers: Vec::new(),
             }),
+            hosts,
             build: Some(std::sync::Arc::new(build)),
             ..Default::default()
         }),
@@ -840,6 +863,30 @@ pub mod tests {
                 Err(error) => assert!(!error.contains(secret), "{bad}: {error}"),
                 Ok(_) => panic!("{bad} was accepted"),
             }
+        }
+    }
+
+    #[test]
+    fn a_server_with_certificates_of_its_own_and_the_names_that_it_answers() {
+        let own = rcgen::generate_simple_self_signed(["console.example.com".to_owned()]);
+        let ca = own.unwrap_or_else(|e| panic!("{e}")).cert.pem();
+        let parse = |ca: serde_json::Value, hosts: serde_json::Value| {
+            let mut spec = sample();
+            (spec["ca"], spec["hosts"]) = (ca, hosts);
+            parse_build_spec(&spec)
+        };
+        let spec =
+            parse(json!(ca), json!({ "console.example.com": "203.0.113.7" })).unwrap_or_else(|e| panic!("{e:?}"));
+        let hosts = spec.app.clone().unwrap_or_default().hosts;
+        assert_eq!(hosts, BTreeMap::from([("console.example.com".to_owned(), Ipv4Addr::new(203, 0, 113, 7))]));
+        assert!(build_of(&spec).document.expose().contains("BEGIN CERTIFICATE"), "the builder gets it");
+        let neither = parse(json!(null), json!(null)).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(neither.app.unwrap_or_default().hosts.is_empty());
+        for bad in [json!(""), json!("console"), json!([ca]), json!(ca.repeat(MAX_CA_BYTES / ca.len() + 1))] {
+            assert!(parse(bad.clone(), json!(null)).is_err(), "{bad}");
+        }
+        for bad in [json!(["console.example.com"]), json!({ "a b": "203.0.113.7" }), json!({ "a.example.com": "a" })] {
+            assert!(parse(json!(null), bad.clone()).is_err(), "{bad}");
         }
     }
 

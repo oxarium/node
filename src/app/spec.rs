@@ -234,6 +234,23 @@ pub(super) fn valid_host_name(name: &str) -> bool {
         && !name.eq_ignore_ascii_case("localhost")
 }
 
+/// The names for the instance's hosts file, each with where it leads.
+pub(super) fn parse_hosts(raw: BTreeMap<String, String>) -> Result<BTreeMap<String, Ipv4Addr>, ValidationError> {
+    if raw.len() > MAX_HOSTS {
+        return Err(invalid(format!("hosts has more than {MAX_HOSTS} entries")));
+    }
+    let mut hosts = BTreeMap::new();
+    for (name, address) in raw {
+        if !valid_host_name(&name) {
+            let shown: String = name.chars().take(64).collect();
+            return Err(invalid(format!("hosts: {shown:?} is not a host name")));
+        }
+        let ip: Ipv4Addr = address.parse().map_err(|_| invalid(format!("hosts {name}: not an IPv4 address")))?;
+        hosts.insert(name, ip);
+    }
+    Ok(hosts)
+}
+
 /// An id that is only compared.
 pub(super) fn valid_group(id: &str) -> bool {
     (1..=64).contains(&id.len())
@@ -335,19 +352,7 @@ pub fn parse_app_fields(
         }
     };
 
-    let raw_hosts = raw.hosts.unwrap_or_default();
-    if raw_hosts.len() > MAX_HOSTS {
-        return Err(invalid(format!("hosts has more than {MAX_HOSTS} entries")));
-    }
-    let mut hosts = BTreeMap::new();
-    for (name, address) in raw_hosts {
-        if !valid_host_name(&name) {
-            let shown: String = name.chars().take(64).collect();
-            return Err(invalid(format!("hosts: {shown:?} is not a host name")));
-        }
-        let ip: Ipv4Addr = address.parse().map_err(|_| invalid(format!("hosts {name}: not an IPv4 address")))?;
-        hosts.insert(name, ip);
-    }
+    let hosts = parse_hosts(raw.hosts.unwrap_or_default())?;
 
     let cron = match raw.schedule {
         None => None,
