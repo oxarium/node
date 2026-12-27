@@ -61,6 +61,8 @@ const MAX_URL_BYTES: usize = 8 * 1024;
 const MAX_KEY_BYTES: usize = 16 * 1024;
 const MAX_HOST_KEYS: usize = 16;
 const MAX_CA_BYTES: usize = 64 * 1024;
+/// Of the address that a service is found at.
+const MAX_ADDRESS_BYTES: usize = 300;
 /// Who shows a token when the spec names nobody: GitHub's name for the token of an app.
 const APP_USER: &str = "x-access-token";
 const MIN_BUILD_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
@@ -102,6 +104,7 @@ const FIELDS: &[&str] = &[
     "artifacts_url",
     "ca",
     "hosts",
+    "addresses",
     "max_image_bytes",
     "resources",
     "weights",
@@ -400,6 +403,25 @@ fn parse_hosts_and_ca(spec: &Object) -> Result<BTreeMap<String, Ipv4Addr>, Valid
     parse_hosts(hosts.unwrap_or_default())
 }
 
+/// Where each service is found, and as `*` where one will be that the project does not have yet. The builder tells it to
+/// a project that asks for its own address.
+fn check_addresses(spec: &Object) -> Result<(), ValidationError> {
+    let is_address = |address: &str| {
+        let rest = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://"));
+        address.len() <= MAX_ADDRESS_BYTES
+            && rest.is_some_and(|rest| !rest.is_empty())
+            && address.bytes().all(|b| b.is_ascii_graphic())
+    };
+    let is_one = |(service, address): (&String, &serde_json::Value)| {
+        (service == "*" || service_name(service)) && address.as_str().is_some_and(is_address)
+    };
+    let all = spec.get("addresses").and_then(|all| all.as_object());
+    if has(spec, "addresses") && !all.is_some_and(|all| all.len() <= MAX_SERVICES + 1 && all.iter().all(is_one)) {
+        return Err(invalid("addresses must be names of services with an http(s) URL each"));
+    }
+    Ok(())
+}
+
 /// Checks a `build` spec and turns it into the container the supervisor
 /// runs. No error quotes a value of a secret field.
 pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, ValidationError> {
@@ -450,6 +472,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
         credentials.push(http_url(spec, "spec", "artifacts_url")?);
     }
     let hosts = parse_hosts_and_ca(spec)?;
+    check_addresses(spec)?;
     number(spec, "spec", "max_image_bytes", 1, u64::MAX)?;
 
     let resources = object(
@@ -738,6 +761,7 @@ pub mod tests {
             ],
             "build_env": { "NEXT_PUBLIC_API_URL": "https://api.example.com", "SENTRY_AUTH_TOKEN": ENV_VALUE },
             "build_env_mark": "5f0c2a9b1e7d4c38", "build_env_unseen": ["STRIPE_SECRET_KEY"],
+            "addresses": { "web": "https://www.example.com", "*": "https://*-p4k9x2m7qa.apps.example.com" },
             "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p4k9x2m7qa",
                       "username": "oxa-build", "token": PUSH_TOKEN },
             "cache": true,
@@ -920,6 +944,11 @@ pub mod tests {
             ("/build_env_unseen", json!({ "STRIPE_SECRET_KEY": ENV_VALUE })),
             ("/build_env_unseen", json!([format!("STRIPE_SECRET_KEY={ENV_VALUE}")])),
             ("/build_env_unseen", json!(vec!["A"; MAX_BUILD_ENV + 1])),
+            ("/addresses", json!(["https://www.example.com"])),
+            ("/addresses/web", json!("www.example.com")),
+            ("/addresses/web", json!("https://www.example.com/a b")),
+            ("/addresses/web", json!(format!("https://{}.example.com", "a".repeat(300)))),
+            ("/addresses/~1web", json!("https://www.example.com")),
             ("/artifacts_url", json!(format!("{ARTIFACTS_URL}\n"))),
             ("/artifacts_url", json!("")),
             ("/resources/memory_bytes", json!(1024)),
