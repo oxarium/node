@@ -167,13 +167,18 @@ fn an_app_ends_for_the_limit_of_all_containers_together_and_a_database_stays() {
 
     // An agent that knows the limit starts while the database runs: that goes on.
     assert_eq!(limit_all(&root, Some(512 * MIB)).ok(), Some(Some(512 * MIB)));
-    let left = left(&root).unwrap_or_default() / MIB;
-    assert!((380..=412).contains(&left), "{left} MiB are left of 512");
+    let has = left(&root).unwrap_or_default() / MIB;
+    assert!((348..=380).contains(&has), "{has} MiB are left of 512, less 32 that the kernel gives out bit by bit");
 
-    // An app that takes all it can get.
+    // An app that takes all it can get, and nobody who ends it: the kernel does, at the limit itself. Before that it holds
+    // the app back for so long that an agent has the time to choose one.
     let mut greedy = start_in(&app, 500, "exec tail /dev/zero");
+    until("nothing is left", || left(&root) == Some(0) || oom_kills(&app) != Some(0));
+    let began = Instant::now();
     let ended = ok(greedy.wait(), "the app");
+    println!("it ends {} ms after the kernel has begun to hold it back", began.elapsed().as_millis());
     assert!(!ended.success(), "{ended}");
+    assert!(began.elapsed() >= Duration::from_secs(3), "{:?}", began.elapsed());
     assert_eq!((oom_kills(&app), own_ooms(&app)), (Some(1), Some(0)), "not for its own limit");
     assert_eq!(oom_kills(&db), Some(0));
 
@@ -185,9 +190,10 @@ fn an_app_ends_for_the_limit_of_all_containers_together_and_a_database_stays() {
     let began = Instant::now();
     let above = limit();
     println!("they hold {:?}, and their limit is {above} MiB after {} ms", own(&root), began.elapsed().as_millis());
-    assert!((460..500).contains(&above), "{above} MiB");
+    assert!((490..530).contains(&above), "{above} MiB");
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!((oom_kills(&app), oom_kills(&db)), (Some(1), Some(0)), "both go on");
+    assert!(left(&root) > Some(0), "nobody is held back");
     assert!(own(&app) >= Some(300 * MIB) && own(&db) >= Some(100 * MIB));
     // The app ends, and the limit is where it belongs.
     ok(kill_all(&app), "the end of the app");

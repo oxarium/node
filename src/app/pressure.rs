@@ -23,12 +23,12 @@
 //! What is left there also holds the pages of all their programs. When hardly
 //! anything is left ([`UsedUp`]), the kernel takes those pages as soon as they
 //! are read, from every app: then none answers, also one that needs nothing.
-//! The kernel ends one of them after five to thirty seconds of it, and not
-//! always one that has much. So the agent looks closely when they come near
-//! their limit, and within about a second those that have been idle longest
-//! sleep, or else a build ends, or the app that is furthest above what was
-//! counted for it. The same when they stand still a little further below, as
-//! one app can at its own limit ([`super::crawl`]).
+//! At the limit the kernel would end one of them, and not always one that has
+//! much. A little below it holds them back, and that is the agent's time: it
+//! looks closely when they come near, and within about a second those that
+//! have been idle longest sleep, or else a build ends, or the app that is
+//! furthest above what was counted for it. The same when they stand still a
+//! little further below, as one app can at its own limit ([`super::crawl`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -491,9 +491,9 @@ mod tests {
         let pressure = Pressure::new(0).within(Some(dir.path().to_owned()));
         write("memory.current", "900\n");
         write("memory.stat", "anon 100\nfile 600\nshmem 200\nslab_reclaimable 50\n");
-        write("memory.max", "max\n");
+        write("memory.high", "max\n");
         assert!(pressure.available() > Some(1_000), "the server's");
-        write("memory.max", "1000\n");
+        write("memory.high", "1000\n");
         // The rest are files, and the kernel can take them back.
         assert_eq!(pressure.available(), Some(700));
     }

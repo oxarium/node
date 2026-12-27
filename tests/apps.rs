@@ -1575,7 +1575,7 @@ async fn when_all_containers_together_have_no_more_memory_the_app_that_took_more
     let watch = tokio::spawn(w.ctx.pressure.clone().watch(Some(0), Alarms::start()));
     let none = || std::fs::read_to_string(all.join("memory.max")).ok().filter(|limit| limit == "max");
     eventually("this server has no limit", WAIT, none).await;
-    write(&all, "memory.max", LIMIT.to_string());
+    write(&all, "memory.high", LIMIT.to_string());
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(w.runtime.ends().is_empty(), "they get on");
     percent.store(90, Ordering::SeqCst);
