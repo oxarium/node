@@ -263,10 +263,26 @@ fn names_script<'a>(package: &Package, part: &'a str) -> Option<(&'a str, &'a st
     Some((name, given.strip_prefix("-- ").unwrap_or(given)))
 }
 
+/// `run-s db:migrate build:next`: the scripts that run one after another.
+fn in_turn<'a>(package: &Package, part: &'a str) -> Option<Vec<&'a str>> {
+    let mut words = part.split_whitespace();
+    let tool = words.next()?;
+    let (flags, names): (Vec<&str>, Vec<&str>) = words.partition(|word| word.starts_with('-'));
+    let in_turn = tool == "run-s" || (tool == "npm-run-all" && !flags.iter().any(|flag| flag.contains('p')));
+    // `build:*` runs them in the order of the file, which is not known here.
+    (in_turn && !names.is_empty() && names.iter().all(|name| package.script(name).is_some())).then_some(names)
+}
+
 /// The parts of a script, those of the scripts that it names in their place.
 /// `but`: a script that is left out.
 fn flat(package: &Package, command: &str, but: &str, depth: u8, all: &mut Vec<String>) {
     for part in parts(command) {
+        if let Some(names) = in_turn(package, part).filter(|_| depth < 5) {
+            for script in names.into_iter().filter(|name| *name != but).filter_map(|name| package.script(name)) {
+                flat(package, script, but, depth + 1, all);
+            }
+            continue;
+        }
         match names_script(package, part) {
             Some((name, _)) if name == but => {}
             Some((name, given)) if depth < 5 => {
@@ -1330,6 +1346,16 @@ mod tests {
         assert_eq!(start(&[("start", "webpack serve"), ("start:prod", "node b.js")]), (None, some("node b.js")));
         // Scripts that name each other come to an end.
         assert!(start(&[("start", "npm run a"), ("a", "npm run start")]).1.is_some());
+        assert!(start(&[("start", "run-s a"), ("a", "run-s start")]).1.is_some());
+        assert_eq!(
+            start(&[("start", "run-s build serve"), ("build", "tsc"), ("serve", "dotenv -e .env -- node a.js")]),
+            (None, some("node a.js"))
+        );
+        // It opens the finished pages on the own computer: on a server these are files.
+        let package = json(&[], &["browser-sync"], &[("build", "node build.js"), ("start", "node scripts/start.js")]);
+        let shown = |code: &str| found(&package, &[("scripts/start.js", code), ("dist/index.html", "")]).start;
+        assert_eq!(shown("require('http')"), some("node scripts/start.js"));
+        assert_eq!(shown("concurrently([{ command: 'browser-sync dist' }])"), None);
     }
 
     #[test]
@@ -1366,6 +1392,44 @@ mod tests {
             Some(("next build".to_owned(), "drizzle-kit migrate".to_owned()))
         );
         assert_eq!(apart(&[("build", "prisma generate && next build")]), None);
+        let both = Some(("next build".to_owned(), "drizzle-kit migrate".to_owned()));
+        let steps = [("db:migrate", "dotenv -c -- drizzle-kit migrate"), ("build:next", "next build")];
+        assert_eq!(apart(&[("build", "run-s db:migrate build:next"), steps[0], steps[1]]), both);
+        assert_eq!(apart(&[("build", "npm-run-all -s db:migrate build:next"), steps[0], steps[1]]), both);
+        // At the same time, or by a pattern: these stay as they are.
+        assert_eq!(apart(&[("build", "npm-run-all -p db:migrate build:next"), steps[0], steps[1]]), None);
+        // A program of the project's own.
+        assert_eq!(
+            apart(&[("build", "tsx lib/db/migrate && next build")]),
+            Some(("next build".to_owned(), "tsx lib/db/migrate".to_owned()))
+        );
+        assert_eq!(apart(&[("build", "node scripts/migrate-images.js && next build")]), None);
+    }
+
+    #[test]
+    fn a_script_that_nothing_calls_but_a_release() {
+        let updates = |scripts: &[(&str, &str)]| {
+            let (_tmp, checkout) = dir(&[("package.json", &json(&["pg"], &["tsx", "typeorm"], scripts))]);
+            package(&checkout, checkout.root()).unwrap().updates_tables()
+        };
+        assert_eq!(updates(&[("db:migrate", "npx tsx src/db/migrate.ts")]).as_deref(), Some("tsx src/db/migrate.ts"));
+        assert_eq!(
+            updates(&[
+                ("typeorm", "node --require ts-node/register ./node_modules/typeorm/cli.js"),
+                ("migration:run", "npm run typeorm -- --dataSource=src/data-source.ts migration:run")
+            ])
+            .as_deref(),
+            Some(
+                "node --require ts-node/register ./node_modules/typeorm/cli.js --dataSource=src/data-source.ts migration:run"
+            )
+        );
+        // The one for a server first.
+        assert_eq!(
+            updates(&[("migrate", "knex migrate:latest"), ("migrate:deploy", "knex migrate:latest --env production")])
+                .as_deref(),
+            Some("knex migrate:latest --env production")
+        );
+        assert_eq!(updates(&[("migrate", "docker compose up -d && knex migrate:latest")]), None);
     }
 
     #[test]
