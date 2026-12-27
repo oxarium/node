@@ -38,8 +38,10 @@ const GONE: Duration = Duration::from_secs(10);
 /// The runtime starts a process first and then gives up on one of whose output nobody reads, after
 /// 30 s. One that it still calls "made" so long after the start was asked for may have run.
 const MADE: Duration = Duration::from_secs(25);
-/// Who has not ended by then is told to run.
+/// Who has not ended by then is noted to run,
 const SOON: Duration = Duration::from_millis(300);
+/// and by then the control plane is told so. Nobody waits for that word as for the end.
+const TOLD: Duration = Duration::from_secs(1);
 /// Between two tries to start in a container that comes, goes or stands still.
 const AGAIN: Duration = Duration::from_millis(100);
 /// Between two questions to a runtime that does not answer.
@@ -119,7 +121,7 @@ pub async fn run<R: Processes>(ctx: Arc<Context<R>>, id: String, mut command: Co
         }
     };
     tokio::pin!(work);
-    if timeout(SOON, work.as_mut()).await.is_err() {
+    if timeout(TOLD, work.as_mut()).await.is_err() {
         if !ctx.table.has_ended(&id) {
             ctx.table.tell();
         }

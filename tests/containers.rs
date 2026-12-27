@@ -1281,6 +1281,22 @@ fn resident() -> f64 {
     kib / 1024.0
 }
 
+/// How much of a stream may wait in the kernel for the agent to read it, for each that is open, and how much
+/// does of all: KiB.
+fn unread(console: u16) -> (Vec<u64>, u64) {
+    let to = format!("( dport = :{console} )");
+    let shown = ok(Command::new("ss").args(["-tnmH", "state", "established", &to]).output(), "ss");
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let all = |name: &str| -> Vec<u64> {
+        let field = |of: &str| of.split([',', ')']).find_map(|f| f.strip_prefix(name)?.parse::<u64>().ok());
+        shown.split("skmem:(").skip(1).filter_map(field).collect()
+    };
+    // The other connections to the console have what the kernel gives everybody.
+    let mut may: Vec<u64> = all("rb").into_iter().map(|bytes| bytes >> 10).filter(|kib| *kib >= 1024).collect();
+    may.sort_unstable();
+    (may, all("r").iter().sum::<u64>() >> 10)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
 async fn all_that_the_two_write_arrives_however_slow_the_other_is() {
@@ -1331,6 +1347,34 @@ async fn all_that_the_two_write_arrives_however_slow_the_other_is() {
         assert!(after - before < 2.0);
         drop(client);
         assert_eq!(node.code(at(3)).await, json!(129));
+
+        // Commands that do not read yet: their clients wait, and the kernel holds little of what they sent.
+        let late = script("echo begun; until [ -e /tmp/now ]; do sleep 0.1; done; cat >/dev/null");
+        let mut clients = tokio::task::JoinSet::new();
+        for k in 40..45 {
+            let mut client = node.client(streamed(at(k), n, late.clone(), &plain)).await;
+            // One that is not listed any more would not start.
+            client.sees("begun\n").await;
+            clients.spawn(async move {
+                let piece = [b'x'; 32 * 1024];
+                for _ in 0..12 * MIB as usize / piece.len() {
+                    client.send(0, &piece).await;
+                }
+                client.says(json!({ "eof": true })).await;
+                client.end().await
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (may, holds) = unread(node.cp.agent_addr.port());
+        println!("{sandbox}: of 60 MiB for commands that read nothing {holds} KiB wait here, and {may:?} may");
+        assert_eq!(may, [1024, 5120, 5120, 5120, 5120]);
+        // What was on its way when a room was full is taken too, so it is a little more than that.
+        assert!(holds <= may.iter().sum::<u64>() * 5 / 4);
+        let mut now = node.client(streamed(at(45), n, json!(["touch", "/tmp/now"]), &plain)).await;
+        assert_eq!(now.end().await, ended_with(0));
+        while let Some(end) = clients.join_next().await {
+            assert_eq!(ok(end, "a client"), ended_with(0));
+        }
 
         // What is typed and what the variables say is in no file.
         let words = script("read -r line; echo $line; echo $WORD >&2; read -r line");
