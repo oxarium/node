@@ -236,8 +236,18 @@ pub fn all_may_hold(total: u64, reserve: Option<u64>) -> Option<u64> {
     }
 }
 
+/// The last part of the limit of all containers together, a thirty-second and at least this: the kernel gives it out only
+/// bit by bit. At the limit itself it ends one of them, and chooses badly: an app in a sandbox is as small to it as the
+/// sandbox. The agent knows better ([`crate::app::pressure`]), and this is the time that it needs for it.
+const TIME_TO_CHOOSE: u64 = 32 << 20;
+
 /// So much is left to all containers together while they hold more than they may.
 const UNTIL_THEY_FIT: u64 = 64 << 20;
+
+/// What all containers together get before the kernel holds them back, when they have this limit.
+fn held_back_from(limit: u64) -> u64 {
+    limit.saturating_sub(TIME_TO_CHOOSE.max(limit / 32))
+}
 
 /// Gives all containers together a limit. It holds at once, for those too that run already. When it is new on a
 /// server and they hold more than that, nobody ends for it: it is then a little above what they hold, and comes down
@@ -245,26 +255,33 @@ const UNTIL_THEY_FIT: u64 = 64 << 20;
 pub fn limit_all(all: &Path, may_hold: Option<u64>) -> std::io::Result<Option<u64>> {
     std::fs::create_dir_all(all)?;
     let limit = may_hold.map(|most| {
-        let now: u64 = parse_limit(all).unwrap_or(u64::MAX);
+        let now = parse_limit(all, "memory.max").unwrap_or(u64::MAX);
         let own = memory_look(all).map_or(0, |look| look.own);
-        if now <= most || own < most { most } else { now.min(own + UNTIL_THEY_FIT) }
+        if now <= most || own < held_back_from(most) {
+            most
+        } else {
+            now.min(own + UNTIL_THEY_FIT + (most - held_back_from(most)))
+        }
     });
-    std::fs::write(all.join("memory.max"), limit.map_or_else(|| "max".to_owned(), |limit| limit.to_string()))?;
+    let text = |bytes: Option<u64>| bytes.map_or_else(|| "max".to_owned(), |bytes| bytes.to_string());
+    // This first: for this the kernel takes back what was read from files, and for the other it would also end one.
+    std::fs::write(all.join("memory.high"), text(limit.map(held_back_from)))?;
+    std::fs::write(all.join("memory.max"), text(limit))?;
     Ok(limit)
 }
 
-/// `memory.max`. `None` without a limit.
-fn parse_limit(cgroup_dir: &Path) -> Option<u64> {
-    std::fs::read_to_string(cgroup_dir.join("memory.max")).ok()?.trim().parse().ok()
+/// `memory.max` or `memory.high`. `None` without a limit.
+fn parse_limit(cgroup_dir: &Path, file: &str) -> Option<u64> {
+    std::fs::read_to_string(cgroup_dir.join(file)).ok()?.trim().parse().ok()
 }
 
 /// All containers together at one moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommonLook {
     pub memory: MemoryLook,
-    /// The limit that they have together, when they have one.
+    /// What they may hold together before the kernel holds them back, when they have a limit.
     pub limit: Option<u64>,
-    /// How often one of them had to wait for that limit: at its own it does not count here.
+    /// How often one of them had to wait for that: at a limit of its own it does not count here.
     pub held_back: u64,
     /// Microseconds in which at least one of them waited for memory. `None` when the kernel does not count them.
     pub waited_us: Option<u64>,
@@ -274,15 +291,16 @@ impl CommonLook {
     /// `None` when the cgroup is gone.
     pub fn at(all: &Path) -> Option<Self> {
         let read = |name: &str| std::fs::read_to_string(all.join(name)).unwrap_or_default();
+        let events = read("memory.events.local");
         Some(Self {
             memory: memory_look(all)?,
-            limit: parse_limit(all),
-            held_back: field(&read("memory.events.local"), "max").unwrap_or(0),
+            limit: parse_limit(all, "memory.high"),
+            held_back: ["high", "max"].iter().filter_map(|name| field(&events, name)).sum(),
             waited_us: parse_stall(&read("memory.pressure"), "some "),
         })
     }
 
-    /// What the containers can still take for themselves before the kernel ends one. `None`: they have no limit.
+    /// What the containers can still take for themselves before the kernel holds them back. `None`: they have no limit.
     pub fn left(&self) -> Option<u64> {
         self.limit.map(|limit| limit.saturating_sub(self.memory.own))
     }
@@ -460,12 +478,15 @@ mod tests {
             limit_all(dir.path(), Some(500 * MIB)).ok().flatten().map(|limit| limit / MIB)
         };
         write("memory.max", "max\n".to_owned());
-        // It never goes up again, and stays where it belongs once it is there.
-        assert_eq!([700, 690, 720, 500, 499, 900].map(limit), [764, 754, 754, 564, 500, 500].map(Some));
+        // It never goes up again, and stays where it belongs once it is there: when nobody is held back for it.
+        assert_eq!([700, 690, 720, 500, 467, 900].map(limit), [796, 786, 786, 596, 500, 500].map(Some));
+        let held_back = || parse_limit(dir.path(), "memory.high").map(|bytes| bytes / MIB);
+        assert_eq!(held_back(), Some(468));
         write("memory.max", format!("{}\n", 400 * MIB));
         assert_eq!(limit(400), Some(500), "the settings give them more now");
         assert_eq!(limit_all(dir.path(), None).ok(), Some(None));
-        assert_eq!(std::fs::read_to_string(dir.path().join("memory.max")).ok().as_deref(), Some("max"));
+        assert_eq!((held_back(), parse_limit(dir.path(), "memory.max")), (None, None));
+        assert_eq!([591, 1_462, 3_169].map(|mib| held_back_from(mib * MIB) / MIB), [559, 1_416, 3_069]);
     }
 
     #[test]
