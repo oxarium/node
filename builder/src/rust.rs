@@ -19,6 +19,35 @@ const FRAMEWORKS: [(&str, &str); 8] = [
     ("warp", "Warp"),
 ];
 
+/// Crates that link with a library of the system, the crate that some take in its place, and Alpine's packages: what a
+/// build needs, and what the program needs when it runs.
+const LIBRARIES: [(&str, &str, &str, &str); 3] = [
+    ("pq-sys", "pq-src", "libpq-dev", "libpq"),
+    ("mysqlclient-sys", "mysqlclient-src", "mariadb-connector-c-dev", "mariadb-connector-c"),
+    // It compiles its own SQLite when it has a compiler for it.
+    ("libsqlite3-sys", "cc", "sqlite-dev", "sqlite-libs"),
+];
+
+/// What of the system the crates of `Cargo.lock` link with.
+fn libraries(lock: &Table) -> (String, String) {
+    let packages = lock.get("package").and_then(Value::as_array).into_iter().flatten();
+    let mut found: Vec<(&str, &str)> = packages
+        .filter_map(|package| {
+            let name = package.get("name")?.as_str()?;
+            let (_, own, build, run) = LIBRARIES.iter().find(|(known, ..)| *known == name)?;
+            let mut with = package.get("dependencies").and_then(Value::as_array).into_iter().flatten();
+            // `cc`, or `cc 1.2.3` where the project has two of them.
+            let has_own = with.any(|name| name.as_str().and_then(|name| name.split(' ').next()) == Some(*own));
+            (!has_own).then_some((*build, *run))
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    let words =
+        |of: fn(&(&'static str, &'static str)) -> &'static str| found.iter().map(of).collect::<Vec<_>>().join(" ");
+    (words(|(build, _)| *build), words(|(_, run)| *run))
+}
+
 /// The binaries of a package, the one that `cargo run` would take first.
 fn binaries(checkout: &Checkout, dir: &Path, manifest: &Table) -> Vec<String> {
     let package = manifest.get("package").and_then(Value::as_table);
@@ -71,6 +100,8 @@ pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, String> {
             "this project holds more than one binary: {list}. Name one in Cargo.toml: default-run = \"{first}\" under [package], or in oxarium.toml: build = \"cargo build --release --bin {first}\""
         ));
     }
+    let lock = text(checkout, dir, &["Cargo.lock"]).and_then(|text| text.parse::<Table>().ok()).unwrap_or_default();
+    let (system_build, system) = libraries(&lock);
     let uses = |name: &str| {
         let in_table = |table: &Table| table.get("dependencies").is_some_and(|list| list.get(name).is_some());
         packages.iter().any(|(manifest, _)| in_table(manifest))
@@ -78,7 +109,11 @@ pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, String> {
     Ok(Found {
         framework: FRAMEWORKS.iter().find(|(name, _)| uses(name)).map(|(_, name)| *name),
         start: Some("server".to_owned()),
-        args: vec![("BIN", names.first().map(|name| (*name).clone()).unwrap_or_default())],
+        args: vec![
+            ("BIN", names.first().map(|name| (*name).clone()).unwrap_or_default()),
+            ("SYSTEM_BUILD", system_build),
+            ("SYSTEM", system),
+        ],
         ..Found::new(Builder::Rust)
     })
 }
@@ -102,6 +137,27 @@ mod tests {
         assert!(why.contains("more than one binary: web, worker. Name one") && why.contains("--bin web"), "{why}");
         let named = two.replace("name = \"shop\"", "name = \"shop\"\ndefault-run = \"worker\"");
         assert_eq!(bin(&what(&[("Cargo.toml", &named)]).unwrap().unwrap()), "worker");
+    }
+
+    #[test]
+    fn libraries_of_the_system() {
+        let of = |lock: &str| {
+            let manifest = "[package]\nname = \"shop\"\n\n[dependencies]\nrocket = \"0.5\"\n";
+            let found = what(&[("Cargo.toml", manifest), ("src/main.rs", ""), ("Cargo.lock", lock)]);
+            let args = found.unwrap().unwrap().args;
+            let arg = |key: &str| args.iter().find(|(name, _)| *name == key).unwrap().1.clone();
+            format!("{} | {}", arg("SYSTEM_BUILD"), arg("SYSTEM"))
+        };
+        let package = |name: &str, needs: &str| {
+            format!("[[package]]\nname = \"{name}\"\nversion = \"0.7.2\"\ndependencies = [{needs}]\n\n")
+        };
+        assert_eq!(of(""), " | ");
+        assert_eq!(of(&package("pq-sys", "\"libc\", \"pkg-config\"")), "libpq-dev | libpq");
+        assert_eq!(of(&package("pq-sys", "\"libc\", \"pq-src\"")), " | ");
+        let sqlite = package("libsqlite3-sys", "\"cc 1.2.50\", \"pkg-config\"");
+        assert_eq!(of(&sqlite), " | ");
+        let both = package("libsqlite3-sys", "\"pkg-config\"") + &package("pq-sys", "");
+        assert_eq!(of(&both), "libpq-dev sqlite-dev | libpq sqlite-libs");
     }
 
     #[test]

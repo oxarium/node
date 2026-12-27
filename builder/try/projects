@@ -63,6 +63,8 @@ react-router
 react-router-bare
 rust-axum
 rust
+rust-diesel
+rust-old
 rust-workspace
 serve-dist
 slim

@@ -4,8 +4,22 @@ ARG RUST_IMAGE=rust:1.100.1-alpine3.25@sha256:f587195ee282d37eb3c3e28484e447e299
 ARG RUNTIME_IMAGE=alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 FROM ${RUST_IMAGE} AS build
-RUN apk add --no-cache musl-dev gcc g++ make cmake perl pkgconf git protoc openssl-dev openssl-libs-static
+# Libraries of the system that a crate links with, such as `libpq-dev`.
+ARG SYSTEM_BUILD=""
+RUN apk add --no-cache musl-dev gcc g++ make cmake perl pkgconf git protoc openssl-dev openssl-libs-static $SYSTEM_BUILD
 ENV OPENSSL_STATIC=1 CARGO_NET_RETRY=5
+# Crates from before the middle of 2023 call what reads and writes large files by names that musl has given up. They lead
+# to the same functions, which have long been for large files too; a program that needs none of them gets none.
+RUN mkdir /tmp/old && cd /tmp/old && \
+    for name in creat fallocate fgetpos fopen freopen fseeko fsetpos fstat fstatat fstatfs fstatvfs ftello ftruncate getrlimit \
+        lseek lstat mmap open openat posix_fadvise posix_fallocate pread preadv prlimit pwrite pwritev readdir readdir_r \
+        sendfile setrlimit stat statfs statvfs tmpfile truncate; do \
+        old=${name}64; [ $name != readdir_r ] || old=readdir64_r; \
+        printf '.section .text.%s,"ax",@progbits\n.globl %s\n.type %s,@function\n%s: jmp %s@PLT\n' $old $old $old $old $name | \
+            as -o $old.o - || exit 1; \
+    done && \
+    ar rcs /usr/local/lib/libold-names.a ./*.o && \
+    find "$(rustc --print sysroot)" /usr/lib -name libc.a -exec ar r {} ./*.o \; && rm -rf /tmp/old
 WORKDIR /src
 COPY . .
 # The binary, and the build command (`build` of oxarium.toml) that takes the place of cargo's.
@@ -17,6 +31,8 @@ ARG BUILD=""
 ARG BUILD_ENV_MARK=""
 RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
     set -a; if [ -f /run/oxarium/build.env ]; then . /run/oxarium/build.env; fi; set +a; \
+    if [ -n "$SYSTEM_BUILD" ]; then \
+        export RUSTFLAGS="-C target-feature=-crt-static -C link-arg=/usr/local/lib/libold-names.a $RUSTFLAGS"; fi; \
     if [ -n "$BUILD" ]; then sh -c "$BUILD" || exit 1; \
     else set -- --release ${BIN:+--bin "$BIN"}; [ ! -f Cargo.lock ] || set -- "$@" --locked; cargo build "$@" || exit 1; fi; \
     made=target/release/$BIN; \
@@ -27,7 +43,9 @@ RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
     install -D "$made" /out/server && rm -rf target
 
 FROM ${RUNTIME_IMAGE} AS runtime
-RUN apk add --no-cache ca-certificates tzdata && addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
+# The same libraries, as the program needs them when it runs: it is then not one file for everything.
+ARG SYSTEM=""
+RUN apk add --no-cache ca-certificates tzdata ${SYSTEM:+libgcc $SYSTEM} && addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
 WORKDIR /app
 COPY --from=build --chown=10001:10001 --exclude=**/*.rs /src ./
 COPY --from=build /out/ /usr/local/bin/
