@@ -78,11 +78,11 @@ impl Taken {
     }
 }
 
-/// Whether it has visitors. What draws pages has, whatever it is called.
-fn kind(name: &str, builder: Builder) -> &'static str {
+/// Whether it has visitors. What draws pages has, whatever it is called, and so has what names a port (not `silent`).
+fn kind(name: &str, builder: Builder, silent: bool) -> &'static str {
     let is_server = matches!(builder, Builder::Node | Builder::Bun | Builder::Go | Builder::Rust | Builder::Python);
     let works = name.split('-').any(|word| WORKERS.contains(&word));
-    if is_server && works { "worker" } else { "web" }
+    if (is_server || silent) && works { "worker" } else { "web" }
 }
 
 /// The apps in these folders, each with a name of its own: that of its folder, with the way there where another one is
@@ -94,7 +94,7 @@ pub fn in_folders(folders: &[(String, Found)]) -> Vec<App> {
         let alike = folders.iter().filter(|(other, _)| last(other) == last(root)).count();
         let name = taken.next(&if alike > 1 { fitting(root) } else { last(root) });
         App {
-            kind: kind(&name, found.builder),
+            kind: kind(&name, found.builder, found.silent),
             name,
             root: root.clone(),
             builder: found.builder.as_str(),
@@ -115,7 +115,7 @@ pub fn programs(
     let apps = programs.iter().take(MAX_APPS).map(|(program, framework)| {
         let name = taken.next(&fitting(program));
         App {
-            kind: kind(&name, builder),
+            kind: kind(&name, builder, false),
             name,
             root: ".".to_owned(),
             builder: builder.as_str(),
@@ -175,8 +175,11 @@ mod tests {
 
     #[test]
     fn a_page_about_workers_has_visitors() {
-        assert_eq!(kind("queue", Builder::Nextjs), "web");
-        assert_eq!(kind("queue", Builder::Node), "worker");
-        assert_eq!(kind("robot", Builder::Node), "web");
+        assert_eq!(kind("queue", Builder::Nextjs, false), "web");
+        assert_eq!(kind("queue", Builder::Node, false), "worker");
+        assert_eq!(kind("robot", Builder::Node, false), "web");
+        assert_eq!(kind("worker", Builder::Dockerfile, false), "web");
+        assert_eq!(kind("worker", Builder::Dockerfile, true), "worker");
+        assert_eq!(kind("vote", Builder::Dockerfile, true), "web");
     }
 }
