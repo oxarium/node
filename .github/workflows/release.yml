@@ -5,7 +5,7 @@
 # oxarium-static.
 #
 # - workflow_dispatch (any ref): builds everything; uploads the agent as an artifact. Publishes nothing.
-# - tag v*: also pushes the images to GHCR and makes a release (pre-release while 0.x).
+# - tag v*: also pushes the images to GHCR and makes a release (v0.1.0-rc.1, with a suffix: a pre-release).
 # Actions are pinned by commit SHA; only GITHUB_TOKEN is used.
 name: release
 
@@ -178,7 +178,7 @@ jobs:
           cat in/image-*.txt > in/IMAGES
           (cd in && sha256sum oxarium-node-* containerd containerd.LICENSE containerd.NOTICE IMAGES LICENSE \
             THIRD-PARTY-NOTICES.md > SHA256SUMS)   # covers IMAGES too
-          pre=""; [[ "$GITHUB_REF_NAME" == v0.* ]] && pre=--prerelease
+          pre=""; [[ "$GITHUB_REF_NAME" == *-* ]] && pre=--prerelease
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $pre \
             --title "$GITHUB_REF_NAME" --notes-file in/IMAGES in/oxarium-node-* in/containerd in/containerd.LICENSE \
             in/containerd.NOTICE in/SHA256SUMS in/IMAGES in/LICENSE in/THIRD-PARTY-NOTICES.md
