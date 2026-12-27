@@ -135,6 +135,10 @@ pub struct Spec {
     /// The names of those that builds do not see.
     #[serde(default)]
     pub build_env_unseen: Vec<String>,
+    /// Where each service will be found, and as `*` where one will that the project does not have yet, with a `*` in
+    /// the place of its name.
+    #[serde(default)]
+    pub addresses: BTreeMap<String, String>,
     pub push: Push,
     #[serde(default)]
     pub cache: bool,
@@ -213,6 +217,11 @@ const PUBLIC_PREFIXES: [&str; 9] = [
 
 pub fn is_public_key(key: &str) -> bool {
     PUBLIC_PREFIXES.iter().any(|start| key.starts_with(start))
+}
+
+/// The name without such a beginning.
+pub fn without_public(key: &str) -> &str {
+    PUBLIC_PREFIXES.iter().find_map(|start| key.strip_prefix(start)).unwrap_or(key)
 }
 
 /// Parses and checks the spec. The error is safe to report.
@@ -346,6 +355,9 @@ fn check(spec: &Spec) -> Result<(), String> {
     if !spec.build_env_unseen.iter().all(|name| valid_env_key(name)) {
         return Err("spec: build_env_unseen has something else than variable names".into());
     }
+    if !spec.addresses.values().all(|address| http_url(address) && address.len() <= 300) {
+        return Err("spec: addresses has something else than http(s) URLs".into());
+    }
     if let Some(base) = &spec.static_base
         && !paths::is_image_reference(base)
     {
@@ -358,6 +370,12 @@ fn check(spec: &Spec) -> Result<(), String> {
 }
 
 impl Spec {
+    /// Where a service will be found, as far as the control plane knows.
+    pub fn address_of(&self, service: &str) -> Option<String> {
+        let of_a_new_one = || self.addresses.get("*").map(|address| address.replace('*', service));
+        self.addresses.get(service).cloned().or_else(of_a_new_one)
+    }
+
     /// Every secret value of the spec, for the redactor.
     pub fn secrets(&self) -> Vec<String> {
         let mut secrets = vec![self.push.token.expose().to_owned()];
@@ -392,6 +410,7 @@ pub mod tests {
             ],
             "build_env": { "SENTRY_AUTH_TOKEN": ENV_VALUE }, "build_env_mark": "0123456789abcdef",
             "build_env_unseen": ["STRIPE_SECRET_KEY"],
+            "addresses": { "web": "https://shop.example.com", "*": "https://*-p4k9x2m7qa.apps.example.com" },
             "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p4k9x2m7qa",
                       "username": "oxa-build", "token": TOKEN },
             "cache": true,
@@ -418,6 +437,8 @@ pub mod tests {
         assert_eq!(spec.services[0].start, None);
         assert_eq!(spec.services[0].port, Some(8080));
         assert_eq!(spec.build_env["SENTRY_AUTH_TOKEN"].expose(), ENV_VALUE);
+        assert_eq!(spec.address_of("web").as_deref(), Some("https://shop.example.com"));
+        assert_eq!(spec.address_of("api").as_deref(), Some("https://api-p4k9x2m7qa.apps.example.com"));
         assert_eq!((spec.build_env_mark.as_deref(), spec.build_env_unseen.len()), (Some("0123456789abcdef"), 1));
         assert!(spec.cache);
         assert_eq!(spec.max_image_bytes, Some(1073741824));

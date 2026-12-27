@@ -79,6 +79,11 @@ while read -r key part; do
   case $part in host) value=$host ;; port) value=5432 ;; user) value=postgres ;; password) value=pw ;; name) value=app ;; type:*) value=${part#type:} ;; *) value="postgres://postgres:pw@$host:5432/app" ;; esac
   env+=(-e "$key=$value"); echo "== for the database: $key = $part"
 done < <(at '.needs.database // {} | to_entries[] | "\(.key) \(.value)"')
+# Its own address, under the names that it reads it by.
+while read -r key part; do
+  case $part in url) value=https://app.example.com ;; url:*) value=https://app.example.com${part#url:} ;; *) value=app.example.com ;; esac
+  env+=(-e "$key=$value"); echo "== its own address: $key=$value"
+done < <(at '.needs.address // {} | to_entries[] | "\(.key) \(.value)"')
 until docker exec db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 0.5; done
 sandbox=(--memory "$memory" --memory-swap "$memory" --cpus 1 --security-opt no-new-privileges)
 # Ours need none of the rights that a container has by default. An image of the project's own may.

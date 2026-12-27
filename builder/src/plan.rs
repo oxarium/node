@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::address;
 use crate::command;
 use crate::config::{self, Config};
 use crate::detect::{self, Builder, Found};
@@ -111,6 +112,15 @@ pub fn missed_by(unseen: &[String], output: &[String]) -> Vec<String> {
     let misses =
         output.iter().map(|line| line.to_ascii_lowercase()).any(|line| MISSES.iter().any(|m| line.contains(m)));
     if misses { unseen.to_vec() } else { Vec::new() }
+}
+
+/// What the names for its own address say while it is built. Those that somebody has set are left out, whether builds
+/// see them or not.
+fn own_address(spec: &Spec, service: &str, needs: &Needs) -> Vec<(String, String)> {
+    let Some(address) = spec.address_of(service) else { return Vec::new() };
+    let is_set = |name: &String| spec.build_env.contains_key(name) || spec.build_env_unseen.contains(name);
+    let open = needs.address.iter().filter(|(name, _)| !is_set(name));
+    open.filter_map(|(name, part)| Some((name.clone(), address::value(&address, part)?))).collect()
 }
 
 fn invalid(detail: impl Into<String>) -> Fail {
@@ -450,7 +460,8 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
             let database = needs.database.as_ref().map(|_| "DATABASE_URL".to_owned());
             let files = needs.disk.iter().flat_map(|disk| &disk.variables);
             let files = files.map(|(name, value)| format!("{name}={}", disk::while_built(value)));
-            let names: Vec<String> = needs.secrets.keys().cloned().chain(database).chain(files).collect();
+            let own = own_address(spec, &m.name, &needs).into_iter().map(|(name, value)| format!("{name}={value}"));
+            let names: Vec<String> = needs.secrets.keys().cloned().chain(database).chain(files).chain(own).collect();
             args.push(("STAND_INS".to_owned(), names.join(" ")));
             // Other code calls an address as soon as it has one: these only for a build that fails without.
             let kinds = needs.database.iter().map(|names| ("postgres", names));
@@ -507,6 +518,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
                 secrets.push(name.clone());
             }
         }
+        args.extend(own_address(spec, &m.name, &needs).into_iter().filter(|(name, _)| wanted.args.contains(name)));
         let known = |name: &&String| wanted.args.contains(*name) || wanted.secrets.contains(*name);
         spec.build_env_unseen.iter().filter(known).cloned().collect()
     } else {
@@ -720,6 +732,54 @@ mod tests {
         assert_eq!(port("app.listen(3000)"), Some(3000));
         assert_eq!(port("app.listen(process.env.PORT || 3000)"), None);
         assert_eq!(port("console.log(1)"), None);
+    }
+
+    #[test]
+    fn its_own_address_while_it_is_built() {
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        let package = r#"{"scripts": {"build": "next build"}, "dependencies": {"next": "16.3.0"}}"#;
+        let example =
+            "NEXT_PUBLIC_APP_URL=http://localhost:3000\nNEXTAUTH_URL=http://localhost:3000/api/auth\nALLOWED_HOSTS=*";
+        let files = [("package.json", package), (".env.example", example)];
+        let one = |spec: &serde_json::Value, toml: Option<&str>| plan_of(spec, toml, &files).1.unwrap().remove(0);
+        let found = one(&spec, None);
+        let all = "ALLOWED_HOSTS=shop.example.com NEXTAUTH_URL=https://shop.example.com/api/auth \
+                   NEXT_PUBLIC_APP_URL=https://shop.example.com";
+        assert_eq!(arg(&found, "STAND_INS"), Some(all));
+        // What somebody has set stays, also when builds do not see it.
+        spec["build_env"] = serde_json::json!({ "NEXT_PUBLIC_APP_URL": "https://www.example.com" });
+        spec["build_env_unseen"] = serde_json::json!(["NEXTAUTH_URL"]);
+        assert_eq!(arg(&one(&spec, None), "STAND_INS"), Some("ALLOWED_HOSTS=shop.example.com"));
+        // Of a service that the project does not have yet, and of one whose address nobody knows.
+        let toml = Some("[services.shop]\nkind = \"web\"\n");
+        spec["addresses"] = serde_json::json!({ "*": "https://*-p4k9x2m7qa.apps.example.com" });
+        let of_a_new_one = "ALLOWED_HOSTS=shop-p4k9x2m7qa.apps.example.com";
+        assert_eq!(arg(&one(&spec, toml), "STAND_INS"), Some(of_a_new_one));
+        spec["addresses"] = serde_json::json!({});
+        assert_eq!(arg(&one(&spec, toml), "STAND_INS"), None);
+
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        let dockerfile = "FROM node:24\nARG NEXT_PUBLIC_SITE_URL\nARG VERSION=1\nRUN npm run build";
+        let found = plan_of(&spec, None, &[("Dockerfile", dockerfile)]).1.unwrap();
+        assert_eq!(found[0].args, [("NEXT_PUBLIC_SITE_URL".to_owned(), "https://shop.example.com".to_owned())]);
+    }
+
+    #[test]
+    fn the_port_that_a_dockerfile_exposes() {
+        let port = |dockerfile: &str| {
+            let mut spec = document();
+            spec["services"] = serde_json::json!([]);
+            plan_of(&spec, None, &[("Dockerfile", dockerfile)]).1.unwrap()[0].exposed
+        };
+        assert_eq!(port("FROM nginx\nCOPY nginx.conf /etc/nginx/\nEXPOSE 8080"), Some(8080));
+        assert_eq!(port("FROM nginx"), None);
+        // Of an earlier stage, a variable, and one that is for a debugger beside it.
+        assert_eq!(port("FROM node AS build\nEXPOSE 9229\nFROM nginx"), None);
+        assert_eq!(port("FROM node\nENV PORT 3000\nEXPOSE $PORT 9229/tcp"), None);
+        assert_eq!(port("FROM node\nEXPOSE 3000\nexpose 9229"), None);
+        assert_eq!(port("FROM caddy\nEXPOSE 80 443 443/udp"), Some(80));
     }
 
     #[test]

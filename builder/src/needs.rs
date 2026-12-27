@@ -12,7 +12,7 @@ use crate::disk::{self, Disk, Project};
 use crate::javascript::{self, Package};
 use crate::paths::Checkout;
 use crate::spec::valid_env_key;
-use crate::{php, python};
+use crate::{address, php, port, python};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Needs {
@@ -31,6 +31,9 @@ pub struct Needs {
     /// What else it works with, by the name of the add-on: `redis`, `mysql`, `mongodb`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub addons: BTreeMap<&'static str, Names>,
+    /// The names under which it reads its own address, and which part of it each takes ([`address::names`]).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub address: Names,
     /// What its example of a `.env` lists besides.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<Asked>,
@@ -72,6 +75,10 @@ impl Needs {
         for (addon, names) in &self.addons {
             let names: Vec<&str> = names.keys().map(String::as_str).collect();
             said.push(format!("it works with {addon}: {}", names.join(", ")));
+        }
+        if !self.address.is_empty() {
+            let names: Vec<&str> = self.address.keys().map(String::as_str).collect();
+            said.push(format!("it gets its own address as {}", names.join(", ")));
         }
         if let Some(command) = &self.release {
             said.push(format!("before each release: {command}"));
@@ -144,21 +151,17 @@ const OWN_KEYS: [(&str, &str); 40] = [
 ];
 
 /// What the platform says itself, or what only the own computer needs.
-const GIVEN: [&str; 19] = [
+const GIVEN: [&str; 15] = [
     "APP_DEBUG",
     "APP_ENV",
     "APP_PORT",
-    "APP_URL",
     "AUTH_TRUST_HOST",
-    "AUTH_URL",
-    "BETTER_AUTH_URL",
     "DATABASE_URL",
     "DEBUG",
     "HOST",
     "HOSTNAME",
     "HTTP_PORT",
     "LISTEN_PORT",
-    "NEXTAUTH_URL",
     "NODE_ENV",
     "NODE_PORT",
     "PORT",
@@ -368,7 +371,7 @@ fn is_private(name: &str, value: &str) -> bool {
         || value.split_once("://").is_some_and(|(_, rest)| rest.split('/').next().unwrap_or(rest).contains('@'))
 }
 
-/// Own keys and the parts of an address, where a line of code reads them from its environment.
+/// Own keys, the parts of an address and the project's own one, where a line of code reads them from its environment.
 fn read_in(file: &str, line: &str, names: &mut BTreeSet<String>) {
     let small = line.to_ascii_lowercase();
     // A file that is all about it says it only once: `env.ts`, `config/database.ts`.
@@ -381,7 +384,7 @@ fn read_in(file: &str, line: &str, names: &mut BTreeSet<String>) {
         _ => line,
     };
     for word in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if OWN_KEYS.iter().any(|(name, _)| *name == word) || part_of(word).is_some() {
+        if OWN_KEYS.iter().any(|(name, _)| *name == word) || part_of(word).is_some() || address::is_asked(word, line) {
             names.insert(word.to_owned());
         }
     }
@@ -435,6 +438,25 @@ fn read_by_the_code(checkout: &Checkout, dir: &Path, builder: Builder) -> BTreeS
     names
 }
 
+/// The names for its own address. What the repository says for production itself stays as it is.
+fn own_address(project: Project<'_>, listed: &[(String, String)], read: &BTreeSet<String>) -> Names {
+    let Project { checkout, dir, builder, framework, dockerfile, .. } = project;
+    let files = [".env.production", ".env"].map(|file| lines(&text(checkout, dir, &[file]).unwrap_or_default()));
+    let committed: Vec<(String, String)> = files.into_iter().flatten().collect();
+    let of = |list: &[(String, String)], name: &str| list.iter().any(|(known, _)| known == name);
+    let mut all = listed.to_vec();
+    all.extend(committed.iter().filter(|(name, _)| !of(listed, name)).cloned());
+    let port = dockerfile.map_or_else(|| port::written(checkout, dir, builder), port::in_dockerfile);
+    // What a Dockerfile of its own takes while it is built.
+    let taken = dockerfile.into_iter().flat_map(str::lines).filter_map(|line| {
+        let name = line.trim().strip_prefix("ARG ")?.split('=').next()?.trim();
+        address::is_asked(name, line).then(|| name.to_owned())
+    });
+    let mut names = address::names(&all, &read.iter().cloned().chain(taken).collect(), builder, framework, port);
+    names.retain(|name, _| !committed.iter().any(|(known, value)| known == name && address::is_settled(value)));
+    names
+}
+
 /// `whole`: the top of the workspace that it belongs to.
 pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
     let Project { checkout, dir, builder, framework, start, .. } = project;
@@ -442,13 +464,14 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
     let runs = builder.runtime() == "container";
     let example = |dir: &Path| example(checkout, dir, project.dockerfile);
     let mut listed = lines(&example(dir).or_else(|| whole.and_then(example)).unwrap_or_default());
-    if framework == Some("Symfony") {
+    let read = read_by_the_code(checkout, dir, builder);
+    needs.address = own_address(project, &listed, &read);
+    if framework == Some("Symfony") || listed.is_empty() {
         // Its own defaults, which it reads itself: what is empty there has to come from somewhere.
         listed = lines(&text(checkout, dir, &[".env"]).unwrap_or_default());
         listed.retain(|(name, value)| value.is_empty() || name == "DATABASE_URL");
     }
     let named = |name: &str| listed.iter().find(|(known, _)| known == name).map(|(_, value)| value.as_str());
-    let read = if runs { read_by_the_code(checkout, dir, builder) } else { BTreeSet::new() };
     for (name, kind) in OWN_KEYS.into_iter().filter(|_| runs) {
         if named(name).is_some() || read.contains(name) {
             needs.secrets.insert(name.to_owned(), kind);
@@ -533,7 +556,8 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
 
     let taken = |name: &String| {
         let of_a_database = needs.database.iter().chain(needs.addons.values()).any(|names| names.contains_key(name));
-        of_a_database || needs.disk.as_ref().is_some_and(|disk| disk.variables.contains_key(name))
+        let of_a_file = needs.disk.as_ref().is_some_and(|disk| disk.variables.contains_key(name));
+        of_a_database || of_a_file || needs.address.contains_key(name)
     };
     listed.retain(|(name, _)| {
         let given = GIVEN.contains(&name.as_str()) && (name != "DATABASE_URL" || needs.database.is_some());
@@ -811,6 +835,36 @@ mod tests {
 
     fn names(names: &Names) -> Vec<(&str, &str)> {
         names.iter().map(|(name, part)| (name.as_str(), part.as_str())).collect()
+    }
+
+    #[test]
+    fn its_own_address() {
+        let package = ("package.json", r#"{"dependencies": {"next": "16"}}"#);
+        let example =
+            "NEXTAUTH_URL=http://localhost:3000\nNEXT_PUBLIC_API=http://localhost:8000\nSITE_URL=http://localhost:3000";
+        let code = "export const url = process.env.NEXT_PUBLIC_APP_URL;\nconst shop = process.env.WEBSITE_URL ?? 'https://shop.oxarium.dev';";
+        let settled = "SITE_URL=https://www.oxarium.dev\nNEXT_PUBLIC_BASE_URL=http://localhost:3000";
+        let files = [package, (".env.example", example), ("src/env.ts", code), (".env.production", settled)];
+        let found = of(Builder::Nextjs, Some("Next.js"), None, &files);
+        let own = [("NEXTAUTH_URL", "url"), ("NEXT_PUBLIC_APP_URL", "url"), ("NEXT_PUBLIC_BASE_URL", "url")];
+        assert_eq!(names(&found.address), own);
+        assert_eq!(
+            asked(&found),
+            [("NEXT_PUBLIC_API", "http://localhost:8000"), ("SITE_URL", "http://localhost:3000")]
+        );
+        assert_eq!(
+            found.sentences()[0],
+            "it gets its own address as NEXTAUTH_URL, NEXT_PUBLIC_APP_URL, NEXT_PUBLIC_BASE_URL"
+        );
+        // The pages of a site know it too.
+        let page = ("src/pages/index.astro", "const site = import.meta.env.PUBLIC_SITE_URL;");
+        let site = of(Builder::Vite, Some("Astro"), None, &[("package.json", "{}"), page]);
+        assert_eq!(names(&site.address), [("PUBLIC_SITE_URL", "url")]);
+        let laravel =
+            of(Builder::Php, Some("Laravel"), None, &[(".env.example", "APP_URL=http://localhost\nAPP_NAME=a")]);
+        assert_eq!((names(&laravel.address), asked(&laravel)), (vec![("APP_URL", "url")], vec![]));
+        let symfony = [(".env", "APP_SECRET=\nDEFAULT_URI=http://localhost\nMAILER_DSN=null://null")];
+        assert_eq!(names(&of(Builder::Php, Some("Symfony"), None, &symfony).address), [("DEFAULT_URI", "url")]);
     }
 
     #[test]

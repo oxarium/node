@@ -16,6 +16,7 @@
 //! process any more when the first step of a build runs.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod address;
 mod artifact;
 mod buildkit;
 mod command;
@@ -233,7 +234,7 @@ fn show(places: &Places, directory: &Path) -> i32 {
         // Nothing is fetched or pushed: these stand where a build has its own.
         let spec = spec::parse(
             br#"{ "deployment_id": "plan", "timeout_s": 60, "static_base": "registry.invalid/static:1",
-                "source": null,
+                "source": null, "addresses": { "*": "https://app.example.com" },
                 "push": { "registry": "registry.invalid", "repository_prefix": "registry.invalid/plan",
                           "username": "plan", "token": "plan" } }"#,
         )?;
