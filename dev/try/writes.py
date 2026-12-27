@@ -1,4 +1,5 @@
-"""When the kernel ends a program that writes a file, in a cgroup with a memory limit: writes.py <rounds>, as root."""
+"""When the kernel ends a program that writes a file, in a cgroup with a memory limit: writes.py <rounds> [today], as
+root. `today`: only without memory.high."""
 import collections, os, subprocess, sys, time
 
 ROOT = "/sys/fs/cgroup"
@@ -55,9 +56,12 @@ if "memory" not in read(controllers):
     with open(controllers, "w") as f:
         f.write("+memory")
 memory = int(read("/proc/meminfo").split()[1]) >> 10
-about = f"{os.uname().release} | {memory}"
+lists = read("/sys/kernel/mm/lru_gen/enabled").strip()
+about = f"{os.uname().release} {lists} | {memory}"
 cases = [(limit, high, limit * 5 // 2, 0) for limit in (128, 256, 512) for high in (False, True)]
 cases += [(256, False, 640, rate) for rate in (50, 100, 200, 400)]
+if sys.argv[2:] == ["today"]:
+    cases = [(limit, high, mib, rate) for limit, high, mib, rate in cases if not high and not rate]
 all_of_them = collections.defaultdict(list)
 for _ in range(int(sys.argv[1])):
     for case in cases:
