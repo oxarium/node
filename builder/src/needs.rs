@@ -90,7 +90,8 @@ const MAX_ASKED: usize = 50;
 const MAX_EXAMPLE_CHARS: usize = 200;
 
 /// Keys that a project makes up for itself, and the form that its framework wants.
-const OWN_KEYS: [(&str, &str); 32] = [
+const OWN_KEYS: [(&str, &str); 40] = [
+    ("ACCESS_TOKEN_SALT", "hex:32"),
     ("ACCESS_TOKEN_SECRET", "hex:32"),
     ("ADMIN_JWT_SECRET", "hex:32"),
     ("API_TOKEN_SALT", "hex:32"),
@@ -98,6 +99,10 @@ const OWN_KEYS: [(&str, &str); 32] = [
     ("APP_KEYS", "hex:32"),
     ("APP_SECRET", "hex:16"),
     ("APP_SECRET_KEY", "hex:32"),
+    ("AUTH_CONFIRM_EMAIL_SECRET", "hex:32"),
+    ("AUTH_FORGOT_SECRET", "hex:32"),
+    ("AUTH_JWT_SECRET", "hex:32"),
+    ("AUTH_REFRESH_SECRET", "hex:32"),
     ("AUTH_SECRET", "hex:32"),
     ("BETTER_AUTH_SECRET", "hex:32"),
     ("COOKIE_PASSWORD", "hex:32"),
@@ -106,6 +111,9 @@ const OWN_KEYS: [(&str, &str); 32] = [
     ("CSRF_SECRET", "hex:32"),
     ("DJANGO_SECRET_KEY", "hex:32"),
     ("FLASK_SECRET_KEY", "hex:32"),
+    ("HMAC_KEY", "hex:32"),
+    ("HMAC_SECRET", "hex:32"),
+    ("HONEYPOT_SECRET", "hex:32"),
     ("JWT_ACCESS_SECRET", "hex:32"),
     ("JWT_REFRESH_SECRET", "hex:32"),
     ("JWT_SECRET", "hex:32"),
