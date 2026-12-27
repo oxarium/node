@@ -743,14 +743,15 @@ wait_for "the builder's phase is reported" 30 bash -c "[ \"\$(curl -fsS $ADMIN/a
 [ "$(nx node2 awk '/^Uid:/ {print $2}' "/proc/$BPID/status")" = 1000 ] || fail "the builder does not run as uid 1000"
 [ "$(nx node2 ctr -n oxarium containers info "$BCID" | jq -r .Runtime.Name)" = io.containerd.runc.v2 ] || fail "the build does not run under runc"
 bcg="/sys/fs/cgroup/oxarium/$BCID"
-[ "$(nx node2 cat "$bcg/memory.max")" = 100663296 ] || fail "build memory.max"
+# It waits at its limit, and the kernel ends it a sixteenth above.
+[ "$(nx node2 cat "$bcg/memory.high" "$bcg/memory.max" | xargs)" = "100663296 106954752" ] || fail "build memory.high and memory.max"
 [ "$(nx node2 cat "$bcg/memory.swap.max")" = 0 ] || fail "build memory.swap.max"
 [ "$(nx node2 cat "$bcg/memory.oom.group")" = 1 ] || fail "build memory.oom.group"
 [ "$(nx node2 cat "$bcg/pids.max")" = 128 ] || fail "build pids.max"
 [ "$(nx node2 cat "$bcg/cpu.max")" = "50000 100000" ] || fail "build cpu.max: $(nx node2 cat "$bcg/cpu.max")"
 [ "$(nx node2 cat "$bcg/cpu.weight")" = 10 ] || fail "build cpu.weight"
 io_weight=$(nx node2 sh -c "cat $bcg/io.weight 2>/dev/null | tr '\n' ' '" || true)
-echo "build cgroup: memory.max 100663296, swap 0, oom.group 1, pids.max 128, cpu.max 50000/100000, cpu.weight 10, io.weight '${io_weight:-not available}'"
+echo "build cgroup: memory.high 100663296, memory.max 106954752, swap 0, oom.group 1, pids.max 128, cpu.max 50000/100000, cpu.weight 10, io.weight '${io_weight:-not available}'"
 # Network: outside addresses yes; overlay, instances, nodes, metadata no; nothing inbound.
 tcp_from_instance node2 "$BPID" "$(fleet_ip registry)" 5000 || fail "build -> the registry"
 tcp_from_instance node2 "$BPID" "$(fleet_ip fakecp)" 8491 || fail "build -> the source host"

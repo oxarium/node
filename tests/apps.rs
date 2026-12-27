@@ -1221,11 +1221,14 @@ async fn a_limit_apart_from_what_an_app_counts_changes_while_it_runs() {
     let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).unwrap_or_default();
     let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 27), 1, &of(1 << 30));
     running(&s).await;
-    assert_eq!((read("memory.max"), read("memory.low")), ((1u64 << 30).to_string(), "0".to_owned()));
+    // It waits at its limit, and the kernel ends it a little above.
+    let limits = || (read("memory.high"), read("memory.max"));
+    let expected = |max: u64| (max.to_string(), (max + oxarium_node::cgroup::room_above(max)).to_string());
+    assert_eq!(limits(), expected(1 << 30));
 
     s.desired.send_replace(Some(desired(2, &of(2 << 30))));
     let v = until(&s, "generation 2", |v| v.generation == 2 && v.phase == Phase::Running).await;
-    eventually("the new limit", WAIT, || Some(()).filter(|()| read("memory.max") == (2u64 << 30).to_string())).await;
+    eventually("the new limit", WAIT, || Some(()).filter(|()| limits() == expected(2 << 30))).await;
     assert_eq!(container_id(&v), cid);
     assert_eq!(w.runtime.running().iter().map(|c| c.starts).collect::<Vec<_>>(), [1]);
 }
@@ -1246,7 +1249,8 @@ fn stall(dir: std::path::PathBuf, percent: Arc<std::sync::atomic::AtomicU64>) ->
 
 /// An app at its memory limit that only waits for memory is out of memory:
 /// ended at once after 10 s of it, reported as after the kernel's kill,
-/// restarted. One at its limit that still works is left alone.
+/// restarted. One at its limit that still works is left alone, and so is
+/// one that waits for the disk.
 #[tokio::test(start_paused = true)]
 async fn an_app_that_crawls_at_its_memory_limit_is_ended_as_out_of_memory() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1257,7 +1261,12 @@ async fn an_app_that_crawls_at_its_memory_limit_is_ended_as_out_of_memory() {
     let cgroup = w.cgroup(&cid);
     let write =
         |name: &str, value: u64| std::fs::write(cgroup.join(name), value.to_string()).unwrap_or_else(|e| panic!("{e}"));
-    write("memory.max", LIMIT);
+    write("memory.high", LIMIT);
+    write("memory.max", LIMIT + oxarium_node::cgroup::room_above(LIMIT));
+    let stat = |name: &str, unwritten: u64| {
+        let text = format!("anon {}\nfile {}\n{name} {unwritten}\n", 12 << 20, 20 << 20);
+        std::fs::write(cgroup.join("memory.stat"), text).unwrap_or_else(|e| panic!("{e}"));
+    };
     let percent = Arc::new(AtomicU64::new(20));
     let writer = stall(cgroup.clone(), percent.clone());
     // At its limit for half a minute, waiting a fifth of the time: it works.
@@ -1265,6 +1274,17 @@ async fn an_app_that_crawls_at_its_memory_limit_is_ended_as_out_of_memory() {
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(w.runtime.ends().is_empty(), "an app at its limit that works is left alone");
     assert_eq!(view(&s).phase, Phase::Running);
+    // It writes for half a minute, above its limit, and waits for the disk nearly all of the time.
+    percent.store(90, Ordering::SeqCst);
+    write("memory.current", LIMIT + (1 << 20));
+    for name in ["file_dirty", "file_writeback"] {
+        stat(name, 15 << 20);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+    assert!(w.runtime.ends().is_empty(), "an app that waits for the disk is left alone");
+    assert_eq!(view(&s).report.memory_bytes, LIMIT, "nobody sees more than its limit");
+    stat("file_dirty", 1 << 20);
+    percent.store(20, Ordering::SeqCst);
     // Below its limit but still watched (93 %), then at it again, waiting 90 % of the time.
     write("memory.current", LIMIT * 93 / 100);
     tokio::time::sleep(Duration::from_secs(2)).await;

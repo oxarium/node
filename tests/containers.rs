@@ -6,6 +6,8 @@
 //! - an image that runs as a user of its own writes into a new volume;
 //! - the user, the groups, the host name, the directory, the memory file systems, the memory and
 //!   the signal that a compose file gives are what the container has;
+//! - an app that writes faster than the disk waits for it at its memory limit, however long that
+//!   takes, and one that takes more and more memory ends soon and says why;
 //! - files that come with the spec are the container's user's to read and nobody's to change;
 //! - a health command runs as the container does, and one that does not end, or prints without
 //!   end, costs the node nothing;
@@ -49,6 +51,7 @@ use oxarium_fakecp::{Handle, Options};
 use oxarium_node::agent::AgentError;
 use oxarium_node::agent::daemon::{Exit, run_with};
 use oxarium_node::agent::join::{JoinArgs, join};
+use oxarium_node::cgroup::memory_stall;
 use oxarium_node::config::Config;
 use oxarium_node::identity::WireguardKey;
 use oxarium_node::network::NetworkDriver;
@@ -423,14 +426,89 @@ async fn a_container_has_what_its_compose_file_says() {
     assert_eq!(said(), expected);
     let list = ok(node.runtime.list().await, "list");
     let cgroup = list.first().and_then(|w| node.runtime.cgroup_dir(&w.container_id)).unwrap_or_default();
-    let limit = std::fs::read_to_string(cgroup.join("memory.max")).unwrap_or_default();
-    assert_eq!(limit.trim(), (768 * MIB).to_string(), "it may take more than it counts");
+    let limits = ["memory.high", "memory.max"].map(|name| {
+        std::fs::read_to_string(cgroup.join(name)).unwrap_or_default().trim().parse::<u64>().unwrap_or_default() / MIB
+    });
+    assert_eq!(limits, [768, 789], "it may take more than it counts, and waits there before the kernel ends it");
     println!("it sees {}", std::fs::read_to_string(out.join("memory")).unwrap_or_default());
     // Its shell alone is asked, and by its own signal: `sleep` would not end from it by itself.
     let began = Instant::now();
     node.set(vec![]);
     node.until("it was asked to end", 20, || said().ends_with("asked\n").then_some(())).await;
     println!("ended after {} ms", began.elapsed().as_millis());
+    node.end().await;
+}
+
+/// Lets a cgroup write this many bytes a second to the disk that `path` lies on.
+fn slow_disk(cgroup: &Path, path: &Path, bytes: u64) {
+    let dev = ok(std::fs::metadata(path), "its file system").dev();
+    let (major, minor) = ((dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & 0xf_ff00));
+    // A partition has no limits of its own, its disk has.
+    let block = ok(std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")), "its disk");
+    let disk = if block.join("partition").exists() { block.join("..") } else { block };
+    let number = ok(std::fs::read_to_string(disk.join("dev")), "the disk's number");
+    ok(std::fs::write(cgroup.join("io.max"), format!("{} wbps={bytes}", number.trim())), "io.max");
+}
+
+/// Until a file is on the disk it is memory of the app that writes it. The disk here takes 20 MiB a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn an_app_at_its_memory_limit_waits_for_the_disk_and_ends_when_it_takes_more() {
+    let node = Node::start().await;
+    let of = |n: u8, sandbox: &str, command: Value| {
+        let fields = json!({
+            "command": command,
+            "sandbox": sandbox,
+            "resources": { "cpu_millis": 1000, "cpu_max_millis": 0, "memory_bytes": 128 * MIB },
+            "volumes": [volume(n, "/data")]
+        });
+        app(n, 1, BUSYBOX, &fields)
+    };
+    let writes = "until [ -e /data/go ]; do sleep 1; done\n\
+                  dd if=/dev/zero of=/data/large bs=1M count=500 2>/dev/null && touch /data/ready\n\
+                  while :; do sleep 60 & wait; done";
+    let writes = |n, sandbox| of(n, sandbox, json!(["sh", "-c", writes]));
+    let ways = [(1, "gvisor"), (2, "runc")];
+    node.set(ways.map(|(n, sandbox)| writes(n, sandbox)).to_vec());
+    let mut cgroups = Vec::new();
+    for (n, _) in ways {
+        node.running(n, 1, 120).await;
+        let list = ok(node.runtime.list().await, "list");
+        let own = list.iter().find(|w| w.key.instance_id == id("aaaa", n));
+        let cgroup = own.and_then(|w| node.runtime.cgroup_dir(&w.container_id)).unwrap_or_default();
+        slow_disk(&cgroup, &node.data(n), 20 * MIB);
+        cgroups.push(cgroup);
+    }
+    let began = Instant::now();
+    for (n, _) in ways {
+        ok(std::fs::write(node.data(n).join("go"), ""), "go");
+    }
+    for ((n, sandbox), cgroup) in ways.into_iter().zip(&cgroups) {
+        let ready = node.data(n).join("ready");
+        node.until(&format!("app {n} has written"), 180, || ready.exists().then_some(())).await;
+        let stalled = memory_stall(cgroup).and_then(|m| m.full_stall_us).unwrap_or_default() / 1000;
+        println!("{sandbox}: 500 MiB in {} ms, waiting for {stalled} ms of them", began.elapsed().as_millis());
+        assert!(began.elapsed() > Duration::from_secs(12), "its disk is not slow");
+        let report = node.running(n, 1, 10).await;
+        assert_eq!(
+            (&report["restarts"], &report["app"]["last_exit"]),
+            (&json!(0), &Value::Null),
+            "{sandbox}: {report}"
+        );
+        let told = report["app"]["memory_bytes"].as_u64();
+        assert!(told.is_some_and(|bytes| bytes <= 128 * MIB), "nobody sees more than its limit: {report}");
+    }
+
+    let takes = "touch /data/began; exec awk 'BEGIN { s = \"0123456789abcdef\"; while (1) s = s s }'";
+    node.set([(3, "gvisor"), (4, "runc")].map(|(n, sandbox)| of(n, sandbox, json!(["sh", "-c", takes]))).to_vec());
+    for n in 3..=4 {
+        let began = node.data(n).join("began");
+        node.until(&format!("app {n} takes memory"), 120, || began.exists().then_some(())).await;
+        node.until(&format!("app {n} was out of memory"), 30, || {
+            node.reported("instances", &id("aaaa", n)).filter(|i| i["app"]["last_exit"] == "oom")
+        })
+        .await;
+    }
     node.end().await;
 }
 
