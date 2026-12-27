@@ -300,7 +300,7 @@ write_release_env() { # version
 # (`oxarium-install upgrade` instead of install.sh's) put it in place then, and knew only its own.
 unfinished() { # version
   ! release_env "$1" | cmp -s - "$ETC/release.env" || ! grep -q '^DATA_ADDR=.' "$ETC/backend.env" ||
-    { http_router_held_back && http_router_fits; }
+    { http_router_held_back && http_router_fits; } || [ -n "$(small_sizes)" ]
 }
 
 healthy() { # version timeout_s
@@ -1945,6 +1945,32 @@ upgrade_http_router() {
   fi
 }
 
+# The sizes that small_server gives new databases and services, where they still stand although the server has the memory
+# for the backend's own by now. One that an upgrade took out leaves a line that says so.
+small_sizes() {
+  local size
+  [ "$(mem_mb)" -ge 2048 ] || return 0
+  for size in $(small_server 1024 | grep -E '^(DB|APP)_'); do
+    [ "$(env_value "$ETC/backend.env" "${size%%=*}")" != "${size#*=}" ] ||
+      grep -q "^# ${size%%=*}: the default since" "$ETC/backend.env" || echo "$size"
+  done
+}
+# An upgrade takes them out, once: another value stays, and so does the same one when somebody writes it afterwards. What
+# is there keeps its size. ROUTER_MEMORY_MB stays as well: another limit starts the Postgres router anew, which cuts the
+# connections of the apps. An upgrade never fails for this.
+upgrade_small_sizes() {
+  local size edits=()
+  for size in $(small_sizes); do
+    edits+=(-e "s/^$size\$/# ${size%%=*}: the default since an upgrade, ${size#*=} before/")
+  done
+  [ ${#edits[@]} -gt 0 ] || return 0
+  if sed -i "${edits[@]}" "$ETC/backend.env"; then
+    log "new databases and services begin with the usual sizes: the server has more memory than when it was installed (what is there keeps its size)"
+  else
+    log "new databases and services go on beginning with the sizes of a small server: $ETC/backend.env could not be written"
+  fi
+}
+
 cmd_upgrade() {
   need_root
   local from="" version="" base="$BASE_URL_DEFAULT" no_backup=false
@@ -1971,7 +1997,7 @@ cmd_upgrade() {
   else
     unfinished "$new" || die "release $new is already running"
     again=true
-    log "release $new runs, put in place by an older installer: adding what that one did not know"
+    log "release $new runs already: adding what is missing here"
   fi
   # A migration cannot be undone: a backup first, before anything of the new release runs.
   local first=false
@@ -2000,6 +2026,7 @@ cmd_upgrade() {
   huge_pages
   upgrade_data_addr
   upgrade_http_router
+  upgrade_small_sizes
   local before
   before=$(cat "$ETC/release.env")
   if ! switch_to "$new"; then

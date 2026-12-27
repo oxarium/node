@@ -7,13 +7,16 @@ cd "$(dirname "$0")"
 ALL=$(mktemp -d)   # a folder for each case; they stay in the system's temporary folder
 T=$ALL
 fail() { echo "FAILED: $*" >&2; exit 1; }
+# `sed -i` cannot write the file HELD, as on a disk without room.
+HELD=; sed() { [ "$1 ${!#}" != "-i $HELD" ] || return 1; command sed "$@"; }
 
 # --- the installer's own functions and constants ---
 # shellcheck disable=SC2034   # the functions below use them
 PREFIX=$T/opt ETC=$T/etc UNITS=$T/units PLATFORM_KEY=$T/etc/recovery.key RELEASE_DIR="" BASE_URL_DEFAULT="" YES=false
 eval "$(grep -E '^(DATA_ADDR|HTTP_ROUTER_WHOLE_FROM|HTTP_ROUTER_GREW)=' oxarium-install)"
 for f in env_value version_of point release_env write_release_env unfinished switch_to small_server upgrade_data_addr \
-  http_router_held_back memory_left http_router_fits upgrade_http_router cmd_upgrade cmd_rollback; do
+  http_router_held_back memory_left http_router_fits upgrade_http_router small_sizes upgrade_small_sizes cmd_upgrade \
+  cmd_rollback; do
   code=$(sed -n "/^$f() {.*}/p" oxarium-install)
   [ -n "$code" ] || code=$(sed -n "/^$f() {/,/^}/p" oxarium-install)
   [ -n "$code" ] || fail "$f is not in oxarium-install"
@@ -164,6 +167,41 @@ small 3900 3000; sed -i 's/^HTTP_ROUTER_MEMORY_MB=.*/HTTP_ROUTER_MEMORY_MB=192/'
 run cmd_upgrade --from 3 || fail "an upgrade of one with a size of its own"
 is "a size of its own" "$(env_value "$ETC/backend.env" HTTP_ROUTER_MEMORY_MB) $(about)" "192 0"
 echo "ok: less memory, or a size that somebody chose, stays as it is"
+
+# --- a server that has got more memory since its install ---
+new_ones() { grep -E '^(DB|APP)_[A-Z]*_MEMORY_MB=' "$ETC/backend.env" | xargs || true; }
+usual() { [ -z "$(new_ones)" ]; }
+about_new() { grep -c 'new databases and services begin with the usual sizes' "$T/said" || true; }
+were="DB_FREE_MEMORY_MB=128 DB_PAID_MEMORY_MB=256 APP_FREE_MEMORY_MB=128 APP_PAID_MEMORY_MB=256"
+small 3908 3000; WITH=usual   # the backend comes up with them: they are written before the restart
+is "what is new there, before" "$(new_ones)" "$were"
+run cmd_upgrade --from 3 || fail "an upgrade of a server that has got larger"
+is "what is new there" "$(new_ones) $(about_new)" " 1"
+is "what it does then" "$(did)" "backup before;${both}its installer;own storage;"
+is "the Postgres router's size" "$(env_value "$ETC/backend.env" ROUTER_MEMORY_MB)" 128
+is "the file's mode with the usual sizes" "$(stat -c %a "$ETC/backend.env")" 600
+! run cmd_upgrade --from 3 || fail "the same again on a larger one"
+release 4 d4; WITH=true; echo "DB_FREE_MEMORY_MB=128" >> "$ETC/backend.env"
+run cmd_upgrade --from 4 || fail "the next one on a larger one"
+is "a size that somebody wrote then" "$(new_ones) $(about_new)" "DB_FREE_MEMORY_MB=128 1"
+small 3908 3000; sed -i 's/^APP_PAID_MEMORY_MB=.*/APP_PAID_MEMORY_MB=384/' "$ETC/backend.env"
+run cmd_upgrade --from 3 || fail "an upgrade of a larger one with a size of its own"
+is "a size that somebody chose before" "$(new_ones)" "APP_PAID_MEMORY_MB=384"
+echo "ok: a server with more memory than at its install begins with the usual sizes, once"
+small 2047 1500
+run cmd_upgrade --from 3 || fail "an upgrade of one that stays small"
+is "what is new on one that stays small" "$(new_ones) $(about_new)" "$were 0"
+! run cmd_upgrade --from 3 || fail "the same again on one that stays small"
+MEM=2048; : > "$T/done"
+run cmd_upgrade --from 3 || fail "the release that runs, with more memory"
+is "what is new with more memory" "$(did) $(new_ones)" "${both}its installer;own storage; "
+echo "ok: also with the release that it runs already"
+small 3908 3000; HELD=$ETC/backend.env
+run cmd_upgrade --from 3 || fail "an upgrade whose file cannot be written"
+HELD=
+is "what is new when the file cannot be written" "$(new_ones) $(about_new)" "$were 0"
+grep -q "go on beginning with the sizes of a small server" "$T/said" || fail "it does not say that they stay"
+echo "ok: an upgrade does not fail for it"
 
 # --- one that does not come up ---
 by_older; WITH=false; cp "$ETC/release.env" "$T/before"
