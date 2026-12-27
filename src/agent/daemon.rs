@@ -207,6 +207,7 @@ fn reconciler_settings(config: &Config, node: &NodeRecord) -> Settings {
         prefetch_disk_max: f64::from(config.prefetch_disk_percent) / 100.0,
         max_builds: config.max_builds,
         resync_interval: config.resync_interval,
+        unknown_for: config.unknown_for,
         extra_hosts: config.instance_hosts.clone(),
         node_id: node.node_id.clone(),
         overlay_address: overlay_ip(node),
