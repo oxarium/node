@@ -4,6 +4,7 @@ use std::path::Path;
 
 use toml::{Table, Value};
 
+use crate::choice::{self, Unclear};
 use crate::detect::{Builder, Found, text};
 use crate::paths::Checkout;
 
@@ -70,7 +71,7 @@ fn binaries(checkout: &Checkout, dir: &Path, manifest: &Table) -> Vec<String> {
     names
 }
 
-pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, String> {
+pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, Unclear> {
     let manifest =
         |dir: &Path| text(checkout, dir, &["Cargo.toml"]).and_then(|t| t.parse::<Table>().ok()).unwrap_or_default();
     let top = manifest(dir);
@@ -93,24 +94,32 @@ pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, String> {
             .filter(|(_, names)| !names.is_empty())
             .collect();
     }
-    let names: Vec<&String> = packages.iter().flat_map(|(_, names)| names).collect();
+    // What a member of a workspace is made with, it says itself.
+    let made_with = |manifest: &Table| {
+        let uses = |name: &str| manifest.get("dependencies").is_some_and(|list| list.get(name).is_some());
+        FRAMEWORKS.iter().find(|(name, _)| uses(name)).map(|(_, name)| *name)
+    };
+    let programs: Vec<(&str, Option<&'static str>)> = packages
+        .iter()
+        .flat_map(|(manifest, names)| names.iter().map(|name| (name.as_str(), made_with(manifest))))
+        .collect();
+    let names: Vec<&str> = programs.iter().map(|(name, _)| *name).collect();
     if let [first, _, ..] = names.as_slice() {
-        let list = names.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", ");
-        return Err(format!(
-            "this project holds more than one binary: {list}. Name one in Cargo.toml: default-run = \"{first}\" under [package], or in oxarium.toml: build = \"cargo build --release --bin {first}\""
-        ));
+        let build = |name: &str| format!("cargo build --release --bin {name}");
+        let detail = format!(
+            "this project holds more than one binary: {}. Name one in Cargo.toml: default-run = \"{first}\" under [package], or in oxarium.toml: build = \"{}\"",
+            names.join(", "),
+            build(first)
+        );
+        return Err(Unclear { detail, apps: choice::programs(Builder::Rust, &programs, build) });
     }
     let lock = text(checkout, dir, &["Cargo.lock"]).and_then(|text| text.parse::<Table>().ok()).unwrap_or_default();
     let (system_build, system) = libraries(&lock);
-    let uses = |name: &str| {
-        let in_table = |table: &Table| table.get("dependencies").is_some_and(|list| list.get(name).is_some());
-        packages.iter().any(|(manifest, _)| in_table(manifest))
-    };
     Ok(Found {
-        framework: FRAMEWORKS.iter().find(|(name, _)| uses(name)).map(|(_, name)| *name),
+        framework: packages.iter().find_map(|(manifest, _)| made_with(manifest)),
         start: Some("server".to_owned()),
         args: vec![
-            ("BIN", names.first().map(|name| (*name).clone()).unwrap_or_default()),
+            ("BIN", names.first().copied().unwrap_or_default().to_owned()),
             ("SYSTEM_BUILD", system_build),
             ("SYSTEM", system),
         ],

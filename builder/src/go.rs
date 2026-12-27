@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::choice::{self, Unclear};
 use crate::detect::{Builder, Found, text};
 use crate::paths::Checkout;
 
@@ -35,8 +36,8 @@ fn is_program(checkout: &Checkout, dir: &Path) -> bool {
     })
 }
 
-/// The program of a module: at its top, or below `cmd`.
-fn program(checkout: &Checkout, dir: &Path, module: &str) -> Result<String, String> {
+/// The program of a module made with this framework: at its top, or below `cmd`.
+fn program(checkout: &Checkout, dir: &Path, module: &str, framework: Option<&'static str>) -> Result<String, Unclear> {
     if is_program(checkout, dir) {
         return Ok(".".to_owned());
     }
@@ -59,11 +60,16 @@ fn program(checkout: &Checkout, dir: &Path, module: &str) -> Result<String, Stri
         // Go says itself what it misses.
         0 => Ok(".".to_owned()),
         1 => Ok(format!("./cmd/{}", programs.remove(0))),
-        _ => Err(format!(
-            "this module holds more than one program: {}. Name one in oxarium.toml: build = \"go build -o server ./cmd/{}\"",
-            programs.join(", "),
-            programs[0]
-        )),
+        _ => {
+            let build = |name: &str| format!("go build -o server ./cmd/{name}");
+            let detail = format!(
+                "this module holds more than one program: {}. Name one in oxarium.toml: build = \"{}\"",
+                programs.join(", "),
+                build(&programs[0])
+            );
+            let programs: Vec<_> = programs.iter().map(|name| (name.as_str(), framework)).collect();
+            Err(Unclear { detail, apps: choice::programs(Builder::Go, &programs, build) })
+        }
     }
 }
 
@@ -72,7 +78,7 @@ fn plain(name: &str) -> bool {
     !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
-pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, String> {
+pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, Unclear> {
     let list = text(checkout, dir, &["go.mod"]).unwrap_or_default();
     let requires = |module: &str| {
         list.lines().map(|line| line.trim().trim_start_matches("require ").trim_start()).any(|line| {
@@ -81,9 +87,9 @@ pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, String> {
         })
     };
     let module = list.lines().find_map(|line| line.trim().strip_prefix("module ")).unwrap_or_default().trim();
-    let package = program(checkout, dir, module)?;
-    let c = WITH_C.iter().any(|module| requires(module));
     let framework = FRAMEWORKS.iter().find(|(module, _)| requires(module)).map(|(_, name)| *name);
+    let package = program(checkout, dir, module, framework)?;
+    let c = WITH_C.iter().any(|module| requires(module));
     // Its program says what it can do, and does nothing, until it is told to serve.
     let serve = if framework == Some("PocketBase") { " serve --http=0.0.0.0:$PORT" } else { "" };
     Ok(Found {
