@@ -18,18 +18,28 @@ lock() { in=$name node "npm install --package-lock-only --ignore-scripts"; }
 # seen: what its builds see of its variables, NAME=value. seen_then: the same for a second build, of which nothing else is new.
 # adds: an address that adds to its data. kept: what its page says after that, from the next container too.
 path=/ text="" needs="" fails="" says="" env=() memory=512m also=() seen=() seen_then=() adds="" kept=""
+# STAGE=make: only its repository. STAGE=run: only what comes after its build, with an image `tried` that is there.
+if [ "${STAGE:-}" = run ]; then
+  # shellcheck source=/dev/null
+  . "source/$name.vars"
+else
 # shellcheck source=/dev/null
 . "builder/try/projects.d/${name%%--*}.sh"
+declare -p path text needs fails says env memory also seen seen_then adds kept > "source/$name.vars"
+printf '%s\n' "${seen[@]}" | jq -Rn --arg fails "$fails" \
+  '{ fails: $fails, seen: ([inputs | select(. != "") | capture("^(?<key>[^=]+)=(?<value>.*)$")] | from_entries) }' > "source/$name.json"
 
 # As a clone of its repository has it: without what .gitignore keeps out.
 rm -rf "$made/$name/.git"
 git -C "$made/$name" init -q; git -C "$made/$name" add -A; git -C "$made/$name" -c user.name=a -c user.email=a@example.com commit -qm first
 git clone -q "$made/$name" "$src"; ls -la "$src"; for file in package.json requirements.txt pyproject.toml; do [ ! -f "$src/$file" ] || head -c 2500 "$src/$file"; done
+[ "${STAGE:-}" != make ] || exit 0
 
 chmod 755 made/*; mkdir -p static-image; cp made/oxarium-static LICENSE THIRD-PARTY-NOTICES.md images/static/Dockerfile static-image/; cp -R images/static/srv static-image/
 docker run -d --name registry -p 127.0.0.1:5000:5000 registry:3 >/dev/null
 docker build -q -t localhost:5000/static:1 static-image >/dev/null; for _ in 1 2 3 4 5; do docker push -q localhost:5000/static:1 && break; sleep 1; done
 docker buildx create --name like-the-builder --driver docker-container --driver-opt image=moby/buildkit:v0.35.2,network=host >/dev/null
+fi
 
 echo "== the plan"
 if ! OXARIUM_BUILD_TEMPLATES="$PWD/images/builder/templates" made/oxarium-build plan "$src" > plans 2> why; then
@@ -45,6 +55,7 @@ sees() {
   printf "%s\n" "$@" | sed "s/'/'\\\\''/g; s/=\(.*\)/='\1'/" > build.env
   variables=(--secret id=oxarium_build_env,src=build.env --build-arg BUILD_ENV_MARK="$(sha256sum build.env | head -c 16)")
 }
+if [ "${STAGE:-}" = run ]; then started=0 built=0 again=0; else
 variables=(); [ ${#seen[@]} = 0 ] || sees "${seen[@]}"
 build() { docker buildx build --builder like-the-builder --load --progress=plain -t "tried" -f "$(at .dockerfile)" "${args[@]}" "${variables[@]}" "$(at .context)"; }
 started=$(date +%s.%N)
@@ -56,6 +67,7 @@ build 2>&1 | tee out/build.log | grep -v "^#[0-9]* [0-9.]* \(Get:\|Selecting\|Pr
 built=$(date +%s.%N)
 if [ ${#seen_then[@]} = 0 ]; then echo a small change >> "$src/README.md"; else sees "${seen_then[@]}"; fi
 build > out/again.log 2>&1; again=$(date +%s.%N)
+fi
 size=$(docker image inspect -f '{{.Size}}' tried | awk '{print int($1/1048576)}')
 # As the platform does it: the one port that the image names, else 8080, and $PORT says it.
 port=$(docker image inspect -f '{{range $p, $_ := .Config.ExposedPorts}}{{println $p}}{{end}}' tried | sed -n 's|/tcp$||p'); [[ $port =~ ^[0-9]+$ ]] || port=8080
