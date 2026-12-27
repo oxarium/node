@@ -73,6 +73,9 @@ pub fn is_contained(path: &str) -> bool {
         && Path::new(path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// What is read of one directory at most.
+const MAX_ENTRIES: usize = 2000;
+
 /// The checkout: every path of the repository is resolved through it.
 #[derive(Clone, Debug)]
 pub struct Checkout {
@@ -129,6 +132,53 @@ impl Checkout {
     /// leaves it counts as absent.
     pub fn has_file(&self, base: &Path, relative: &str) -> bool {
         matches!(self.resolve(base, relative), Ok(Some(p)) if p.is_file())
+    }
+
+    /// Whether `base` holds a regular file with this extension.
+    pub fn has_extension(&self, base: &Path, extension: &str) -> bool {
+        self.entries(base).iter().any(|(name, dir)| !dir && Path::new(name).extension().is_some_and(|e| e == extension))
+    }
+
+    /// The names in a directory of the checkout, and whether each is a
+    /// directory itself, in their order. Links are left out, and what no
+    /// source lies in.
+    pub fn entries(&self, base: &Path) -> Vec<(String, bool)> {
+        const NO_SOURCE: [&str; 6] = ["node_modules", "vendor", "venv", "__pycache__", "tests", "test"];
+        if !base.starts_with(&self.root) {
+            return Vec::new();
+        }
+        let list = std::fs::read_dir(base).into_iter().flatten().flatten().take(MAX_ENTRIES);
+        let mut names: Vec<(String, bool)> = list
+            .filter_map(|entry| {
+                let kind = entry.file_type().ok().filter(|kind| kind.is_file() || kind.is_dir())?;
+                Some((entry.file_name().into_string().ok()?, kind.is_dir()))
+            })
+            .filter(|(name, _)| !name.starts_with('.') && !NO_SOURCE.contains(&name.as_str()))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Files under `base` whose names end so, by their paths from there: at
+    /// most `max`, the nearest first, three directories deep.
+    pub fn files(&self, base: &Path, end: &str, max: usize) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut level = vec![String::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for directory in &level {
+                for (name, is_dir) in self.entries(&base.join(directory)) {
+                    let path = if directory.is_empty() { name } else { format!("{directory}/{name}") };
+                    match is_dir {
+                        true if next.len() < MAX_ENTRIES => next.push(path),
+                        false if path.ends_with(end) && found.len() < max => found.push(path),
+                        _ => {}
+                    }
+                }
+            }
+            level = next;
+        }
+        found
     }
 }
 
