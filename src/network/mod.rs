@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use self::conntrack::Connections;
+pub use self::conntrack::{Connections, Flows};
 use crate::validate::{EgressTarget, HostPort, Ipv4Net, NetworkConfig};
 
 pub const WIREGUARD_INTERFACE: &str = "oxarium0";
@@ -140,9 +140,9 @@ pub trait NetworkDriver: Send + Sync + 'static {
     /// before an instance it covers starts listening. Idempotent.
     fn set_rules(&self, rules: &InstanceRules) -> impl Future<Output = Result<(), NetError>> + Send;
 
-    /// Open inbound TCP connections to this node's instances, by (instance
-    /// address, port), from a count at most `max_age` old. The agent's own
-    /// probes ([`probe_socket`]) are not counted.
+    /// Inbound TCP connections to this node's instances, open and just ended,
+    /// by (instance address, port), from a count at most `max_age` old. The
+    /// agent's own probes ([`probe_socket`]) are not counted.
     fn connections(&self, max_age: Duration) -> impl Future<Output = Result<Arc<Connections>, NetError>> + Send;
 
     /// Removes the mesh interface and firewall table (fencing).

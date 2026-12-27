@@ -1,6 +1,7 @@
-//! The idle rule (`compute.md` "Sleep and wake"): the agent counts the open
-//! inbound TCP connections to an instance's ports every 15 s; after
-//! `sleep_after_s` without any, the instance is put to sleep.
+//! The idle rule (`compute.md` "Sleep and wake"): the agent counts the
+//! inbound TCP connections to an instance's ports every 15 s, those that have
+//! just ended too; after `sleep_after_s` without any, the instance is put to
+//! sleep.
 //!
 //! [`IdleTracker`] is the bookkeeping of one instance. A start, a wake and
 //! a wake request for a running instance count as activity (a router is
@@ -33,8 +34,8 @@ impl IdleTracker {
         self.last_sample = None;
     }
 
-    /// Records a sample: `Some(n)` open connections, `None` when they could
-    /// not be counted.
+    /// Records a sample: `Some(n)` connections, open or just ended, `None`
+    /// when they could not be counted.
     pub fn observe(&mut self, connections: Option<u32>, now: Instant) {
         match connections {
             Some(0) => self.last_sample = Some(0),

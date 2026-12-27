@@ -9,6 +9,8 @@
 //! - files that come with the spec are the container's user's to read and nobody's to change;
 //! - a health command runs as the container does, and one that does not end, or prints without
 //!   end, costs the node nothing;
+//! - an app that is asked now and then stays awake however short its answers are, and sleeps when
+//!   only its health is asked for;
 //! - a service that may come to an end is started again until it has, and then by no agent;
 //! - an image comes although its registry was away for a moment;
 //! - the services of a stack talk to each other by name, and no other stack does;
@@ -1474,6 +1476,60 @@ async fn an_app_without_a_shell_that_sleeps_wakes_and_says_so() {
         drop(client);
         assert_eq!(node.code(at(2)).await, json!(129));
         node.until("it sleeps again", 60, sleeps).await;
+    }
+    node.end().await;
+}
+
+/// Asks an app for its page over a connection that the app closes, and returns the first line of the answer.
+async fn visit(address: &str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let answer = async {
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: app\r\n\r\n").await?;
+        let mut said = String::new();
+        stream.read_to_string(&mut said).await?;
+        Ok::<_, std::io::Error>(said.lines().next().unwrap_or_default().to_owned())
+    };
+    ok(ok(tokio::time::timeout(Duration::from_secs(5), answer).await, address), address)
+}
+
+/// Its connections are open for a moment each: a look every 15 s meets none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, runc, CNI plugins and nft: CI runs it as root"]
+async fn an_app_that_closes_after_each_answer_sleeps_only_without_visitors() {
+    let node = Node::start().await;
+    let page = BASE64.encode(b"here");
+    let fields = |sandbox: &str| {
+        json!({
+            "sandbox": sandbox,
+            "command": ["httpd", "-f", "-p", "8080", "-h", "/www"],
+            "files": [{ "path": "/www/index.html", "content": page }],
+            "ports": tcp(8080),
+            "health": { "http_path": "/", "port": 8080, "interval_s": 2, "timeout_s": 2 },
+            "stop_grace_s": 1,
+            "sleep_after_s": 20
+        })
+    };
+    node.set(SANDBOXES.map(|(n, sandbox)| app(n, 1, BUSYBOX, &fields(sandbox))).to_vec());
+    let mut doors = Vec::new();
+    for (n, sandbox) in SANDBOXES {
+        let address = node.running(n, 1, 120).await["address"].clone();
+        doors.push((sandbox, format!("{}:8080", address.as_str().unwrap_or_default())));
+    }
+    // More than three times as long as it waits for one, with a visit every ten seconds.
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(70) {
+        for (sandbox, door) in &doors {
+            assert_eq!(visit(door).await, "HTTP/1.1 200 OK", "{sandbox} after {:?}", began.elapsed());
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    // From here on nobody comes but the health check, every two seconds.
+    for (n, sandbox) in SANDBOXES {
+        assert!(sleeps(&node, n).is_none(), "{sandbox} sleeps ten seconds after a visit");
+    }
+    for (n, sandbox) in SANDBOXES {
+        node.until(&format!("{sandbox} sleeps"), 60, || sleeps(&node, n)).await;
     }
     node.end().await;
 }

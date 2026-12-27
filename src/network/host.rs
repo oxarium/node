@@ -398,7 +398,7 @@ impl NetworkDriver for HostNetwork {
             .as_ref()
             .map(|c| c.instance_subnet)
             .ok_or_else(|| NetError("the node network is not configured yet".into()))?;
-        let counts = tokio::task::spawn_blocking(move || conntrack::open_connections(&subnet))
+        let counts = tokio::task::spawn_blocking(move || conntrack::connections(&subnet))
             .await
             .map_err(|e| NetError(e.to_string()))?
             .map_err(|e| NetError(format!("cannot read the connection tracking table: {e}")))?;
