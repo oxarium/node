@@ -11,6 +11,7 @@ use crate::command;
 use crate::config::{self, Config};
 use crate::detect::{self, Builder, Found};
 use crate::disk::{self, Project};
+use crate::dockerfile;
 use crate::javascript;
 use crate::needs::{self, Needs};
 use crate::paths::Checkout;
@@ -35,6 +36,8 @@ pub struct ServicePlan {
     pub start: Option<String>,
     /// Build context: a directory inside the checkout.
     pub context: PathBuf,
+    /// The same from the top of the repository, when a Dockerfile is written for another folder than its own.
+    pub from: Option<String>,
     /// Directory and name of the Dockerfile (a template's or the user's).
     pub dockerfile_dir: PathBuf,
     pub dockerfile_name: String,
@@ -347,6 +350,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
     let mut context = root.clone();
     let mut dockerfile_dir = templates.join(builder.as_str());
     let mut dockerfile_name = "Dockerfile".to_owned();
+    let mut from = None;
     let mut target = None;
     let procfile = |kind: &str| {
         let text = detect::text(checkout, &root, &["Procfile"])?;
@@ -435,6 +439,10 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
                     dockerfile_name = file_name.to_owned();
                 }
                 _ => return Err(invalid(format!("service {name}: dockerfile {path:?} has no usable name"))),
+            }
+            context = dockerfile::context(checkout, &root, written.as_deref().unwrap_or_default());
+            if let (true, Ok(path)) = (context != root, context.strip_prefix(checkout.root())) {
+                from = Some(path.display().to_string());
             }
             args.clear();
         }
@@ -582,6 +590,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         needs,
         start,
         context,
+        from,
         dockerfile_dir,
         dockerfile_name,
         target,
@@ -863,6 +872,26 @@ mod tests {
         let dockerfile = "FROM node:24\nARG NEXT_PUBLIC_SITE_URL\nARG VERSION=1\nRUN npm run build";
         let found = plan_of(&spec, None, &[("Dockerfile", dockerfile)]).1.unwrap();
         assert_eq!(found[0].args, [("NEXT_PUBLIC_SITE_URL".to_owned(), "https://shop.example.com".to_owned())]);
+    }
+
+    #[test]
+    fn a_dockerfile_that_is_written_for_the_top() {
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        let of = |dockerfile: &str| {
+            let files = [("apps/web/Dockerfile", dockerfile), ("apps/web/server.js", ""), ("words/index.js", "")];
+            let (tmp, plans) = plan_of(&spec, None, &files);
+            let plan = plans.unwrap().remove(0);
+            let context = plan.context.strip_prefix(tmp.path().canonicalize().unwrap()).unwrap().display().to_string();
+            assert!(plan.dockerfile_dir.ends_with("apps/web"));
+            (plan.root, context, plan.from)
+        };
+        let web = Some("apps/web".to_owned());
+        assert_eq!(
+            of("FROM node\nCOPY words ./words\nCOPY apps/web .\n"),
+            (web.clone(), String::new(), Some(String::new()))
+        );
+        assert_eq!(of("FROM node\nCOPY server.js .\n"), (web.clone(), "apps/web".to_owned(), None));
     }
 
     #[test]
