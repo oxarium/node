@@ -1124,8 +1124,9 @@ mod tests {
             status: StdMutex::new(TaskStatus::Running),
             cgroups: PathBuf::from("/nonexistent"),
             exec_for: Duration::ZERO,
+            beside: StdMutex::default(),
         });
-        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone() }, None);
+        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone(), waits_for: Arc::default() }, None);
         idle.prewarm();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(idle.list().await.map(|l| l.len()), Ok(1));
