@@ -303,11 +303,30 @@ RUN if [ ! -f symfony.lock ]; then rm -f .env; fi
 # KEY=VALUE lines, so they are not stored in an image layer.
 # Another value with every change of them: the cache does not look into a secret.
 ARG BUILD_ENV_MARK=""
+COPY --chmod=0755 <<"EOF" /usr/local/bin/install-packages
+#!/bin/sh
+# Composer's packages. A script of the project may want a database or an address that is not there while it is built.
+install() {
+    { composer install --no-dev --no-progress --prefer-dist --optimize-autoloader "$@" 2>&1; echo $? >/tmp/ended; } | tee /tmp/said
+    return "$(cat /tmp/ended)"
+}
+install && exit 0
+grep -qE '^Script .* handling the .* event returned with error code' /tmp/said || exit 1
+echo "A script of composer.json wants something that is not there while it is built: installing without its scripts."
+install --no-scripts || exit 1
+[ ! -f artisan ] || php artisan package:discover || :
+EOF
+# Laravel does not begin without a key. This one is for the build alone, and what it wrote into a configuration goes:
+# the app reads its own variables when it starts.
+ENV KEY_OF_THE_BUILD=base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
 RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
     set -a; if [ -f /run/oxarium/build.env ]; then . /run/oxarium/build.env; fi; set +a; \
-    if [ -f artisan ]; then mkdir -p bootstrap/cache storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs; fi && \
-    if [ -f composer.json ]; then composer install --no-dev --no-progress --prefer-dist --optimize-autoloader; fi && \
-    if [ -f importmap.php ] && [ -f bin/console ]; then php bin/console importmap:install && php bin/console asset-map:compile; fi
+    if [ -f artisan ]; then \
+      export APP_KEY="${APP_KEY:-$KEY_OF_THE_BUILD}"; \
+      mkdir -p bootstrap/cache storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs; fi && \
+    if [ -f composer.json ]; then install-packages; fi && \
+    if [ -f importmap.php ] && [ -f bin/console ]; then php bin/console importmap:install && php bin/console asset-map:compile; fi && \
+    rm -f bootstrap/cache/config.php
 
 FROM ${NODE_IMAGE} AS node
 
@@ -317,7 +336,9 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 # The package manager follows the lockfile.
 RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
-    for name in npm npx corepack; do ln -s "$(ls /usr/local/lib/node_modules/$name/bin/$name-cli.js /usr/local/lib/node_modules/npm/bin/$name-cli.js /usr/local/lib/node_modules/corepack/dist/$name.js 2>/dev/null | head -n 1)" "/usr/local/bin/$name"; done; \
+    cd /usr/local/lib/node_modules; \
+    ln -s $PWD/npm/bin/npm-cli.js /usr/local/bin/npm; ln -s $PWD/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    ln -s $PWD/corepack/dist/corepack.js /usr/local/bin/corepack; cd /app; \
     set -a; if [ -f /run/oxarium/build.env ]; then . /run/oxarium/build.env; fi; set +a; \
     if grep -q '"devEngines"' package.json; then export npm_config_force=true npm_config_loglevel=error; fi; \
     if [ -f pnpm-lock.yaml ]; then corepack enable pnpm && pnpm install --frozen-lockfile; \
@@ -337,7 +358,7 @@ RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
     if [ -f artisan ]; then export APP_KEY="${APP_KEY:-$KEY_OF_THE_BUILD}"; fi; \
     if grep -qs '"devEngines"' package.json; then export npm_config_force=true npm_config_loglevel=error; fi; \
     if [ -n "$BUILD" ]; then sh -c "$BUILD"; elif [ "$ASSETS" = npm ]; then npm run build; fi && \
-    rm -rf node_modules && \
+    rm -rf node_modules bootstrap/cache/config.php && \
     if [ -f artisan ] && [ -d public ] && [ ! -e public/storage ]; then ln -s ../storage/app/public public/storage; fi && \
     for dir in storage bootstrap/cache var writable runtime tmp logs cache web/assets web/sites/default/files; do \
       if [ -d "$dir" ] && [ ! -L "$dir" ]; then chown -R 10001:10001 "$dir"; fi; done

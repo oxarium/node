@@ -86,6 +86,11 @@ impl Package {
     pub fn builds(&self) -> bool {
         self.script("build").is_some()
     }
+
+    /// It has nothing to build itself, and names packages below it that may.
+    pub fn builds_below(&self) -> bool {
+        self.workspaces && !self.builds()
+    }
 }
 
 /// The workspace that the package in `dir` belongs to, when that is a

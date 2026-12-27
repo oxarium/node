@@ -474,7 +474,11 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         }
         Builder::Php => {
             args.push(("ROOT".to_owned(), output.unwrap_or_else(|| ".".to_owned())));
-            args.push(("ASSETS".to_owned(), if package.builds() { "npm" } else { "none" }.to_owned()));
+            let below = package.builds_below();
+            args.push(("ASSETS".to_owned(), if package.builds() || below { "npm" } else { "none" }.to_owned()));
+            if below && !args.iter().any(|(name, _)| name == "BUILD") {
+                args.push(("BUILD".to_owned(), "npm run build --workspaces --if-present".to_owned()));
+            }
         }
         Builder::Go | Builder::Rust | Builder::Python => {}
     }
@@ -926,6 +930,13 @@ port = 9000
         let styles = r#"{"scripts": {"build": "vite build"}}"#;
         let p = one(&[("public/index.php", ""), ("package.json", styles)], web);
         assert_eq!((p.builder, arg(&p, "ROOT"), arg(&p, "ASSETS")), (Builder::Php, Some("public"), Some("npm")));
+        // The same in a package below, which the top one only names.
+        let top = r#"{"workspaces": ["resources/site"]}"#;
+        let p = one(&[("public/index.php", ""), ("package.json", top)], web);
+        let below = "npm run build --workspaces --if-present";
+        assert_eq!((arg(&p, "ASSETS"), arg(&p, "BUILD")), (Some("npm"), Some(below)));
+        let p = one(&[("public/index.php", ""), ("package.json", top)], &format!("{web}build = \"make\"\n"));
+        assert_eq!((arg(&p, "ASSETS"), arg(&p, "BUILD")), (Some("npm"), Some("make")));
         assert_eq!((p.start.as_deref(), arg(&p, "START")), (Some("serve"), Some("exec serve")));
         let p = one(&[("requirements.txt", "")], &format!("{web}start = \"gunicorn app:app\"\n"));
         assert_eq!((p.builder, p.start.as_deref()), (Builder::Python, Some("gunicorn app:app")));
