@@ -46,5 +46,5 @@ case $1 in
 esac
 boot 4096
 there 'uname -r; nproc; sudo cat /sys/kernel/mm/lru_gen/enabled' || true
-there 'sudo python3 - 6' < dev/try/lives.py
+there 'sudo python3 - 8' < dev/try/lives.py
 off
