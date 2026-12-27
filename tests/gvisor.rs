@@ -251,6 +251,31 @@ impl Sandbox {
         }
     }
 
+    /// What the kernel holds it to, the most that it had, and how often the kernel did something about it.
+    fn memory(&self) -> String {
+        let dir = self.cgroup();
+        let said = ["memory.high", "memory.max", "memory.peak", "memory.events"].map(|file| {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap_or_else(|e| e.to_string());
+            format!("{file} {}", text.split_whitespace().collect::<Vec<_>>().join(" "))
+        });
+        said.join(", ")
+    }
+
+    /// Whether it runs, and else who has ended it: for a test that waits for it in vain. No agent minds it here, so one
+    /// that the kernel has not ended for memory has ended by itself.
+    async fn how_it_is(&self) -> String {
+        let status = ok(self.runtime.inspect(&self.id).await, "inspect").and_then(|w| w.task).map(|t| t.status);
+        let how = match status {
+            Some(TaskStatus::Stopped { exit_code }) if field(&self.cgroup(), "memory.events", "oom_kill") > 0 => {
+                format!("the kernel has ended it for memory (exit code {exit_code})")
+            }
+            Some(TaskStatus::Stopped { exit_code }) => format!("it has ended by itself (exit code {exit_code})"),
+            other => format!("{other:?}"),
+        };
+        let errors = self.dir.path().join(format!("logs/{}.stderr.log", self.id));
+        format!("{how}; {}; its errors: {:?}", self.memory(), std::fs::read_to_string(errors).unwrap_or_default())
+    }
+
     /// The files that the sandbox keeps on the disk for its `/tmp`.
     fn tmp_files(&self) -> std::io::Result<usize> {
         Ok(std::fs::read_dir(self.dir.path().join("tmp").join(&self.id))?.count())
@@ -486,10 +511,11 @@ async fn a_build_has_a_workspace_of_its_own_that_keeps_what_layers_need() {
         if let Some(said) = said.and_then(|said| serde_json::from_slice::<serde_json::Value>(&said).ok()) {
             break said;
         }
-        assert!(Instant::now() < deadline && build.running().await, "it has said nothing");
+        let goes_on = Instant::now() < deadline && build.running().await;
+        assert!(goes_on, "it has said nothing: {}", build.how_it_is().await);
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    println!("layers: {said}");
+    println!("layers: {said}; {}", build.memory());
     let names = || -> Vec<String> {
         let entries = ok(std::fs::read_dir(&workspace), "the workspace").flatten();
         entries
