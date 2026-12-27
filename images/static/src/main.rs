@@ -2,8 +2,13 @@
 //!
 //! Serves the files under `/srv` on `$PORT` (default 8080) and nothing
 //! else: `GET` and `HEAD`, a content type by file extension, `index.html`
-//! for a directory, no directory listing, no file outside the root (also
-//! not through a symbolic link), no dot-files. It runs as a non-root user
+//! for a directory, `about.html` for `/about`, no directory listing, no
+//! file outside the root (also not through a symbolic link), no dot-files.
+//! A `404.html` at the top is the page for what is not there, and `app.js.gz`
+//! is sent for `app.js` to whoever takes it so. A browser asks each time
+//! whether a file is still the same, except for those whose name changes
+//! with what is in them; it may ask for a part, as players of videos do.
+//! It runs as a non-root user
 //! on a read-only root filesystem, needs no writable path, and ends at
 //! once on `SIGTERM` (after the responses in flight), so that putting a
 //! static site to sleep takes no time.
@@ -12,13 +17,14 @@
 //! * `PORT`: the port to listen on (default 8080).
 //! * `OXARIUM_STATIC_ROOT`: the directory to serve (default `/srv`).
 //! * `OXARIUM_STATIC_SPA=1`: a path that names no file and has no
-//!   extension gets `/index.html` (client-side routing). Off by default.
+//!   extension gets `/index.html` (client-side routing). Off by default;
+//!   a `200.html` at the top is that page without being asked.
 //!
 //! One small thread per connection (at most [`MAX_CONNECTIONS`]); files are
 //! streamed in 16 KiB pieces, so memory does not grow with file size.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -148,10 +154,17 @@ struct Server {
     stopping: AtomicBool,
 }
 
+#[derive(Default)]
 struct Request {
     head_only: bool,
     target: String,
     keep_alive: bool,
+    /// The browser takes what is packed with gzip.
+    gzip: bool,
+    range: Option<String>,
+    if_range: Option<String>,
+    if_none_match: Option<String>,
+    if_modified_since: Option<String>,
 }
 
 enum Parsed {
@@ -166,6 +179,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Parsed {
     let mut total = 0usize;
     let mut first: Option<(String, String, bool)> = None;
     let mut keep_alive = true;
+    let mut request = Request::default();
     loop {
         line.clear();
         let limit = (MAX_HEAD_BYTES - total + 1) as u64;
@@ -214,6 +228,18 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Parsed {
                     // No request has a body here; one that claims to is
                     // answered and the connection closed, never parsed.
                     keep_alive = false;
+                } else if name.eq_ignore_ascii_case("accept-encoding") {
+                    request.gzip = takes_gzip(value);
+                } else {
+                    let field = [
+                        ("range", &mut request.range),
+                        ("if-range", &mut request.if_range),
+                        ("if-none-match", &mut request.if_none_match),
+                        ("if-modified-since", &mut request.if_modified_since),
+                    ];
+                    if let Some((_, field)) = field.into_iter().find(|(known, _)| name.eq_ignore_ascii_case(known)) {
+                        *field = Some(value.to_owned());
+                    }
                 }
             }
         }
@@ -224,7 +250,16 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Parsed {
         "HEAD" => true,
         _ => return Parsed::Bad(405),
     };
-    Parsed::Request(Request { head_only, target, keep_alive })
+    Parsed::Request(Request { head_only, target, keep_alive, ..request })
+}
+
+/// Whether `Accept-Encoding` names gzip, and not to refuse it.
+fn takes_gzip(value: &str) -> bool {
+    value.split(',').any(|choice| {
+        let mut parts = choice.split(';').map(str::trim);
+        let named = parts.next().is_some_and(|name| name.eq_ignore_ascii_case("gzip"));
+        named && !parts.any(|part| part.strip_prefix("q=").is_some_and(|q| q.trim_end_matches(['0', '.']).is_empty()))
+    })
 }
 
 /// What a request path resolves to.
@@ -306,16 +341,15 @@ fn resolve(root: &Path, target: &str, spa: bool) -> Resolved {
             }
         }
         Some(real) if real.is_file() && !wants_directory => Resolved::File(real),
+        _ if relative.extension().is_some() || relative.as_os_str().is_empty() => Resolved::NotFound,
         _ => {
-            let has_extension = relative.extension().is_some();
-            if spa && !has_extension {
-                match inside(&root.join("index.html")) {
-                    Some(index) if index.is_file() => Resolved::File(index),
-                    _ => Resolved::NotFound,
-                }
-            } else {
-                Resolved::NotFound
-            }
+            // `/about` is `about.html` for many generators; then the page of the routes in the browser.
+            let mut page = root.join(&relative).into_os_string();
+            page.push(".html");
+            let page = (!wants_directory).then(|| PathBuf::from(page));
+            let routes = root.join(if spa { "index.html" } else { "200.html" });
+            let mut pages = page.into_iter().chain([routes]).filter_map(|page| inside(&page));
+            pages.find(|page| page.is_file()).map_or(Resolved::NotFound, Resolved::File)
         }
     }
 }
@@ -370,13 +404,48 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
+/// Whether a build has put a sum of the content into the file's name: such a
+/// file never changes, another content has another name.
+fn never_changes(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if !["js", "mjs", "css", "woff2", "wasm"].iter().any(|end| name.ends_with(&format!(".{end}"))) {
+        return false;
+    }
+    if ["_astro/", "_app/immutable/", "_next/static/", "_nuxt/", "_expo/static/"]
+        .iter()
+        .any(|dir| path.starts_with(dir))
+    {
+        return true;
+    }
+    // `index-DZ1oiS2b.js` as Vite names them, `main.8a2b3c4d.js` as webpack does.
+    let Some((stem, _)) = name.rsplit_once('.') else { return false };
+    let stem = stem.strip_suffix(".chunk").unwrap_or(stem);
+    let has = |text: &str, kind: fn(&char) -> bool| text.chars().any(|c| kind(&c));
+    let vite = stem.len() > 9 && stem.is_ascii() && stem.as_bytes()[stem.len() - 9] == b'-' && {
+        let sum = &stem[stem.len() - 8..];
+        sum.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && has(sum, char::is_ascii_uppercase)
+            && has(sum, char::is_ascii_lowercase)
+    };
+    let webpack = stem.rsplit_once('.').is_some_and(|(_, sum)| {
+        (8..=20).contains(&sum.len())
+            && sum.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && has(sum, char::is_ascii_digit)
+            && has(sum, char::is_ascii_lowercase)
+    });
+    (path.starts_with("assets/") && (vite || webpack)) || (path.starts_with("static/") && webpack)
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        206 => "Partial Content",
         301 => "Moved Permanently",
+        304 => "Not Modified",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        416 => "Range Not Satisfiable",
         431 => "Request Header Fields Too Large",
         505 => "HTTP Version Not Supported",
         _ => "Internal Server Error",
@@ -439,40 +508,117 @@ fn write_plain(out: &mut impl Write, status: u16, head_only: bool, keep_alive: b
     out.flush()
 }
 
+/// The part of a file that `Range` asks for: where it begins, and how much it
+/// is. `Ok(None)`: all of it. `Err`: the file ends before it.
+fn part(asked: Option<&str>, length: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some((from, to)) = asked.and_then(|a| a.strip_prefix("bytes=")).and_then(|a| a.split_once('-')) else {
+        return Ok(None);
+    };
+    let (from, to) = (from.trim().parse::<u64>(), to.trim().parse::<u64>());
+    let (from, end) = match (from, to) {
+        (Ok(from), Ok(to)) if to >= from => (from, to.saturating_add(1).min(length)),
+        // `bytes=500-`; what is behind the line is not a number then.
+        (Ok(from), Err(_)) if asked.is_some_and(|a| a.trim_end().ends_with('-')) => (from, length),
+        // `bytes=-500`: the last ones.
+        (Err(_), Ok(last)) if asked.is_some_and(|a| a.starts_with("bytes=-")) => (length - last.min(length), length),
+        // Several parts at once, or no range at all: the whole file is an answer, too.
+        _ => return Ok(None),
+    };
+    if from >= length { Err(()) } else { Ok(Some((from, end - from))) }
+}
+
+/// Answers with a file: whole, packed, the part that is asked for, or that it is still the same.
+fn send(server: &Server, out: &mut impl Write, request: &Request, path: &Path, status: u16) -> io::Result<()> {
+    let mut packed = path.as_os_str().to_owned();
+    packed.push(".gz");
+    let packed =
+        PathBuf::from(packed).canonicalize().ok().filter(|real| real.starts_with(&server.root) && real.is_file());
+    let small = packed.as_ref().filter(|_| request.gzip && request.range.is_none());
+    let opened = File::open(small.map_or(path, PathBuf::as_path)).and_then(|f| f.metadata().map(|m| (f, m)));
+    let Ok((mut file, meta)) = opened else {
+        return write_plain(out, 404, request.head_only, request.keep_alive);
+    };
+    let changed = meta.modified().ok();
+    let modified = changed.map(http_date).unwrap_or_default();
+    let since = changed.and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let tag = format!("\"{since:x}-{:x}\"", meta.len());
+    let name = path.strip_prefix(&server.root).ok().and_then(Path::to_str).unwrap_or_default();
+    let keep = if status == 200 && never_changes(name) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=0, must-revalidate"
+    };
+    let mut headers = vec![("Content-Type", content_type(path)), ("Cache-Control", keep), ("ETag", &tag)];
+    if !modified.is_empty() {
+        headers.push(("Last-Modified", &modified));
+    }
+    if packed.is_some() {
+        headers.push(("Vary", "Accept-Encoding"));
+    }
+    if small.is_some() {
+        headers.push(("Content-Encoding", "gzip"));
+    }
+    // The same date and no later one: after a way back to an older release the file is another, and older.
+    let same = match (&request.if_none_match, &request.if_modified_since) {
+        (Some(tags), _) => tags.split(',').any(|t| t.trim() == "*" || t.trim().trim_start_matches("W/") == tag),
+        (None, Some(date)) => !modified.is_empty() && *date == modified,
+        (None, None) => false,
+    };
+    if status == 200 && same {
+        write_head(out, 304, &headers, meta.len(), request.keep_alive)?;
+        return out.flush();
+    }
+    let wanted = request
+        .range
+        .as_deref()
+        .filter(|_| status == 200 && request.if_range.as_ref().is_none_or(|known| *known == tag || *known == modified));
+    if status == 200 && small.is_none() {
+        headers.push(("Accept-Ranges", "bytes"));
+    }
+    let (mut left, whole) = (meta.len(), meta.len());
+    let place;
+    match part(wanted, whole) {
+        Err(()) => {
+            place = format!("bytes */{whole}");
+            write_head(out, 416, &[("Content-Range", &place)], 0, request.keep_alive)?;
+            return out.flush();
+        }
+        Ok(Some((from, length))) => {
+            file.seek(SeekFrom::Start(from))?;
+            place = format!("bytes {from}-{}/{whole}", from + length - 1);
+            headers.push(("Content-Range", &place));
+            left = length;
+            write_head(out, 206, &headers, left, request.keep_alive)?;
+        }
+        Ok(None) => write_head(out, status, &headers, left, request.keep_alive)?,
+    }
+    if !request.head_only {
+        // Exactly the announced length, also if the file changes.
+        let mut buffer = [0u8; CHUNK];
+        while left > 0 {
+            let want = usize::try_from(left).map_or(CHUNK, |l| l.min(CHUNK));
+            let n = file.read(&mut buffer[..want])?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            out.write_all(&buffer[..n])?;
+            left -= n as u64;
+        }
+    }
+    out.flush()
+}
+
 fn respond(server: &Server, out: &mut impl Write, request: &Request) -> io::Result<()> {
     match resolve(&server.root, &request.target, server.spa) {
-        Resolved::File(path) => {
-            let opened = File::open(&path).and_then(|f| f.metadata().map(|m| (f, m)));
-            let Ok((mut file, meta)) = opened else {
-                return write_plain(out, 404, request.head_only, request.keep_alive);
-            };
-            let modified = meta.modified().map(http_date).unwrap_or_default();
-            let mut headers = vec![("Content-Type", content_type(&path))];
-            if !modified.is_empty() {
-                headers.push(("Last-Modified", &modified));
-            }
-            write_head(out, 200, &headers, meta.len(), request.keep_alive)?;
-            if !request.head_only {
-                // Exactly the announced length, also if the file changes.
-                let mut left = meta.len();
-                let mut buffer = [0u8; CHUNK];
-                while left > 0 {
-                    let want = usize::try_from(left).map_or(CHUNK, |l| l.min(CHUNK));
-                    let n = file.read(&mut buffer[..want])?;
-                    if n == 0 {
-                        return Err(io::ErrorKind::UnexpectedEof.into());
-                    }
-                    out.write_all(&buffer[..n])?;
-                    left -= n as u64;
-                }
-            }
-            out.flush()
-        }
+        Resolved::File(path) => send(server, out, request, &path, 200),
         Resolved::Redirect(location) => {
             write_head(out, 301, &[("Location", &location)], 0, request.keep_alive)?;
             out.flush()
         }
-        Resolved::NotFound => write_plain(out, 404, request.head_only, request.keep_alive),
+        Resolved::NotFound => match server.root.join("404.html").canonicalize() {
+            Ok(page) if page.starts_with(&server.root) && page.is_file() => send(server, out, request, &page, 404),
+            _ => write_plain(out, 404, request.head_only, request.keep_alive),
+        },
         Resolved::BadRequest => write_plain(out, 400, request.head_only, request.keep_alive),
     }
 }
@@ -507,6 +653,7 @@ fn serve(server: &Server, stream: TcpStream) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use std::os::unix::fs::symlink;
 
@@ -600,6 +747,82 @@ mod tests {
         // A missing asset stays a 404, and a link out of the root stays hidden.
         assert_eq!(resolve(&root, "/assets/missing.js", true), Resolved::NotFound);
         assert_eq!(resolve(&root, "/.env", true), Resolved::NotFound);
+        // The page that says itself that it is for every route.
+        std::fs::write(root.join("200.html"), "routes").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(resolve(&root, "/dashboard/settings", false), Resolved::File(root.join("200.html")));
+        assert_eq!(resolve(&root, "/dashboard/settings", true), Resolved::File(root.join("index.html")));
+    }
+
+    #[test]
+    fn a_page_is_found_without_its_extension() {
+        let (tmp, root) = site();
+        std::fs::write(root.join("about.html"), "about").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(root.join("docs/intro.html"), "intro").unwrap_or_else(|e| panic!("{e}"));
+        symlink(tmp.path().join("secret.txt"), root.join("leak.html")).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(resolve(&root, "/about", false), Resolved::File(root.join("about.html")));
+        assert_eq!(resolve(&root, "/docs/intro?a=1", true), Resolved::File(root.join("docs/intro.html")));
+        assert_eq!(resolve(&root, "/leak", false), Resolved::NotFound);
+        // The folder is before the page of its name, and a page is no folder.
+        std::fs::write(root.join("docs.html"), "page").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(resolve(&root, "/docs", false), Resolved::Redirect("/docs/".into()));
+        assert_eq!(resolve(&root, "/about/", false), Resolved::NotFound);
+        assert_eq!(resolve(&root, "/about.html/x", false), Resolved::NotFound);
+    }
+
+    #[test]
+    fn names_that_change_with_their_content() {
+        for name in [
+            "assets/index-DZ1oiS2b.js",
+            "assets/index-Bk_U-Xwz.css",
+            "assets/js/main.1a2b3c4d.js",
+            "static/js/main.8a2b3c4d.js",
+            "static/js/787.28cb0dcd.chunk.js",
+            "_astro/hoisted.js",
+            "_app/immutable/entry/start.x.js",
+            "_next/static/chunks/main.js",
+        ] {
+            assert!(never_changes(name), "{name}");
+        }
+        for name in [
+            "index.html",
+            "assets/app.js",
+            "assets/theme-dark2024.css",
+            "assets/logo-original.css",
+            "assets/index-DZ1oiS2b.html",
+            "_nuxt/builds/latest.json",
+            "js/index-DZ1oiS2b.js",
+            "assets/jquery-3.7.1.min.js",
+            "assets/caf\u{e9}-1.js",
+            "service-worker.js",
+        ] {
+            assert!(!never_changes(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn parts_of_a_file() {
+        assert_eq!(part(None, 10), Ok(None));
+        assert_eq!(part(Some("bytes=0-3"), 10), Ok(Some((0, 4))));
+        assert_eq!(part(Some("bytes=4-"), 10), Ok(Some((4, 6))));
+        assert_eq!(part(Some("bytes=4-99"), 10), Ok(Some((4, 6))));
+        assert_eq!(part(Some("bytes=-3"), 10), Ok(Some((7, 3))));
+        assert_eq!(part(Some("bytes=-99"), 10), Ok(Some((0, 10))));
+        for whole in ["bytes=0-1,4-5", "bytes=5-2", "bytes=a-b", "bytes=-", "bytes", "lines=0-3", "bytes=1-x"] {
+            assert_eq!(part(Some(whole), 10), Ok(None), "{whole}");
+        }
+        assert_eq!(part(Some("bytes=10-"), 10), Err(()));
+        assert_eq!(part(Some("bytes=-0"), 10), Err(()));
+        assert_eq!(part(Some("bytes=0-0"), 0), Err(()));
+    }
+
+    #[test]
+    fn who_takes_gzip() {
+        for yes in ["gzip", "gzip, deflate, br", "br;q=1.0, GZIP;q=0.8"] {
+            assert!(takes_gzip(yes), "{yes}");
+        }
+        for no in ["", "br", "gzip;q=0", "gzip;q=0.000", "*"] {
+            assert!(!takes_gzip(no), "{no}");
+        }
     }
 
     #[test]
@@ -694,6 +917,85 @@ mod tests {
         assert!(exchange(addr, "nonsense\r\n\r\n").starts_with("HTTP/1.1 400 "));
         let long = format!("GET / HTTP/1.1\r\nX-Long: {}\r\n\r\n", "a".repeat(MAX_HEAD_BYTES));
         assert!(exchange(addr, &long).starts_with("HTTP/1.1 431 "));
+    }
+
+    fn ask(addr: std::net::SocketAddr, target: &str, headers: &str) -> String {
+        exchange(addr, &format!("GET {target} HTTP/1.1\r\nHost: site\r\nConnection: close\r\n{headers}\r\n"))
+    }
+
+    fn header(answer: &str, name: &str) -> Option<String> {
+        let line = answer.lines().find_map(|line| line.strip_prefix(&format!("{name}: ")))?;
+        Some(line.trim_end().to_owned())
+    }
+
+    #[test]
+    fn a_browser_asks_whether_a_file_is_still_the_same() {
+        let (tmp, addr) = start(false);
+        let first = get(addr, "/assets/app.js");
+        assert_eq!(header(&first, "Cache-Control").as_deref(), Some("public, max-age=0, must-revalidate"));
+        let (tag, date) = (header(&first, "ETag").unwrap(), header(&first, "Last-Modified").unwrap());
+        for headers in [
+            format!("If-None-Match: {tag}\r\n"),
+            format!("If-None-Match: \"other\", W/{tag}\r\n"),
+            format!("If-Modified-Since: {date}\r\n"),
+        ] {
+            let again = ask(addr, "/assets/app.js", &headers);
+            assert!(again.starts_with("HTTP/1.1 304 Not Modified\r\n") && again.ends_with("\r\n\r\n"), "{again}");
+        }
+        let later = "If-Modified-Since: Thu, 31 Dec 2099 23:59:59 GMT\r\n";
+        assert!(ask(addr, "/assets/app.js", later).starts_with("HTTP/1.1 200 "), "only the same date is the same file");
+        let other = format!("If-None-Match: \"other\"\r\nIf-Modified-Since: {date}\r\n");
+        assert!(ask(addr, "/assets/app.js", &other).starts_with("HTTP/1.1 200 "), "the tag goes before the date");
+        std::fs::write(tmp.path().join("srv/assets/index-DZ1oiS2b.js"), "1").unwrap();
+        let fixed = get(addr, "/assets/index-DZ1oiS2b.js");
+        assert_eq!(header(&fixed, "Cache-Control").as_deref(), Some("public, max-age=31536000, immutable"));
+    }
+
+    #[test]
+    fn a_player_asks_for_a_part() {
+        let (_tmp, addr) = start(false);
+        let whole = get(addr, "/assets/app.js");
+        assert_eq!(header(&whole, "Accept-Ranges").as_deref(), Some("bytes"));
+        let first = ask(addr, "/assets/app.js", "Range: bytes=0-6\r\n");
+        assert!(first.starts_with("HTTP/1.1 206 Partial Content\r\n") && first.ends_with("\r\n\r\nconsole"), "{first}");
+        assert_eq!(header(&first, "Content-Range").as_deref(), Some("bytes 0-6/14"));
+        assert_eq!(header(&first, "Content-Length").as_deref(), Some("7"));
+        assert!(ask(addr, "/assets/app.js", "Range: bytes=-3\r\n").ends_with("\r\n\r\n(1)"));
+        let beyond = ask(addr, "/assets/app.js", "Range: bytes=14-\r\n");
+        assert!(beyond.starts_with("HTTP/1.1 416 ") && beyond.contains("Content-Range: bytes */14\r\n"), "{beyond}");
+        let changed = ask(addr, "/assets/app.js", "Range: bytes=0-6\r\nIf-Range: \"old\"\r\n");
+        assert!(changed.starts_with("HTTP/1.1 200 ") && changed.ends_with("console.log(1)"), "{changed}");
+    }
+
+    #[test]
+    fn the_packed_file_goes_to_who_takes_it() {
+        let (tmp, addr) = start(false);
+        let srv = tmp.path().join("srv");
+        std::fs::write(srv.join("assets/app.js.gz"), "small").unwrap();
+        let small = ask(addr, "/assets/app.js", "Accept-Encoding: gzip, br\r\n");
+        assert!(small.contains("Content-Encoding: gzip\r\n") && small.ends_with("\r\n\r\nsmall"), "{small}");
+        assert!(small.contains("Content-Type: text/javascript; charset=utf-8\r\n"));
+        let plain = get(addr, "/assets/app.js");
+        assert!(!plain.contains("Content-Encoding") && plain.ends_with("console.log(1)"), "{plain}");
+        for answer in [&small, &plain] {
+            assert_eq!(header(answer, "Vary").as_deref(), Some("Accept-Encoding"));
+        }
+        assert_ne!(header(&small, "ETag"), header(&plain, "ETag"));
+        // A part is of the file as it is, and a packed file that lies outside is none.
+        assert!(ask(addr, "/assets/app.js", "Accept-Encoding: gzip\r\nRange: bytes=0-6\r\n").ends_with("console"));
+        symlink(tmp.path().join("secret.txt"), srv.join("index.html.gz")).unwrap();
+        assert!(ask(addr, "/", "Accept-Encoding: gzip\r\n").ends_with("<h1>home</h1>"));
+    }
+
+    #[test]
+    fn a_site_has_its_own_page_for_what_is_missing() {
+        let (tmp, addr) = start(false);
+        std::fs::write(tmp.path().join("srv/404.html"), "nothing here").unwrap();
+        let missing = get(addr, "/no/such/page");
+        assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n") && missing.ends_with("nothing here"), "{missing}");
+        assert!(missing.contains("Content-Type: text/html; charset=utf-8\r\n"));
+        let tag = header(&missing, "ETag").unwrap();
+        assert!(ask(addr, "/no/such/page", &format!("If-None-Match: {tag}\r\n")).starts_with("HTTP/1.1 404 "));
     }
 
     #[test]
