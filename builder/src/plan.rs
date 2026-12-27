@@ -354,6 +354,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
     // The command before a release does not see a disk: what makes the tables of a file runs where the code does.
     let at_start = needs.release.take_if(|_| needs.disk.is_some());
     let release = m.release.as_ref().or(needs.release.as_ref()).or(at_start.as_ref()).cloned();
+    let at_start = at_start.as_deref().map(command::before);
     if let Some(build) = build {
         args.push(("BUILD".to_owned(), build));
     }
@@ -617,6 +618,14 @@ mod tests {
         let found = plan(None, &files);
         assert_eq!(found.start.as_deref(), Some("drizzle-kit migrate && node a.js"));
         assert_eq!((found.needs.release, found.needs.disk.is_some()), (None, true));
+
+        // Both go into the folder that was built, one after the other.
+        let adonis = r#"{"dependencies": {"@adonisjs/core": "7", "@adonisjs/lucid": "22", "better-sqlite3": "12"}}"#;
+        let config = "defineConfig({ connection: { filename: app.tmpPath('db.sqlite3') } })";
+        let tables = ("database/migrations/1_users.ts", "");
+        let found = plan(None, &[("package.json", adonis), ("config/database.ts", config), tables]);
+        let start = "(cd build && node ace migration:run --force) && cd build && node bin/server.js";
+        assert_eq!((found.start.as_deref(), arg(&found, "KEPT")), (Some(start), Some("build/tmp/")));
     }
 
     #[test]

@@ -84,6 +84,13 @@ pub fn in_place(command: &str) -> String {
     }
 }
 
+/// A command before another one. What goes into a folder does so in a shell of its own: the other
+/// begins where it would have.
+pub fn before(command: &str) -> String {
+    let moves = parts(command).iter().any(|part| begins(part, "cd"));
+    if moves { format!("({command})") } else { command.to_owned() }
+}
+
 /// What a `Procfile` says for one kind of process: `web: gunicorn shop.wsgi`.
 pub fn of_a_procfile(text: &str, kind: &str) -> Option<String> {
     let command = text.lines().find_map(|line| line.trim().strip_prefix(kind)?.trim_start().strip_prefix(':'))?.trim();
@@ -148,6 +155,7 @@ mod tests {
             ("A=1 B=2 node x", "A=1 B=2 exec node x"),
             ("prisma migrate deploy && node dist/main.js", "prisma migrate deploy && exec node dist/main.js"),
             ("cd server && node index.js", "cd server && exec node index.js"),
+            ("(cd a && node b) && cd a && node c", "(cd a && node b) && cd a && exec node c"),
             ("sh -c 'a && b' x", "exec sh -c 'a && b' x"),
             ("gunicorn 'shop:app()' --bind 0.0.0.0:$PORT", "exec gunicorn 'shop:app()' --bind 0.0.0.0:$PORT"),
             // Left as they are: the shell has to stay, or stands there already.
@@ -161,6 +169,13 @@ mod tests {
         ] {
             assert_eq!(in_place(command), want, "{command}");
         }
+    }
+
+    #[test]
+    fn a_command_before_another() {
+        assert_eq!(before("drizzle-kit migrate"), "drizzle-kit migrate");
+        assert_eq!(before("cd build && node ace migration:run"), "(cd build && node ace migration:run)");
+        assert_eq!(before("cdk deploy"), "cdk deploy");
     }
 
     #[test]
