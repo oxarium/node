@@ -8,8 +8,7 @@ managed Postgres databases, volumes, the instance network and the firewall. It a
 Postgres and HTTP routers. Workloads belong to containerd, so restarting or upgrading the agent
 does not restart them.
 
-**Status:** early development, version 0.1, with no release yet. APIs, configuration and the
-self-host layout may still change before 1.0.
+APIs, configuration and the self-host layout may still change before 1.0.
 
 Using Oxarium? Start at **[oxarium/oxarium](https://github.com/oxarium/oxarium)**: installation, documentation and issues.
 
