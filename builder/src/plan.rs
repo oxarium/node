@@ -44,6 +44,8 @@ pub struct ServicePlan {
     pub unseen: Vec<String>,
     /// Variables that the project's own Dockerfile mounts as secrets, each by its name.
     pub secrets: Vec<String>,
+    /// The port that its own Dockerfile exposes.
+    pub exposed: Option<u16>,
     /// The port that the code beside its own Dockerfile names, for an image that says nothing of one.
     pub port: Option<u16>,
 }
@@ -53,7 +55,8 @@ impl ServicePlan {
     pub fn to_json(&self) -> String {
         serde_json::json!({
             "name": self.name, "builder": self.builder.as_str(), "framework": self.framework, "needs": self.needs,
-            "runtime": self.builder.runtime(), "start": self.start, "port": self.port, "context": self.context,
+            "runtime": self.builder.runtime(), "start": self.start, "exposed": self.exposed, "port": self.port,
+            "context": self.context,
             "dockerfile": self.dockerfile_dir.join(&self.dockerfile_name), "target": self.target,
             "args": self.args.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
         })
@@ -504,6 +507,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         }
         needs::named_in(checkout, &top, builder, &spec.build_env_unseen)
     };
+    let exposed = written.as_deref().and_then(port::in_dockerfile);
     let port = if builder == Builder::Dockerfile { port::written(checkout, &root, builder) } else { None };
     let listed = m.build_env.unwrap_or_default();
     let missed = spec.build_env_unseen.iter().filter(|name| listed.contains(name)).cloned().collect();
@@ -522,6 +526,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         missed,
         unseen,
         secrets,
+        exposed,
         port,
     })
 }

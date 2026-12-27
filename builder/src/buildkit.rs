@@ -422,6 +422,7 @@ mod tests {
             missed: Vec::new(),
             unseen: Vec::new(),
             secrets: Vec::new(),
+            exposed: None,
             port: None,
         }
     }

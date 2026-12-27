@@ -272,16 +272,17 @@ impl Registry<'_> {
     }
 
     /// The port in the configuration of the image that `manifest` describes. An image without one is as good.
-    fn port(&self, name: &str, manifest: &serde_json::Value) -> Option<u16> {
+    fn port(&self, name: &str, manifest: &serde_json::Value, own: Option<u16>) -> Option<u16> {
         let digest = manifest.pointer("/config/digest")?.as_str()?;
         if !crate::paths::is_image_reference(&format!("{}/{name}@{digest}", self.host)) {
             return None;
         }
-        port_of(&self.read(name, "blobs", digest).ok()?)
+        port_of(&self.read(name, "blobs", digest).ok()?, own)
     }
 
-    /// The image `repository@digest`. Also proves the registry holds the manifest.
-    pub fn pushed(&self, repository: &str, digest: &str) -> Result<Pushed, String> {
+    /// The image `repository@digest`. Also proves the registry holds the manifest. `own`: the port that the project's
+    /// own Dockerfile exposes.
+    pub fn pushed(&self, repository: &str, digest: &str, own: Option<u16>) -> Result<Pushed, String> {
         let name = repository
             .strip_prefix(self.host)
             .and_then(|r| r.strip_prefix('/'))
@@ -305,33 +306,26 @@ impl Registry<'_> {
                     }
                     let manifest = self.read(name, "manifests", digest)?;
                     all.bytes = all.bytes.saturating_add(manifest_bytes(&manifest)?);
-                    all.port = all.port.or_else(|| self.port(name, &manifest));
+                    all.port = all.port.or_else(|| self.port(name, &manifest, own));
                 }
                 Ok(all)
             }
-            None => Ok(Pushed { bytes: manifest_bytes(&manifest)?, port: self.port(name, &manifest) }),
+            None => Ok(Pushed { bytes: manifest_bytes(&manifest)?, port: self.port(name, &manifest, own) }),
         }
     }
 }
 
-/// The TCP port that an image's configuration tells: the one that its command names, else the one of its `EXPOSE`.
-pub fn port_of(configuration: &serde_json::Value) -> Option<u16> {
+/// The TCP port that an image's configuration tells: the one that its command names, else the one of its `EXPOSE`, of
+/// which that of the project's `own` Dockerfile counts first.
+pub fn port_of(configuration: &serde_json::Value, own: Option<u16>) -> Option<u16> {
     let words = |part: &str| configuration.pointer(part).and_then(|part| part.as_array()).into_iter().flatten();
     let command: Vec<&str> =
         words("/config/Entrypoint").chain(words("/config/Cmd")).filter_map(|word| word.as_str()).collect();
-    crate::port::in_command(&command.join(" ")).or_else(|| exposed(configuration))
-}
-
-/// Of several nobody can say which one answers visitors, unless 80 is one of them.
-fn exposed(configuration: &serde_json::Value) -> Option<u16> {
-    let ports = configuration.pointer("/config/ExposedPorts")?.as_object()?;
-    let tcp: Vec<u16> =
-        ports.keys().filter_map(|port| port.strip_suffix("/tcp").unwrap_or(port).parse().ok()).collect();
-    match tcp[..] {
-        [port] if port > 0 => Some(port),
-        // Caddy names 80, 443 and the port of its settings. Here nobody but the router comes, and without TLS.
-        _ => tcp.contains(&80).then_some(80),
-    }
+    let exposed = || {
+        let ports = configuration.pointer("/config/ExposedPorts")?.as_object()?;
+        crate::port::of_exposed(ports.keys().map(String::as_str))
+    };
+    crate::port::in_command(&command.join(" ")).or(own).or_else(exposed)
 }
 
 /// Sum of the sizes an image manifest lists.
@@ -353,7 +347,7 @@ mod tests {
 
     #[test]
     fn the_port_of_an_image() {
-        let of = |ports: serde_json::Value| port_of(&serde_json::json!({ "config": { "ExposedPorts": ports } }));
+        let of = |ports: serde_json::Value| port_of(&serde_json::json!({ "config": { "ExposedPorts": ports } }), None);
         assert_eq!(of(serde_json::json!({ "3000/tcp": {} })), Some(3000));
         assert_eq!(of(serde_json::json!({ "3000": {}, "514/udp": {} })), Some(3000));
         assert_eq!(of(serde_json::json!({ "80/tcp": {} })), Some(80));
@@ -361,13 +355,16 @@ mod tests {
         assert_eq!(of(serde_json::json!({ "3000/tcp": {}, "9000/tcp": {} })), None);
         assert_eq!(of(serde_json::json!({ "0/tcp": {} })), None);
         assert_eq!(of(serde_json::json!({ "70000/tcp": {} })), None);
-        assert_eq!(port_of(&serde_json::json!({ "config": {} })), None);
+        assert_eq!(port_of(&serde_json::json!({ "config": {} }), None), None);
+        // An nginx with settings of the project's own.
+        let nginx = serde_json::json!({ "config": { "ExposedPorts": { "80/tcp": {}, "8080/tcp": {} } } });
+        assert_eq!((port_of(&nginx, None), port_of(&nginx, Some(8080))), (Some(80), Some(8080)));
         // The example in FastAPI's documentation names it in its command only.
         let command = serde_json::json!(["fastapi", "run", "app/main.py", "--port", "80"]);
-        assert_eq!(port_of(&serde_json::json!({ "config": { "Cmd": command } })), Some(80));
+        assert_eq!(port_of(&serde_json::json!({ "config": { "Cmd": command } }), Some(3000)), Some(80));
         let both =
             serde_json::json!({ "Entrypoint": ["gunicorn"], "Cmd": ["-b", ":5000"], "ExposedPorts": { "80/tcp": {} } });
-        assert_eq!(port_of(&serde_json::json!({ "config": both })), Some(5000));
+        assert_eq!(port_of(&serde_json::json!({ "config": both }), None), Some(5000));
     }
 
     #[test]

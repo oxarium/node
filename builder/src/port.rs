@@ -48,6 +48,30 @@ pub fn in_command(command: &str) -> Option<u16> {
     port
 }
 
+/// The port that a project's own Dockerfile exposes, in its last stage. What it stands on may expose others: nginx does.
+pub fn in_dockerfile(dockerfile: &str) -> Option<u16> {
+    let mut exposed: Vec<&str> = Vec::new();
+    for (word, rest) in dockerfile.lines().filter_map(|line| line.trim().split_once(char::is_whitespace)) {
+        if word.eq_ignore_ascii_case("FROM") {
+            exposed.clear();
+        } else if word.eq_ignore_ascii_case("EXPOSE") {
+            exposed.extend(rest.split_whitespace());
+        }
+    }
+    // What a variable stands for is known when the image is there.
+    if exposed.iter().any(|port| port.contains('$')) { None } else { of_exposed(exposed.into_iter()) }
+}
+
+/// Of several nobody can say which one answers visitors, unless 80 is one of them.
+pub fn of_exposed<'a>(ports: impl Iterator<Item = &'a str>) -> Option<u16> {
+    let tcp: Vec<u16> = ports.filter_map(|port| port.strip_suffix("/tcp").unwrap_or(port).parse().ok()).collect();
+    match tcp[..] {
+        [port] if port > 0 => Some(port),
+        // Caddy names 80, 443 and the port of its settings. Here nobody but the router comes, and without TLS.
+        _ => tcp.contains(&80).then_some(80),
+    }
+}
+
 /// The code of the app, file by file.
 fn code(checkout: &Checkout, dir: &Path, builder: Builder) -> Vec<String> {
     let ends: &[&str] = match builder {

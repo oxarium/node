@@ -213,10 +213,12 @@ fn why() -> i32 {
     0
 }
 
-/// `oxarium-build port`: the port that an image tells whose configuration comes in, or nothing. For `builder/try`.
+/// `oxarium-build port`: the port that an image tells whose configuration comes in, with what the plan says is
+/// `exposed`, or nothing. For `builder/try`.
 fn port() -> i32 {
-    let configuration = serde_json::from_reader(std::io::stdin()).unwrap_or_default();
-    println!("{}", http::port_of(&configuration).map(|port| port.to_string()).unwrap_or_default());
+    let configuration: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap_or_default();
+    let own = configuration.get("exposed").and_then(|port| port.as_u64()).and_then(|port| u16::try_from(port).ok());
+    println!("{}", http::port_of(&configuration, own).map(|port| port.to_string()).unwrap_or_default());
     0
 }
 
@@ -612,7 +614,7 @@ impl Build<'_> {
             token: spec.push.token.expose(),
         };
         let http::Pushed { bytes: image_bytes, port } = registry
-            .pushed(&plan.repository, &digest)
+            .pushed(&plan.repository, &digest, plan.exposed)
             .map_err(|e| Fail::new(Failure::BuildFailed, format!("service {name}: {e}")))?;
         if let Some(max) = spec.max_image_bytes
             && image_bytes > max
