@@ -52,7 +52,7 @@ use crate::protocol::types::{Report, ServiceCertificateResponse, WireguardReport
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
 use crate::reconciler::identity::CertificateIssuer;
 use crate::reconciler::{self, NodeStatus, Reconciler, ReportAcks, Services, Settings};
-use crate::runtime::containerd::{Containerd, ContainerdConfig};
+use crate::runtime::containerd::{Containerd, ContainerdConfig, Tmp};
 use crate::runtime::idle::{Idle, Systemd, Unit as _};
 use crate::runtime::{Processes, RuntimeDriver};
 use crate::state::{NodeRecord, StateDir};
@@ -281,6 +281,7 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         registry_hosts_dir: config.registry_hosts_dir.clone(),
         direct_runc: config.direct_runc.clone(),
         program: std::env::current_exe().map_err(|e| AgentError::Runtime(format!("the agent's own program: {e}")))?,
+        tmp: Some(Tmp::below(&config.state_dir)),
     })
     .map_err(|e| AgentError::Runtime(e.to_string()))?;
     let unit = Systemd::new(&config.containerd_unit)

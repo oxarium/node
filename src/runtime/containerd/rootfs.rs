@@ -112,6 +112,20 @@ pub fn read_user_db(root: &Path) -> io::Result<(String, String)> {
     Ok((read_confined(root, "etc/passwd")?, read_confined(root, "etc/group")?))
 }
 
+/// The image's files alone, of what a container's root is mounted from: without the layer that the
+/// container writes to.
+pub fn image_of(mut root: Vec<Mount>) -> Vec<Mount> {
+    for mount in &mut root {
+        mount.options.retain(|option| !option.starts_with("upperdir=") && !option.starts_with("workdir="));
+        let layers = mount.options.iter().find_map(|option| option.strip_prefix("lowerdir="));
+        // One directory makes no overlay.
+        if let Some(layer) = layers.filter(|layers| !layers.contains(':')).map(str::to_owned) {
+            *mount = Mount { r#type: "bind".to_owned(), source: layer, ..Mount::default() };
+        }
+    }
+    root
+}
+
 /// Mounts the view on `target` for as long as `read` takes.
 pub fn with_view<T>(mounts: &[Mount], target: &Path, read: impl FnOnce(&Path) -> T) -> io::Result<T> {
     fs::create_dir_all(target)?;
@@ -162,6 +176,32 @@ mod tests {
         assert!(read("etc/passwd").is_err(), "it leads to itself");
         for path in ["etc/shadow", "etc/up", "etc/away", "etc"] {
             assert_eq!(read(path).as_deref(), Ok(""), "{path}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root: CI runs it as root"]
+    fn what_a_container_has_written_is_not_of_its_image() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let at = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        for dir in ["first/a", "second/b", "upper/written", "work", "root"] {
+            fs::create_dir_all(at(dir)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        for (layers, expected) in [(at("first"), "a"), (format!("{}:{}", at("first"), at("second")), "a b")] {
+            let options = ["index=off", &format!("workdir={}", at("work")), &format!("upperdir={}", at("upper"))]
+                .into_iter()
+                .chain([format!("lowerdir={layers}").as_str()])
+                .map(str::to_owned)
+                .collect();
+            let root =
+                Mount { r#type: "overlay".to_owned(), source: "overlay".to_owned(), options, ..Mount::default() };
+            let seen = with_view(&image_of(vec![root]), Path::new(&at("root")), |root| {
+                let names = fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.file_name());
+                let mut names: Vec<_> = names.map(|name| name.to_string_lossy().into_owned()).collect();
+                names.sort_unstable();
+                names.join(" ")
+            });
+            assert_eq!(seen.map_err(|e| e.to_string()).as_deref(), Ok(expected));
         }
     }
 
