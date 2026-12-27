@@ -415,6 +415,7 @@ mod tests {
             repository: "registry.example.com/p4k9x2m7qa/web".into(),
             builder: Builder::Node,
             framework: None,
+            root: None,
             needs: crate::needs::Needs::default(),
             start: Some("node -e \"a,b\" --x=y".into()),
             context: "/workspace/src/apps/web, x=y".into(),

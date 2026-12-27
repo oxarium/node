@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::address;
+use crate::choice::{self, App, Choice, Unclear};
 use crate::command;
 use crate::config::{self, Config};
 use crate::detect::{self, Builder, Found};
@@ -26,6 +27,8 @@ pub struct ServicePlan {
     pub builder: Builder,
     /// What the project is made with, as people call it.
     pub framework: Option<&'static str>,
+    /// The folder that it was found in, when nobody has said one.
+    pub root: Option<String>,
     /// What it needs beside its code.
     pub needs: Needs,
     /// The start command reported (`None`: the image's own, or none needed).
@@ -55,8 +58,8 @@ impl ServicePlan {
     /// The plan as somebody reads it, or a script.
     pub fn to_json(&self) -> String {
         serde_json::json!({
-            "name": self.name, "builder": self.builder.as_str(), "framework": self.framework, "needs": self.needs,
-            "runtime": self.builder.runtime(), "start": self.start, "exposed": self.exposed, "port": self.port,
+            "name": self.name, "builder": self.builder.as_str(), "framework": self.framework, "root": self.root,
+            "needs": self.needs, "runtime": self.builder.runtime(), "start": self.start, "exposed": self.exposed, "port": self.port,
             "context": self.context,
             "dockerfile": self.dockerfile_dir.join(&self.dockerfile_name), "target": self.target,
             "args": self.args.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
@@ -212,19 +215,40 @@ pub fn plan(
     checkout: &Checkout,
     templates: &Path,
 ) -> Result<Vec<ServicePlan>, Fail> {
-    merge(spec, config)?.into_iter().map(|m| service(spec, m, checkout, templates)).collect()
+    // Which services there are, the file says where it names some.
+    let is_open = config.is_none_or(|config| config.services.is_empty());
+    let planned: Result<_, Fail> =
+        merge(spec, config)?.into_iter().map(|m| service(spec, m, checkout, templates)).collect();
+    planned.map_err(|why| Fail { choice: why.choice.filter(|_| is_open), ..why })
 }
 
-/// The service's directory and what it is.
-fn find(m: &Merged, checkout: &Checkout) -> Result<(PathBuf, Found), Fail> {
+/// Where a service is and what it is.
+struct Place {
+    root: PathBuf,
+    /// The way there from the top of the repository, when nobody has said it.
+    found_in: Option<String>,
+    found: Found,
+}
+
+fn find(m: &Merged, checkout: &Checkout) -> Result<Place, Fail> {
     let name = &m.name;
     let written = m.root.as_deref().unwrap_or(".");
     let root = directory(checkout, checkout.root(), written, name, "root")?;
     if let Some(builder) = m.builder {
         let found = detect::named(checkout, &root, builder);
-        return Ok((root, found));
+        return Ok(Place { root, found_in: None, found });
     }
-    let failed = |detail: String| Fail::new(Failure::DetectionFailed, format!("service {name}: {detail}"));
+    let failed = |why: Unclear| {
+        let choice = (!why.apps.is_empty()).then(|| Choice { service: name.clone(), apps: why.apps });
+        Fail { choice, ..Fail::new(Failure::DetectionFailed, format!("service {name}: {}", why.detail)) }
+    };
+    let below = |path: &str| {
+        let path = path.to_owned();
+        move |why: Unclear| Unclear {
+            apps: why.apps.into_iter().map(|app| App { root: path.clone(), ..app }).collect(),
+            ..why
+        }
+    };
     let mut found = match detect::detect(checkout, &root) {
         // Which of several programs it is, `build` says.
         Err(_) if m.build.is_some() && checkout.has_file(&root, "go.mod") => {
@@ -233,19 +257,21 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<(PathBuf, Found), Fail> {
         Err(_) if m.build.is_some() && checkout.has_file(&root, "Cargo.toml") => {
             Some(detect::named(checkout, &root, Builder::Rust))
         }
-        found => found.map_err(failed)?,
+        found => found.map_err(below(written)).map_err(failed)?,
     };
     let starts = |found: &Found| found.start.is_some() || !matches!(found.builder, Builder::Node | Builder::Bun);
     let runs = found.as_ref().is_some_and(|found| m.start.is_some() || starts(found));
     let nothing = |found: Option<Found>| {
         // It is known, and does not say how it starts.
-        found.map(|found| (root.clone(), found)).ok_or_else(|| failed(format!("no known framework in {written:?}")))
+        found
+            .map(|found| Place { root: root.clone(), found_in: None, found })
+            .ok_or_else(|| failed(format!("no known framework in {written:?}").into()))
     };
     // Nobody said where the service lies: it may be the one app of the repository, a directory below.
     if runs || !matches!(written, "." | "./") {
         return nothing(found.take());
     }
-    let mut below = Vec::new();
+    let mut folders = Vec::new();
     for (directory, is_dir) in checkout.entries(&root) {
         if !is_dir {
             continue;
@@ -253,28 +279,38 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<(PathBuf, Found), Fail> {
         let path = root.join(&directory);
         if matches!(directory.as_str(), "apps" | "packages" | "services") {
             let inside = checkout.entries(&path).into_iter().filter(|(_, is_dir)| *is_dir);
-            below.extend(inside.map(|(app, _)| format!("{directory}/{app}")));
+            folders.extend(inside.map(|(app, _)| format!("{directory}/{app}")));
         }
-        below.push(directory);
+        folders.push(directory);
     }
-    let mut apps: Vec<(String, Found)> = below
-        .into_iter()
-        .filter_map(|path| Some((path.clone(), detect::detect(checkout, &root.join(&path)).ok()??)))
-        .filter(|(_, found)| {
-            found.start.is_some()
-                || found.builder.runtime() == "static"
-                || matches!(found.builder, Builder::Dockerfile | Builder::Nextjs)
-        })
-        .collect();
+    let mut apps: Vec<(String, Found)> = Vec::new();
+    let mut several: Vec<Unclear> = Vec::new();
+    for path in folders {
+        match detect::detect(checkout, &root.join(&path)) {
+            Ok(Some(found))
+                if found.start.is_some()
+                    || found.builder.runtime() == "static"
+                    || matches!(found.builder, Builder::Dockerfile | Builder::Nextjs) =>
+            {
+                apps.push((path, found));
+            }
+            Err(why) if !why.apps.is_empty() => {
+                let detail = format!("in {path}, with root = {path:?}: {}", why.detail);
+                several.push(below(&path)(Unclear { detail, ..why }));
+            }
+            _ => {}
+        }
+    }
     // The packages that apps stand on have a file of a usual name too, and nobody starts it.
     if apps.iter().any(|(_, found)| !found.guessed) {
         apps.retain(|(_, found)| !found.guessed);
     }
     match apps.len() {
-        0 => nothing(found.take()),
+        0 if several.is_empty() => nothing(found.take()),
+        0 => Err(failed(several.remove(0))),
         1 => {
             let (path, found) = apps.remove(0);
-            Ok((root.join(path), found))
+            Ok(Place { root: root.join(&path), found_in: Some(path), found })
         }
         _ => {
             let list: Vec<String> = apps
@@ -282,10 +318,11 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<(PathBuf, Found), Fail> {
                 .take(8)
                 .map(|(path, found)| format!("{path} ({})", found.framework.unwrap_or(found.builder.as_str())))
                 .collect();
-            Err(failed(format!(
+            let detail = format!(
                 "this repository holds more than one app: {}. Name the directory of one as root in oxarium.toml",
                 list.join(", ")
-            )))
+            );
+            Err(failed(Unclear { detail, apps: choice::in_folders(&apps) }))
         }
     }
 }
@@ -299,7 +336,7 @@ fn directory(checkout: &Checkout, base: &Path, path: &str, name: &str, what: &st
 
 fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Result<ServicePlan, Fail> {
     let name = &m.name;
-    let (root, found) = find(&m, checkout)?;
+    let Place { root, found_in, found } = find(&m, checkout)?;
     let mut builder = found.builder;
     let unsupported = |key: &str, hint: &str| {
         let builder = found.builder.as_str();
@@ -540,6 +577,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         repository: m.repository,
         builder,
         framework: found.framework,
+        root: found_in,
         needs,
         start,
         context,
@@ -702,8 +740,58 @@ mod tests {
         let files = [("package.json", top), ("apps/docs/package.json", app), ("apps/web/package.json", app)];
         let why = plan_of(&spec, None, &files).1.unwrap_err();
         assert!(why.detail.contains("more than one app: apps/docs (Next.js), apps/web (Next.js)"), "{why:?}");
+        let choice = why.choice.unwrap();
+        let apps: Vec<_> =
+            choice.apps.iter().map(|app| (app.name.as_str(), app.root.as_str(), app.framework)).collect();
+        let next = Some("Next.js");
+        assert_eq!(
+            (choice.service.as_str(), apps),
+            ("web", vec![("docs", "apps/docs", next), ("web", "apps/web", next)])
+        );
+        // The file says which services there are.
+        let toml = "[services.site]\nkind = \"web\"\n";
+        let why = plan_of(&spec, Some(toml), &files).1.unwrap_err();
+        assert_eq!((why.failure, why.choice), (Failure::DetectionFailed, None));
+        // Where it was found is what its service gets as its root.
         let (_tmp, plans) = plan_of(&spec, None, &files[..2]);
-        assert_eq!(plans.unwrap()[0].builder, Builder::Nextjs);
+        let plan = plans.unwrap().remove(0);
+        assert_eq!((plan.builder, plan.root.as_deref()), (Builder::Nextjs, Some("apps/docs")));
+        spec["services"] = serde_json::json!([{ "name": "web", "root": "apps/web" }]);
+        let (_tmp, plans) = plan_of(&spec, None, &files);
+        assert_eq!(plans.unwrap()[0].root, None);
+    }
+
+    #[test]
+    fn a_folder_of_several_programs() {
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        let main = "package main\n";
+        let server = [
+            ("server/go.mod", "module x\nrequire github.com/gin-gonic/gin v1.11.0\n"),
+            ("server/cmd/api/main.go", main),
+            ("server/cmd/mail-worker/main.go", main),
+            ("server/cmd/tool/main.go", main),
+        ];
+        // Nobody is asked where one of them has a usual name.
+        let (_tmp, plans) = plan_of(&spec, None, &server);
+        let plan = plans.unwrap().remove(0);
+        assert_eq!((plan.root.as_deref(), arg(&plan, "PACKAGE")), (Some("server"), Some("./cmd/api")));
+        let server = [server[0], ("server/cmd/shop/main.go", main), server[2]];
+        let why = plan_of(&spec, None, &server).1.unwrap_err();
+        let said = |why: &Fail| {
+            let apps = why.choice.iter().flat_map(|choice| &choice.apps);
+            apps.map(|app| (app.name.clone(), app.kind, app.root.clone(), app.build.clone())).collect::<Vec<_>>()
+        };
+        assert!(why.detail.contains("in server, with root = \"server\": this module holds"), "{why:?}");
+        let program = |name: &str, kind| {
+            (name.to_owned(), kind, "server".to_owned(), Some(format!("go build -o server ./cmd/{name}")))
+        };
+        assert_eq!(said(&why), [program("mail-worker", "worker"), program("shop", "web")]);
+        // Chosen, it is built as it says.
+        let chosen = |name: &str| serde_json::json!({ "name": name, "root": "server", "build": format!("go build -o server ./cmd/{name}") });
+        spec["services"] = serde_json::json!([chosen("mail-worker"), chosen("shop")]);
+        let (_tmp, plans) = plan_of(&spec, None, &server);
+        assert_eq!(plans.unwrap().iter().map(|plan| plan.builder).collect::<Vec<_>>(), [Builder::Go, Builder::Go]);
     }
 
     #[test]

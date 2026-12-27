@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::choice::Choice;
 use crate::git::Taken;
 use crate::needs::Needs;
 
@@ -55,11 +56,13 @@ impl Failure {
 pub struct Fail {
     pub failure: Failure,
     pub detail: String,
+    /// What a person can answer it with.
+    pub choice: Option<Choice>,
 }
 
 impl Fail {
     pub fn new(failure: Failure, detail: impl Into<String>) -> Self {
-        Self { failure, detail: detail.into() }
+        Self { failure, detail: detail.into(), choice: None }
     }
 }
 
@@ -71,6 +74,9 @@ pub struct ServiceStatus {
     pub builder: Option<&'static str>,
     /// What it is made with, as people call it: `Laravel`.
     pub framework: Option<&'static str>,
+    /// The folder that it was found in, when nobody has said one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
     /// What it needs beside its code.
     pub needs: Needs,
     pub runtime: Option<&'static str>,
@@ -95,6 +101,9 @@ pub struct Status {
     pub services: Vec<ServiceStatus>,
     pub failure: Option<Failure>,
     pub failure_detail: Option<String>,
+    /// Several apps, and which of them run, somebody has to say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<Choice>,
 }
 
 impl Default for Status {
@@ -106,6 +115,7 @@ impl Default for Status {
             services: Vec::new(),
             failure: None,
             failure_detail: None,
+            choice: None,
         }
     }
 }
@@ -141,6 +151,7 @@ impl StatusFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choice::App;
 
     #[test]
     fn written_atomically_with_the_fields_of_the_contract() {
@@ -161,6 +172,7 @@ mod tests {
             state: "succeeded",
             builder: Some("nextjs"),
             framework: Some("Next.js"),
+            root: Some("apps/web".into()),
             needs: Needs {
                 database: Some([("DB_HOST".into(), "host".into())].into()),
                 release: Some("prisma migrate deploy".into()),
@@ -178,7 +190,7 @@ mod tests {
         assert_eq!(
             read(),
             serde_json::json!({ "phase": "done", "current_service": null, "failure": null, "failure_detail": null,
-                "services": [ { "name": "web", "state": "succeeded", "builder": "nextjs", "framework": "Next.js", "runtime": "container",
+                "services": [ { "name": "web", "state": "succeeded", "builder": "nextjs", "framework": "Next.js", "root": "apps/web", "runtime": "container",
                     "needs": { "database": { "DB_HOST": "host" }, "release": "prisma migrate deploy" },
                     "digest": format!("sha256:{}", "ab".repeat(32)), "image_bytes": 81234567, "port": 8080, "start": "next start -p $PORT",
                     "duration_ms": 84211 } ] })
@@ -189,6 +201,16 @@ mod tests {
         status.source = Some(Taken { sha: sha.clone(), branch: Some("main".into()), ..Taken::default() });
         file.write(&status).unwrap();
         assert_eq!(read()["failure"], "build_out_of_memory");
+        let app =
+            App { name: "api".into(), kind: "web", root: "api".into(), builder: "go", framework: None, build: None };
+        status.choice = Some(Choice { service: "web".into(), apps: vec![app] });
+        file.write(&status).unwrap();
+        assert_eq!(
+            read()["choice"],
+            serde_json::json!({
+                "service": "web", "apps": [{ "name": "api", "kind": "web", "root": "api", "builder": "go" }]
+            })
+        );
         assert_eq!(
             read()["source"],
             serde_json::json!({ "sha": sha, "branch": "main", "message": "", "author": "", "host_key": null })
