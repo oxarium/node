@@ -23,7 +23,7 @@ RUN if [ -n "$SYSTEM" ]; then apt-get update -qq && apt-get install -y -qq --no-
 # manager, as they always did with npm: many fetch or build a binary there.
 ENV CI=true DO_NOT_TRACK=1 \
     NPM_CONFIG_FUND=false NPM_CONFIG_AUDIT=false NPM_CONFIG_UPDATE_NOTIFIER=false \
-    NPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true PNPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true \
+    PNPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true \
     YARN_NODE_LINKER=node-modules YARN_ENABLE_TELEMETRY=0 \
     NEXT_TELEMETRY_DISABLED=1 NEXT_PRIVATE_STANDALONE=true ASTRO_TELEMETRY_DISABLED=1 \
     NUXT_TELEMETRY_DISABLED=1 GATSBY_TELEMETRY_DISABLED=1 NG_CLI_ANALYTICS=false
@@ -31,7 +31,8 @@ COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/install-packages
 #!/bin/sh
 # Installs by the lockfile, so that what was tried is what runs.
 by_lockfile() {
-    if [ -f pnpm-lock.yaml ] && command -v pnpm; then pnpm install --frozen-lockfile
+    # Up to pnpm 10 it reads npm's names, and npm itself warns of those that it does not know.
+    if [ -f pnpm-lock.yaml ] && command -v pnpm; then NPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true pnpm install --frozen-lockfile
     elif [ -f yarn.lock ] && grep -q '^__metadata:' yarn.lock; then yarn install --immutable
     elif [ -f yarn.lock ]; then yarn install --frozen-lockfile --ignore-engines --non-interactive
     elif [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile
