@@ -1,0 +1,36 @@
+# PHP projects as their own create commands make them, built with the template and run in gVisor.
+name: try
+
+on:
+  push:
+    branches: ["try/php"]
+
+permissions:
+  contents: read
+
+jobs:
+  php:
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [plain, packages, old, laravel, laravel-react, laravel-livewire, symfony, codeigniter, slim, cakephp, yii, drupal]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: gVisor
+        run: |
+          pin() { sed -n "s/^$1=//p" dist/selfhost/oxarium-install; }
+          curl -fsSL --retry 5 --retry-all-errors -o gvisor.tar.zst "https://storage.googleapis.com/gvisor/releases/release/$(pin GVISOR_RELEASE)/x86_64/gvisor.tar.zstd"
+          echo "$(pin GVISOR_SHA512)  gvisor.tar.zst" | sha512sum -c -
+          mkdir gvisor && tar -C gvisor --zstd -xf gvisor.tar.zst
+          sudo install -m 0755 gvisor/runsc /usr/local/bin/
+          sudo cp -a gvisor/gvisor-bin /usr/local/bin/gvisor-bin
+          [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json
+          sudo jq '. + {runtimes: {runsc: {path: "/usr/local/bin/runsc"}}}' /etc/docker/daemon.json > daemon.json
+          sudo install -m 0644 daemon.json /etc/docker/daemon.json
+          sudo systemctl restart docker
+      - run: try/php.sh ${{ matrix.project }}
