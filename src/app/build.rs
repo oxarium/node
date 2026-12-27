@@ -54,6 +54,7 @@ const MAX_BUILD_ENV: usize = 512;
 /// Of the names that a service says it misses.
 const MAX_MISSED: usize = 256;
 const MAX_NEEDS_BYTES: usize = 16 * 1024;
+const MAX_ROOT_BYTES: usize = 255;
 const MAX_FRAMEWORK_CHARS: usize = 60;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
 const MAX_URL_BYTES: usize = 8 * 1024;
@@ -179,6 +180,9 @@ pub struct BuildServiceReport {
     /// What it is made with, as people call it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framework: Option<String>,
+    /// The folder of the repository that it was found in, when nobody has said one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
     pub runtime: Option<String>,
     pub digest: Option<String>,
     pub image_bytes: Option<u64>,
@@ -219,6 +223,9 @@ pub struct BuildReport {
     pub services: Vec<BuildServiceReport>,
     pub failure: Option<BuildFailure>,
     pub failure_detail: Option<String>,
+    /// Several apps, and what a person can choose from. The control plane knows the parts, and looks at each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<serde_json::Value>,
 }
 
 impl BuildReport {
@@ -641,6 +648,13 @@ pub fn read_status(spec_dir: &Path, hidden: &Hidden) -> Option<BuildReport> {
     let credentials: Vec<&str> = hidden.credentials.iter().map(Secret::expose).collect();
     let all: Vec<&str> = hidden.credentials.iter().chain(&hidden.variables).map(Secret::expose).collect();
     let enumerated = |name: &str| status.get(name).filter(|v| v.is_string()).cloned();
+    let passed_on = |value: Option<&serde_json::Value>| {
+        value
+            .filter(|value| value.as_object().is_some_and(|value| !value.is_empty()))
+            .filter(|value| value.to_string().len() <= MAX_NEEDS_BYTES)
+            .filter(|value| !has_one_of(&credentials, value))
+            .cloned()
+    };
     let services = status
         .get("services")
         .and_then(|v| v.as_array())
@@ -657,6 +671,11 @@ pub fn read_status(spec_dir: &Path, hidden: &Hidden) -> Option<BuildReport> {
                             .and_then(|v| v.as_str())
                             .map(|name| clean(name, MAX_FRAMEWORK_CHARS, &credentials))
                             .filter(|name| !name.trim().is_empty()),
+                        root: s
+                            .get("root")
+                            .filter(|root| !has_one_of(&credentials, root))
+                            .and_then(|root| root.as_str().filter(|root| root.len() <= MAX_ROOT_BYTES))
+                            .map(str::to_owned),
                         runtime: word(s.get("runtime"), 32),
                         digest: s
                             .get("digest")
@@ -670,12 +689,7 @@ pub fn read_status(spec_dir: &Path, hidden: &Hidden) -> Option<BuildReport> {
                             .and_then(|port| u16::try_from(port).ok())
                             .filter(|port| *port > 0),
                         start: s.get("start").and_then(|v| v.as_str()).map(|t| clean(t, 1000, &credentials)),
-                        needs: s
-                            .get("needs")
-                            .filter(|needs| needs.as_object().is_some_and(|needs| !needs.is_empty()))
-                            .filter(|needs| needs.to_string().len() <= MAX_NEEDS_BYTES)
-                            .filter(|needs| !has_one_of(&credentials, needs))
-                            .cloned(),
+                        needs: passed_on(s.get("needs")),
                         build_env: s
                             .get("build_env")
                             .and_then(|v| v.as_array())
@@ -711,6 +725,7 @@ pub fn read_status(spec_dir: &Path, hidden: &Hidden) -> Option<BuildReport> {
             .and_then(|v| v.as_str())
             .map(|t| clean(t, MAX_DETAIL_CHARS, &all))
             .filter(|t| !t.is_empty()),
+        choice: passed_on(status.get("choice")),
     })
 }
 
@@ -1128,12 +1143,13 @@ pub mod tests {
             "release": "npm run migrate:production", "variables": [{ "name": "MODE", "example": "production" }]
         });
         let whole = told(json!({
-            "framework": "Laravel", "port": 8080, "needs": needs, "start": "npm run production",
+            "framework": "Laravel", "root": "apps/web", "port": 8080, "needs": needs, "start": "npm run production",
             "build_env": ["STRIPE_SECRET_KEY", "not a name", 7]
         }));
         let expected = BuildServiceReport {
             name: "web".to_owned(),
             framework: Some("Laravel".to_owned()),
+            root: Some("apps/web".to_owned()),
             port: Some(8080),
             start: Some("npm run production".to_owned()),
             needs: Some(needs),
@@ -1145,7 +1161,9 @@ pub mod tests {
         let nothing = BuildServiceReport { name: "web".to_owned(), ..Default::default() };
         for fields in [
             json!({ "framework": "", "port": 0, "needs": {}, "build_env": [] }),
-            json!({ "framework": 7, "port": 65_536, "needs": "a database", "build_env": "ALL" }),
+            json!({ "framework": 7, "port": 65_536, "needs": "a database", "build_env": "ALL", "root": ["web"] }),
+            json!({ "root": "a".repeat(MAX_ROOT_BYTES + 1) }),
+            json!({ "root": format!("apps/{PUSH_TOKEN}") }),
             json!({ "port": "8080", "needs": { "release": "x".repeat(MAX_NEEDS_BYTES) } }),
             json!({ "needs": { "variables": [{ "name": "A", "example": format!("it is {PUSH_TOKEN}") }] } }),
             json!({ "needs": { "secrets": { PUSH_TOKEN: "hex:32" } } }),
@@ -1158,7 +1176,33 @@ pub mod tests {
         assert_eq!(long.build_env.len(), MAX_MISSED);
         // Who does not say it has a report as before.
         let text = serde_json::to_string(&nothing).unwrap_or_default();
-        assert!(["framework", "port", "needs", "build_env"].iter().all(|name| !text.contains(name)), "{text}");
+        let names = ["framework", "root", "port", "needs", "build_env"];
+        assert!(names.iter().all(|name| !text.contains(name)), "{text}");
+    }
+
+    #[test]
+    fn several_apps_are_told_as_the_builder_says_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let hidden = Hidden { credentials: vec![Secret::new(PUSH_TOKEN.to_owned())], variables: Vec::new() };
+        let told = |choice: serde_json::Value| {
+            let status = json!({ "failure": "detection_failed", "choice": choice }).to_string();
+            std::fs::write(tmp.path().join(STATUS_FILE), status).unwrap_or_else(|e| panic!("{e}"));
+            read_status(tmp.path(), &hidden).unwrap_or_else(|| panic!("no status")).choice
+        };
+        let app =
+            |name: &str| json!({ "name": name, "kind": "web", "root": format!("apps/{name}"), "builder": "node" });
+        let choice = json!({ "service": "web", "apps": [app("web"), app("docs")] });
+        assert_eq!(told(choice.clone()), Some(choice));
+        for nothing in [
+            serde_json::Value::Null,
+            json!({}),
+            json!("web"),
+            json!({ "service": "web", "apps": [app(PUSH_TOKEN)] }),
+            json!({ "service": "web", "apps": vec![app("web"); 1000] }),
+        ] {
+            assert_eq!(told(nothing.clone()), None, "{nothing}");
+        }
+        assert!(!serde_json::to_string(&BuildReport::default()).unwrap_or_default().contains("choice"));
     }
 
     #[test]
