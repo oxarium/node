@@ -122,6 +122,24 @@ fresh; export ENDS=1; after "one that fails" "asked own-storage;"; unset ENDS
 grep -q "^WARNING: backups are not kept on this server" "$T/said" || fail "a failure without a warning"
 echo "ok: an upgrade gives it to servers without any, and works without"
 
+# --- one installer at a time ---
+# The storage's step is a process of its own while the upgrade that has called it still runs.
+fresh
+{
+  echo "LOCK=$T/lock"
+  sed -n '/^alone() {/,/^}/p' oxarium-install
+  # shellcheck disable=SC2016   # for the script
+  echo 'die() { echo "$*"; exit 1; }; id() { echo 0; }; alone; eval "$1"'
+} > "$T/one"
+grep -q "^alone() {" "$T/one" || fail "alone is not in oxarium-install"
+busy="another oxarium-install works on this server right now: try again when it has ended"
+is "what it calls itself" "$(bash "$T/one" "bash $T/one 'echo inside'")" inside
+is "one from outside meanwhile" "$(bash "$T/one" "exec 8>&9 9>&-; bash $T/one 'echo inside' || true")" "$busy"
+is "one from outside, after the inner one has ended" \
+  "$(bash "$T/one" "bash $T/one true; exec 8>&9 9>&-; bash $T/one 'echo inside' || true")" "$busy"
+is "afterwards" "$(bash "$T/one" "echo free")" free
+echo "ok: a second installer is refused, and what the first one calls itself is not"
+
 # --- back to a release that does not know it, and forward again ---
 fresh "STORAGE_LOCAL_ENDPOINT=http://10.96.0.1:3900"
 after "before the rollback" "asked own-storage;"; : > "$T/done"

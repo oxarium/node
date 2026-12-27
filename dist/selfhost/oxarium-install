@@ -3063,9 +3063,11 @@ restore_database() {
 }
 
 # Two that change this server at once would take each other's files: the second one ends before it has done anything.
+# One that this installer calls itself (own_storage_by_default) has got the lock from it.
+LOCK=/run/oxarium-install.lock
 alone() {
   [ "$(id -u)" = 0 ] || return 0   # the command itself says that it wants root
-  exec 9> /run/oxarium-install.lock
+  [ "/proc/$$/fd/9" -ef "$LOCK" ] || exec 9> "$LOCK"
   flock -n 9 || die "another oxarium-install works on this server right now: try again when it has ended"
 }
 case "${1:-}" in install | upgrade | rollback | domain | own-storage | restore | uninstall) alone ;; esac
