@@ -3,7 +3,7 @@ name: builds
 
 on:
   push:
-    branches: [main, "ci/**"]
+    branches: ["try/agent"]
     paths: &paths
       - "builder/**"
       - "images/builder/**"
