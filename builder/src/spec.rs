@@ -8,9 +8,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use data_encoding::BASE64;
 use serde::Deserialize;
 
-use crate::paths;
+use crate::{git, paths};
+
+/// Who asks for a repository when nobody else is named: GitHub's name for the token of an app.
+const APP_USER: &str = "x-access-token";
 
 /// A value that must not reach a log, an argument list or `status.json`.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -38,7 +42,51 @@ impl fmt::Debug for Secret {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Source {
     Archive { url: Secret, sha256: String },
-    Git { clone_url: Secret, sha: String, token: Option<Secret> },
+    Git(Git),
+}
+
+/// A repository by its address, and what opens it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Git {
+    pub clone_url: Secret,
+    pub sha: Option<String>,
+    /// Its head is taken. With neither of them it is the head of the repository's default branch.
+    pub branch: Option<String>,
+    /// The commit that a push has named. The head of the branch may become it a little later.
+    pub expected: Option<String>,
+    pub username: Option<String>,
+    pub token: Option<Secret>,
+    pub ssh: Option<Ssh>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Ssh {
+    /// A file as OpenSSH writes it.
+    pub private_key: Secret,
+    /// The server's, as `type base64`. `None`: nobody knows it yet.
+    pub host_keys: Option<Vec<String>>,
+}
+
+impl Git {
+    /// User name and token as HTTP Basic sends them.
+    pub fn basic(&self) -> Option<String> {
+        let token = self.token.as_ref()?.expose();
+        let user = self.username.as_deref().unwrap_or(APP_USER);
+        Some(BASE64.encode(format!("{user}:{token}").as_bytes()))
+    }
+
+    /// The address is none unless somebody has written a password into it: people should read which server it was.
+    fn secrets(&self) -> Vec<String> {
+        let url = self.clone_url.expose();
+        let has_password = self.ssh.is_none() && url.split('/').nth(2).is_some_and(|place| place.contains('@'));
+        let mut secrets: Vec<String> = has_password.then(|| url.to_owned()).into_iter().collect();
+        secrets.extend(self.token.iter().map(|token| token.expose().to_owned()));
+        secrets.extend(self.basic());
+        // What is printed is looked through line by line.
+        let key = self.ssh.iter().flat_map(|ssh| ssh.private_key.expose().lines());
+        secrets.extend(key.filter(|line| line.len() >= 16 && !line.starts_with('-')).map(str::to_owned));
+        secrets
+    }
 }
 
 /// A service the project already has; `None` is decided by the builder.
@@ -73,7 +121,8 @@ pub struct Resources {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Spec {
     pub deployment_id: String,
-    pub source: Source,
+    /// `None` once it is there: the build goes on without what opened it.
+    pub source: Option<Source>,
     #[serde(default)]
     pub services: Vec<SpecService>,
     #[serde(default)]
@@ -98,11 +147,37 @@ fn hex(s: &str, lengths: &[usize]) -> bool {
 
 /// `http://` or `https://` followed by a host, nothing a command line or a
 /// configuration file could misread.
-fn http_url(url: &str) -> bool {
+pub fn http_url(url: &str) -> bool {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
     rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
         && url.len() <= 8192
         && url.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// `ssh://user@host[:port]/path`, of characters that neither `git` nor `ssh` nor a shell takes for something else.
+fn ssh_url(url: &str) -> bool {
+    let plain = |text: &str, more: &[u8]| {
+        !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b) || more.contains(&b))
+    };
+    let Some((place, path)) = url.strip_prefix("ssh://").and_then(|rest| rest.split_once('/')) else { return false };
+    let Some((user, _)) = place.split_once('@') else { return false };
+    let Some(server) = git::Server::of(url) else { return false };
+    url.len() <= 8192
+        && plain(user, b"")
+        && plain(&server.host, b":")
+        && !user.starts_with('-')
+        && !server.host.starts_with('-')
+        && plain(path, b"/~+%")
+}
+
+/// A branch as git names one (the control plane's rule).
+pub fn is_branch(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with(['-', '/'])
+        && !name.ends_with(['/', '.'])
+        && !["..", "//", "@{"].iter().any(|part| name.contains(part))
+        && !name.contains(|c: char| c.is_control() || " ~^:?*[\\".contains(c))
 }
 
 pub fn valid_env_key(key: &str) -> bool {
@@ -124,6 +199,50 @@ pub fn parse(text: &[u8]) -> Result<Spec, String> {
     Ok(spec)
 }
 
+fn check_git(source: &Git) -> Result<(), String> {
+    let url = source.clone_url.expose();
+    match &source.ssh {
+        Some(ssh) => {
+            if !ssh_url(url) {
+                return Err("spec: source.clone_url must be ssh://user@host/path when a key opens it".into());
+            }
+            let key = ssh.private_key.expose();
+            let is_key = key.starts_with("-----BEGIN ") && key.trim_end().ends_with(" PRIVATE KEY-----");
+            if !is_key || key.len() > 16 * 1024 || !key.bytes().all(|b| b.is_ascii_graphic() || b" \n".contains(&b)) {
+                return Err("spec: source.ssh.private_key is not a private key".into());
+            }
+            if ssh
+                .host_keys
+                .as_ref()
+                .is_some_and(|keys| keys.is_empty() || keys.iter().any(|key| git::host_key(key).as_ref() != Some(key)))
+            {
+                return Err("spec: source.ssh.host_keys must be keys of a server".into());
+            }
+        }
+        None if !http_url(url) => return Err("spec: source.clone_url must be an http(s) URL".into()),
+        None => {}
+    }
+    if source.ssh.is_some() && source.token.is_some() {
+        return Err("spec: source has a token and a key".into());
+    }
+    for (field, commit) in [("sha", &source.sha), ("expected", &source.expected)] {
+        if commit.as_ref().is_some_and(|commit| !hex(commit, &[40, 64])) {
+            return Err(format!("spec: source.{field} must be a full commit id"));
+        }
+    }
+    if source.branch.as_ref().is_some_and(|branch| !is_branch(branch)) {
+        return Err("spec: source.branch is not a branch".into());
+    }
+    let is_text = |text: &str| !text.is_empty() && !text.contains(char::is_control);
+    if source.username.as_ref().is_some_and(|name| !is_text(name) || name.contains(':')) {
+        return Err("spec: source.username is not a user name".into());
+    }
+    if source.token.as_ref().is_some_and(|token| !is_text(token.expose())) {
+        return Err("spec: source.token is empty or has control characters".into());
+    }
+    Ok(())
+}
+
 fn check(spec: &Spec) -> Result<(), String> {
     let id = spec.deployment_id.as_bytes();
     if id.is_empty() || id.len() > 64 || !id.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
@@ -131,7 +250,7 @@ fn check(spec: &Spec) -> Result<(), String> {
         return Err("spec: deployment_id must be lowercase letters, digits and dashes (max 64)".into());
     }
     match &spec.source {
-        Source::Archive { url, sha256 } => {
+        Some(Source::Archive { url, sha256 }) => {
             if !http_url(url.expose()) {
                 return Err("spec: source.url must be an http(s) URL".into());
             }
@@ -139,20 +258,8 @@ fn check(spec: &Spec) -> Result<(), String> {
                 return Err("spec: source.sha256 must be 64 lowercase hex digits".into());
             }
         }
-        Source::Git { clone_url, sha, token } => {
-            if !http_url(clone_url.expose()) {
-                return Err("spec: source.clone_url must be an http(s) URL".into());
-            }
-            if !hex(sha, &[40, 64]) {
-                return Err("spec: source.sha must be a full commit id".into());
-            }
-            if token
-                .as_ref()
-                .is_some_and(|t| t.expose().is_empty() || !t.expose().bytes().all(|b| b.is_ascii_graphic()))
-            {
-                return Err("spec: source.token must be printable ASCII".into());
-            }
-        }
+        Some(Source::Git(source)) => check_git(source)?,
+        None => {}
     }
     if spec.artifacts_url.as_ref().is_some_and(|u| !http_url(u.expose())) {
         return Err("spec: artifacts_url must be an http(s) URL".into());
@@ -219,11 +326,9 @@ impl Spec {
     pub fn secrets(&self) -> Vec<String> {
         let mut secrets = vec![self.push.token.expose().to_owned()];
         match &self.source {
-            Source::Archive { url, .. } => secrets.push(url.expose().to_owned()),
-            Source::Git { clone_url, token, .. } => {
-                secrets.push(clone_url.expose().to_owned());
-                secrets.extend(token.iter().map(|t| t.expose().to_owned()));
-            }
+            Some(Source::Archive { url, .. }) => secrets.push(url.expose().to_owned()),
+            Some(Source::Git(source)) => secrets.extend(source.secrets()),
+            None => {}
         }
         secrets.extend(self.artifacts_url.iter().map(|u| u.expose().to_owned()));
         secrets
@@ -270,7 +375,7 @@ pub mod tests {
     fn contract_example() {
         let spec = spec_of(&document()).unwrap();
         assert_eq!(spec.deployment_id, "01938f4e-7a1b-7c3d-9e2f-0123456789ab");
-        assert!(matches!(&spec.source, Source::Archive { url, .. } if url.expose() == SOURCE_URL));
+        assert!(matches!(&spec.source, Some(Source::Archive { url, .. }) if url.expose() == SOURCE_URL));
         assert_eq!(spec.services[0].root.as_deref(), Some("apps/web"));
         assert_eq!(spec.services[0].builder.as_deref(), Some("auto"));
         assert_eq!(spec.services[0].start, None);
@@ -285,16 +390,117 @@ pub mod tests {
         assert_eq!(secrets, [ARTIFACTS_URL, SOURCE_URL, TOKEN]);
     }
 
-    #[test]
-    fn git_source() {
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    /// Of nobody: written for this test.
+    const KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA-first-line\nb3BlbnNzaC1r-second-line\n\
+        c2hvcnQ=\n-----END OPENSSH PRIVATE KEY-----\n";
+    pub const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4";
+
+    fn git_of(source: serde_json::Value) -> Result<Git, String> {
         let mut d = document();
-        d["source"] = serde_json::json!({ "type": "git", "clone_url": "https://github.com/a/b.git",
-            "sha": "0123456789abcdef0123456789abcdef01234567", "token": "ghs_clone-token-1" });
+        d["source"] = source;
+        d["source"]["type"] = "git".into();
+        match spec_of(&d)?.source {
+            Some(Source::Git(source)) => Ok(source),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_repository_over_https() {
+        let github =
+            serde_json::json!({ "clone_url": "https://github.com/a/b.git", "sha": SHA, "token": "ghs_clone-token-1" });
+        let source = git_of(github.clone()).unwrap();
+        assert_eq!(source.sha.as_deref(), Some(SHA));
+        let basic = BASE64.encode(b"x-access-token:ghs_clone-token-1");
+        assert_eq!(source.basic().as_ref(), Some(&basic));
+        // The address is no secret, or nobody would read which server has not answered.
+        assert_eq!(source.secrets(), ["ghs_clone-token-1", &basic]);
+
+        // Any other Git: by a branch, and with a password as people have them.
+        let source = git_of(serde_json::json!({ "clone_url": "https://git.example.com/a/b", "branch": "feature/x",
+            "expected": SHA, "username": "jürgen", "token": "two words" }))
+        .unwrap();
+        assert_eq!((source.branch.as_deref(), source.expected.as_deref()), (Some("feature/x"), Some(SHA)));
+        assert_eq!(source.basic(), Some(BASE64.encode("jürgen:two words".as_bytes())));
+        let open = git_of(serde_json::json!({ "clone_url": "https://git.example.com/a/b", "sha": null })).unwrap();
+        assert!(open.secrets().is_empty() && open.basic().is_none() && open.sha.is_none() && open.branch.is_none());
+
+        for (field, value) in [
+            ("sha", "main"),
+            ("expected", "0123"),
+            ("branch", "a..b"),
+            ("branch", "-x"),
+            ("branch", ""),
+            ("username", "a:b"),
+            ("token", "a\nb"),
+            ("token", ""),
+            ("clone_url", "ssh://git@git.example.com/a/b"),
+            ("clone_url", "file:///etc"),
+        ] {
+            let mut wrong = github.clone();
+            wrong[field] = value.into();
+            let error = git_of(wrong).unwrap_err();
+            assert!(error.contains(&format!("source.{field}")), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_repository_over_ssh() {
+        let good = serde_json::json!({ "clone_url": "ssh://git@git.example.com:2222/a/b.git",
+            "ssh": { "private_key": KEY, "host_keys": [HOST_KEY] } });
+        let source = git_of(good.clone()).unwrap();
+        // Line by line, as it would be printed. What every key has is no secret.
+        assert_eq!(source.secrets(), ["b3BlbnNzaC1rZXktdjEA-first-line", "b3BlbnNzaC1r-second-line"]);
+        let mut unknown = good.clone();
+        unknown["ssh"]["host_keys"] = serde_json::Value::Null;
+        assert!(git_of(unknown).unwrap().ssh.unwrap().host_keys.is_none());
+
+        for url in ["ssh://git@[2001:db8::1]:2222/a/b.git", "ssh://git@git.example.com/~a/b%20c+d.git"] {
+            let mut right = good.clone();
+            right["clone_url"] = url.into();
+            assert!(git_of(right).is_ok(), "{url}");
+        }
+        for url in [
+            "https://git.example.com/a/b.git",
+            "ssh://git.example.com/a/b.git",
+            "ssh://-oProxyCommand=x@git.example.com/a/b.git",
+            "ssh://git@-oProxyCommand=x/a/b.git",
+            "ssh://git@git.example.com:x/a/b.git",
+            "ssh://git@git.example.com/a;b",
+            "ssh://git@git.example.com/a'b",
+            "ssh://git@git.example.com/",
+            "ssh://git:password@git.example.com/a/b",
+        ] {
+            let mut wrong = good.clone();
+            wrong["clone_url"] = url.into();
+            assert!(git_of(wrong).unwrap_err().contains("source.clone_url"), "{url}");
+        }
+        for (pointer, value) in [
+            ("/ssh/private_key", serde_json::json!("not a key")),
+            ("/ssh/private_key", serde_json::json!(KEY.replace("first", "fi\rst"))),
+            ("/ssh/host_keys", serde_json::json!([])),
+            ("/ssh/host_keys", serde_json::json!([format!("{HOST_KEY} root@git")])),
+            ("/ssh/host_keys", serde_json::json!([format!("{HOST_KEY}\n* {HOST_KEY}")])),
+            ("/ssh/host_keys", serde_json::json!(["ssh-ed25519 AAAA"])),
+        ] {
+            let mut wrong = good.clone();
+            *wrong.pointer_mut(pointer).unwrap() = value;
+            let error = git_of(wrong).unwrap_err();
+            assert!(error.contains("source.ssh") && !error.contains("first"), "{pointer}: {error}");
+        }
+        let mut both = good;
+        both["token"] = "t".into();
+        assert!(git_of(both).unwrap_err().contains("a token and a key"));
+    }
+
+    #[test]
+    fn a_build_goes_on_without_its_source() {
+        let mut d = document();
+        d["source"] = serde_json::Value::Null;
         let spec = spec_of(&d).unwrap();
-        assert!(matches!(&spec.source, Source::Git { token: Some(t), .. } if t.expose() == "ghs_clone-token-1"));
-        assert!(spec.secrets().contains(&"ghs_clone-token-1".to_owned()));
-        d["source"]["sha"] = "main".into();
-        assert!(spec_of(&d).unwrap_err().contains("source.sha"));
+        assert!(spec.source.is_none());
+        assert!(!spec.secrets().iter().any(|secret| secret.contains("source-signature")));
     }
 
     #[test]

@@ -29,6 +29,8 @@ rustls = { version = "0.23.48", default-features = false, features = ["ring", "s
 nix = { version = "0.31.4", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
+# The certificate of the Git server that a test brings.
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring", "crypto"] }
 tempfile = "3.24.0"
 
 [lints]

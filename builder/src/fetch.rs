@@ -1,13 +1,9 @@
-//! Getting the source into the checkout directory: a `tar.zst` archive
-//! (written entry by entry, nothing outside the directory) or a shallow git
-//! fetch of one commit (no hooks, no submodules, no other protocol).
+//! The source as a `tar.zst` archive: it is unpacked entry by entry, and
+//! nothing of it gets outside of its directory.
 
 use std::io::{BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-
-use data_encoding::BASE64;
 
 /// What an archive may hold.
 #[derive(Clone, Copy, Debug)]
@@ -152,77 +148,6 @@ pub fn unpack_zst(archive: &Path, root: &Path, limits: Limits) -> Result<u64, St
     let decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))
         .map_err(|e| format!("not a zstd archive: {e}"))?;
     unpack(decoder, root, limits)
-}
-
-fn quoted(value: &str) -> Result<String, String> {
-    if value.chars().any(char::is_control) {
-        return Err("a git setting has control characters".into());
-    }
-    Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
-}
-
-/// `scheme://host[:port]/` of a URL, without credentials.
-fn origin(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    (!host.is_empty()).then(|| format!("{scheme}://{host}/"))
-}
-
-/// The only git configuration read (system and user files are off): the
-/// remote, its credentials, and everything that could run code or reach
-/// another host switched off. It holds the token: the caller writes it
-/// with mode 0600 outside the checkout.
-pub fn git_config(clone_url: &str, token: Option<&str>) -> Result<String, String> {
-    let origin = origin(clone_url).ok_or("the clone URL has no host")?;
-    let scheme = if clone_url.starts_with("http://") { "http" } else { "https" };
-    let mut config = format!(
-        "[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tattributesFile = /dev/null\n\
-         [protocol]\n\tallow = never\n[protocol \"{scheme}\"]\n\tallow = always\n\
-         [http]\n\tfollowRedirects = false\n[credential]\n\thelper =\n\
-         [fetch]\n\trecurseSubmodules = false\n[submodule]\n\trecurse = false\n\
-         [gc]\n\tauto = 0\n[advice]\n\tdetachedHead = false\n[init]\n\tdefaultBranch = build\n\
-         [remote \"origin\"]\n\turl = {}\n",
-        quoted(clone_url)?
-    );
-    if let Some(token) = token {
-        // Sent to the clone URL's host only.
-        let basic = BASE64.encode(format!("x-access-token:{token}").as_bytes());
-        config.push_str(&format!(
-            "[http {}]\n\textraHeader = {}\n",
-            quoted(&origin)?,
-            quoted(&format!("Authorization: Basic {basic}"))?
-        ));
-    }
-    Ok(config)
-}
-
-/// A git command that reads only `config` and never asks anything.
-pub fn git(config: &Path, home: &Path, repository: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .env_clear()
-        .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", config)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "/bin/false")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("LC_ALL", "C")
-        .arg("-C")
-        .arg(repository);
-    command
-}
-
-/// The git invocations of a fetch of one commit, in order (after the
-/// configuration is written): arguments only, no URL and no token.
-pub fn git_steps(sha: &str) -> [Vec<&str>; 3] {
-    [
-        vec!["init", "--quiet", "--template=", "."],
-        vec!["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "origin", sha],
-        vec!["checkout", "--quiet", "--detach", "--no-recurse-submodules", "FETCH_HEAD"],
-    ]
 }
 
 #[cfg(test)]
@@ -386,45 +311,5 @@ mod tests {
         ] {
             assert_eq!(link_stays_inside(Path::new(link), Path::new(target)), inside, "{link} -> {target}");
         }
-    }
-
-    #[test]
-    fn git_configuration_holds_the_secrets_and_the_commands_do_not() {
-        let config = git_config("https://github.com/acme/app.git", Some("ghs_clone-token-1")).unwrap();
-        let basic = BASE64.encode(b"x-access-token:ghs_clone-token-1");
-        for want in [
-            "hooksPath = /dev/null",
-            "[protocol]\n\tallow = never",
-            "[protocol \"https\"]\n\tallow = always",
-            "followRedirects = false",
-            "recurseSubmodules = false",
-            "url = \"https://github.com/acme/app.git\"",
-            &format!("[http \"https://github.com/\"]\n\textraHeader = \"Authorization: Basic {basic}\""),
-        ] {
-            assert!(config.contains(want), "{want}\n{config}");
-        }
-        assert!(!config.contains("protocol \"http\""));
-        // Credentials in the URL stay in the URL; the header is bound to the host.
-        let config = git_config("http://user:pw@git.internal:3000/a/b.git", Some("t")).unwrap();
-        assert!(config.contains("[http \"http://git.internal:3000/\"]") && config.contains("[protocol \"http\"]"));
-        assert!(!git_config("https://h/a.git", None).unwrap().contains("extraHeader"));
-        // A value cannot open a new section.
-        let config = git_config("https://h/a\"]\\x.git", None).unwrap();
-        assert!(config.contains(r#"url = "https://h/a\"]\\x.git""#), "{config}");
-        assert!(git_config("https://h/a\n[core]\n\tsshCommand=x", None).is_err());
-        assert!(git_config("https:///a", None).is_err());
-
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        let steps = git_steps(sha);
-        let all: Vec<&str> = steps.iter().flatten().copied().collect();
-        assert!(all.contains(&sha) && all.contains(&"--no-recurse-submodules") && all.contains(&"--template="));
-        assert!(!all.iter().any(|a| a.contains("://") || a.contains("ghs_")));
-        let command = git(Path::new("/c/gitconfig"), Path::new("/h"), Path::new("/r"));
-        let envs: Vec<_> = command.get_envs().map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str()))).collect();
-        assert!(
-            envs.contains(&("GIT_CONFIG_GLOBAL", Some("/c/gitconfig")))
-                && envs.contains(&("GIT_CONFIG_NOSYSTEM", Some("1")))
-        );
-        assert!(envs.contains(&("GIT_TERMINAL_PROMPT", Some("0"))));
     }
 }
