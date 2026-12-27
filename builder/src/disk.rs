@@ -175,6 +175,11 @@ fn is_a_folder(variable: &str) -> bool {
     ["DIR", "DIRECTORY", "FOLDER"].iter().any(|end| variable.ends_with(end))
 }
 
+/// `TEST_DATABASE_URL`
+fn is_of_the_tests(variable: &str) -> bool {
+    variable.contains("TEST")
+}
+
 /// The variable that a line reads: `process.env.DB_FILE`, `os.getenv("DB_FILE", …)`, `env::var("DB_FILE")`.
 fn variable_in(line: &str) -> Option<&str> {
     let at = line.to_ascii_lowercase().find("env")?;
@@ -273,7 +278,7 @@ impl Project<'_> {
             return at(folder);
         }
         let mut written = Written { opens: known.is_some() || self.has_a_driver(), ..Written::default() };
-        for (name, value) in listed.iter().filter(|(name, _)| !name.contains("TEST")) {
+        for (name, value) in listed.iter().filter(|(name, _)| !is_of_the_tests(name)) {
             if let Some(address) = address(value) {
                 written.opens = true;
                 written.variables.insert(name.clone(), address.moved_to(FOLDER, self.builder));
@@ -420,7 +425,6 @@ impl Project<'_> {
             "session.add",
         ];
         const ONLY_READS: [&str; 4] = ["readonly", "read_only", "mode=ro", "immutable=1"];
-        written.opens |= OPENS.iter().any(|word| code.contains(word));
         let small = code.to_ascii_lowercase();
         written.writes |= WRITES.iter().any(|word| small.contains(word)) || updates(&small);
         let builder = self.builder;
@@ -439,6 +443,11 @@ impl Project<'_> {
             let goes_on = before.ends_with(['=', '(', '|', '?']) || line.starts_with(['.', '|', '?']);
             read = variable_in(line).or(read.filter(|_| goes_on));
             before = line;
+            // `env('DATABASE_TEST_URL', 'sqlite://127.0.0.1/tmp/tests.sqlite')`: what only its tests keep.
+            if read.is_some_and(is_of_the_tests) {
+                continue;
+            }
+            written.opens |= OPENS.iter().any(|word| line.contains(word));
             if let (Some(name), Some(variable)) = (assigned(line), read) {
                 holds.insert(name, variable);
             }
@@ -860,6 +869,10 @@ mod tests {
         is(php("inc/db.php", "$db = new PDO('sqlite:' . __DIR__ . '/../data/shop.db');"), "/data @data/");
         is(php("inc/db.php", "$db = new PDO('sqlite:' . dirname(__DIR__) . '/shop.db');"), "/data @shop.db");
         is(php("inc/db.php", "$db = new PDO('sqlite:shop.db');"), "-");
+        // CakePHP brings this with it.
+        let of_tests = "'test' => ['url' => env('DATABASE_TEST_URL', 'sqlite://127.0.0.1/tmp/tests.sqlite')],";
+        assert_eq!(php("config/app_local.example.php", of_tests), None);
+        assert_eq!(php("db.php", "// new PDO('sqlite:shop.db');"), None);
         assert_eq!(found(Builder::Static, None, &[("index.html", ""), ("a.js", "'sqlite:a.db'")]), None);
     }
 
