@@ -18,11 +18,12 @@ use nix::sys::stat::{FileStat, SFlag, fstat};
 use nix::unistd::syncfs;
 use time::OffsetDateTime;
 
+use super::ahead::{self, Ahead};
 use super::cut::Cutter;
 use super::dump::{self, Dump, Known, Stream};
 use super::file::{self, Now, sha256};
 use super::list::{self, BLOCKS, Block, Blocks, DISK, End, Entries, Is, Node, Out, POSTGRES, Takes, Tree, Up};
-use super::look::{self, DIRECTORY, FILE, MAX_DEPTH, Names};
+use super::look::{self, Directory, FILE, MAX_DEPTH, Name, Names, gone};
 use super::object::{self, Key};
 use super::old::{Old, Was};
 use super::pace::{Pace, Phase, Progress};
@@ -413,6 +414,8 @@ impl Run<'_> {
             // While the app stands still there is no time for that.
             self.settle()?;
         }
+        // While the app stands still every processor does something for it to go on.
+        let helpers = if until.is_some() { ahead::helpers() } else { 0 };
         let mut look = Look {
             olds,
             compared,
@@ -435,8 +438,12 @@ impl Run<'_> {
             left_out: 0,
             links: HashMap::new(),
         };
-        let trees = self.disks.iter().map(|disk| look.disk(disk)).collect::<Result<Vec<_>, _>>();
-        let looked = trees.and_then(|trees| look.end().map(|()| trees));
+        let looked = ahead::with(helpers, until, |ahead| {
+            let disks = self.disks.iter().enumerate();
+            let trees = disks.map(|(n, disk)| look.disk(ahead, disk, n)).collect::<Result<Vec<_>, _>>()?;
+            look.end()?;
+            ahead.in_time().map(|()| trees)
+        });
         let trees = match looked {
             Ok(trees) => trees,
             Err(Error::Late) => {
@@ -792,39 +799,29 @@ fn same(was: &Node, stat: &FileStat) -> bool {
     of(was) == of(&now)
 }
 
-/// It is not there any more, or it is something else by now.
-fn gone(e: Errno) -> bool {
-    matches!(e, Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP | Errno::ENXIO)
-}
-
 impl Look<'_, '_> {
-    fn in_time(&self) -> Result<(), Error> {
-        if self.until.is_some_and(|until| Instant::now() >= until) { Err(Error::Late) } else { Ok(()) }
-    }
-
     fn write(&mut self, is: Is) -> Result<(), Error> {
         self.out.write(is).map_err(|e| Error::disk("a draft", e))
     }
 
-    fn disk(&mut self, disk: &Disk) -> Result<TreeSummary, Error> {
+    /// `number`: which one of the disks it is.
+    fn disk(&mut self, ahead: &Ahead, disk: &Disk, number: usize) -> Result<TreeSummary, Error> {
         let broken = |e| Error::disk(format!("the disk {}", disk.name), e);
-        let parent: OwnedFd = File::open(&disk.path).map_err(broken)?.into();
-        let root = look::open(&parent, c".", DIRECTORY).map_err(|e| broken(e.into()))?;
-        let stat = fstat(&root).map_err(|e| broken(e.into()))?;
+        let root = File::open(&disk.path).and_then(|root| look::top(ahead, root.into(), number)).map_err(broken)?;
         let before = self.count;
         (self.disk_bytes, self.left_out, self.links) = (0, 0, HashMap::new());
         let mut was = None;
         for old in &mut self.olds {
             was = old.tree(self.packs, DISK, &disk.name)?;
         }
-        let top = self.directory(&root, c"", &stat, was.filter(|_| self.compared).as_ref())?;
+        let (top, names) = self.directory(root, c"", was.filter(|_| self.compared).as_ref());
         let (kind, name, volume_id) = (DISK.to_owned(), disk.name.clone(), disk.volume_id.clone());
         self.write(Is::Tree(Tree { kind, name, volume_id, root: Some(top) }))?;
-        let mut open = vec![Names::of(root).map_err(broken)?];
+        let mut open = vec![names];
         while let Some(names) = open.last_mut() {
-            self.in_time()?;
+            ahead.in_time()?;
             self.progress.reached(self.count.bytes);
-            let Some((name, found)) = names.next().map_err(broken)? else {
+            let Some(Name { name, stat, inside }) = names.next(ahead).map_err(broken)? else {
                 open.pop();
                 for old in &mut self.olds {
                     old.leave(self.packs)?;
@@ -836,16 +833,14 @@ impl Look<'_, '_> {
             for old in &mut self.olds {
                 was.push(old.node(self.packs, name.to_bytes())?);
             }
-            // Something of another file system does not belong to the disk.
-            match belongs(&found, &stat).then(|| look::open(&names.dir, &name, DIRECTORY)) {
-                None => self.other(&names.dir, &name, &found, &mut was)?,
-                Some(Ok(dir)) => {
+            match inside.map(|inside| ahead.take(&inside)) {
+                None => self.other(&names.dir, &name, &stat, &mut was)?,
+                Some(Ok(Some(inside))) => {
                     if open.len() == MAX_DEPTH {
                         return Err(Error::TooDeep);
                     }
-                    let now = fstat(&dir).map_err(|e| broken(e.into()))?;
                     let before = was.last().filter(|_| self.compared).and_then(Option::as_ref);
-                    let node = self.directory(&dir, &name, &now, before.map(|was| &was.node))?;
+                    let (node, names) = self.directory(inside, &name, before.map(|was| &was.node));
                     for (old, was) in self.olds.iter_mut().zip(&was) {
                         old.enter(was.as_ref().is_some_and(|was| was.node.is(list::Kind::Directory)));
                     }
@@ -853,12 +848,12 @@ impl Look<'_, '_> {
                     self.disk_bytes += ON_DISK;
                     self.write(Is::Node(node))?;
                     look::make_room(&mut open);
-                    open.push(Names::of(dir).map_err(broken)?);
+                    open.push(names);
                     continue;
                 }
                 // It went, or became something else: the next look will see that.
-                Some(Err(e)) if gone(e) => self.changed = true,
-                Some(Err(e)) => return Err(broken(e.into())),
+                Some(Ok(None)) => self.changed = true,
+                Some(Err(e)) => return Err(broken(e)),
             }
             for (old, was) in self.olds.iter_mut().zip(&was) {
                 if was.as_ref().is_some_and(|was| was.node.is(list::Kind::Directory)) {
@@ -882,17 +877,16 @@ impl Look<'_, '_> {
     fn end(&mut self) -> Result<(), Error> {
         self.olds.iter_mut().for_each(Old::end);
         self.changed |= self.olds.last().is_some_and(|old| self.compared && old.gone > 0);
-        self.write(Is::End(self.count))?;
-        self.in_time()
+        self.write(Is::End(self.count))
     }
 
-    /// A directory, without what is in it.
-    fn directory(&mut self, dir: &OwnedFd, name: &CStr, now: &FileStat, was: Option<&Node>) -> Result<Node, Error> {
-        let (attributes, left_out) = attributes::of(dir)?;
+    /// A directory, and what is in it.
+    fn directory(&mut self, dir: Directory, name: &CStr, was: Option<&Node>) -> (Node, Names) {
+        let Directory { stat: now, attributes, left_out, names } = dir;
         self.left_out += left_out;
-        let unchanged = was.is_some_and(|was| same(was, now) && was.attributes == attributes);
-        self.changed |= !unchanged || !is_older(now, self.began);
-        Ok(Node { attributes, ..node(name, now) })
+        let unchanged = was.is_some_and(|was| same(was, &now) && was.attributes == attributes);
+        self.changed |= !unchanged || !is_older(&now, self.began);
+        (Node { attributes, ..node(name, &now) }, names)
     }
 
     /// Anything but a directory.
@@ -1118,11 +1112,6 @@ fn keep_to(pace: Option<&Pace>, bytes: usize) -> Duration {
         std::thread::sleep(wait);
     }
     wait
-}
-
-/// A directory on the same file system as the top of its disk.
-fn belongs(found: &FileStat, top: &FileStat) -> bool {
-    kind(found) == list::Kind::Directory && found.st_dev == top.st_dev
 }
 
 /// A file on its way into a draft: its first blocks stand with its name, the others follow.

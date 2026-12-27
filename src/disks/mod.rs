@@ -6,6 +6,7 @@
 //! - [`store`], [`set`]: where the objects lie, and which are there.
 //! - [`packs`]: new content on its way there, and what of the old is still there.
 //! - [`look`], [`file`], [`attributes`]: the disks, name by name, and what is in a file.
+//! - [`ahead`]: how others help with that while the app stands still.
 //! - [`old`]: a list that a look goes along with.
 //! - [`dump`], [`cut`]: an app's databases, each of them a stream.
 //! - [`backup`], [`clean`], [`restore`]: what a set is for. They leave [`room`] for the others.
@@ -19,6 +20,7 @@ use std::fmt;
 use std::io;
 use std::str::FromStr;
 
+mod ahead;
 mod attributes;
 pub mod backup;
 pub mod bucket;

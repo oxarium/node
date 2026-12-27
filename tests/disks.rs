@@ -731,6 +731,10 @@ fn an_app_that_cannot_wait_has_a_backup_that_says_so() {
                 }
             });
             let _enough = Enough(&enough);
+            // From here on it is written to.
+            while !path.exists() {
+                std::thread::yield_now();
+            }
             w.backup_with(None, &mut app)
         });
         let done = ok(done, "a backup");
