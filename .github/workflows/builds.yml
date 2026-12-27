@@ -1,0 +1,77 @@
+# Builds as a server makes them: the agent, gVisor and the builder's image together (tests/builds.rs).
+name: builds
+
+on:
+  push:
+    branches: [main, "ci/**"]
+    paths: &paths
+      - "builder/**"
+      - "images/builder/**"
+      - "images/static/**"
+      - "src/app/**"
+      - "src/network/**"
+      - "src/runtime/**"
+      - "tests/builds.rs"
+      - "tests/common/**"
+      - "dev/ci-gvisor-runtime.sh"
+      - "dist/selfhost/oxarium-install"
+      - "Cargo.*"
+      - ".github/workflows/builds.yml"
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: builds-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  builds:
+    name: Builds in gVisor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
+          rustup default "$RUST_VERSION"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools nftables openssh-server
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The agent and its test
+        run: |
+          cargo build --locked --target x86_64-unknown-linux-musl --bin oxarium-node
+          cargo test --locked --test builds --no-run
+      - name: The images
+        run: |
+          images/builder/build.sh
+          images/static/build.sh
+          docker image ls
+      - name: containerd and gVisor
+        run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
+      - name: Builds
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_PROGRAM: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/debug/oxarium-node
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+          OXA_TEST_CNI_DIR: ${{ runner.temp }}/gvisor-runtime/cni
+        run: |
+          # The runner's Docker lets nothing through but its own.
+          sudo iptables -P FORWARD ACCEPT
+          cargo test --locked --test builds -- --ignored --test-threads=1 --nocapture
+      - name: The kernel's log
+        if: ${{ failure() }}
+        run: sudo dmesg | grep -i 'oom\|killed process\|segfault' | tail -n 40
+      - name: containerd's log
+        if: ${{ failure() }}
+        run: sudo tail -n 200 "$RUNNER_TEMP/gvisor-runtime/containerd.log"

@@ -54,6 +54,7 @@ use self::addresses::{Addresses, NoAddress};
 use self::ahead::Ahead;
 use self::identity::{CertificateIssuer, Identities};
 use self::operations::OperationLog;
+use crate::app::build::ArtifactSink;
 use crate::app::container::{Stack, Volume};
 use crate::app::disks::{self, Job, Jobs};
 use crate::app::instance::{self as app_instance, AppContext, Clock};
@@ -136,6 +137,8 @@ pub struct Services {
     pub usage: UsageMonitor,
     pub registry: Registry,
     pub issuer: Option<Arc<dyn CertificateIssuer>>,
+    /// Takes what builds leave behind.
+    pub artifacts: Arc<dyn ArtifactSink>,
     /// Where instance supervisors leave `system` log lines.
     pub logs: crate::logs::LogSink,
 }
@@ -485,6 +488,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             logs: services.logs.clone(),
             build_dir: settings.build_dir.clone(),
             build_slots: Arc::new(tokio::sync::Semaphore::new(settings.max_builds.max(1))),
+            artifacts: services.artifacts.clone(),
             budget: budget.clone(),
             storage: services.storage.clone(),
             volume_locks: Default::default(),

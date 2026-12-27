@@ -7,17 +7,22 @@
 
 mod common;
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{FakeNetwork, FakeRuntime, eventually};
+use futures_util::future::BoxFuture;
+use oxarium_node::app::build::ArtifactSink;
 use oxarium_node::app::instance::{AppContext, Clock, Spawned, spawn};
 use oxarium_node::app::pressure::Pressure;
 use oxarium_node::app::{AppDesired, AppOp, AppView, OpResult, Phase};
 use oxarium_node::network::Flows;
+use oxarium_node::protocol::ApiError;
 use oxarium_node::protocol::types::{InstanceState, LastExit, RunState as RunOutcome};
 use oxarium_node::runtime::{ObservedWorkload, Puller, RuntimeDriver, WorkloadKind};
 use oxarium_node::state::StateDir;
@@ -37,10 +42,37 @@ const SECRET: &str = "postgres://app:leaktest-s3cr3t@db.oxarium.internal/app";
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const MINUTES: Duration = Duration::from_secs(200);
 
+/// Takes what builds leave behind, once it has given the answers that a test wants before.
+#[derive(Default)]
+struct Artifacts {
+    answers: std::sync::Mutex<VecDeque<ApiError>>,
+    /// Nobody is there to answer.
+    away: AtomicBool,
+    asked: AtomicUsize,
+    taken: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+impl ArtifactSink for Artifacts {
+    fn put<'a>(&'a self, deployment_id: &'a str, archive: Vec<u8>) -> BoxFuture<'a, Result<(), ApiError>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let answer = self.answers.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+        let answer = match answer {
+            Some(answer) => Err(answer),
+            None if self.away.load(Ordering::SeqCst) => Err(ApiError::Transport("connection refused".to_owned())),
+            None => {
+                self.taken.lock().unwrap_or_else(|p| p.into_inner()).push((deployment_id.to_owned(), archive));
+                Ok(())
+            }
+        };
+        Box::pin(std::future::ready(answer))
+    }
+}
+
 struct World {
     _tmp: tempfile::TempDir,
     runtime: Arc<FakeRuntime>,
     network: Arc<FakeNetwork>,
+    artifacts: Arc<Artifacts>,
     ctx: Arc<AppContext<FakeRuntime, FakeNetwork>>,
     exits: watch::Sender<u64>,
     log_events: std::sync::Mutex<tokio::sync::mpsc::Receiver<oxarium_node::logs::LogEvent>>,
@@ -57,6 +89,7 @@ impl World {
         let runtime = Arc::new(runtime);
         *runtime.cgroup_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(tmp.path().join("cgroup"));
         let network = Arc::new(FakeNetwork::default());
+        let artifacts = Arc::new(Artifacts::default());
         let (exits, exits_rx) = watch::channel(0u64);
         let (logs, log_events) = oxarium_node::logs::LogSink::channel();
         let ctx = Arc::new(AppContext {
@@ -76,11 +109,12 @@ impl World {
             logs,
             build_dir: tmp.path().join("builds"),
             build_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            artifacts: artifacts.clone(),
             budget: oxarium_node::budget::Budget::new(None),
             storage: Arc::new(AnyStorage::Dir(DirStorage::new(tmp.path().join("volumes")))),
             volume_locks: Default::default(),
         });
-        Self { _tmp: tmp, runtime, network, ctx, exits, log_events: std::sync::Mutex::new(log_events) }
+        Self { _tmp: tmp, runtime, network, artifacts, ctx, exits, log_events: std::sync::Mutex::new(log_events) }
     }
 
     /// The `system` log lines the supervisors left so far.
@@ -472,7 +506,7 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 
 #[tokio::test]
 async fn a_failed_pull_does_not_leak_the_token_and_gvisor_is_never_downgraded() {
-    let w = World::plain();
+    let w = World::with_runtime(Clock::system(), Duration::from_millis(50), 0, FakeRuntime::without_gvisor());
     w.runtime.require_token(IMAGE, "another-token");
     let s = w.start(
         ID,
@@ -1155,9 +1189,7 @@ async fn a_schedule_is_followed_and_a_restart_operation_restarts_a_service() {
 /// start after the first one gets a new namespace. runc keeps its own.
 #[tokio::test(start_paused = true)]
 async fn a_gvisor_instance_gets_a_new_network_namespace_for_every_later_start() {
-    let mut runtime = FakeRuntime::default();
-    runtime.gvisor = true;
-    let w = World::with_runtime(Clock::system(), Duration::from_millis(50), 0, runtime);
+    let w = World::plain();
     let detached = || w.network.detached.lock().map(|d| d.clone()).unwrap_or_default();
     let address = Ipv4Addr::new(10, 96, 7, 50);
     let s = w.start(ID, address, 1, &spec(json!({ "sandbox": "gvisor" })));
@@ -1182,9 +1214,7 @@ async fn a_gvisor_instance_gets_a_new_network_namespace_for_every_later_start() 
 /// touched; while it cannot be ended its network stays and the start waits.
 #[tokio::test(start_paused = true)]
 async fn a_start_never_touches_the_network_of_a_task_that_still_lives() {
-    let mut runtime = FakeRuntime::default();
-    runtime.gvisor = true;
-    let w = World::with_runtime(Clock::system(), Duration::from_millis(50), 0, runtime);
+    let w = World::plain();
     let detached = || w.network.detached.lock().map(|d| d.clone()).unwrap_or_default();
     let address = Ipv4Addr::new(10, 96, 7, 52);
     let s = w.start(ID, address, 1, &spec(json!({ "sandbox": "gvisor" })));
@@ -1340,13 +1370,14 @@ async fn a_build_runs_once_with_its_profile_and_reports_the_builder_status() {
     assert_eq!(build_of(&v), BuildReport::default(), "nothing from the builder yet");
     let cid = container_id(&v);
     let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
-    // The profile: runc, the build user, the limits of the spec.
-    assert_eq!((c.sandbox, c.user, c.pids_limit), (Sandbox::Runc, Some((1000, 1000)), 512));
-    assert_eq!((c.builder.map(|b| b.cpu_weight), c.repeatable), (Some(10), true));
+    // The profile: the root of a gVisor sandbox, with the limits of the spec.
+    assert_eq!((c.sandbox, c.user, c.pids_limit), (Sandbox::Gvisor, Some((0, 0)), 512));
+    let profile = c.builder.clone().unwrap_or_else(|| panic!("no profile"));
+    assert_eq!((profile.cpu_weight, profile.workspace_bytes, c.repeatable), (10, 67_108_864, true));
     assert!(c.env.is_empty() && c.secret_env.is_empty(), "the spec travels in a file, not in the environment");
     let destinations: Vec<&str> = c.mounts.iter().map(|m| m.destination.as_str()).collect();
-    assert_eq!(destinations, ["/run/oxarium/build", "/workspace"]);
-    let (spec_dir, workspace) = (c.mounts[0].source.clone(), c.mounts[1].source.clone());
+    assert_eq!(destinations, ["/run/oxarium/build"], "the workspace is the sandbox's own");
+    let (spec_dir, workspace) = (c.mounts[0].source.clone(), profile.workspace);
     let spec_file = spec_dir.join("spec.json");
     assert_eq!(std::fs::metadata(&spec_file).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0), 0o400);
     let given: Value =
@@ -1447,11 +1478,12 @@ async fn a_build_that_breaks_a_limit_ends_with_the_reason() {
     assert_eq!((v.report.exit_code, v.report.last_exit), (Some(137), Some(LastExit::Oom)));
     assert!(v.message.unwrap_or_default().starts_with("build_out_of_memory: "));
 
-    // Disk: the workspace is measured while the build runs.
+    // Disk: the sandbox refuses what does not fit. Should it not, the workspace is measured while the build runs.
     s.desired.send_replace(Some(desired(3, &build_spec(json!({})))));
     let v = until(&s, "generation 3", |v| v.phase == Phase::Running && v.generation == 3).await;
     let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
-    std::fs::write(c.mounts[1].source.join("layer.tar"), vec![7u8; 68 * 1024 * 1024]).unwrap_or_else(|e| panic!("{e}"));
+    let workspace = c.builder.map(|b| b.workspace).unwrap_or_default();
+    std::fs::write(workspace.join("layer.tar"), vec![7u8; 76 * 1024 * 1024]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(build_of(&v).failure, None);
     let v = within(&s, "disk", Duration::from_secs(60), |v| v.phase == Phase::Stopped).await;
     let report = build_of(&v);
@@ -1480,4 +1512,213 @@ async fn a_build_that_breaks_a_limit_ends_with_the_reason() {
     let v = until(&s, "silent failure", |v| v.phase == Phase::Stopped).await;
     assert_eq!(build_of(&v).failure, Some(BuildFailure::BuildFailed));
     assert_eq!(build_of(&v).failure_detail.as_deref(), Some("the builder exited with code 1"));
+}
+
+/// A build without an address for what it leaves behind.
+fn brought_by_the_agent() -> ContainerSpec {
+    build_spec(json!({ "artifacts_url": null }))
+}
+
+const DONE: &str =
+    r#"{"phase":"done","current_service":null,"services":[{"name":"web","state":"succeeded"}],"failure":null}"#;
+
+impl World {
+    /// Where the builder of this build has its files.
+    fn build_dir(&self) -> std::path::PathBuf {
+        let (_, c) = self.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
+        c.mounts[0].source.clone()
+    }
+
+    /// The builder leaves something behind and says that it is done.
+    fn builder_is_done(&self) {
+        let dir = self.build_dir();
+        std::fs::write(dir.join("artifacts.tar.zst"), "what it leaves behind").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("status.json"), DONE).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn asked(&self) -> usize {
+        self.artifacts.asked.load(Ordering::SeqCst)
+    }
+
+    fn brought(&self) -> Vec<(String, Vec<u8>)> {
+        self.artifacts.taken.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_is_done_once_the_control_plane_has_what_it_leaves_behind() {
+    use oxarium_node::app::build::BuildPhase;
+    let w = World::plain();
+    let address = Ipv4Addr::new(10, 96, 7, 43);
+    w.artifacts.away.store(true, Ordering::SeqCst);
+    let s = w.start(BUILD_ID, address, 1, &brought_by_the_agent());
+    let cid = container_id(&running(&s).await);
+
+    // The control plane is away for a while: the build is not done yet, and that it has ended is not said either.
+    w.builder_is_done();
+    let v = until(&s, "pushing", |v| build_of(v).phase == Some(BuildPhase::Pushing)).await;
+    assert_eq!(build_of(&v).services[0].name, "web");
+    w.exit(&cid, 0);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let v = view(&s);
+    assert_eq!((v.phase, build_of(&v).phase), (Phase::Running, Some(BuildPhase::Pushing)));
+    let asked = w.asked();
+    assert!((4..=12).contains(&asked), "asked {asked} times within a minute");
+
+    // It is back, and first has no room for it.
+    let busy = ApiError::Http { status: 503, code: None, retry_after: Some(Duration::from_secs(40)) };
+    w.artifacts.answers.lock().unwrap_or_else(|p| p.into_inner()).push_back(busy);
+    w.artifacts.away.store(false, Ordering::SeqCst);
+    eventually("asked again", MINUTES, || (w.asked() == asked + 1).then_some(())).await;
+    let told = tokio::time::Instant::now();
+    let v = within(&s, "done", Duration::from_secs(120), |v| v.phase == Phase::Stopped).await;
+    assert!(told.elapsed() >= Duration::from_secs(38), "it has said when: {:?}", told.elapsed());
+    assert_eq!((build_of(&v).phase, build_of(&v).failure), (Some(BuildPhase::Done), None));
+    assert_eq!((v.state, v.report.exit_code, v.message.clone()), (InstanceState::Stopped, Some(0), None));
+    let id = "0193aaaa-bbbb-7ccc-8ddd-000000000003".to_owned();
+    assert_eq!(w.brought(), [(id, b"what it leaves behind".to_vec())]);
+
+    // Once is enough, also for the next agent.
+    s.task.abort();
+    let s = w.adopt(BUILD_ID, address, 1, &brought_by_the_agent()).await;
+    let v = until(&s, "stopped again", |v| v.phase == Phase::Stopped).await;
+    assert_eq!(build_of(&v).phase, Some(BuildPhase::Done));
+    assert_eq!(w.brought().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_agent_brings_what_a_build_has_left_behind_in_the_meantime() {
+    use oxarium_node::app::build::BuildPhase;
+    let w = World::plain();
+    let address = Ipv4Addr::new(10, 96, 7, 44);
+    let s = w.start(BUILD_ID, address, 1, &brought_by_the_agent());
+    let cid = container_id(&running(&s).await);
+    s.task.abort();
+    w.builder_is_done();
+    w.exit(&cid, 0);
+    assert_eq!(w.asked(), 0);
+
+    // The new one says from its first word on how far the build is: one that says nothing has not got its source.
+    w.artifacts.away.store(true, Ordering::SeqCst);
+    let s = w.adopt(BUILD_ID, address, 1, &brought_by_the_agent()).await;
+    let first = until(&s, "the first word", |v| v.phase == Phase::Running).await;
+    assert_eq!(build_of(&first).phase, Some(BuildPhase::Pushing));
+    w.artifacts.away.store(false, Ordering::SeqCst);
+    let v = within(&s, "done", Duration::from_secs(60), |v| v.phase == Phase::Stopped).await;
+    assert_eq!((build_of(&v).phase, build_of(&v).failure), (Some(BuildPhase::Done), None));
+    assert_eq!(w.brought().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_control_plane_does_not_take_ends_the_build() {
+    use oxarium_node::app::build::BuildFailure;
+    let w = World::plain();
+    let address = Ipv4Addr::new(10, 96, 7, 45);
+    let s = w.start(BUILD_ID, address, 1, &brought_by_the_agent());
+    let next = async |generation: u64| {
+        s.desired.send_replace(Some(desired(generation, &brought_by_the_agent())));
+        until(&s, "the next build", |v| v.phase == Phase::Running && v.generation == generation).await
+    };
+    running(&s).await;
+
+    // A plain no.
+    let no = ApiError::Http { status: 404, code: Some("not_found".to_owned()), retry_after: None };
+    w.artifacts.answers.lock().unwrap_or_else(|p| p.into_inner()).push_back(no);
+    w.builder_is_done();
+    let v = until(&s, "refused", |v| v.phase == Phase::Stopped).await;
+    assert_eq!((build_of(&v).failure, w.asked()), (Some(BuildFailure::BuildFailed), 1));
+    let detail = build_of(&v).failure_detail.unwrap_or_default();
+    assert_eq!(detail, "the control plane did not take what the build left behind: HTTP 404 (not_found)");
+
+    // Nothing there although the builder is done: its image is another one than this agent's.
+    next(2).await;
+    std::fs::write(w.build_dir().join("status.json"), DONE).unwrap_or_else(|e| panic!("{e}"));
+    let v = until(&s, "nothing there", |v| v.phase == Phase::Stopped).await;
+    assert_eq!((build_of(&v).failure, w.asked()), (Some(BuildFailure::BuildFailed), 1));
+    let detail = build_of(&v).failure_detail.unwrap_or_default();
+    assert!(detail.starts_with("what the build left behind cannot be read: "), "{detail}");
+
+    // One that has failed leaves nothing behind that anybody needs.
+    let cid = container_id(&next(3).await);
+    let failed = r#"{"phase":"done","failure":"build_failed","failure_detail":"a step has failed"}"#;
+    std::fs::write(w.build_dir().join("artifacts.tar.zst"), "half").unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(w.build_dir().join("status.json"), failed).unwrap_or_else(|e| panic!("{e}"));
+    w.exit(&cid, 1);
+    let v = until(&s, "failed", |v| v.phase == Phase::Stopped).await;
+    assert_eq!(build_of(&v).failure_detail.as_deref(), Some("a step has failed"));
+    assert_eq!((w.asked(), w.brought().len()), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_that_is_done_does_not_fail_with_its_layer_cache() {
+    use oxarium_node::app::build::BuildPhase;
+    let w = World::plain();
+    for (nth, spec) in [brought_by_the_agent(), build_spec(json!({}))].iter().enumerate() {
+        let s = w.start(BUILD_ID, Ipv4Addr::new(10, 96, 7, 46), nth as u64 + 1, spec);
+        let v = until(&s, "running", |v| v.phase == Phase::Running && v.generation == nth as u64 + 1).await;
+        let cid = container_id(&v);
+        w.builder_is_done();
+        until(&s, "done", |v| build_of(v).phase == Some(BuildPhase::Done)).await;
+        // The images are pushed. The export of the cache needs more memory than there is.
+        std::fs::write(w.cgroup(&cid).join("memory.events"), "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        w.exit(&cid, 137);
+        let v = until(&s, "stopped", |v| v.phase == Phase::Stopped).await;
+        assert_eq!((build_of(&v).phase, build_of(&v).failure), (Some(BuildPhase::Done), None));
+        assert_eq!((v.report.last_exit, v.message), (Some(LastExit::Oom), None), "what happened is still said");
+        s.desired.send_replace(None);
+        until(&s, "gone", |v| v.phase == Phase::Gone).await;
+    }
+    assert_eq!(w.brought().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_that_did_not_start_begins_with_a_workspace_that_nobody_has_used() {
+    let w = World::plain();
+    w.runtime.refuse_starts(1);
+    let s = w.start(BUILD_ID, Ipv4Addr::new(10, 96, 7, 48), 1, &build_spec(json!({})));
+    let v = until(&s, "the start that fails", |v| v.phase == Phase::Failed).await;
+    assert!(v.message.unwrap_or_default().starts_with("start failed: "));
+    // As a sandbox that has died on its way leaves it.
+    let workspace = w.ctx.build_dir.join(BUILD_ID);
+    std::fs::write(workspace.join(".gvisor.filestore.x"), "of the first one").unwrap_or_else(|e| panic!("{e}"));
+    running(&s).await;
+    assert_eq!(std::fs::read_dir(&workspace).map(Iterator::count).unwrap_or(9), 0);
+    assert_eq!(w.runtime.container(BUILD_ID).map(|(_, c)| c.starts), Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_goes_on_when_what_opened_its_repository_is_left_out() {
+    let w = World::plain();
+    let source = |token: Value| {
+        json!({ "source": { "type": "git", "clone_url": "https://git.example.com/a/b.git", "username": "ayu",
+                            "token": token } })
+    };
+    let push = json!({ "registry": "registry.example.com", "repository_prefix": "registry.example.com/p",
+                       "username": "oxa-build", "token": "the-next-push-token-6612" });
+    let s = w.start(BUILD_ID, Ipv4Addr::new(10, 96, 7, 47), 1, &build_spec(source(json!("what-opens-it-9041"))));
+    let v = running(&s).await;
+    let given = std::fs::read_to_string(w.build_dir().join("spec.json")).unwrap_or_default();
+    assert!(given.contains("what-opens-it-9041"));
+
+    // The control plane leaves it out once the source is there, and the push token is a new one with every answer.
+    let mut later = source(json!(null));
+    later["push"] = push;
+    s.desired.send_replace(Some(desired(1, &build_spec(later))));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let after = view(&s);
+    assert_eq!((after.phase, container_id(&after)), (Phase::Running, container_id(&v)));
+    assert_eq!(w.runtime.container(BUILD_ID).map(|(_, c)| c.starts), Some(1));
+    let still = std::fs::read_to_string(w.build_dir().join("spec.json")).unwrap_or_default();
+    assert_eq!(still, given, "the builder has read it");
+
+    // What the build says is still searched for the values it was started with.
+    let sent = data_encoding::BASE64.encode(b"ayu:what-opens-it-9041");
+    let told = json!({ "phase": "building", "source": { "branch": "main", "message": "it is what-opens-it-9041" },
+                       "failure": "build_failed", "failure_detail": format!("{sent} {PUSH_TOKEN}") });
+    std::fs::write(w.build_dir().join("status.json"), told.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    let v = until(&s, "status", |v| build_of(v).source.is_some()).await;
+    let source = build_of(&v).source.unwrap_or_default();
+    assert_eq!(source.message.as_deref(), Some("it is <redacted>"));
+    assert_eq!(build_of(&v).failure_detail.as_deref(), Some("<redacted> <redacted>"));
 }

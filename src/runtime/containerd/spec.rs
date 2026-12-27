@@ -5,7 +5,9 @@
 //! a seccomp profile that denies kernel-surface syscalls (module loading,
 //! mounts, namespaces, bpf, perf, keyrings, io_uring, user namespaces), no
 //! swap, cgroup limits from `resources`, a pids limit, and the network
-//! namespace prepared by the network driver.
+//! namespace prepared by the network driver. A build has a profile of its own
+//! ([`BuilderProfile`](crate::runtime::BuilderProfile)): it is the root of a
+//! gVisor sandbox, and what it may do there is no right on the node.
 
 use std::path::Path;
 
@@ -35,6 +37,11 @@ const CAPABILITIES: &[&str] = &[
     "CAP_KILL",
     "CAP_AUDIT_WRITE",
 ];
+
+/// What a builder has besides: BuildKit mounts the layers, and runc makes the containers of the steps. Those get what a
+/// container has by default, the raw sockets of a `ping` among it.
+const BUILDER_CAPABILITIES: &[&str] =
+    &["CAP_DAC_READ_SEARCH", "CAP_NET_ADMIN", "CAP_NET_RAW", "CAP_SYS_ADMIN", "CAP_SYS_PTRACE", "CAP_SYS_RESOURCE"];
 
 const MASKED_PATHS: &[&str] = &[
     "/proc/acpi",
@@ -284,11 +291,12 @@ pub fn build(
     };
     let etc = |name: &str| request.etc_dir.join(name).to_string_lossy().into_owned();
     let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
-    let capabilities: &[&str] = if request.locked_down { &[] } else { CAPABILITIES };
+    let capabilities = match &request.builder {
+        _ if request.locked_down => Vec::new(),
+        Some(_) => [CAPABILITIES, BUILDER_CAPABILITIES].concat(),
+        None => CAPABILITIES.to_vec(),
+    };
     let ambient = ambient_capabilities(request);
-    // A builder holds no capability itself; the bounding set stays so that
-    // the setuid helpers of its user namespace (newuidmap) work.
-    let held: &[&str] = if request.builder.is_some() { &[] } else { capabilities };
 
     let mut mounts = vec![
         json!({ "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] }),
@@ -307,17 +315,20 @@ pub fn build(
         mounts.push(json!({ "destination": "/run", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "noexec", "mode=755", "size=1024k"] }));
     }
     for m in &request.mounts {
-        let mut options = vec!["rbind", "nosuid", "nodev"];
-        if request.builder.is_none() {
-            // Build steps run from the workspace.
-            options.push("noexec");
-        }
-        options.push(if m.read_only { "ro" } else { "rw" });
         mounts.push(json!({
             "destination": m.destination,
             "type": "bind",
             "source": m.source.to_string_lossy(),
-            "options": options
+            "options": ["rbind", "nosuid", "nodev", "noexec", if m.read_only { "ro" } else { "rw" }]
+        }));
+    }
+    if let Some(profile) = &request.builder {
+        // The steps run from it, and what they install may be setuid or a device: all of it stays in the sandbox.
+        mounts.push(json!({
+            "destination": crate::app::build::WORKSPACE_MOUNT,
+            "type": "bind",
+            "source": profile.workspace.to_string_lossy(),
+            "options": ["rbind", "rw"]
         }));
     }
     for VolumeMount { directory, volume } in &request.volumes {
@@ -372,10 +383,24 @@ pub fn build(
     // container this is; without the annotation the workload gets a pipe
     // nobody reads and dies at its first write (EPIPE). Each instance is a
     // sandbox of its own, which is what `sandbox` means to the shim.
-    let annotations = match spec.sandbox {
+    let mut annotations = match spec.sandbox {
         crate::validate::Sandbox::Gvisor => json!({ "io.kubernetes.cri.container-type": "sandbox" }),
         crate::validate::Sandbox::Runc => json!({}),
     };
+    if let Some(profile) = &request.builder {
+        // The sandbox keeps a file system of its own in the workspace's folder, in one file, and `size` is its limit.
+        // The folder itself would be asked of the node for every file: several times slower for the many small ones of
+        // a build, and it refuses the extended attributes (`trusted.overlay.*`, capabilities) that layers need.
+        let hints = [
+            ("source", profile.workspace.to_string_lossy().into_owned()),
+            ("type", "tmpfs".to_owned()),
+            ("share", "container".to_owned()),
+            ("options", format!("mode=0700,uid=0,gid=0,size={}", profile.workspace_bytes)),
+        ];
+        for (name, value) in hints {
+            annotations[format!("dev.gvisor.spec.mount.workspace.{name}")] = json!(value);
+        }
+    }
 
     let mut resources = json!({
         "devices": [ { "allow": false, "access": "rwm" } ],
@@ -385,9 +410,15 @@ pub fn build(
         "pids": { "limit": request.pids_limit }
     });
     if let Some(profile) = &request.builder {
-        // An OOM ends the whole build, never one process of it.
-        resources["unified"] =
-            json!({ "memory.oom.group": "1", "cpu.weight": profile.cpu_weight.clamp(1, 10_000).to_string() });
+        resources["unified"] = json!({
+            // An OOM ends the whole build, never one process of it.
+            "memory.oom.group": "1",
+            // The pages of the workspace's file count as the build's memory until they are on the disk. A build that
+            // writes much at once fills its limit with them, and the kernel would end it although nothing is missing:
+            // from here on it makes the writer wait for the disk instead.
+            "memory.high": (memory - memory / 16).to_string(),
+            "cpu.weight": profile.cpu_weight.clamp(1, 10_000).to_string()
+        });
     } else if request.kind == crate::runtime::WorkloadKind::App {
         // An app (a service, a cron or one-off run) ends as a whole at an OOM:
         // a sandbox that lost one process (its gofer) is only half alive. A
@@ -408,12 +439,13 @@ pub fn build(
             "cwd": cwd,
             "capabilities": {
                 "bounding": capabilities,
-                "effective": held,
-                "permitted": held,
+                "effective": capabilities,
+                "permitted": capabilities,
                 "inheritable": ambient,
                 "ambient": ambient
             },
             "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
+            // A step of a build may use `sudo`.
             "noNewPrivileges": request.builder.is_none(),
             "oomScoreAdj": oom_score_adj(request)
         },
@@ -433,8 +465,7 @@ pub fn build(
     if request.builder.is_some()
         && let Some(linux) = spec["linux"].as_object_mut()
     {
-        // BuildKit rootless needs user namespaces and mounts inside them:
-        // no seccomp filter (and no AppArmor profile is ever set).
+        // It mounts and makes namespaces, which the filter forbids. gVisor answers those calls itself.
         linux.remove("seccomp");
     }
     Ok(spec)
@@ -758,30 +789,48 @@ mod tests {
         assert!(!namespaces.iter().any(|n| n["type"] == "network"));
         assert_eq!(spec.pointer("/linux/sysctl"), Some(&json!({})));
 
-        // A build: the unprivileged user of BuildKit rootless may create
-        // user namespaces (no seccomp filter, setuid helpers work), holds no
-        // capability, runs from its workspace; the OOM killer takes the
-        // whole cgroup, and the CPU weight is the one of the spec.
+        // A build: the root of its sandbox mounts layers and makes the
+        // containers of the steps (no seccomp filter, setuid helpers work);
+        // the workspace is the sandbox's own and has a limit; the OOM killer
+        // takes the whole cgroup, and the CPU weight is the one of the spec.
         let mut builder = request.clone();
-        builder.builder = Some(crate::runtime::BuilderProfile { cpu_weight: 10 });
+        builder.spec.sandbox = Sandbox::Gvisor;
+        builder.builder = Some(crate::runtime::BuilderProfile {
+            cpu_weight: 10,
+            workspace: PathBuf::from("/var/lib/oxarium-node/builds/x"),
+            workspace_bytes: 2 << 30,
+        });
         builder.pids_limit = 512;
         builder.mounts.push(crate::runtime::BindMount {
-            source: PathBuf::from("/var/lib/oxarium-node/builds/x"),
-            destination: "/workspace".into(),
+            source: PathBuf::from("/run/oxarium-node/build/x"),
+            destination: "/run/oxarium/build".into(),
             read_only: false,
         });
-        let spec = build(&builder, &image(), &ProcessIdentity::new(1000, 1000), "/oxarium/x")
-            .unwrap_or_else(|e| panic!("{e}"));
+        let spec =
+            build(&builder, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(spec.pointer("/linux/seccomp"), None);
         assert_eq!(spec.pointer("/process/noNewPrivileges"), Some(&json!(false)));
-        assert_eq!(spec.pointer("/process/user/uid"), Some(&json!(1000)));
-        for set in ["effective", "permitted", "inheritable", "ambient"] {
+        assert_eq!(spec.pointer("/process/user/uid"), Some(&json!(0)));
+        for set in ["bounding", "effective", "permitted"] {
+            let held = spec.pointer(&format!("/process/capabilities/{set}")).cloned().unwrap_or_default();
+            assert_eq!(held, json!([CAPABILITIES, BUILDER_CAPABILITIES].concat()), "{set}");
+        }
+        for set in ["inheritable", "ambient"] {
             assert_eq!(spec.pointer(&format!("/process/capabilities/{set}")), Some(&json!([])), "{set}");
         }
-        assert_eq!(spec.pointer("/process/capabilities/bounding"), Some(&json!(CAPABILITIES)));
+        assert_eq!(
+            spec.pointer("/annotations"),
+            Some(&json!({
+                "io.kubernetes.cri.container-type": "sandbox",
+                "dev.gvisor.spec.mount.workspace.source": "/var/lib/oxarium-node/builds/x",
+                "dev.gvisor.spec.mount.workspace.type": "tmpfs",
+                "dev.gvisor.spec.mount.workspace.share": "container",
+                "dev.gvisor.spec.mount.workspace.options": "mode=0700,uid=0,gid=0,size=2147483648"
+            }))
+        );
         assert_eq!(
             spec.pointer("/linux/resources/unified"),
-            Some(&json!({ "memory.oom.group": "1", "cpu.weight": "10" }))
+            Some(&json!({ "memory.oom.group": "1", "memory.high": (60u64 << 20).to_string(), "cpu.weight": "10" }))
         );
         assert_eq!(
             spec.pointer("/linux/resources/memory"),
@@ -791,12 +840,15 @@ mod tests {
         assert_eq!(spec.pointer("/linux/resources/cpu/quota"), Some(&json!(25_000)));
         assert!(spec.pointer("/linux/maskedPaths").is_some_and(|m| m.as_array().is_some_and(|m| !m.is_empty())));
         let mounts = spec.pointer("/mounts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let workspace = mounts.iter().find(|m| m["destination"] == "/workspace").cloned().unwrap_or_default();
-        assert_eq!(workspace["options"], json!(["rbind", "nosuid", "nodev", "rw"]));
-        // Every other container keeps the filter and has no `unified` keys.
+        let at = |path: &str| mounts.iter().find(|m| m["destination"] == path).cloned().unwrap_or_default();
+        assert_eq!(at("/workspace")["source"], "/var/lib/oxarium-node/builds/x", "as in the annotation");
+        assert_eq!(at("/workspace")["options"], json!(["rbind", "rw"]));
+        assert_eq!(at("/run/oxarium/build")["options"], json!(["rbind", "nosuid", "nodev", "noexec", "rw"]));
+        // Every other container keeps the filter and has neither annotations nor `unified` keys.
         let plain =
             build(&request, &image(), &ProcessIdentity::new(0, 0), "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
         assert!(plain.pointer("/linux/seccomp").is_some() && plain.pointer("/linux/resources/unified").is_none());
+        assert_eq!(plain.pointer("/annotations"), Some(&json!({})));
         // An app ends as a whole at an OOM.
         let mut app = request.clone();
         app.kind = crate::runtime::WorkloadKind::App;
@@ -927,7 +979,8 @@ mod tests {
             assert_eq!(super::super::OomRules::of(request.kind, &stored).score_adj, Some(expected));
         };
         place(&request, 500);
-        (request.builder, request.repeatable) = (Some(BuilderProfile { cpu_weight: 10 }), true);
+        let profile = BuilderProfile { cpu_weight: 10, workspace: "/var/lib/x".into(), workspace_bytes: 1 << 30 };
+        (request.builder, request.repeatable) = (Some(profile), true);
         place(&request, 700);
         (request.builder, request.kind) = (None, WorkloadKind::Postgres);
         place(&request, 700);

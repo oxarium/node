@@ -1,9 +1,10 @@
 //! The desired state on disk (`desired.json`), by which a server goes on without its control
 //! plane. It is the document as it came, but for two things. What the files of apps hold
-//! (`spec.files[].content`) is sealed with a key made from the node's own, so that a copy of this
-//! file alone does not tell it. And two kinds of operations are not in it, because they carry secrets
-//! and none begins without the control plane: those on the disks of apps (the keys to an app's
-//! backups) and the commands to run in containers (what they are given to read).
+//! (`spec.files[].content`) and what opens the repository of a build (`spec.source.token`,
+//! `spec.source.ssh.private_key`) is sealed with a key made from the node's own, so that a copy of
+//! this file alone does not tell it. And two kinds of operations are not in it, because they carry
+//! secrets and none begins without the control plane: those on the disks of apps (the keys to an
+//! app's backups) and the commands to run in containers (what they are given to read).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -24,6 +25,10 @@ const MAX_BYTES: u64 = 2 * MAX_STATE as u64;
 const SEALED: &str = "sealed:";
 /// How the kinds of the operations begin that are not kept.
 const NOT_KEPT: [&str; 2] = ["disks.", crate::exec::order::KIND];
+/// What an instance has that holds something to seal.
+const SEALED_IN: [&str; 2] = ["\"files\"", "\"clone_url\""];
+/// Of a build. They are text, while a file comes as base64.
+const SEALED_TEXTS: [&str; 2] = ["/spec/source/token", "/spec/source/ssh/private_key"];
 
 pub struct Kept {
     state: StateDir,
@@ -41,12 +46,19 @@ impl Kept {
     pub fn read(&self) -> io::Result<Vec<u8>> {
         let document = self.state.read_limited(&self.state.desired_path(), MAX_BYTES)?;
         // One that this key does not open stays as it is, and its instance is refused.
-        let opened = change(&document, |content| Ok(self.open(content)))?;
+        let opened = change(&document, |content, is_text| {
+            let opened = self.open(content);
+            let text = |opened: String| String::from_utf8(BASE64.decode(opened.as_bytes()).ok()?).ok();
+            Ok(if is_text { opened.and_then(text) } else { opened })
+        })?;
         Ok(opened.unwrap_or(document))
     }
 
     pub fn write(&self, document: &[u8]) -> io::Result<()> {
-        let sealed = change(document, |content| self.seal(content).map(Some))?;
+        let sealed = change(document, |content, is_text| {
+            let sealed = if is_text { self.seal(&BASE64.encode(content.as_bytes())) } else { self.seal(content) };
+            sealed.map(Some)
+        })?;
         write_atomic(&self.state.desired_path(), sealed.as_deref().unwrap_or(document))
     }
 
@@ -71,14 +83,14 @@ impl Kept {
     }
 }
 
-/// The document with the content of its files put through `with` (`None`: as it is), and without the
-/// operations that are not kept. `None`: it has neither. Only instances with files are looked into;
-/// the rest is long, and stays as it is.
-fn change(document: &[u8], with: impl Fn(&str) -> io::Result<Option<String>>) -> io::Result<Option<Vec<u8>>> {
-    const FILES: &str = "\"files\"";
+/// The document with what is to be sealed put through `with` (`None`: as it is; `true`: it is text), and
+/// without the operations that are not kept. `None`: it has neither. Only instances that have something
+/// to seal are looked into; the rest is long, and stays as it is.
+fn change(document: &[u8], with: impl Fn(&str, bool) -> io::Result<Option<String>>) -> io::Result<Option<Vec<u8>>> {
+    let has_sealed = |text: &str| SEALED_IN.iter().any(|name| text.contains(name));
     let not_kept = |text: &str| NOT_KEPT.iter().any(|kind| text.contains(&format!("\"{kind}")));
     let text = std::str::from_utf8(document).map_err(io::Error::other)?;
-    if !text.contains(FILES) && !not_kept(text) {
+    if !has_sealed(text) && !not_kept(text) {
         return Ok(None);
     }
     let top: BTreeMap<String, &RawValue> = serde_json::from_str(text)?;
@@ -106,7 +118,7 @@ fn change(document: &[u8], with: impl Fn(&str) -> io::Result<Option<String>>) ->
             if i > 0 {
                 out.push(b',');
             }
-            if !entry.get().contains(FILES) {
+            if !has_sealed(entry.get()) {
                 out.extend_from_slice(entry.get().as_bytes());
                 continue;
             }
@@ -114,7 +126,14 @@ fn change(document: &[u8], with: impl Fn(&str) -> io::Result<Option<String>>) ->
             let files = entry.pointer_mut("/spec/files").and_then(Value::as_array_mut);
             for file in files.into_iter().flatten() {
                 if let Some(Value::String(content)) = file.get_mut("content")
-                    && let Some(changed) = with(content)?
+                    && let Some(changed) = with(content, false)?
+                {
+                    *content = changed;
+                }
+            }
+            for place in SEALED_TEXTS {
+                if let Some(Value::String(content)) = entry.pointer_mut(place)
+                    && let Some(changed) = with(content, true)?
                 {
                     *content = changed;
                 }
@@ -173,6 +192,28 @@ mod tests {
         // The same content twice does not look the same.
         ok(kept.write(&first));
         assert_ne!(on_disk(&kept), disk);
+    }
+
+    #[test]
+    fn what_opens_a_repository_is_sealed_on_disk_and_comes_back() {
+        let dir = ok(tempfile::tempdir());
+        let kept = kept(&dir, "the node's key");
+        let build = |id: &str, source: Value| json!({ "id": id, "kind": "build", "spec": { "source": source } });
+        let state = json!({ "generation": 7, "instances": [
+            build("a", json!({ "clone_url": "https://git.example.com/a.git", "username": "ayu", "token": "hunter2 ü" })),
+            build("b", json!({ "clone_url": "ssh://git@git.example.com/b.git",
+                               "ssh": { "private_key": "-----BEGIN\nhunter2\n", "host_keys": null } })),
+            build("c", json!({ "clone_url": "https://git.example.com/c.git", "token": null })),
+        ] });
+        ok(kept.write(&ok(serde_json::to_vec(&state))));
+        let disk = on_disk(&kept);
+        assert!(!disk.contains("hunter2") && !disk.contains("BEGIN"), "{disk}");
+        // Who it is stays readable, and what is not there too.
+        assert!(disk.contains("ayu") && disk.contains("git.example.com/c.git"), "{disk}");
+        assert_eq!(ok(serde_json::from_slice::<Value>(&ok(kept.read()))), state);
+        // As an agent before this one has left it.
+        ok(write_atomic(&kept.state.desired_path(), &ok(serde_json::to_vec(&state))));
+        assert_eq!(ok(serde_json::from_slice::<Value>(&ok(kept.read()))), state);
     }
 
     #[test]

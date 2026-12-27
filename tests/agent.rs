@@ -298,7 +298,7 @@ async fn invalid_instances_are_isolated_and_gvisor_is_never_downgraded() {
     let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
     let config = node_config(&tmp.path().join("n"));
     let node = join_node(&cp, &config).await;
-    let runtime = Arc::new(FakeRuntime::default());
+    let runtime = Arc::new(FakeRuntime::without_gvisor());
     let network = Arc::new(FakeNetwork::default());
     let agent = start_agent(&config, &runtime, &network);
 
@@ -1337,7 +1337,7 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
         json!({ "phase": null, "current_service": null, "services": [], "failure": null, "failure_detail": null })
     );
     let (build_cid, build_container) = runtime.container(building).unwrap_or_else(|| panic!("no build container"));
-    assert_eq!((build_container.user, build_container.pids_limit), (Some((1000, 1000)), 512));
+    assert_eq!((build_container.user, build_container.pids_limit), (Some((0, 0)), 512));
     assert!(build_container.builder.is_some());
     std::fs::write(
         build_container.mounts[0].source.join("status.json"),
@@ -1449,6 +1449,55 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
             assert!(name.ends_with("/spec.json") || !text.contains(secret), "{name} contains a build secret");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_build_leaves_behind_is_there_before_the_build_is_done() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let agent = start_agent(&config, &runtime, &Arc::new(FakeNetwork::default()));
+    let build =
+        |n: u8| (format!("0193ffff-0000-7000-8000-0000000000b{n}"), format!("0193dddd-0000-7000-8000-0000000000d{n}"));
+    let instance = |n: u8| {
+        let (id, deployment) = build(n);
+        json!({ "id": id, "generation": 1, "kind": "build", "desired_state": "running", "spec": {
+            "image": app_image('c'), "deployment_id": deployment,
+            "source": { "type": "git", "clone_url": "https://git.example.com/ayu/app.git" },
+            "services": [], "build_env": {},
+            "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p",
+                      "username": "oxa-build", "token": "push-token" },
+            "cache": true, "static_base": null, "max_image_bytes": 1_073_741_824u64,
+            "resources": { "cpu_millis": 1000, "memory_bytes": 402_653_184u64, "disk_bytes": 2_147_483_648u64, "pids": 512 },
+            "weights": { "cpu": 10, "io": 10 }, "timeout_s": 900 } })
+    };
+    // Its builder leaves this much behind and ends well.
+    let leaves = async |n: u8, bytes: usize| {
+        let (id, _) = build(n);
+        let (container, spec) = eventually("the builder runs", WAIT, || runtime.container(&id)).await;
+        let dir = &spec.mounts[0].source;
+        std::fs::write(dir.join("artifacts.tar.zst"), vec![n; bytes]).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("status.json"), r#"{"phase":"done"}"#).unwrap_or_else(|e| panic!("{e}"));
+        runtime.crash(&container, 0);
+        let ended = || reported_instance(&cp, &node, &id).filter(|i| i["state"] == "stopped");
+        eventually("the end of the build", WAIT, ended).await["build"].clone()
+    };
+
+    // As much as there may be. The control plane is busy at first.
+    cp.refuse_artifacts(&[503, 502]);
+    cp.set_instances(&node, vec![instance(1)]);
+    let report = leaves(1, 2 << 20).await;
+    assert_eq!((&report["phase"], &report["failure"]), (&json!("done"), &Value::Null), "{report}");
+    assert_eq!(cp.artifacts(&build(1).1).map(|there| (there.len(), there[0])), Some((2 << 20, 1)));
+
+    // One byte more is not even sent.
+    cp.set_instances(&node, vec![instance(2)]);
+    let report = leaves(2, (2 << 20) + 1).await;
+    assert_eq!(report["failure"], "build_failed", "{report}");
+    assert_eq!(cp.artifacts(&build(2).1), None);
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
 /// Regular files under `dir` (no symlinks followed).

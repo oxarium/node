@@ -14,7 +14,9 @@
 //! - what ends at once says its own exit code, and a command that is not there
 //!   is told at once;
 //! - a health command that runsc starts for the agent sees and says the same as
-//!   one that containerd starts, and nothing stays of it.
+//!   one that containerd starts, and nothing stays of it;
+//! - a build has a workspace of its own, on the disk and with a limit, that keeps
+//!   what the layers of an image need.
 //!
 //! And what the agent asks of this containerd: all containers are listed,
 //! however long their specs are together.
@@ -25,7 +27,7 @@
 //! the installer pins.
 
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -227,6 +229,15 @@ impl Sandbox {
     }
 }
 
+/// Gives it the profile of a build that has its workspace in `dir`. Returns where that is.
+fn as_a_build(request: &mut CreateRequest, dir: &Path, workspace_bytes: u64) -> PathBuf {
+    let workspace = dir.join("workspace");
+    ok(std::fs::create_dir_all(&workspace), "workspace");
+    request.builder = Some(BuilderProfile { cpu_weight: 10, workspace: workspace.clone(), workspace_bytes });
+    (request.user, request.repeatable) = (Some((0, 0)), true);
+    workspace
+}
+
 fn score(pid: u32) -> Option<i32> {
     std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).ok()?.trim().parse().ok()
 }
@@ -287,6 +298,7 @@ async fn a_sandbox_holds_to_its_spec_at_an_oom() {
 #[ignore = "needs root, cgroup v2, containerd, runc and runsc: CI runs it as root"]
 async fn each_kind_of_container_has_its_place_when_memory_runs_out() {
     let app = Sandbox::start("places", SLEEP, 128 * MIB).await;
+    let of_the_build = Netns::new("oxa-gvisor-places-build");
     let mut all = vec![(500, app.id.clone())];
     for n in 0..4u8 {
         let mut request = app.request.clone();
@@ -294,7 +306,10 @@ async fn each_kind_of_container_has_its_place_when_memory_runs_out() {
         request.spec.sandbox = validate::Sandbox::Runc;
         let score = match n {
             0 => {
-                (request.builder, request.repeatable) = (Some(BuilderProfile { cpu_weight: 10 }), true);
+                request.spec.sandbox = validate::Sandbox::Gvisor;
+                let netns_path = of_the_build.path();
+                request.network = WorkloadNetwork::Bridge { address: Ipv4Addr::new(10, 251, 0, 3), netns_path };
+                as_a_build(&mut request, app.dir.path(), 64 * MIB);
                 700
             }
             // A database, and a copy of one to look at its backup.
@@ -362,6 +377,110 @@ async fn each_kind_of_container_has_its_place_when_memory_runs_out() {
         ok(app.runtime.remove(id, Duration::from_secs(1)).await, "remove");
     }
     app.remove().await;
+}
+
+/// What BuildKit does with a workspace. It says at the end what has worked.
+const LAYERS: &str = r##"
+import json, os, stat, struct, subprocess, time
+os.chdir("/workspace")
+said = {"before": os.listdir("."), "owner": [os.stat(".").st_uid, oct(os.stat(".").st_mode & 0o7777)]}
+def attempt(name, what):
+    try:
+        said[name] = what() or "ok"
+    except OSError as e:
+        said[name] = os.strerror(e.errno)
+def program():
+    with open("program", "wb") as f:
+        f.write(b"#!/bin/sh\necho ran\n")
+    os.chmod("program", 0o4755)
+    # cap_net_bind_service=ep, as `setcap` writes it.
+    os.setxattr("program", "security.capability", struct.pack("<IIIII", 0x02000001, 1 << 10, 0, 0, 0))
+    assert os.getxattr("program", "security.capability")[4:8] == struct.pack("<I", 1 << 10)
+    assert os.stat("program").st_mode & stat.S_ISUID
+    return subprocess.run(["./program"], capture_output=True, text=True).stdout.strip()
+def opaque():
+    os.mkdir("layer")
+    os.setxattr("layer", "trusted.overlay.opaque", b"y")
+    return os.getxattr("layer", "trusted.overlay.opaque").decode()
+def layers():
+    for d in ["lower", "upper", "work", "merged"]:
+        os.mkdir(d)
+    open("lower/gone", "w").close()
+    subprocess.run(["mount", "-t", "overlay", "overlay", "-o", "lowerdir=lower,upperdir=upper,workdir=work", "merged"], check=True)
+    os.unlink("merged/gone")
+    subprocess.run(["umount", "merged"], check=True)
+    # What a layer has in place of a file that is gone.
+    gone = os.stat("upper/gone")
+    return "whiteout" if stat.S_ISCHR(gone.st_mode) and gone.st_rdev == 0 else "something else"
+def full():
+    with open("large", "wb") as f:
+        for n in range(400):
+            f.write(b"x" * (1 << 20))
+attempt("program", program)
+attempt("opaque", opaque)
+attempt("layers", layers)
+attempt("full", full)
+# More than the container's memory: it is on the disk, not in there.
+said["written"] = os.stat("large").st_size >> 20
+with open("/run/oxarium/build/said.json", "w") as f:
+    json.dump(said, f)
+while not os.path.exists("/run/oxarium/build/go"):
+    time.sleep(0.1)
+"##;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_build_has_a_workspace_of_its_own_that_keeps_what_layers_need() {
+    let mut build = Sandbox::created("layers", &["python3", "-c", LAYERS], 192 * MIB, Vec::new()).await;
+    ok(build.runtime.remove(&build.id, Duration::from_secs(1)).await, "remove");
+    let workspace = as_a_build(&mut build.request, build.dir.path(), 300 * MIB);
+    let spec_dir = build.dir.path().join("spec");
+    ok(std::fs::create_dir(&spec_dir), "spec");
+    // Of the server, and nothing for the build.
+    ok(std::fs::write(workspace.join("of-the-server"), "x"), "a file");
+    build.request.mounts.push(BindMount {
+        source: spec_dir.clone(),
+        destination: "/run/oxarium/build".into(),
+        read_only: false,
+    });
+    ok(build.runtime.create(&build.request).await, "create");
+    ok(build.runtime.start(&build.id).await, "start");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let said = loop {
+        let said = std::fs::read(spec_dir.join("said.json")).ok();
+        if let Some(said) = said.and_then(|said| serde_json::from_slice::<serde_json::Value>(&said).ok()) {
+            break said;
+        }
+        assert!(Instant::now() < deadline && build.running().await, "it has said nothing");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    println!("layers: {said}");
+    let names = || -> Vec<String> {
+        let entries = ok(std::fs::read_dir(&workspace), "the workspace").flatten();
+        entries
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name != "of-the-server")
+            .collect()
+    };
+    let store = names();
+    let used = store.iter().map(|name| std::fs::metadata(workspace.join(name)).map_or(0, |m| m.blocks() * 512));
+    let used = used.sum::<u64>() / MIB;
+    println!("layers: on the server {store:?} with {used} MiB");
+    ok(std::fs::write(spec_dir.join("go"), ""), "go");
+    assert!(ok(build.runtime.wait_stopped(&build.id, Duration::from_secs(30)).await, "wait"), "it has not ended");
+    let status = ok(build.runtime.inspect(&build.id).await, "inspect").and_then(|w| w.task).map(|t| t.status);
+    ok(build.runtime.remove(&build.id, Duration::from_secs(1)).await, "remove");
+    let left = names();
+
+    assert_eq!(status, Some(TaskStatus::Stopped { exit_code: 0 }));
+    assert_eq!((&said["before"], &said["owner"]), (&json!([]), &json!([0, "0o700"])));
+    let worked = ["program", "opaque", "layers"].map(|name| said[name].as_str().unwrap_or_default().to_owned());
+    assert_eq!(worked, ["ran", "y", "whiteout"]);
+    assert_eq!(said["full"], "No space left on device");
+    let written = said["written"].as_u64().unwrap_or_default();
+    assert!((280..=300).contains(&written), "{written} MiB of 300");
+    assert!(store.len() == 1 && store[0].starts_with(".gvisor.filestore.") && used >= 280, "{store:?}: {used} MiB");
+    assert!(left.is_empty(), "left behind: {left:?}");
 }
 
 /// containerd sends no answer of more than 16 MiB.

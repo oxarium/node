@@ -2,47 +2,57 @@
 //! `compute.md` "Limits of a `build` instance").
 //!
 //! A build is a one-off app instance of the builder image with a profile of
-//! its own: it runs once under runc as uid 1000, in a cgroup with the
-//! memory, process and weight limits of its spec, with a workspace
-//! directory and a wall-clock limit. The agent hands it the spec as
+//! its own: it runs once in a gVisor sandbox, whose root it is, in a cgroup
+//! with the memory, process and weight limits of its spec, with a workspace
+//! and a wall-clock limit. The agent hands it the spec as
 //! `/run/oxarium/build/spec.json` and reports what the builder writes to
-//! `/run/oxarium/build/status.json`.
+//! `/run/oxarium/build/status.json`. Without an `artifacts_url` the agent
+//! also brings what the build leaves behind to the control plane
+//! ([`read_artifacts`]).
 //!
-//! Five fields of the spec are secret (`source.url`, `source.token`,
-//! `push.token`, `build_env` values, `artifacts_url`). The spec is checked
-//! by hand so that no error message can quote a value, and it is held as a
-//! [`Secret`]. What the builder writes is untrusted (build steps run user
-//! code): it is bounded, reduced to the known fields and has the secret
-//! values removed before it is reported.
+//! Secret in the spec are `source.url`, `source.token`,
+//! `source.ssh.private_key`, `push.token`, the values of `build_env` and
+//! `artifacts_url`. The spec is checked by hand so that no error message can
+//! quote a value, and it is held as a [`Secret`]. What the builder writes is
+//! untrusted (build steps run user code): it is bounded, reduced to the
+//! known fields and has the secret values removed before it is reported.
 
-use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use data_encoding::BASE64;
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use super::spec::{AppSpec, Isolation, Restart};
+use crate::protocol::client::ApiError;
 use crate::secret::{Secret, redact};
 use crate::validate::{
     ContainerSpec, ImageRef, MAX_CPU_MILLIS, MAX_MEMORY_BYTES, MIN_CPU_MILLIS, NetworkMode, Resources, Sandbox,
     ValidationError, parse_uuid, valid_env_key,
 };
 
-/// The builder runs as this user (BuildKit rootless).
-pub const BUILD_UID: u32 = 1000;
-pub const BUILD_GID: u32 = 1000;
 /// Where the spec and the status file are inside the instance.
 pub const SPEC_MOUNT: &str = "/run/oxarium/build";
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const SPEC_FILE: &str = "spec.json";
 pub const STATUS_FILE: &str = "status.json";
+/// What the build leaves behind for the control plane, when the agent brings it.
+pub const ARTIFACTS_FILE: &str = "artifacts.tar.zst";
 
 const MAX_SPEC_BYTES: usize = 256 * 1024;
 const MAX_STATUS_BYTES: u64 = 64 * 1024;
+const MAX_ARTIFACTS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SERVICES: usize = 64;
 const MAX_BUILD_ENV: usize = 256;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
 const MAX_URL_BYTES: usize = 8 * 1024;
+/// Of a private key, and of a server's.
+const MAX_KEY_BYTES: usize = 16 * 1024;
+const MAX_HOST_KEYS: usize = 16;
+/// Who shows a token when the spec names nobody: GitHub's name for the token of an app.
+const APP_USER: &str = "x-access-token";
 const MIN_BUILD_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_DISK_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DISK_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
@@ -51,6 +61,7 @@ const MAX_PIDS: u64 = 32_768;
 const MAX_WEIGHT: u64 = 10_000;
 pub const MAX_TIMEOUT_S: u64 = 7200;
 const MAX_DETAIL_CHARS: usize = 500;
+const MAX_AUTHOR_CHARS: usize = 100;
 const STOP_GRACE_S: u32 = 5;
 
 const FIELDS: &[&str] = &[
@@ -80,11 +91,19 @@ pub struct BuildSpec {
     pub document: Secret,
     /// The values of the secret fields (removed from anything reported).
     pub secrets: Vec<Secret>,
+    pub deployment_id: String,
+    /// The spec has no `artifacts_url`: what the build leaves behind goes to the control plane through the agent.
+    pub brings_artifacts: bool,
     pub disk_bytes: u64,
     pub pids: u32,
     pub cpu_weight: u32,
     pub io_weight: u32,
     pub timeout_s: u32,
+}
+
+/// The way of what a build leaves behind to the control plane (its client in the daemon).
+pub trait ArtifactSink: Send + Sync + 'static {
+    fn put<'a>(&'a self, deployment_id: &'a str, archive: Vec<u8>) -> BoxFuture<'a, Result<(), ApiError>>;
 }
 
 /// Why a build failed (`failure` of the `build` block).
@@ -122,10 +141,25 @@ pub struct BuildServiceReport {
     pub duration_ms: Option<u64>,
 }
 
+/// What the builder took from a repository: somebody else's words.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuildSource {
+    pub sha: Option<String>,
+    /// The one that was asked for, or the repository's own.
+    pub branch: Option<String>,
+    pub message: Option<String>,
+    pub author: Option<String>,
+    /// The server's key as one line, when this build has learned it.
+    pub host_key: Option<String>,
+}
+
 /// The `build` block of an instance report.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuildReport {
     pub phase: Option<BuildPhase>,
+    /// Of a repository, once the builder has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<BuildSource>,
     pub current_service: Option<String>,
     #[serde(default)]
     pub services: Vec<BuildServiceReport>,
@@ -133,11 +167,16 @@ pub struct BuildReport {
     pub failure_detail: Option<String>,
 }
 
-fn object<'a>(
-    value: &'a serde_json::Value,
-    what: &str,
-    allowed: &[&str],
-) -> Result<&'a serde_json::Map<String, serde_json::Value>, ValidationError> {
+impl BuildReport {
+    /// Every image is pushed. What may follow is the export of the layer cache.
+    pub fn is_done(&self) -> bool {
+        self.phase == Some(BuildPhase::Done) && self.failure.is_none()
+    }
+}
+
+type Object = serde_json::Map<String, serde_json::Value>;
+
+fn object<'a>(value: &'a serde_json::Value, what: &str, allowed: &[&str]) -> Result<&'a Object, ValidationError> {
     let object = value.as_object().ok_or_else(|| invalid(format!("{what} must be an object")))?;
     if let Some(unknown) = object.keys().find(|k| !allowed.contains(&k.as_str())) {
         let name: String = unknown.chars().take(64).collect();
@@ -146,13 +185,13 @@ fn object<'a>(
     Ok(object)
 }
 
+/// Whether the member is there, and not `null`.
+fn has(object: &Object, name: &str) -> bool {
+    object.get(name).is_some_and(|value| !value.is_null())
+}
+
 /// A string member; the error never quotes it.
-fn text<'a>(
-    object: &'a serde_json::Map<String, serde_json::Value>,
-    what: &str,
-    name: &str,
-    max: usize,
-) -> Result<&'a str, ValidationError> {
+fn text<'a>(object: &'a Object, what: &str, name: &str, max: usize) -> Result<&'a str, ValidationError> {
     object
         .get(name)
         .and_then(|v| v.as_str())
@@ -162,13 +201,7 @@ fn text<'a>(
         })
 }
 
-fn number(
-    object: &serde_json::Map<String, serde_json::Value>,
-    what: &str,
-    name: &str,
-    min: u64,
-    max: u64,
-) -> Result<u64, ValidationError> {
+fn number(object: &Object, what: &str, name: &str, min: u64, max: u64) -> Result<u64, ValidationError> {
     object
         .get(name)
         .and_then(|v| v.as_u64())
@@ -176,11 +209,7 @@ fn number(
         .ok_or_else(|| invalid(format!("{what}.{name} must be a number between {min} and {max}")))
 }
 
-fn http_url(
-    object: &serde_json::Map<String, serde_json::Value>,
-    what: &str,
-    name: &str,
-) -> Result<Secret, ValidationError> {
+fn http_url(object: &Object, what: &str, name: &str) -> Result<Secret, ValidationError> {
     let url = text(object, what, name, MAX_URL_BYTES)?;
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
         return Err(invalid(format!("{what}.{name} must be an http(s) URL")));
@@ -210,18 +239,59 @@ fn parse_source(value: &serde_json::Value, secrets: &mut Vec<Secret>) -> Result<
             }
         }
         Some("git") => {
-            let source = object(value, "source", &["type", "clone_url", "sha", "token"])?;
-            // A clone URL may carry credentials; it is treated like one.
-            secrets.push(http_url(source, "source", "clone_url")?);
-            if !hex(text(source, "source", "sha", 64)?, &[40, 64]) {
-                return Err(invalid("source.sha must be a full commit id"));
-            }
-            match source.get("token") {
-                None | Some(serde_json::Value::Null) => {}
-                Some(_) => secrets.push(Secret::new(text(source, "source", "token", MAX_VALUE_BYTES)?.to_owned())),
-            }
+            let fields = ["type", "clone_url", "sha", "branch", "expected", "username", "token", "ssh"];
+            parse_repository(object(value, "source", &fields)?, secrets)?;
         }
         _ => return Err(invalid("source.type must be archive or git")),
+    }
+    Ok(())
+}
+
+/// A repository by its address. The builder looks at each value again before it hands it to `git` or `ssh`. What opens
+/// the repository may be missing: it is sent until the builder has the source.
+fn parse_repository(source: &Object, secrets: &mut Vec<Secret>) -> Result<(), ValidationError> {
+    let url = text(source, "source", "clone_url", MAX_URL_BYTES)?;
+    let (scheme, rest) = url.split_once("://").unwrap_or_default();
+    if !matches!(scheme, "https" | "http" | "ssh") || rest.is_empty() || url.contains(char::is_whitespace) {
+        return Err(invalid("source.clone_url must be an https or ssh URL"));
+    }
+    // Only one with a password in it is a secret: people should read which server has refused them.
+    if scheme != "ssh" && rest.split('/').next().is_some_and(|place| place.contains('@')) {
+        secrets.push(Secret::new(url.to_owned()));
+    }
+    for name in ["sha", "expected"] {
+        if has(source, name) && !hex(text(source, "source", name, 64)?, &[40, 64]) {
+            return Err(invalid(format!("source.{name} must be a full commit id")));
+        }
+    }
+    if has(source, "branch") {
+        text(source, "source", "branch", 255)?;
+    }
+    let user = if has(source, "username") { text(source, "source", "username", MAX_VALUE_BYTES)? } else { APP_USER };
+    if has(source, "token") {
+        let token = text(source, "source", "token", MAX_VALUE_BYTES)?;
+        // Also as it is sent (HTTP Basic).
+        let sent = BASE64.encode(format!("{user}:{token}").as_bytes());
+        secrets.extend([token.to_owned(), sent].map(Secret::new));
+    }
+    if has(source, "ssh") {
+        let ssh = object(&source["ssh"], "source.ssh", &["private_key", "host_keys"])?;
+        let key = ssh.get("private_key").and_then(|key| key.as_str());
+        let key = key
+            .filter(|key| !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.contains('\0'))
+            .ok_or_else(|| invalid("source.ssh.private_key must be a private key"))?;
+        // Whatever is reported is one line, so the key would be there line by line.
+        let lines = key.lines().filter(|line| line.len() >= 16 && !line.starts_with('-'));
+        secrets.extend(lines.map(|line| Secret::new(line.to_owned())));
+        let is_key = |key: &serde_json::Value| {
+            key.as_str()
+                .is_some_and(|key| !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.contains(char::is_control))
+        };
+        if has(ssh, "host_keys")
+            && !ssh["host_keys"].as_array().is_some_and(|keys| keys.len() <= MAX_HOST_KEYS && keys.iter().all(is_key))
+        {
+            return Err(invalid("source.ssh.host_keys must be a list of keys"));
+        }
     }
     Ok(())
 }
@@ -236,7 +306,8 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
     }
     let image: ImageRef =
         spec.get("image").and_then(|v| v.as_str()).ok_or_else(|| invalid("image must be a string"))?.parse()?;
-    parse_uuid(text(spec, "spec", "deployment_id", 36)?).map_err(|e| invalid(format!("deployment_id: {}", e.0)))?;
+    let deployment_id = text(spec, "spec", "deployment_id", 36)?;
+    parse_uuid(deployment_id).map_err(|e| invalid(format!("deployment_id: {}", e.0)))?;
 
     let mut secrets = Vec::new();
     parse_source(spec.get("source").ok_or_else(|| invalid("source is missing"))?, &mut secrets)?;
@@ -285,13 +356,13 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
     if spec.get("cache").is_some_and(|v| !v.is_boolean()) {
         return Err(invalid("cache must be true or false"));
     }
-    match spec.get("static_base") {
-        None | Some(serde_json::Value::Null) => {}
-        Some(_) => {
-            text(spec, "spec", "static_base", 1024)?;
-        }
+    if has(spec, "static_base") {
+        text(spec, "spec", "static_base", 1024)?;
     }
-    secrets.push(http_url(spec, "spec", "artifacts_url")?);
+    let brings_artifacts = !has(spec, "artifacts_url");
+    if !brings_artifacts {
+        secrets.push(http_url(spec, "spec", "artifacts_url")?);
+    }
     number(spec, "spec", "max_image_bytes", 1, u64::MAX)?;
 
     let resources = object(
@@ -314,6 +385,8 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
     let build = BuildSpec {
         document: Secret::new(document),
         secrets,
+        deployment_id: deployment_id.to_owned(),
+        brings_artifacts,
         disk_bytes,
         pids: narrow(pids),
         cpu_weight: narrow(cpu_weight),
@@ -333,8 +406,8 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
             memory_max_bytes: None,
         },
         ports: Vec::new(),
-        // BuildKit rootless does not run under gVisor (compute.md "Risks").
-        sandbox: Sandbox::Runc,
+        // It runs somebody else's code, as the root that it needs: only in a sandbox.
+        sandbox: Sandbox::Gvisor,
         health: None,
         identity: None,
         network: NetworkMode::Bridge,
@@ -366,55 +439,41 @@ pub fn workspace_dir(build_dir: &Path, instance_id: &str) -> PathBuf {
     build_dir.join(instance_id)
 }
 
-/// Gives a path to the build user. An agent that is not root (tests)
-/// cannot, and then runs the builder as itself.
-fn give(path: &Path) -> std::io::Result<()> {
-    match std::os::unix::fs::chown(path, Some(BUILD_UID), Some(BUILD_GID)) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !is_root() => Ok(()),
-        other => other,
+/// Makes the two directories of a build anew and writes `spec.json` (0400).
+/// Blocking; there is little in them before the build has begun.
+pub fn prepare_dirs(spec_dir: &Path, workspace: &Path, build: &BuildSpec) -> io::Result<()> {
+    for dir in [spec_dir, workspace] {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?,
+        }
     }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o400).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    options.open(spec_dir.join(SPEC_FILE))?.write_all(build.document.expose().as_bytes())
 }
 
-/// `/proc/self` belongs to the effective user.
-fn is_root() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").map(|m| m.uid() == 0).unwrap_or(true)
+/// A file that a build has written, which may be anything: read when it is a
+/// regular one, reached without a link, and has at most `max` bytes.
+fn read_untrusted(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is no regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(io::Error::other(format!("it has more than {max} bytes")));
+    }
+    Ok(bytes)
 }
 
-fn private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    // An existing directory keeps nothing but its name.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    give(path)
-}
-
-/// Creates the two directories of a build and writes `spec.json` (0400,
-/// owned by the build user). Blocking; the files are small.
-pub fn prepare_dirs(spec_dir: &Path, workspace: &Path, build: &BuildSpec) -> std::io::Result<()> {
-    if let Some(parent) = spec_dir.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-        // The builder must be able to reach its own directory below.
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o711))?;
-    }
-    if let Some(parent) = workspace.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-        // Set apart: the agent's umask (`UMask=0077`) cuts the mode given at creation.
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o711))?;
-    }
-    private_dir(spec_dir)?;
-    private_dir(workspace)?;
-    let path = spec_dir.join(SPEC_FILE);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(spec_dir.join(STATUS_FILE));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o400)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-        .open(&path)?;
-    std::io::Write::write_all(&mut file, build.document.expose().as_bytes())?;
-    drop(file);
-    give(&path)
+/// What the build has left for the control plane. It is there before the builder says `done`.
+pub fn read_artifacts(spec_dir: &Path) -> io::Result<Vec<u8>> {
+    read_untrusted(&spec_dir.join(ARTIFACTS_FILE), MAX_ARTIFACTS_BYTES)
 }
 
 fn clean(text: &str, max_chars: usize, secrets: &[&str]) -> String {
@@ -428,26 +487,34 @@ fn word(value: Option<&serde_json::Value>, max: usize) -> Option<String> {
         .then(|| s.to_owned())
 }
 
+/// What was taken from a repository, of the builder's words only what they should be.
+fn read_source(source: &Object, secrets: &[&str]) -> BuildSource {
+    let said = |name: &str, max: usize| {
+        let text = clean(source.get(name)?.as_str()?, max, secrets);
+        (!text.trim().is_empty()).then_some(text)
+    };
+    // A commit has a first line, and others.
+    let message = source.get("message").and_then(|v| v.as_str()).map(|message| {
+        let lines = message.lines().take(MAX_DETAIL_CHARS).map(|line| clean(line, MAX_DETAIL_CHARS, secrets));
+        lines.collect::<Vec<_>>().join("\n").chars().take(MAX_DETAIL_CHARS).collect::<String>()
+    });
+    BuildSource {
+        sha: said("sha", 64).filter(|sha| hex(sha, &[40, 64])),
+        branch: said("branch", 255),
+        message: message.filter(|message| !message.trim().is_empty()),
+        author: said("author", MAX_AUTHOR_CHARS),
+        host_key: said("host_key", MAX_KEY_BYTES),
+    }
+}
+
 /// Reads what the builder wrote to `status.json`. `None` when there is no
 /// usable file (not written yet, too large, not JSON). Unknown values are
-/// left out, texts are bounded and never contain a secret of the spec.
-pub fn read_status(spec_dir: &Path, build: &BuildSpec) -> Option<BuildReport> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
-        .open(spec_dir.join(STATUS_FILE))
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_STATUS_BYTES + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() as u64 > MAX_STATUS_BYTES {
-        return None;
-    }
+/// left out, texts are bounded and never contain one of `secrets`.
+pub fn read_status(spec_dir: &Path, secrets: &[Secret]) -> Option<BuildReport> {
+    let raw = read_untrusted(&spec_dir.join(STATUS_FILE), MAX_STATUS_BYTES).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     let status = value.as_object()?;
-    let secrets: Vec<&str> = build.secrets.iter().map(Secret::expose).collect();
+    let secrets: Vec<&str> = secrets.iter().map(Secret::expose).collect();
     let enumerated = |name: &str| status.get(name).filter(|v| v.is_string()).cloned();
     let services = status
         .get("services")
@@ -477,16 +544,18 @@ pub fn read_status(spec_dir: &Path, build: &BuildSpec) -> Option<BuildReport> {
         .unwrap_or_default();
     Some(BuildReport {
         phase: enumerated("phase").and_then(|v| serde_json::from_value(v).ok()),
+        source: status.get("source").and_then(|v| v.as_object()).map(|source| read_source(source, &secrets)),
         current_service: status
             .get("current_service")
             .and_then(|v| v.as_str())
             .filter(|n| service_name(n))
             .map(str::to_owned),
         services,
-        // The two limits the agent enforces are the agent's to report.
+        // The agent sees by itself that memory has run out. The time is the builder's to watch as well: it ends a
+        // few seconds before the agent would end it, so that its last words are written.
         failure: enumerated("failure")
             .and_then(|v| serde_json::from_value(v).ok())
-            .filter(|f| !matches!(f, BuildFailure::BuildOutOfMemory | BuildFailure::BuildTimeout)),
+            .filter(|failure| !matches!(failure, BuildFailure::BuildOutOfMemory)),
         failure_detail: status
             .get("failure_detail")
             .and_then(|v| v.as_str())
@@ -519,6 +588,8 @@ pub fn conclude(
 
 #[cfg(test)]
 pub mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use serde_json::json;
 
     use super::*;
@@ -559,7 +630,7 @@ pub mod tests {
     fn the_contract_example_becomes_a_one_off_with_the_build_profile() {
         let spec = parse_build_spec(&sample()).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!((spec.resources.cpu_millis, spec.resources.memory_bytes), (1000, 402_653_184));
-        assert_eq!(spec.sandbox, Sandbox::Runc);
+        assert_eq!(spec.sandbox, Sandbox::Gvisor);
         let app = spec.app.clone().unwrap_or_default();
         assert_eq!(app.restart, Restart::Never);
         assert!(app.runs_to_completion());
@@ -570,6 +641,8 @@ pub mod tests {
             (build.disk_bytes, build.pids, build.cpu_weight, build.io_weight, build.timeout_s),
             (2_147_483_648, 512, 10, 10, 900)
         );
+        assert_eq!(build.deployment_id, "0193aaaa-bbbb-7ccc-8ddd-000000000003");
+        assert!(!build.brings_artifacts, "it has an address of its own");
         assert_eq!(build.secrets.len(), 4);
         // The builder gets the spec as it came.
         let document: serde_json::Value =
@@ -582,13 +655,99 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn a_git_source_and_its_token() {
+    fn from(source: serde_json::Value) -> Result<std::sync::Arc<BuildSpec>, String> {
         let mut spec = sample();
-        spec["source"] = json!({ "type": "git", "clone_url": "https://github.com/acme/shop.git",
-                                 "sha": "a".repeat(40), "token": "ghs_cloneToken123" });
-        let build = build_of(&parse_build_spec(&spec).unwrap_or_else(|e| panic!("{e:?}")));
-        assert!(build.secrets.iter().any(|s| s.expose() == "ghs_cloneToken123"));
+        spec["source"] = source;
+        parse_build_spec(&spec).map(|spec| build_of(&spec)).map_err(|e| e.0)
+    }
+
+    /// The secrets that come from the source: the others are the sample's.
+    fn opens(source: serde_json::Value) -> Vec<String> {
+        let build = from(source).unwrap_or_else(|e| panic!("{e}"));
+        let others = [PUSH_TOKEN, ARTIFACTS_URL, ENV_VALUE];
+        build.secrets.iter().map(|s| s.expose().to_owned()).filter(|s| !others.contains(&s.as_str())).collect()
+    }
+
+    #[test]
+    fn a_repository_of_any_server_and_what_opens_it() {
+        // Nothing but the address: a repository that anybody may read, its own branch, its newest commit.
+        assert!(opens(json!({ "type": "git", "clone_url": "https://git.example.com/a/b.git" })).is_empty());
+        assert!(
+            opens(json!({ "type": "git", "clone_url": "http://git.internal:3000/a/b", "sha": null, "branch": null,
+                              "expected": null, "username": null, "token": null, "ssh": null }))
+            .is_empty()
+        );
+        // A token, for GitHub and with a name of its own. It is also removed as it is sent.
+        let github = json!({ "type": "git", "clone_url": "https://github.com/acme/shop.git", "sha": "a".repeat(40),
+                             "token": "ghs_cloneToken123" });
+        let sent = BASE64.encode(b"x-access-token:ghs_cloneToken123");
+        assert_eq!(opens(github), ["ghs_cloneToken123".to_owned(), sent]);
+        let named = json!({ "type": "git", "clone_url": "https://git.example.com/a/b.git", "branch": "release/1.0",
+                            "expected": "b".repeat(64), "username": "ayu", "token": "glpat-secret-word" });
+        assert_eq!(opens(named), ["glpat-secret-word".to_owned(), BASE64.encode(b"ayu:glpat-secret-word")]);
+        // A password in the address makes a secret of the address. The name before a server's key is none.
+        let address = "https://ayu:pass-in-address@git.example.com/a/b.git";
+        assert_eq!(opens(json!({ "type": "git", "clone_url": address })), [address]);
+        // A key, line by line: what is reported has no more than one of them.
+        let (first, second) =
+            ("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ", "QyNTUxOQAAACDnotarealkeynotarealkeynotare");
+        let key =
+            format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{first}\n{second}\n-----END OPENSSH PRIVATE KEY-----\n");
+        let ssh = |host_keys: serde_json::Value| {
+            json!({ "type": "git", "clone_url": "ssh://git@git.example.com:2222/a/b.git",
+                    "ssh": { "private_key": key, "host_keys": host_keys } })
+        };
+        assert_eq!(opens(ssh(json!(["git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"]))), [first, second]);
+        assert_eq!(opens(ssh(json!(null))), [first, second]);
+
+        // What opens it may be gone while the build runs: the control plane leaves it out then.
+        assert!(opens(json!({ "type": "git", "clone_url": "ssh://git@git.example.com:2222/a/b.git" })).is_empty());
+
+        let secret = "never-to-be-quoted-4711";
+        for bad in [
+            json!({ "clone_url": null }),
+            json!({ "clone_url": format!("git://{secret}@example.com/a.git") }),
+            json!({ "clone_url": format!("ext::sh -c {secret}") }),
+            json!({ "clone_url": "https://" }),
+            json!({ "clone_url": format!("https://example.com/a b{secret}") }),
+            json!({ "sha": secret }),
+            json!({ "sha": "A".repeat(40) }),
+            json!({ "expected": "a".repeat(12) }),
+            json!({ "branch": format!("main\n{secret}") }),
+            json!({ "username": format!("a\n{secret}") }),
+            json!({ "token": [secret] }),
+            json!({ "token": "" }),
+            json!({ "ssh": secret }),
+            json!({ "ssh": { "private_key": "" } }),
+            json!({ "ssh": { "private_key": secret.repeat(1000) } }),
+            json!({ "ssh": { "private_key": secret, "password": secret } }),
+            json!({ "ssh": { "private_key": secret, "host_keys": secret } }),
+            json!({ "ssh": { "private_key": secret, "host_keys": [format!("a\n{secret}")] } }),
+            json!({ "ssh": { "private_key": secret, "host_keys": vec!["a"; 17] } }),
+            json!({ "submodules": secret }),
+        ] {
+            let mut source = json!({ "type": "git", "clone_url": "https://git.example.com/a/b.git" });
+            for (name, value) in bad.as_object().into_iter().flatten() {
+                source[name] = value.clone();
+            }
+            match from(source) {
+                Err(error) => assert!(!error.contains(secret), "{bad}: {error}"),
+                Ok(_) => panic!("{bad} was accepted"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_build_without_an_address_for_what_it_leaves_behind_gives_it_to_the_agent() {
+        let mut without = sample();
+        without["artifacts_url"] = json!(null);
+        let mut missing = sample();
+        missing.as_object_mut().unwrap_or_else(|| panic!("object")).remove("artifacts_url");
+        for spec in [without, missing] {
+            let build = build_of(&parse_build_spec(&spec).unwrap_or_else(|e| panic!("{e:?}")));
+            assert!(build.brings_artifacts);
+            assert_eq!(build.secrets.len(), 3);
+        }
     }
 
     #[test]
@@ -604,7 +763,7 @@ pub mod tests {
             ("/build_env/NEXT_PUBLIC_API_URL", json!([ENV_VALUE])),
             ("/build_env/bad-key", json!(ENV_VALUE)),
             ("/artifacts_url", json!(format!("{ARTIFACTS_URL}\n"))),
-            ("/artifacts_url", json!(null)),
+            ("/artifacts_url", json!("")),
             ("/resources/memory_bytes", json!(1024)),
             ("/resources/disk_bytes", json!(0)),
             ("/resources/pids", json!(1)),
@@ -638,7 +797,7 @@ pub mod tests {
                 assert!(!error.contains(secret), "{pointer}: {error}");
             }
         }
-        for missing in ["source", "push", "resources", "weights", "timeout_s", "artifacts_url", "services", "image"] {
+        for missing in ["source", "push", "resources", "weights", "timeout_s", "services", "image"] {
             let mut spec = sample();
             spec.as_object_mut().unwrap_or_else(|| panic!("object")).remove(missing);
             assert!(parse_build_spec(&spec).is_err(), "{missing}");
@@ -661,10 +820,13 @@ pub mod tests {
         let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0);
         assert_eq!((mode(&dir), mode(&workspace), mode(&dir.join(SPEC_FILE))), (0o700, 0o700, 0o400));
         assert_eq!(std::fs::read_to_string(dir.join(SPEC_FILE)).unwrap_or_default(), build.document.expose());
-        // Again (an agent restart before the start): the file is replaced.
+        // Again (an agent restart before the start): nothing of the first time is left.
+        std::fs::write(dir.join(STATUS_FILE), r#"{"phase":"done"}"#).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(workspace.join(".gvisor.filestore.x"), "x").unwrap_or_else(|e| panic!("{e}"));
         prepare_dirs(&dir, &workspace, &build).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(std::fs::read_dir(&workspace).map(Iterator::count).unwrap_or(9), 0);
 
-        assert_eq!(read_status(&dir, &build), None);
+        assert_eq!(read_status(&dir, &build.secrets), None);
         let status = dir.join(STATUS_FILE);
         std::fs::write(
             &status,
@@ -684,7 +846,7 @@ pub mod tests {
             .to_string(),
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        let report = read_status(&dir, &build).unwrap_or_else(|| panic!("no status"));
+        let report = read_status(&dir, &build.secrets).unwrap_or_else(|| panic!("no status"));
         assert_eq!(report.phase, Some(BuildPhase::Building));
         assert_eq!(report.failure, Some(BuildFailure::BuildFailed));
         assert_eq!(report.services.len(), 2);
@@ -696,18 +858,85 @@ pub mod tests {
         assert!(detail.starts_with("step 4 failed [31m with <redacted> zzz"), "{detail}");
 
         // Values outside the contract and a verdict that is the agent's.
-        std::fs::write(&status, r#"{"phase":"hacking","failure":"build_timeout","services":7}"#)
+        std::fs::write(&status, r#"{"phase":"hacking","failure":"build_out_of_memory","services":7}"#)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read_status(&dir, &build), Some(BuildReport::default()));
+        assert_eq!(read_status(&dir, &build.secrets), Some(BuildReport::default()));
+        std::fs::write(&status, r#"{"failure":"build_timeout"}"#).unwrap_or_else(|e| panic!("{e}"));
+        let late = read_status(&dir, &build.secrets).and_then(|report| report.failure);
+        assert_eq!(late, Some(BuildFailure::BuildTimeout));
         // Too large, not JSON, a symlink: no status.
         std::fs::write(&status, vec![b' '; 70_000]).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read_status(&dir, &build), None);
+        assert_eq!(read_status(&dir, &build.secrets), None);
         std::fs::write(&status, "{").unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read_status(&dir, &build), None);
+        assert_eq!(read_status(&dir, &build.secrets), None);
         std::fs::remove_file(&status).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(tmp.path().join("elsewhere"), r#"{"phase":"done"}"#).unwrap_or_else(|e| panic!("{e}"));
         std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &status).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read_status(&dir, &build), None);
+        assert_eq!(read_status(&dir, &build.secrets), None);
+    }
+
+    #[test]
+    fn what_was_taken_from_a_repository_is_told_and_cleaned() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let secrets = [Secret::new("the-token-that-opens-it".to_owned())];
+        let told = |source: serde_json::Value| {
+            let status = json!({ "phase": "building", "source": source }).to_string();
+            std::fs::write(tmp.path().join(STATUS_FILE), status).unwrap_or_else(|e| panic!("{e}"));
+            read_status(tmp.path(), &secrets).unwrap_or_else(|| panic!("no status")).source
+        };
+        let whole = told(json!({
+            "sha": "a".repeat(40), "branch": "main", "author": "Ayu",
+            "message": "Fix the door\n\nIt opened with the-token-that-opens-it.\u{7}",
+            "host_key": "git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"
+        }));
+        let expected = BuildSource {
+            sha: Some("a".repeat(40)),
+            branch: Some("main".to_owned()),
+            message: Some("Fix the door\n\nIt opened with <redacted>. ".to_owned()),
+            author: Some("Ayu".to_owned()),
+            host_key: Some("git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA".to_owned()),
+        };
+        assert_eq!(whole, Some(expected));
+
+        // It can be anything that somebody wrote into a commit.
+        let long = told(json!({
+            "sha": "HEAD", "branch": 7, "message": "wörd ".repeat(9000), "author": format!("{}\u{1b}[31m", "é".repeat(300)),
+            "host_key": "", "more": true
+        }))
+        .unwrap_or_default();
+        assert_eq!((long.sha, long.branch, long.host_key), (None, None, None));
+        assert_eq!(long.message.unwrap_or_default().chars().count(), MAX_DETAIL_CHARS);
+        assert_eq!(long.author, Some("é".repeat(MAX_AUTHOR_CHARS)));
+        assert_eq!(told(json!("main")), None);
+        assert_eq!(told(json!(null)), None);
+        assert_eq!(told(json!({})), Some(BuildSource::default()));
+        // An archive has none, and nothing is said of it.
+        assert!(!serde_json::to_string(&BuildReport::default()).unwrap_or_default().contains("source"));
+    }
+
+    #[test]
+    fn what_a_build_leaves_behind_is_one_plain_file_of_two_mebibytes_at_most() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let file = tmp.path().join(ARTIFACTS_FILE);
+        let most = MAX_ARTIFACTS_BYTES as usize;
+        assert!(read_artifacts(tmp.path()).is_err(), "nothing there");
+        std::fs::write(&file, vec![7; most]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_artifacts(tmp.path()).map(|bytes| bytes.len()).ok(), Some(most));
+        std::fs::write(&file, vec![7; most + 1]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(read_artifacts(tmp.path()).is_err(), "too large");
+
+        // The steps of the build are somebody else's: neither the way to another file nor one that never ends.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, "of the server").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::remove_file(&file).unwrap_or_else(|e| panic!("{e}"));
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap_or_else(|e| panic!("{e}"));
+        assert!(read_artifacts(tmp.path()).is_err(), "a link");
+        std::fs::remove_file(&file).unwrap_or_else(|e| panic!("{e}"));
+        nix::unistd::mkfifo(&file, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(read_artifacts(tmp.path()).is_err(), "a pipe");
+        std::fs::remove_file(&file).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir(&file).unwrap_or_else(|e| panic!("{e}"));
+        assert!(read_artifacts(tmp.path()).is_err(), "a directory");
     }
 
     #[test]

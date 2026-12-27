@@ -1,0 +1,491 @@
+//! Builds on a real kernel: the whole agent against the fake control plane, with the builder's image as a release has
+//! it. What a build finds outside of its server is in a network namespace, at a public address: a registry, and the
+//! servers of a repository.
+//!
+//! - a repository becomes an app, over HTTPS with a token and over SSH with a key, and the next commit takes from the
+//!   layer cache what has not changed;
+//! - a step of a build finds nothing that opens the repository or the registry: in no file, no variable and no process;
+//! - a build goes on while the agent restarts, and what it leaves behind arrives;
+//! - what a project says in `oxarium.toml` is in its images and in what the control plane gets, and no secret is;
+//! - a build that needs more memory or more time than it has says so.
+//!
+//! Needs what `containers.rs` needs, and Docker with `oxarium-builder:1` and `oxarium-static:1` (`images/*/build.sh`),
+//! `git`, `curl`, `sshd` in /usr/sbin, and a kernel that forwards to everybody; ignored by default. CI runs it as root
+//! (`.github/workflows/builds.yml`), one test after the other.
+
+mod common;
+#[allow(dead_code)]
+#[path = "common/node.rs"]
+mod node;
+#[allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+#[path = "../builder/tests/server/mod.rs"]
+mod server;
+
+use std::fs::File;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use data_encoding::BASE64;
+use nix::sched::{CloneFlags, setns};
+use node::{MIB, Node, app, id, ok, setting, tcp};
+use oxarium_node::runtime::RuntimeDriver;
+use serde_json::{Value, json};
+use server::{AUTHOR, Https, Key, PASSWORD, Repository, Ssh, answer_of};
+use tempfile::TempDir;
+
+const NAMESPACE: &str = "oxa-internet";
+const ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+const REGISTRY: &str = "198.51.100.7:5000";
+/// Where the images of the project lie.
+const PREFIX: &str = "198.51.100.7:5000/p4k9x2m7qa";
+const PUSH_TOKEN: &str = "opens-the-registry-7719";
+const BUSYBOX: &str =
+    "docker.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028";
+
+fn docker(args: &[&str]) -> String {
+    answer_of(Command::new("docker").args(args))
+}
+
+/// A registry at a public address, and room for other servers beside it.
+struct Internet {
+    registry: Child,
+    dir: TempDir,
+}
+
+impl Internet {
+    fn start() -> Self {
+        // Of a test that broke off.
+        Self::remove();
+        for line in [
+            "netns add oxa-internet",
+            "link add oxa-internet type veth peer name eth0 netns oxa-internet",
+            "address add 198.51.100.1/24 dev oxa-internet",
+            "link set oxa-internet up",
+            "-n oxa-internet address add 198.51.100.7/24 dev eth0",
+            "-n oxa-internet link set eth0 up",
+            "-n oxa-internet link set lo up",
+            "-n oxa-internet route add default via 198.51.100.1",
+        ] {
+            answer_of(Command::new("ip").args(line.split(' ')));
+        }
+        let dir = ok(tempfile::tempdir(), "tempdir");
+        let at = |name: &str| dir.path().join(name).display().to_string();
+        let image = docker(&["create", "registry:3.1.4"]);
+        docker(&["cp", &format!("{image}:/bin/registry"), &at("registry")]);
+        docker(&["rm", &image]);
+        let settings = format!(
+            "version: 0.1\nlog: {{ level: error }}\nhttp: {{ addr: \"{REGISTRY}\" }}\n\
+             storage: {{ filesystem: {{ rootdirectory: \"{}\" }} }}\n",
+            at("images")
+        );
+        ok(std::fs::write(at("registry.yml"), settings), "the registry's settings");
+        let mut registry = Command::new("ip");
+        registry.args(["netns", "exec", NAMESPACE, &at("registry"), "serve", &at("registry.yml")]);
+        registry.env("OTEL_TRACES_EXPORTER", "none").stdin(Stdio::null()).stdout(Stdio::null());
+        let registry = ok(registry.spawn(), "the registry");
+        let internet = Self { registry, dir };
+        let began = Instant::now();
+        while !ok(Command::new("curl").args(["-fsS", &format!("http://{REGISTRY}/v2/")]).status(), "curl").success() {
+            assert!(began.elapsed() < Duration::from_secs(20), "the registry does not answer");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        internet
+    }
+
+    fn remove() {
+        for line in ["link delete oxa-internet", "netns delete oxa-internet"] {
+            let _ = Command::new("ip").args(line.split(' ')).stderr(Stdio::null()).status();
+        }
+    }
+
+    /// A listener at the public address. It stays there, whoever uses it.
+    fn listen(port: u16) -> TcpListener {
+        let there = move || {
+            let namespace = ok(File::open(format!("/run/netns/{NAMESPACE}")), "the namespace");
+            ok(setns(namespace, CloneFlags::CLONE_NEWNET), "setns");
+            ok(TcpListener::bind((ADDRESS, port)), "a listener")
+        };
+        std::thread::spawn(there).join().unwrap_or_else(|_| panic!("no listener"))
+    }
+
+    /// Puts an image that Docker has into the registry, and says where it is.
+    fn publish(&self, image: &str, name: &str) -> String {
+        let (archive, there) = (self.dir.path().join("image.tar"), format!("{REGISTRY}/{name}:1"));
+        docker(&["tag", image, &there]);
+        docker(&["save", "--output", &archive.display().to_string(), &there]);
+        docker(&["rmi", &there]);
+        let containerd = |args: &[&str]| {
+            let mut ctr = Command::new(setting("OXA_TEST_SHIM_DIR", "/usr/local/bin").join("ctr"));
+            ctr.arg("--address").arg(setting("OXA_TEST_CONTAINERD_SOCKET", "/run/containerd/containerd.sock"));
+            answer_of(ctr.args(["--namespace", "oxarium-publish", "images"]).args(args))
+        };
+        containerd(&["import", "--no-unpack", &archive.display().to_string()]);
+        containerd(&["push", "--plain-http", &there]);
+        containerd(&["remove", "--sync", &there]);
+        let kinds = "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, \
+                     application/vnd.docker.distribution.manifest.v2+json";
+        let address = format!("http://{REGISTRY}/v2/{name}/manifests/1");
+        let head = answer_of(Command::new("curl").args(["-fsSI", "-H", kinds, &address])).to_lowercase();
+        let digest = head.lines().find_map(|line| line.strip_prefix("docker-content-digest: ")).map(str::trim);
+        format!("{REGISTRY}/{name}@{}", digest.unwrap_or_else(|| panic!("no digest: {head}")))
+    }
+
+    fn busybox(&self) -> String {
+        docker(&["pull", "--quiet", BUSYBOX]);
+        self.publish(BUSYBOX, "busybox")
+    }
+
+    /// The builder of a release, except that it knows the certificate of `server` and that the registry has none.
+    fn builder(&self, server: &Https) -> String {
+        let context = self.dir.path().join("builder");
+        let recipe = format!(
+            "FROM oxarium-builder:1\nCOPY ca.pem /etc/server.pem\n\
+             ENV OXARIUM_BUILD_CA=/etc/server.pem OXARIUM_BUILD_HTTP_REGISTRIES={REGISTRY}\n"
+        );
+        ok(std::fs::create_dir_all(&context), "a folder");
+        ok(std::fs::copy(server.ca(), context.join("ca.pem")), "the certificate");
+        ok(std::fs::write(context.join("Dockerfile"), recipe), "the Dockerfile");
+        docker(&["build", "--quiet", "--tag", "oxarium-builder:test", &context.display().to_string()]);
+        self.publish("oxarium-builder:test", "oxarium/builder")
+    }
+}
+
+impl Drop for Internet {
+    fn drop(&mut self) {
+        let _ = self.registry.kill();
+        let _ = self.registry.wait();
+        Self::remove();
+    }
+}
+
+/// The `n`th build. The agent brings what it leaves behind.
+fn build(n: u8, builder: &str, source: &Value, extra: &Value) -> Value {
+    let mut spec = json!({
+        "image": builder,
+        "deployment_id": id("dddd", n),
+        "source": source,
+        "services": [],
+        "build_env": {},
+        "push": { "registry": REGISTRY, "repository_prefix": PREFIX, "username": "oxa-build", "token": PUSH_TOKEN },
+        "cache": true,
+        "static_base": null,
+        "max_image_bytes": 1024 * MIB,
+        "resources": { "cpu_millis": 2000, "memory_bytes": 1024 * MIB, "disk_bytes": 4096 * MIB, "pids": 512 },
+        "weights": { "cpu": 10, "io": 10 },
+        "timeout_s": 900
+    });
+    if let (Some(spec), Some(extra)) = (spec.as_object_mut(), extra.as_object()) {
+        spec.extend(extra.clone());
+    }
+    json!({ "id": id("aaaa", n), "workload_id": id("5555", n), "generation": 1, "kind": "build",
+            "desired_state": "running", "spec": spec })
+}
+
+impl Node {
+    async fn with_registry() -> Self {
+        Self::start_with(|config| {
+            config.insecure_registries = vec![REGISTRY.to_owned()];
+            config.log_chunk_seconds = 1;
+        })
+        .await
+    }
+
+    /// Waits for the end of build `n`, and returns what was reported of it.
+    async fn built(&self, n: u8) -> Value {
+        let over = || {
+            let instance = self.reported("instances", &id("aaaa", n))?;
+            (instance["state"] == "stopped" || instance["state"] == "failed").then_some(instance)
+        };
+        let instance = self.until(&format!("the end of build {n}"), 900, over).await;
+        println!("== build {n}: {instance}");
+        instance["build"].clone()
+    }
+
+    /// All that build `n` has said, as the control plane has it. For one that came to its end by itself.
+    async fn said(&self, n: u8) -> String {
+        let all = || {
+            let lines = self.cp.log_lines(&id("aaaa", n)).ok()?;
+            let lines: Vec<&str> = lines.iter().filter_map(|line| line["line"].as_str()).collect();
+            lines.iter().any(|line| line.contains("with exit code")).then(|| lines.join("\n"))
+        };
+        let said = self.until(&format!("the log of build {n}"), 60, all).await;
+        println!("== build {n} said:\n{said}");
+        said
+    }
+
+    /// Nothing of these is in what the agent says and reports, nor what opens the repository in its files.
+    fn keeps_to_itself(&self, secrets: &[String], opens: &[String]) {
+        let report = self.cp.node(&self.id).and_then(|node| node.last_report).unwrap_or_default();
+        none_of(secrets, &report.to_string());
+        none_of(secrets, &common::captured_logs());
+        assert_eq!(holds(secrets, &[&self.config.log_dir]), "");
+        assert_eq!(holds(opens, &[&self.config.state_dir, &self.config.run_dir]), "");
+    }
+
+    /// The image of a service that a build has made.
+    fn image(build: &Value, service: &str) -> String {
+        let services = build["services"].as_array().cloned().unwrap_or_default();
+        let made = services.iter().find(|made| made["name"] == service);
+        let digest = made.and_then(|made| made["digest"].as_str()).unwrap_or_else(|| panic!("no {service}: {build}"));
+        format!("{PREFIX}/{service}@{digest}")
+    }
+
+    /// Runs an image as instance `n`, and returns what it answers.
+    async fn page(&self, n: u8, image: &str, port: u16) -> String {
+        let health = json!({ "http_path": "/", "port": port, "interval_s": 2, "timeout_s": 2 });
+        let health = json!({ "ports": tcp(port), "health": health, "stop_grace_s": 1 });
+        self.set(vec![app(n, 1, image, &health)]);
+        let instance = self.running(n, 1, 120).await;
+        let address = instance["address"].as_str().unwrap_or_default();
+        answer_of(Command::new("curl").args(["-fsS", &format!("http://{address}:{port}/")]))
+    }
+}
+
+/// Not one of these may be in there.
+fn none_of(secrets: &[String], text: &str) {
+    for secret in secrets {
+        assert!(!text.contains(secret.as_str()), "{secret} was said");
+    }
+}
+
+/// The files below these folders that have one of them in it.
+fn holds(secrets: &[String], folders: &[&Path]) -> String {
+    let mut grep = Command::new("grep");
+    grep.args(["--recursive", "--files-with-matches", "--fixed-strings", "--no-messages"]);
+    for secret in secrets {
+        grep.args(["-e", secret]);
+    }
+    let found = ok(grep.args(folders).output(), "grep");
+    String::from_utf8_lossy(&found.stdout).into_owned()
+}
+
+fn basic(user: &str, password: &str) -> String {
+    BASE64.encode(format!("{user}:{password}").as_bytes())
+}
+
+/// A step of a build. It looks for what stands (backwards) in /backwards wherever it can look, and says where it was. It
+/// writes it down itself, to show that it would find it, and leaves nothing of it in the image.
+const LOOKS: &str = r#"
+rev /backwards > /planted
+places=$(awk '$3 !~ /^(proc|sysfs|cgroup|cgroup2|devpts|mqueue)$/ { print $2 }' /proc/mounts)
+find / $places -xdev -type f 2>/dev/null | sort -u | while read -r file; do
+  if grep -qFf /planted "$file" 2>/dev/null; then echo "looks: in the file $file"; fi
+done
+if env | grep -qFf /planted; then echo "looks: in a variable"; fi
+for process in /proc/[0-9]*; do
+  for part in environ cmdline root/run/oxarium/build/spec.json root/workspace/.oxarium/status.json; do
+    if grep -qFf /planted "$process/$part" 2>/dev/null; then echo "looks: in $process/$part"; fi
+  done
+  for part in root/run/oxarium/build root/workspace; do
+    if [ -e "$process/$part" ]; then echo "looks: there is $process/$part"; fi
+  done
+  echo "sees: $(tr '\0' ' ' < "$process/cmdline")"
+done
+echo "sees: that is all"
+rm /planted
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs what containers.rs needs, Docker with the images of builds, git and sshd: CI runs it as root"]
+async fn a_repository_becomes_an_app_and_no_step_sees_what_opens_it() {
+    let internet = Internet::start();
+    let (own, key) = (Key::new("ed25519"), Key::new("ed25519"));
+    let private = key.private();
+    let mut opens = vec![PASSWORD.to_owned(), basic("ayu", PASSWORD)];
+    opens.extend(private.lines().filter(|line| line.len() >= 16 && !line.starts_with('-')).map(str::to_owned));
+    let secrets = [opens.clone(), vec![PUSH_TOKEN.to_owned(), basic("oxa-build", PUSH_TOKEN)]].concat();
+
+    let repository = Repository::new();
+    let recipe = format!(
+        "FROM {}\nCOPY looks.sh backwards /\nRUN sh /looks.sh\nCOPY index.html /www/\nUSER 10001\nEXPOSE 8080\n\
+         CMD [\"httpd\", \"-f\", \"-p\", \"8080\", \"-h\", \"/www\"]\n",
+        internet.busybox()
+    );
+    repository.write("Dockerfile", &recipe);
+    repository.write("looks.sh", LOOKS);
+    let backwards: Vec<String> = secrets.iter().map(|secret| secret.chars().rev().collect()).collect();
+    repository.write("backwards", &(backwards.join("\n") + "\n"));
+    repository.write("index.html", "of the first commit");
+    let first = repository.commit("A first page");
+    repository.push("main");
+    let https = Https::on(Internet::listen(443), &repository);
+    let ssh = Ssh::on(Internet::listen(22), &repository, &own, &key);
+    let builder = internet.builder(&https);
+
+    let mut node = Node::with_registry().await;
+    let source = json!({ "type": "git", "clone_url": https.url("/closed/app.git"), "username": "ayu",
+                         "token": PASSWORD });
+    node.set(vec![build(1, &builder, &source, &json!({}))]);
+    let report = node.built(1).await;
+    let said = node.said(1).await;
+    assert_eq!((&report["phase"], &report["failure"]), (&json!("done"), &Value::Null));
+    let took = json!({ "sha": first, "branch": "main", "message": "A first page", "author": AUTHOR, "host_key": null });
+    assert_eq!(report["source"], took);
+    let found = |word: &str| -> Vec<String> {
+        said.lines().filter_map(|line| line.split_once(word)).map(|(_, what)| what.trim().to_owned()).collect()
+    };
+    // It would have found it, and there was nothing else.
+    assert_eq!(found(" looks: "), ["in the file /planted"]);
+    let sees = found(" sees: ");
+    assert!(sees.last().is_some_and(|last| last == "that is all"), "{sees:?}");
+    assert!(sees.iter().all(|process| !process.contains("oxarium") && !process.contains("buildkit")), "{sees:?}");
+    none_of(&secrets, &said);
+    assert!(node.cp.artifacts(&id("dddd", 1)).is_some_and(|archive| !archive.is_empty()));
+    assert_eq!(node.page(2, &Node::image(&report, "web"), 8080).await, "of the first commit");
+
+    // The next commit comes over SSH, from a server that nobody knows yet, and the agent ends meanwhile.
+    repository.write("index.html", "of the second commit");
+    let second = repository.commit("A second page");
+    repository.push("main");
+    let source = json!({ "type": "git", "clone_url": ssh.url, "branch": "main", "expected": second,
+                         "ssh": { "private_key": private, "host_keys": null } });
+    node.set(vec![build(3, &builder, &source, &json!({}))]);
+    node.until("its source is there", 120, || {
+        let build = node.reported("instances", &id("aaaa", 3))?["build"].clone();
+        (build["source"]["sha"].is_string() && build["phase"] != "fetching").then_some(())
+    })
+    .await;
+    node.keeps_to_itself(&secrets, &opens);
+    node.restart().await;
+    let report = node.built(3).await;
+    let said = node.said(3).await;
+    assert_eq!((&report["phase"], &report["failure"]), (&json!("done"), &Value::Null));
+    assert_eq!((&report["source"]["sha"], &report["source"]["host_key"]), (&json!(second), &json!(own.public())));
+    assert!(said.contains(" CACHED") && !said.contains(" looks: "), "the step was run once more");
+    none_of(&secrets, &said);
+    node.keeps_to_itself(&secrets, &opens);
+    assert!(node.cp.artifacts(&id("dddd", 3)).is_some_and(|archive| !archive.is_empty()));
+    assert_eq!(node.page(4, &Node::image(&report, "web"), 8080).await, "of the second commit");
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs what containers.rs needs, Docker with the images of builds, git and sshd: CI runs it as root"]
+async fn what_a_project_says_in_its_file_is_in_its_images_and_no_secret_is() {
+    const MARKER: &str = "of-the-build-93ab";
+    const OTHER: &str = "of-another-service-1b2c";
+    let internet = Internet::start();
+    let repository = Repository::new();
+    // One service of files, and one that only the file knows. Quotes and a comma: its command arrives as one.
+    repository.write(
+        "oxarium.toml",
+        "[services.web]\nroot = \"site\"\n\n[services.api]\nkind = \"api\"\nroot = \"services/api\"\n\
+         start = \"node src/index.js --greeting 'hello, builder'\"\nport = 9000\nbuild_env = [\"PUBLIC_MARKER\"]\n\n\
+         [database]\nmigrations = \"db/migrations\"\nseed = \"db/seed.sql\"\n",
+    );
+    repository.write("site/index.html", "a page of files");
+    repository.write(
+        "services/api/package.json",
+        r#"{ "name": "api", "version": "1.0.0", "private": true, "scripts": { "build": "node build.js" } }"#,
+    );
+    repository.write(
+        "services/api/build.js",
+        "const { PUBLIC_MARKER, OTHER_VARIABLE } = process.env;\n\
+         const built = JSON.stringify({ marker: (PUBLIC_MARKER || '').length, other: OTHER_VARIABLE || null });\n\
+         require('fs').writeFileSync('built.json', built);\n",
+    );
+    repository.write(
+        "services/api/src/index.js",
+        "const built = require('../built.json');\n\
+         const answer = JSON.stringify({ said: process.argv.slice(2), built, uid: process.getuid() });\n\
+         require('http').createServer((req, res) => res.end(answer)).listen(process.env.PORT);\n",
+    );
+    repository.write("db/migrations/0001_a.sql", "create table a (id int primary key);\n");
+    repository.write("db/migrations/0002_b.sql", "alter table a add column b text;\n");
+    repository.write("db/seed.sql", "insert into a values (1, 'x');\n");
+    repository.commit("A site and its API");
+    repository.push("main");
+    let https = Https::on(Internet::listen(443), &repository);
+    let builder = internet.builder(&https);
+    let static_base = internet.publish("oxarium-static:1", "oxarium/static");
+
+    let node = Node::with_registry().await;
+    let source = json!({ "type": "git", "clone_url": https.url("/closed/app.git"), "username": "ayu",
+                         "token": PASSWORD });
+    let more = json!({ "static_base": static_base,
+                       "build_env": { "PUBLIC_MARKER": MARKER, "OTHER_VARIABLE": OTHER } });
+    node.set(vec![build(1, &builder, &source, &more)]);
+    let report = node.built(1).await;
+    let said = node.said(1).await;
+    assert_eq!((&report["phase"], &report["failure"]), (&json!("done"), &Value::Null));
+    let archive = internet.dir.path().join("artifacts.tar.zst");
+    ok(std::fs::write(&archive, node.cp.artifacts(&id("dddd", 1)).unwrap_or_default()), "the archive");
+    let list = answer_of(Command::new("tar").arg("-tf").arg(&archive));
+    let mut list: Vec<&str> = list.lines().collect();
+    list.sort_unstable();
+    let expected = ["migrations/0001_a.sql", "migrations/0002_b.sql", "oxarium.toml", "result.json", "seed.sql"];
+    assert_eq!(list, expected);
+
+    assert_eq!(node.page(2, &Node::image(&report, "web"), 8080).await, "a page of files");
+    let answer = node.page(3, &Node::image(&report, "api"), 9000).await;
+    let answer: Value = ok(serde_json::from_str(&answer), &answer);
+    let built = json!({ "marker": MARKER.len(), "other": null });
+    assert_eq!(answer, json!({ "said": ["--greeting", "hello, builder"], "built": built, "uid": 10001 }));
+
+    // Neither the log nor the layers and the configuration of an image that the agent has fetched.
+    let secrets = [PASSWORD, PUSH_TOKEN, MARKER, OTHER].map(str::to_owned);
+    none_of(&secrets, &said);
+    let images = setting("OXA_TEST_CONTAINERD_SOCKET", "/run/containerd/containerd.sock").with_file_name("root");
+    assert!(images.is_dir(), "{} has the images", images.display());
+    assert_eq!(holds(&secrets, &[&images]), "");
+    node.keeps_to_itself(&secrets, &secrets[..1]);
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs what containers.rs needs, Docker with the images of builds, git and sshd: CI runs it as root"]
+async fn a_build_that_needs_more_than_it_has_says_so() {
+    let internet = Internet::start();
+    let busybox = internet.busybox();
+    let repository = Repository::new();
+    let steps = [
+        ("eats", "awk 'BEGIN { s = \"x\"; while (1) s = s s }'"),
+        ("writes", "dd if=/dev/zero of=/large bs=1M count=3000"),
+        ("sleeps", "sleep 3600"),
+    ];
+    for (branch, step) in steps {
+        repository.write("Dockerfile", &format!("FROM {busybox}\nRUN {step}\n"));
+        repository.commit(branch);
+        repository.push(branch);
+    }
+    let https = Https::on(Internet::listen(443), &repository);
+    let builder = internet.builder(&https);
+    let node = Node::with_registry().await;
+    let source = |branch: &str| json!({ "type": "git", "clone_url": https.url("/open/app.git"), "branch": branch });
+    let little = json!({ "cpu_millis": 1500, "memory_bytes": 512 * MIB, "disk_bytes": 1024 * MIB, "pids": 300 });
+    node.set(vec![build(1, &builder, &source("eats"), &json!({ "resources": little }))]);
+    let report = node.built(1).await;
+    assert_eq!(report["failure"], "build_out_of_memory", "{report}");
+    node.set(vec![build(2, &builder, &source("writes"), &json!({ "resources": little }))]);
+    let report = node.built(2).await;
+    assert_eq!(report["failure"], "build_failed", "{report}");
+    assert!(report["failure_detail"].as_str().is_some_and(|why| why.contains("no space left")), "{report}");
+
+    node.set(vec![build(3, &builder, &source("sleeps"), &json!({ "resources": little, "timeout_s": 60 }))]);
+    node.until("its step runs", 60, || {
+        let build = node.reported("instances", &id("aaaa", 3))?["build"].clone();
+        (build["phase"] == "building").then_some(())
+    })
+    .await;
+    let cgroup = node.runtime.cgroup_dir(&format!("i-{}-g1", id("aaaa", 3))).unwrap_or_default();
+    let set = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap_or_default().trim().to_owned();
+    for (file, value) in [
+        ("memory.max", (512 * MIB).to_string()),
+        ("memory.high", (480 * MIB).to_string()),
+        ("memory.swap.max", "0".into()),
+        ("memory.oom.group", "1".into()),
+        ("pids.max", "300".into()),
+        ("cpu.max", "150000 100000".into()),
+        ("cpu.weight", "10".into()),
+    ] {
+        assert_eq!(set(file), value, "{file}");
+    }
+    let report = node.built(3).await;
+    assert_eq!((&report["failure"], &report["source"]["branch"]), (&json!("build_timeout"), &json!("sleeps")));
+    node.set(vec![]);
+    let left = || std::fs::read_dir(&node.config.build_dir).map_or(0, Iterator::count);
+    node.until("nothing of them is left on the disk", 60, || (left() == 0).then_some(())).await;
+    node.end().await;
+}

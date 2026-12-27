@@ -484,8 +484,8 @@ a11_build_oom() {
 
 # -----------------------------------------------------------------------------
 # Optional (NEXTJS=1): the nextjs template through the on-platform build. Its
-# build needs more memory than vite-hono (measured 413 MiB anon in
-# dev/e2e-builder.sh); the stack's build limit is INT_BUILD_MEMORY_MB (512).
+# build needs more memory than vite-hono; the stack's build limit is
+# INT_BUILD_MEMORY_MB (512).
 a13_nextjs() {
   local dir="$APPS/work/nextapp" p pid ref env code out host t d
   [ "${NEXTJS:-0}" = 1 ] || { notrun "A13: nextjs template through the build path: not asked for (NEXTJS=1 runs it; several minutes)"; return 0; }

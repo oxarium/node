@@ -1,6 +1,9 @@
-//! BuildKit: the rootless daemon inside the instance and one `buildctl`
-//! run per service. Every value from the spec or the repository is one
-//! argument of an argument list (no shell); secrets travel in files.
+//! BuildKit: the daemon inside the instance and one `buildctl` run per
+//! service. The instance is a gVisor sandbox and the daemon its root, so each
+//! step of a build is a container like any other, with processes of its own:
+//! it sees neither the daemon nor this program. Every value from the spec or
+//! the repository is one argument of an argument list (no shell); secrets
+//! travel in files.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -45,7 +48,7 @@ impl Dirs {
             .env_clear()
             .env("PATH", PATH)
             .env("HOME", self.state.join("home"))
-            .env("USER", "user")
+            .env("USER", "root")
             .env("XDG_RUNTIME_DIR", self.state.join("run"))
             .env("TMPDIR", self.state.join("tmp"))
             .env("DOCKER_CONFIG", self.secrets.join("docker"));
@@ -71,7 +74,7 @@ pub fn docker_config(registry: &str, username: &str, token: &Secret) -> String {
 pub fn daemon_config(dirs: &Dirs, http_registries: &[String]) -> String {
     let quote = |text: &str| serde_json::Value::from(text).to_string();
     let mut config = format!(
-        "root = {}\n[grpc]\n  address = [{}]\n[worker.oci]\n  enabled = true\n  rootless = true\n  noProcessSandbox = true\n  \
+        "root = {}\n[grpc]\n  address = [{}]\n[worker.oci]\n  enabled = true\n  rootless = false\n  noProcessSandbox = false\n  \
          gc = false\n[worker.containerd]\n  enabled = false\n",
         quote(&dirs.state.join("buildkit").to_string_lossy()),
         quote(&dirs.socket())
@@ -159,10 +162,12 @@ pub fn build_arguments(plan: &ServicePlan, run: &BuildRun) -> Vec<OsString> {
 /// `buildctl` arguments that export the layer cache of a service built just
 /// before with [`build_arguments`]: the same solve, answered from BuildKit's
 /// local state, with no image output (fleet-protocol.md: "`done` comes before
-/// the cache export").
+/// the cache export"). The layers that only the cache has are packed with zstd,
+/// several times faster than gzip.
 pub fn cache_export_arguments(plan: &ServicePlan, run: &BuildRun) -> Vec<OsString> {
     let mut args = solve_arguments(plan, run);
-    args.extend(["--export-cache".into(), format!("type=registry,ref={},mode=max", cache_reference(plan)).into()]);
+    let cache = format!("type=registry,ref={},mode=max,compression=zstd", cache_reference(plan));
+    args.extend(["--export-cache".into(), cache.into()]);
     args
 }
 
@@ -319,10 +324,10 @@ impl Process {
     }
 }
 
-/// Starts `rootlesskit buildkitd` and waits until it answers.
+/// Starts `buildkitd` and waits until it answers.
 pub fn start_daemon(dirs: &Dirs, config: &Path, redactor: &Redactor) -> Result<Process, String> {
-    let mut command = Command::new("rootlesskit");
-    command.args(["buildkitd", "--config"]).arg(config).arg("--oci-worker-no-process-sandbox");
+    let mut command = Command::new("buildkitd");
+    command.arg("--config").arg(config);
     dirs.environment(&mut command);
     let mut daemon =
         Process::spawn(command, "buildkitd: ", redactor).map_err(|e| format!("BuildKit cannot be started: {e}"))?;
@@ -371,7 +376,8 @@ pub fn oom_kills(memory_events: &str) -> u64 {
 
 /// The line of a failed build's output that says why.
 pub fn failure_line(tail: &[String]) -> String {
-    let no_space = tail.iter().any(|l| l.contains("no space left on device"));
+    // BuildKit's words, and those of the programs that a step runs.
+    let no_space = tail.iter().any(|l| l.to_ascii_lowercase().contains("no space left on device"));
     let line = tail
         .iter()
         .rev()
@@ -465,7 +471,10 @@ mod tests {
         assert_eq!(export[..22], args[..22]);
         assert_eq!(
             export[22..],
-            ["--export-cache", "type=registry,ref=registry.example.com/p4k9x2m7qa/web:buildcache,mode=max"]
+            [
+                "--export-cache",
+                "type=registry,ref=registry.example.com/p4k9x2m7qa/web:buildcache,mode=max,compression=zstd"
+            ]
         );
         let bare = BuildRun { cache: false, secrets: &SecretFiles(Vec::new()), ..run };
         let args = build_arguments(&plan(), &bare);
@@ -515,7 +524,9 @@ mod tests {
         let parsed: toml::Table = config.parse().unwrap();
         assert_eq!(parsed["root"].as_str(), Some("/workspace/.oxarium/buildkit"));
         assert_eq!(parsed["grpc"]["address"][0].as_str(), Some("unix:///workspace/.oxarium/run/buildkitd.sock"));
-        assert_eq!(parsed["worker"]["oci"]["noProcessSandbox"].as_bool(), Some(true));
+        for shared in ["rootless", "noProcessSandbox"] {
+            assert_eq!(parsed["worker"]["oci"][shared].as_bool(), Some(false), "a step has its own processes");
+        }
         assert_eq!(parsed["registry"]["regauth:5000"]["http"].as_bool(), Some(true));
         assert_eq!(parsed["registry"].as_table().unwrap().len(), 2);
         assert!(!daemon_config(&dirs(), &[]).contains("registry"));
@@ -556,10 +567,12 @@ mod tests {
             failure_line(&lines(&["#5 ERROR: process did not complete", "------"])),
             "#5 ERROR: process did not complete"
         );
-        assert_eq!(
-            failure_line(&lines(&["write /x: no space left on device", "error: failed to solve"])),
-            "no space left: error: failed to solve"
-        );
+        for said in ["write /x: no space left on device", "#5 1.2 dd: error writing '/x': No space left on device"] {
+            assert_eq!(
+                failure_line(&lines(&[said, "error: failed to solve"])),
+                "no space left: error: failed to solve"
+            );
+        }
         assert_eq!(failure_line(&[]), "the build ended without output");
         assert_eq!(oom_kills("low 0\nhigh 0\nmax 12\noom 3\noom_kill 2\noom_group_kill 0\n"), 2);
         assert_eq!(oom_kills(""), 0);
