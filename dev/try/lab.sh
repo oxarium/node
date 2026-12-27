@@ -29,7 +29,8 @@ tar -cf - dev/ci-gvisor-runtime.sh dist/selfhost -C "$(dirname "$program")" "$(b
 there 'sudo lab/dev/ci-gvisor-runtime.sh /opt/lab' </dev/null
 there "uname -r; lscpu | grep 'Model name'; free -m; sudo cat /sys/kernel/mm/lru_gen/enabled; cat /proc/pressure/memory" </dev/null || true
 for what in "$@"; do
-  there "sudo env OXA_TEST_CONTAINERD_SOCKET=/opt/lab/containerd.sock OXA_TEST_SHIM_DIR=/opt/lab/bin ROUNDS=$rounds" \
+  # Not in /tmp, which some of them have in memory.
+  there "sudo env TMPDIR=/var/tmp OXA_TEST_CONTAINERD_SOCKET=/opt/lab/containerd.sock OXA_TEST_SHIM_DIR=/opt/lab/bin ROUNDS=$rounds" \
     "lab/$(basename "$program") --ignored --test-threads=1 --nocapture --exact $what" </dev/null
 done
 there "sudo dmesg | grep -i 'oom\|killed process\|out of memory' | tail -n 40" </dev/null || true

@@ -1263,9 +1263,9 @@ fn env(name: &str) -> usize {
 
 /// Lets a cgroup write this many MiB a second to the disk that `path` lies on.
 fn slow_disk(cgroup: &Path, path: &Path, mib: u64) {
-    let said = Command::new("stat").args(["-c", "%Hd:%Ld"]).arg(path).output();
-    let number = String::from_utf8_lossy(&ok(said, "stat").stdout).trim().to_owned();
-    let block = ok(std::fs::canonicalize(format!("/sys/dev/block/{number}")), "its disk");
+    let dev = ok(std::fs::metadata(path), "its folder").dev();
+    let (major, minor) = ((dev >> 8 & 0xfff) | (dev >> 32 & !0xfff), (dev & 0xff) | (dev >> 12 & 0xffff_ff00));
+    let block = ok(std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")), "its disk");
     let disk = if block.join("partition").exists() { block.join("..") } else { block };
     let number = ok(std::fs::read_to_string(disk.join("dev")), "the disk's number");
     ok(std::fs::write(cgroup.join("io.max"), format!("{} wbps={}", number.trim(), mib * MIB)), "io.max");
@@ -1432,6 +1432,50 @@ async fn measure_who_writes_and_who_leaks() {
                     looks.ended,
                     full.map_or(0.0, |full| end.duration_since(full).as_secs_f64()),
                     (peak / MIB).saturating_sub(limit)
+                );
+            }
+        }
+    }
+}
+
+/// Four read a file of 500 MiB in its order, again and again, so many pieces of 128 KiB a second together. `held` is the
+/// next way without its room for files: the kernel holds it back at the limit instead of ending it, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_a_steady_reader() {
+    const LIMIT_MIB: u64 = 256;
+    let lab = Lab::new("steady").await;
+    println!(
+        "steady: sandbox | pieces/s | way | ended | p10, p25, p50, p75, p90, p99 us | middle us | own, files, room MiB, ms for memory, for the disk"
+    );
+    let ways = [("today", Way::Today), ("held", Way::Today), ("next", Way::Next)];
+    for round in 0..env("ROUNDS") {
+        for (sandbox, rate) in [("gvisor", 1500), ("gvisor", 750), ("runc", 1500)] {
+            for turn in 0..ways.len() {
+                let (name, way) = ways[(round + turn) % ways.len()];
+                let set = [("HOARD", 14), ("SECONDS", 8), ("MANY", 4), ("RATE", rate)];
+                let mut set = set.map(|(name, n): (_, u64)| (name, n.to_string())).to_vec();
+                set.push(("HOW", "reads".to_owned()));
+                lab.forget();
+                let began = Instant::now();
+                let cgroup = lab.start(sandbox, LIVES, LIMIT_MIB, way, &set).await;
+                if name == "held" {
+                    for (file, mib) in [("memory.high", LIMIT_MIB), ("memory.max", LIMIT_MIB + 32)] {
+                        ok(std::fs::write(cgroup.join(file), (mib * MIB).to_string()), file);
+                    }
+                }
+                let mut looks = Looks::new(way, LIMIT_MIB);
+                while lab.plain.running().await && began.elapsed() < Duration::from_secs(60) {
+                    looks.look(&cgroup);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let Ended { how, said, .. } = lab.over(began).await;
+                let at = |part: usize| said.get(said.len() * part / 100).copied().unwrap_or_default();
+                println!(
+                    "steady: {sandbox} | {rate} | {name} | {how} | {:?} | {} | {:?}",
+                    [10, 25, 50, 75, 90, 99].map(at),
+                    said.iter().sum::<u64>() / (said.len() as u64).max(1),
+                    looks.most()
                 );
             }
         }

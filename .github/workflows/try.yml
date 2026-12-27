@@ -40,9 +40,12 @@ jobs:
     timeout-minutes: 110
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
-        system: [ubuntu2404-hwe, debian13, ubuntu2404, debian12, ubuntu2204]
+        include:
+          - { system: debian12, rounds: 10, tests: measure_a_steady_reader }
+          - { system: ubuntu2204, rounds: 3, tests: measure_who_writes_and_who_leaks }
+          - { system: debian13, rounds: 3, tests: measure_an_app_that_lives_at_its_limit measure_who_writes_and_who_leaks }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -50,7 +53,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { name: lab, path: lab }
       - run: chmod +x lab/gvisor
-      - run: dev/try/lab.sh ${{ matrix.system }} lab/gvisor 3 measure_an_app_that_lives_at_its_limit measure_who_writes_and_who_leaks
+      - run: dev/try/lab.sh ${{ matrix.system }} lab/gvisor ${{ matrix.rounds }} ${{ matrix.tests }}
 
   runner:
     name: The runner itself
@@ -64,7 +67,5 @@ jobs:
       - run: chmod +x lab/gvisor && sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/lab"
       - run: uname -r; lscpu | grep 'Model name'; free -m; cat /proc/pressure/memory
       - run: |
-          for what in measure_an_app_that_lives_at_its_limit measure_who_writes_and_who_leaks; do
-            sudo env OXA_TEST_CONTAINERD_SOCKET="$RUNNER_TEMP/lab/containerd.sock" OXA_TEST_SHIM_DIR="$RUNNER_TEMP/lab/bin" ROUNDS=4 \
-              lab/gvisor --ignored --test-threads=1 --nocapture --exact "$what"
-          done
+          sudo env OXA_TEST_CONTAINERD_SOCKET="$RUNNER_TEMP/lab/containerd.sock" OXA_TEST_SHIM_DIR="$RUNNER_TEMP/lab/bin" ROUNDS=10 \
+            lab/gvisor --ignored --test-threads=1 --nocapture --exact measure_a_steady_reader
