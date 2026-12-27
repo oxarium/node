@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::OwnedFd;
+use std::time::{Duration, Instant};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
@@ -48,17 +49,20 @@ pub struct Names {
     after: Option<CString>,
     /// Those that were looked at and not given out yet, the last one first.
     looked: Vec<(CString, FileStat)>,
+    /// How long the kernel took for them so far.
+    pub took: Duration,
 }
 
 impl Names {
     pub fn of(dir: OwnedFd) -> io::Result<Self> {
-        let mut names = Self { dir, names: Vec::new(), after: None, looked: Vec::new() };
+        let mut names = Self { dir, names: Vec::new(), after: None, looked: Vec::new(), took: Duration::ZERO };
         names.read(None)?;
         Ok(names)
     }
 
     /// Reads the next [`NAMES`] after this one.
     fn read(&mut self, after: Option<CString>) -> io::Result<()> {
+        let since = Instant::now();
         let mut names = Vec::new();
         // The last one of those that are kept, once there were too many.
         let mut last: Option<CString> = None;
@@ -82,11 +86,13 @@ impl Names {
         }
         names.reverse();
         (self.names, self.after) = (names, last);
+        self.took += since.elapsed();
         Ok(())
     }
 
     /// Asks for the times of the next names.
     fn look(&mut self) -> io::Result<()> {
+        let since = Instant::now();
         let some = self.names.split_off(self.names.len().saturating_sub(TOGETHER));
         let mut order: Vec<usize> = (0..some.len()).collect();
         order.sort_unstable_by_key(|at| some[*at].1);
@@ -100,6 +106,7 @@ impl Names {
             };
         }
         self.looked = some.into_iter().zip(stats).filter_map(|((name, _), stat)| Some((name, stat?))).collect();
+        self.took += since.elapsed();
         Ok(())
     }
 

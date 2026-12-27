@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::errno::Errno;
 use nix::fcntl::readlinkat;
+use nix::sys::resource::{UsageWho, getrusage};
 use nix::sys::stat::{FileStat, SFlag, fstat};
 use nix::unistd::syncfs;
 use time::OffsetDateTime;
@@ -195,6 +196,8 @@ struct Draft {
     /// How much was read, and how long that took.
     read: u64,
     reading: Duration,
+    /// How long the names and their times took.
+    names: Duration,
     trees: Vec<TreeSummary>,
     /// Content that is not in a pack yet, in the order of the list.
     aside: Option<File>,
@@ -205,6 +208,33 @@ struct Dumps {
     /// Entries with the blocks of all of them, one after the other.
     file: File,
     all: Vec<(TreeSummary, Dump)>,
+}
+
+/// What the thread that looks has used of the server so far, for the log: when an app stands still for long,
+/// it says whether the processor or the disks were slow.
+#[derive(Default)]
+struct Usage {
+    cpu: Duration,
+    /// Bytes that were not in memory.
+    from_disk: u64,
+}
+
+impl Usage {
+    fn now() -> Self {
+        let Ok(usage) = getrusage(UsageWho::RUSAGE_THREAD) else { return Self::default() };
+        let cpu = [usage.user_time(), usage.system_time()].map(|time| {
+            let micros = time.tv_sec().saturating_mul(1_000_000).saturating_add(time.tv_usec());
+            Duration::from_micros(u64::try_from(micros).unwrap_or(0))
+        });
+        // The kernel counts in units of 512 bytes, whatever the disk has.
+        let from_disk = u64::try_from(usage.block_reads()).unwrap_or(0) * 512;
+        Self { cpu: cpu.iter().sum(), from_disk }
+    }
+
+    fn since(&self, before: &Self) -> Self {
+        let from_disk = self.from_disk.saturating_sub(before.from_disk);
+        Self { cpu: self.cpu.saturating_sub(before.cpu), from_disk }
+    }
 }
 
 /// While the app stands still.
@@ -267,16 +297,30 @@ impl Run<'_> {
             fs::remove_file(self.order.work.join("aside")).map_err(|e| Error::disk("the content put aside", e))?;
             self.order.progress.phase(Phase::StandingStill);
             let stopped = Stopped::new(app)?;
-            let (moment, since) = (OffsetDateTime::now_utc(), Instant::now());
+            let (moment, since, begins) = (OffsetDateTime::now_utc(), Instant::now(), Usage::now());
             self.stood = moment;
             let still = Still { until: stopped.until, aside };
             let (list, looked) = self.keeping(draft, still)?;
+            let used = Usage::now().since(&begins);
             let stood_still = stopped.go_on()?;
+            // Without a disk nobody had to wait.
+            let still = if self.disks.is_empty() { Duration::ZERO } else { since.elapsed() };
             self.order.progress.phase(Phase::Reading);
+            if !still.is_zero() {
+                let (names, content) = looked.as_ref().map_or_else(Default::default, |of| (of.names, of.reading));
+                tracing::info!(
+                    in_time = stood_still && looked.is_some(),
+                    ms = still.as_millis(),
+                    names_ms = names.as_millis(),
+                    content_ms = content.as_millis(),
+                    content_bytes = looked.as_ref().map_or(0, |of| of.read),
+                    cpu_ms = used.cpu.as_millis(),
+                    from_disk_bytes = used.from_disk,
+                    "the app stood still"
+                );
+            }
             draft = match looked {
                 Some(looked) if stood_still => {
-                    // Without a disk nobody had to wait.
-                    let still = if self.disks.is_empty() { Duration::ZERO } else { since.elapsed() };
                     return self.store(app, looked, moment, true, still);
                 }
                 _ => list,
@@ -430,6 +474,7 @@ impl Run<'_> {
             differs: false,
             read: 0,
             reading: Duration::ZERO,
+            names: Duration::ZERO,
             count: End::default(),
             disk_bytes: 0,
             left_out: 0,
@@ -445,7 +490,7 @@ impl Run<'_> {
             }
             Err(e) => return Err(e),
         };
-        let Look { out, to, changed, differs, read, reading, waiting, .. } = look;
+        let Look { out, to, changed, differs, read, reading, waiting, names, .. } = look;
         let reading = reading.saturating_sub(waiting);
         let aside = match to {
             To::Packs(_) => None,
@@ -453,7 +498,7 @@ impl Run<'_> {
         };
         let mut file = out.to.into_inner().map_err(|e| broken(e.into_error()))?.file;
         file.rewind().map_err(broken)?;
-        Ok(Some(Draft { file, path, moment, changed, differs, read, reading, trees, aside }))
+        Ok(Some(Draft { file, path, moment, changed, differs, read, reading, names, trees, aside }))
     }
 
     /// This backup has the list and the packs of the last one.
@@ -727,6 +772,7 @@ struct Look<'r, 'a> {
     /// the pace: that is `waiting`.
     reading: Duration,
     waiting: Duration,
+    names: Duration,
     pace: Option<&'r Pace>,
     progress: &'r Progress,
     count: End,
@@ -825,6 +871,7 @@ impl Look<'_, '_> {
             self.in_time()?;
             self.progress.reached(self.count.bytes);
             let Some((name, found)) = names.next().map_err(broken)? else {
+                self.names += names.took;
                 open.pop();
                 for old in &mut self.olds {
                     old.leave(self.packs)?;
