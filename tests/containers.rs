@@ -7,7 +7,7 @@
 //! - the user, the groups, the host name, the directory, the memory file systems, the memory and
 //!   the signal that a compose file gives are what the container has;
 //! - an app that writes faster than the disk waits for it at its memory limit, however long that
-//!   takes, and one that takes more and more memory ends soon and says why;
+//!   takes, and one that takes more and more memory, fast or slowly, ends soon and says why;
 //! - files that come with the spec are the container's user's to read and nobody's to change;
 //! - a health command runs as the container does, and one that does not end, or prints without
 //!   end, costs the node nothing;
@@ -36,6 +36,7 @@ mod common;
 #[path = "common/look.rs"]
 mod look;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
@@ -427,10 +428,14 @@ async fn a_container_has_what_its_compose_file_says() {
     assert_eq!(said(), expected);
     let list = ok(node.runtime.list().await, "list");
     let cgroup = list.first().and_then(|w| node.runtime.cgroup_dir(&w.container_id)).unwrap_or_default();
-    let limits = ["memory.high", "memory.max"].map(|name| {
-        std::fs::read_to_string(cgroup.join(name)).unwrap_or_default().trim().parse::<u64>().unwrap_or_default() / MIB
-    });
-    assert_eq!(limits, [800, 832], "it may keep more than it counts, and files have their room above that");
+    let limits = || {
+        ["memory.high", "memory.max"].map(|name| {
+            let text = std::fs::read_to_string(cgroup.join(name)).unwrap_or_default();
+            text.trim().parse::<u64>().unwrap_or_default() / MIB
+        })
+    };
+    // It may keep more than it counts, and files have their room above that once the kernel has told.
+    node.until("its limits", 10, || (limits() == [768, 832]).then_some(())).await;
     println!("it sees {}", std::fs::read_to_string(out.join("memory")).unwrap_or_default());
     // Its shell alone is asked, and by its own signal: `sleep` would not end from it by itself.
     let began = Instant::now();
@@ -561,6 +566,39 @@ async fn an_app_at_its_memory_limit_waits_for_the_disk_and_ends_when_it_takes_mo
             node.reported("instances", &id("aaaa", n)).filter(|i| i["app"]["last_exit"] == "oom")
         })
         .await;
+    }
+    node.end().await;
+}
+
+/// The usual looks of the agent are 15 seconds apart. The kernel tells as soon as an app has taken all of its limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn an_app_that_takes_more_little_by_little_ends_at_its_limit_too() {
+    const LIMIT: u64 = 64 * MIB;
+    let node = Node::start().await;
+    // Four mebibytes a second.
+    let takes = "while :; do head -c 1048576 /dev/zero >> /takes/all; sleep 0.25; done";
+    for (n, sandbox) in [(1, "gvisor"), (2, "runc")] {
+        let fields = json!({
+            "command": ["sh", "-c", takes],
+            "sandbox": sandbox,
+            "resources": { "cpu_millis": 1000, "cpu_max_millis": 0, "memory_bytes": LIMIT },
+            "tmpfs": [{ "path": "/takes", "bytes": 512 * MIB }]
+        });
+        node.set(vec![app(n, 1, BUSYBOX, &fields)]);
+        node.running(n, 1, 120).await;
+        let list = ok(node.runtime.list().await, "list");
+        let own = list.iter().find(|w| w.key.instance_id == id("aaaa", n));
+        let cgroup = own.and_then(|w| node.runtime.cgroup_dir(&w.container_id)).unwrap_or_default();
+        let most = Cell::new(0u64);
+        node.until(&format!("app {n} was out of memory"), 90, || {
+            most.set(most.get().max(memory_look(&cgroup).map_or(0, |look| look.own)));
+            node.reported("instances", &id("aaaa", n)).filter(|i| i["app"]["last_exit"] == "oom")
+        })
+        .await;
+        println!("{sandbox}: it kept {} KiB more than its limit", most.get().saturating_sub(LIMIT) >> 10);
+        assert!(most.get() > LIMIT - 8 * MIB, "{sandbox}: the test proves nothing");
+        assert!(most.get() < LIMIT + 12 * MIB, "{sandbox}: three seconds of it");
     }
     node.end().await;
 }

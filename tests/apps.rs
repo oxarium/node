@@ -1263,15 +1263,23 @@ async fn an_app_that_keeps_more_than_its_limit_is_ended_at_once() {
         let runtime = w.runtime.clone();
         async move { eventually("the end", WAIT, || Some(()).filter(|()| runtime.ends().len() == many)).await }
     };
+    let above = || {
+        ["memory.high", "memory.max"].map(|name| {
+            let text = std::fs::read_to_string(cgroup.join(name)).unwrap_or_default();
+            text.parse::<u64>().unwrap_or_default().saturating_sub(LIMIT) >> 20
+        })
+    };
     let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 28), 1, &spec(json!({})));
     running(&s).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(above(), [0, 64], "the kernel tells at the limit itself");
 
     // Files may fill all the room that there is.
     holds(&cgroup, LIMIT - 4096, 32 << 20);
     hold_back(&cgroup);
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(w.runtime.ends().is_empty(), "it keeps no more than its limit");
+    assert_eq!(above(), [32, 64], "and it has that room");
     let began = tokio::time::Instant::now();
     holds(&cgroup, LIMIT + 4096, 0);
     ends(1).await;
@@ -1339,7 +1347,7 @@ async fn an_app_that_reads_itself_again_and_again_has_more_room_while_it_needs_i
     assert_eq!((high(), w.runtime.ends().len()), (256, 0), "it is still at its limit");
     holds(&cgroup, LIMIT / 2, 0);
     tokio::time::sleep(Duration::from_secs(20)).await;
-    assert_eq!(high(), 32);
+    assert_eq!(high(), 32, "this cgroup has nothing that could tell, so it keeps the usual room");
 }
 
 /// One that is not ready yet, and one that runs once, have the same limit.

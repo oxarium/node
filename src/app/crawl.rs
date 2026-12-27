@@ -23,7 +23,8 @@
 //!
 //! Only apps (services and cron runs) are looked at for a crawl: a database may live at its limit on purpose, and a build
 //! has limits of its own. Looking costs nothing below [`WATCH_FROM_PERCENT`] (the usual samples read the memory anyway, and
-//! the kernel tells when it holds an app back: [`super::alarm`]); above it, three small files every [`CHECK_EVERY`].
+//! the kernel tells when an app has taken all of its limit: [`super::alarm`]); above it, three small files every
+//! [`CHECK_EVERY`].
 
 use std::collections::VecDeque;
 use std::time::Duration;
