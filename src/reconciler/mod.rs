@@ -70,8 +70,8 @@ use crate::protocol::types::{
     VolumeReport,
 };
 use crate::runtime::{
-    BindMount, CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus, WorkloadKey,
-    WorkloadKind, WorkloadNetwork,
+    BindMount, CreateRequest, ObservedWorkload, Processes, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus,
+    WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver, UsageMonitor};
@@ -450,7 +450,7 @@ pub struct Reconciler<R, N> {
     acks_rx: mpsc::UnboundedReceiver<AckedRuns>,
 }
 
-impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
+impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
     pub fn new(
         runtime: Arc<R>,
         network: Arc<N>,
@@ -551,7 +551,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             observed_generation: 0,
             storage: services.storage,
             usage: services.usage,
-            registry: services.registry,
+            registry: services.registry.clone(),
             identities,
             pg_ctx,
             pg: BTreeMap::new(),
@@ -559,7 +559,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Reconciler<R, N> {
             pg_changed,
             exits_tx,
             pg_observed_volumes: HashSet::new(),
-            jobs: Arc::new(Jobs::new(app_ctx.clone())),
+            jobs: Arc::new(Jobs::new(app_ctx.clone(), services.registry)),
             left,
             waits: JoinSet::new(),
             app_ctx,

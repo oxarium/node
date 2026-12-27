@@ -23,15 +23,17 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 use tokio::time::{Instant, timeout};
 
 use super::OpResult;
+use super::dumps::{self, Dumps, Finishes, Kept};
 use super::instance::AppContext;
 use super::still::Still;
 use crate::cgroup;
-use crate::disks::order::{Order, Outcome, Places, Reply, Say, Volume, Work};
+use crate::disks::order::{Database, Failed, Order, Outcome, Places, Reply, Say, Volume, Work};
 use crate::disks::pace::Point;
 use crate::network::NetworkDriver;
 use crate::protocol::types::DisksReport;
-use crate::runtime::{BindMount, Helper, ObservedWorkload, RuntimeDriver, RuntimeError};
+use crate::runtime::{BindMount, Helper, ObservedWorkload, Processes, RuntimeDriver, RuntimeError};
 use crate::storage::{self, StorageDriver};
+use crate::wake::Registry;
 
 /// How long an app is frozen at most, and how long it may take to come to a stop.
 const STANDS_STILL: Duration = Duration::from_secs(10);
@@ -45,8 +47,10 @@ const QUIET_WITHIN: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_millis(500);
 /// How often the control plane hears how far it is.
 const TELL: Duration = Duration::from_secs(5);
+/// How often a server hears that it is needed, while a database is brought back to it.
+const TOUCH: Duration = Duration::from_secs(15);
 /// A line that the program says, what came of its work, and what is read of its log, at most.
-const LINE: u64 = 4 << 10;
+const LINE: u64 = 256 << 10;
 const RESULT: u64 = 8 << 20;
 const LOG: u64 = 64 << 10;
 /// The program's share of the CPUs while they are busy: it waits for everybody, and everybody for it
@@ -68,6 +72,8 @@ pub struct Job {
     restore: bool,
     stop_app: bool,
     disks: Vec<Volume>,
+    #[serde(default)]
+    databases: Vec<Database>,
     /// The name of the folder for its work.
     work: String,
 }
@@ -79,7 +85,8 @@ impl Job {
             Work::Restore(_) => (true, false, format!("{ONCE}{id}")),
             Work::Check(_) => (false, false, format!("{ONCE}{id}")),
         };
-        Self { id: id.to_owned(), restore, stop_app, disks: order.disks.clone(), work }
+        let (disks, databases) = (order.disks.clone(), order.databases.clone());
+        Self { id: id.to_owned(), restore, stop_app, disks, databases, work }
     }
 
     pub fn id(&self) -> &str {
@@ -93,7 +100,7 @@ impl Job {
 
     /// It reads what is stored, and nothing of this server.
     fn is_check(&self) -> bool {
-        self.disks.is_empty()
+        self.disks.is_empty() && self.databases.is_empty()
     }
 
     fn volumes(&self) -> Vec<String> {
@@ -115,6 +122,7 @@ pub struct Held {
 
 pub struct Jobs<R, N> {
     ctx: Arc<AppContext<R, N>>,
+    registry: Registry,
     points: Mutex<BTreeMap<String, Point>>,
 }
 
@@ -138,12 +146,12 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
-fn private_file(path: &Path, content: &[u8]) -> io::Result<()> {
+pub(super) fn private_file(path: &Path, content: &[u8]) -> io::Result<()> {
     fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?.write_all(content)
 }
 
 /// Nothing where there is no such file.
-fn read(path: &Path, at_most: u64) -> Vec<u8> {
+pub(super) fn read(path: &Path, at_most: u64) -> Vec<u8> {
     let mut content = Vec::new();
     let _ = fs::File::open(path).and_then(|file| file.take(at_most).read_to_end(&mut content));
     content
@@ -171,9 +179,9 @@ pub fn left(run_dir: &Path) -> Vec<Job> {
     jobs
 }
 
-impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
-    pub fn new(ctx: Arc<AppContext<R, N>>) -> Self {
-        Self { ctx, points: Mutex::default() }
+impl<R: RuntimeDriver + Processes, N: NetworkDriver> Jobs<R, N> {
+    pub fn new(ctx: Arc<AppContext<R, N>>, registry: Registry) -> Self {
+        Self { ctx, registry, points: Mutex::default() }
     }
 
     fn folder(&self, id: &str) -> PathBuf {
@@ -236,6 +244,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
         let (folder, no_folder) = (self.folder(&job.id), failed("the folder of the operation"));
         let (agent, empty) = (folder.join("agent"), folder.join("empty"));
         private_dir(&agent).and_then(|()| private_dir(&empty)).map_err(&no_folder)?;
+        dumps::make_pipes(&agent, job.databases.len()).map_err(&no_folder)?;
         // As a volume that was made just now.
         fs::set_permissions(&empty, fs::Permissions::from_mode(0o755)).map_err(&no_folder)?;
         let mut mounts = Vec::new();
@@ -246,6 +255,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
         let space = self.ctx.storage.space().await.unwrap_or_default();
         let places = Places {
             disks: mounts.iter().map(|mount| PathBuf::from(&mount.destination)).collect(),
+            databases: (0..job.databases.len()).map(|n| Path::new("/agent").join(dumps::pipe(n))).collect(),
             work: "/work".into(),
             agent: "/agent/socket".into(),
             reserve_bytes: storage::disk_reserve(space.total_bytes),
@@ -355,6 +365,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
         if let Err(e) = self.ctx.runtime.end_helper(&job.helper()).await {
             tracing::warn!(operation = %job.id, error = %e, "cannot remove what is left of its program");
         }
+        self.dumps(job, &self.folder(&job.id)).end().await;
         if job.restore
             && let Ok(result) = &result
         {
@@ -366,18 +377,32 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
         result
     }
 
+    fn dumps<'a>(&'a self, job: &'a Job, folder: &'a Path) -> Dumps<'a, R> {
+        Dumps {
+            runtime: &*self.ctx.runtime,
+            registry: &self.registry,
+            storage: &self.ctx.storage,
+            operation: &job.id,
+            folder,
+            databases: &job.databases,
+        }
+    }
+
     async fn answer(&self, job: &Job) -> io::Result<()> {
-        let socket = self.folder(&job.id).join("agent/socket");
+        let folder = self.folder(&job.id);
+        let (socket, dumps) = (folder.join("agent/socket"), self.dumps(job, &folder));
         match fs::remove_file(&socket) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
         let listener = UnixListener::bind(&socket)?;
         let (mut lines, mut look) = (FuturesUnordered::new(), tokio::time::interval(LOOK));
+        let mut touch = tokio::time::interval(TOUCH);
         loop {
             tokio::select! {
-                line = listener.accept() => lines.push(self.hear(line?.0, job)),
+                line = listener.accept() => lines.push(self.hear(line?.0, job, &dumps)),
                 Some(()) = lines.next() => {}
+                _ = touch.tick(), if job.restore => dumps.touch(),
                 _ = look.tick() => match self.ctx.runtime.helper_runs(&job.helper()).await {
                     Ok(true) => {}
                     Ok(false) => return Ok(()),
@@ -415,11 +440,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
         Ok(())
     }
 
-    /// Answers one line of the program. When it breaks off the app goes on.
-    async fn hear(&self, mut line: UnixStream, job: &Job) {
+    /// Answers one line of the program. When it breaks off the app goes on, and nobody keeps the databases
+    /// in mind any more.
+    async fn hear(&self, mut line: UnixStream, job: &Job, dumps: &Dumps<'_, R>) {
         let (read, mut write) = line.split();
         let mut read = BufReader::new(read);
         let (mut still, mut told) = (None::<Still>, None::<Instant>);
+        let (mut kept, mut finishes) = (Kept::default(), Finishes::default());
         loop {
             let mut text = Vec::new();
             let _ = (&mut read).take(LINE).read_until(b'\n', &mut text).await;
@@ -437,13 +464,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
                 }
                 Ok(Say::StandStill) => {
                     drop(still.take());
-                    self.share_cpu(job, HURRIES);
-                    match self.stand_still(job).await {
-                        Ok(now) => still = Some(now),
-                        Err(e) => tracing::info!(operation = %job.id, "the app did not stand still: {e}"),
-                    }
-                    let left = still.as_ref().map(Still::left).unwrap_or_default();
-                    Reply { for_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX), stood_still: false }
+                    self.one_moment(job, dumps, &mut still, &mut kept).await.into()
                 }
                 Ok(Say::GoOn) => {
                     let stood_still = match still.take() {
@@ -451,8 +472,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
                         None => false,
                     };
                     self.share_cpu(job, WAITS);
-                    Reply { for_ms: 0, stood_still }
+                    Reply { stood_still, ..Reply::default() }
                 }
+                Ok(Say::Dump { name }) => dumps.dump(&mut kept, &name).await.into(),
+                Ok(Say::Dumped { name }) => dumps.dumped(&mut kept, &name).await.into(),
+                Ok(Say::Fill { name, was, about }) => dumps.fill(&name, &was, about).await.into(),
+                Ok(Say::Filled { name }) => dumps.filled(&mut finishes, &name).await.into(),
                 Err(e) => {
                     tracing::warn!(operation = %job.id, error = %e, "its program said something else");
                     return;
@@ -464,6 +489,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Jobs<R, N> {
                 return;
             }
         }
+    }
+
+    /// Lets the app stand still, and keeps its databases in mind as they are then. When only the first could
+    /// not be had, what the program reads meanwhile does not count.
+    async fn one_moment(
+        &self,
+        job: &Job,
+        dumps: &Dumps<'_, R>,
+        still: &mut Option<Still>,
+        kept: &mut Kept,
+    ) -> Result<Reply, Failed> {
+        // Their servers may have to wake up. The app goes on meanwhile.
+        *kept = dumps.open().await?;
+        self.share_cpu(job, HURRIES);
+        let now = self.stand_still(job).await;
+        if let Err(failed) = dumps.keep(kept).await {
+            self.share_cpu(job, WAITS);
+            return Err(failed);
+        }
+        *still = now.map_err(|e| tracing::info!(operation = %job.id, "the app did not stand still: {e}")).ok();
+        let left = still.as_ref().map(Still::left).unwrap_or_default();
+        Ok(Reply { for_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX), ..Reply::default() })
     }
 
     /// Nobody writes to the disks from now on, for as long as this says. An error: that could not be

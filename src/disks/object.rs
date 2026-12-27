@@ -46,12 +46,12 @@ impl fmt::Debug for Key {
     }
 }
 
-/// The length of a derived key, for `ring`.
-struct Length;
+/// How much is derived, for `ring`.
+struct Length(usize);
 
 impl KeyType for Length {
     fn len(&self) -> usize {
-        CHACHA20_POLY1305.key_len()
+        self.0
     }
 }
 
@@ -79,8 +79,20 @@ impl Key {
         let mut key = Zeroizing::new([0; 32]);
         let secret = Salt::new(HKDF_SHA256, salt).extract(self.bytes.as_slice());
         let info = [b"oxarium app backup v1\0".as_slice(), name.as_bytes()];
-        secret.expand(&info, Length).map_err(broken)?.fill(key.as_mut_slice()).map_err(broken)?;
+        let length = Length(CHACHA20_POLY1305.key_len());
+        secret.expand(&info, length).map_err(broken)?.fill(key.as_mut_slice()).map_err(broken)?;
         Ok(LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, key.as_slice()).map_err(broken)?))
+    }
+
+    /// Numbers that nobody without the key knows, for one purpose always the same ones.
+    pub fn numbers(&self, purpose: &[u8], count: usize) -> io::Result<Vec<u64>> {
+        let broken = |_| io::Error::other("no numbers from a key");
+        let mut bytes = Zeroizing::new(vec![0; 8 * count]);
+        let secret = Salt::new(HKDF_SHA256, &[]).extract(self.bytes.as_slice());
+        let (purpose, length) = ([purpose], Length(bytes.len()));
+        secret.expand(&purpose, length).map_err(broken)?.fill(&mut bytes).map_err(broken)?;
+        let (numbers, _) = bytes.as_chunks();
+        Ok(numbers.iter().map(|eight| u64::from_be_bytes(*eight)).collect())
     }
 }
 

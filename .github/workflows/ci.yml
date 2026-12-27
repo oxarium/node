@@ -50,7 +50,7 @@ jobs:
         run: >-
           shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh
           dist/selfhost/test-storage-root.sh dist/selfhost/test-own-storage.sh dist/selfhost/test-upgrade.sh
-          dist/selfhost/test-platform-backup.sh dist/selfhost/test-memory.sh
+          dist/selfhost/test-platform-backup.sh dist/selfhost/test-memory.sh dist/selfhost/test-sign-in.sh
           dev/ci-gvisor-runtime.sh
       - name: The storage's root secret follows backend.env
         run: sudo dist/selfhost/test-storage-root.sh
@@ -64,6 +64,10 @@ jobs:
         run: |
           sudo systemctl start postgresql
           sudo dist/selfhost/test-memory.sh
+      - name: What it says about the sign-in of end users
+        run: |
+          sudo systemctl start postgresql   # the runner's own: the query on tables like the control plane's
+          sudo dist/selfhost/test-sign-in.sh
 
   deny:
     runs-on: ubuntu-24.04
@@ -126,6 +130,14 @@ jobs:
         run: >-
           cargo test --locked --test disks -- --include-ignored --test-threads=1 --nocapture
           whatever_is_on_a_disk stored_backups two_hundred
+      # An app's database in the same backup, with a real server: one moment for its files and its
+      # rows, and an agent that ends while they are on their way (only this test binary runs under
+      # sudo).
+      - name: Backups of the apps' databases
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
+        run: cargo test --locked --test disks_agent -- --ignored --test-threads=1 --nocapture
       # The firewall on a real kernel: a restarted agent leaves its rules in place until the
       # instances' rules are known, rules that another program deletes are back at once, and what a
       # Data API instance and the instances of a stack reach, seen from inside them (network
