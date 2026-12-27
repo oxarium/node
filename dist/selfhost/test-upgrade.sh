@@ -41,11 +41,11 @@ for f in need_root tmp_room tmpdir protect_platform apply_containerd ensure_pg_h
   eval "$f() { :; }"
 done
 
-release() { # version image of the Data API's service, or nothing
+release() { # version image of the Data API's service, or nothing; the same for the two of builds
   mkdir -p "$PREFIX/releases/$1/selfhost"
   cp oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium-auth.socket oxarium-install "$PREFIX/releases/$1/selfhost/"
-  printf '{"images": {"router": "r%s", "http_router": "h%s", "postgres": "p%s"%s}}\n' "$1" "$1" "$1" "${2:+, \"data\": \"$2\"}" \
-    > "$PREFIX/releases/$1/manifest.json"
+  printf '{"images": {"router": "r%s", "http_router": "h%s", "postgres": "p%s"%s%s}}\n' "$1" "$1" "$1" "${2:+, \"data\": \"$2\"}" \
+    "${3:+, \"builder\": \"$3\", \"static\": \"$4\"}" > "$PREFIX/releases/$1/manifest.json"
 }
 # A server with release 2 and 1 before it; 3 is the first one with the Data API.
 fresh() {
@@ -85,6 +85,20 @@ is "an upgrade" "$(runs)" "3 after 2 of 2 3"
 is "what it does" "$(did)" "backup before;${both}its installer;own storage;"
 is "what it brings" "$(data)" "$all"
 echo "ok: a new release has what it brings, and the one before it stays"
+
+# --- one that builds projects from Git ---
+builds() { grep -hE '^(BUILDER|STATIC_BASE)_IMAGE=' "$ETC/release.env" "$ETC/backend.env" | xargs || true; }
+is "a release that builds nothing" "$(builds)" ""
+echo "BUILDER_IMAGE=somebody-s-own" >> "$ETC/backend.env"
+release 4 d4 b4 s4
+run cmd_upgrade --from 4 || fail "an upgrade to one that builds"
+# The unit reads release.env after backend.env: the release's own win.
+is "what builds" "$(builds)" "BUILDER_IMAGE=b4 STATIC_BASE_IMAGE=s4 BUILDER_IMAGE=somebody-s-own"
+write_release_env 3
+is "what builds on the way back" "$(builds)" "BUILDER_IMAGE=somebody-s-own"
+fresh
+run cmd_upgrade --from 3 || fail "an upgrade, once more"
+echo "ok: a release brings what builds projects from Git"
 
 # --- the same again ---
 cat "$ETC/release.env" "$ETC/backend.env" > "$T/before"; : > "$T/done"

@@ -278,7 +278,7 @@ version_of() { # link
 
 # What changes with the release: the dashboard files and the pinned images.
 release_env() { # version
-  local m="$PREFIX/releases/$1/manifest.json" data
+  local m="$PREFIX/releases/$1/manifest.json"
   cat <<EOF
 # Written by oxarium-install for release $1.
 OXARIUM_RELEASE=$1
@@ -287,9 +287,10 @@ ROUTER_IMAGE=$(jq -er .images.router "$m")
 HTTP_ROUTER_IMAGE=$(jq -er .images.http_router "$m")
 POSTGRES_IMAGE=$(jq -er .images.postgres "$m")
 EOF
-  # The Data API's service. A release from before it has no such image.
-  data=$(jq -r '.images.data // empty' "$m")
-  [ -z "$data" ] || echo "DATA_IMAGE=$data"
+  # The Data API's service, what builds projects from Git, and what serves their files. A release from
+  # before them has no such images.
+  jq -r '.images | {DATA_IMAGE: .data, BUILDER_IMAGE: .builder, STATIC_BASE_IMAGE: .static}
+    | to_entries[] | select(.value) | "\(.key)=\(.value)"' "$m"
 }
 write_release_env() { # version
   release_env "$1" > "$ETC/release.env.new"
@@ -1844,7 +1845,7 @@ covers() { # cert_file domain console_host
 
 # Where people wrote this server's addresses down outside of it, with what belongs there now.
 written_elsewhere() { # console_url domain port
-  local provider workspace slug key id
+  local provider workspace slug key id url
   echo "  - oxa on your computers and in GitHub Actions: OXA_API_URL=$1"
   for provider in github google; do
     if grep -q "^${provider^^}_OAUTH_CLIENT_ID=." "$ETC/backend.env" ||
@@ -1864,6 +1865,10 @@ written_elsewhere() { # console_url domain port
     echo "  - payments with $key in $workspace: the webhook is https://$slug.auth.$2${3:+:$3}/webhooks/$id"
   done < <(platform_db "SELECT w.name, w.slug, c.provider, c.id FROM workspaces w
     JOIN billing_connections c ON c.workspace_id = w.id WHERE c.provider <> 'manual' ORDER BY w.slug, c.provider")
+  while IFS='|' read -r workspace slug url id; do
+    echo "  - the repository of $slug in $workspace ($url): its webhook is $1/webhooks/git/$id"
+  done < <(platform_db "SELECT w.name, p.slug, l.url, l.id FROM git_links l JOIN projects p ON p.id = l.project_id
+    JOIN workspaces w ON w.id = l.workspace_id ORDER BY w.slug, p.slug")
 }
 
 # --- upgrade, rollback --------------------------------------------------------
