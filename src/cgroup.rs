@@ -272,7 +272,45 @@ pub fn limit_all(all: &Path, may_hold: Option<u64>) -> std::io::Result<Option<u6
     Ok(limit)
 }
 
-/// `memory.max` or `memory.high`. `None` without a limit.
+/// While the memory of all containers together is short, the kernel takes back what was read from files, and that from
+/// every one of them: the pages of its own program too, which it then reads again and again. This keeps some for each.
+/// What it keeps itself and its part of `files` nobody takes from it for the limit of all (`memory.min`); the server
+/// still gets them when it is short itself. `None`: it is no longer short.
+pub fn keep_files(all: &Path, files: Option<u64>) {
+    /// Not for every page more or less.
+    const STEP: u64 = 4 << 20;
+    let Ok(entries) = std::fs::read_dir(all) else { return };
+    let dirs = entries.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path());
+    let containers: Vec<_> = dirs.filter_map(|dir| memory_look(&dir).map(|look| (dir, look))).collect();
+    let part = files.map(|files| part_for_each(files, containers.iter().map(|(_, look)| look.files).collect()));
+    for (dir, look) in containers {
+        let (has, keep) = (parse_limit(&dir, "memory.min").unwrap_or(0), part.map_or(0, |part| look.own + part));
+        if has == keep || (part.is_some() && has.abs_diff(keep) < STEP) {
+            continue;
+        }
+        if let Err(e) = std::fs::write(dir.join("memory.min"), keep.to_string())
+            && !is_gone(&e)
+        {
+            tracing::warn!(cgroup = %dir.display(), keep, error = %e, "cannot keep the files of a container in memory");
+        }
+    }
+}
+
+/// So much of `files` is for each, by what each `has` of them now: who has less leaves the rest to the others. At most
+/// [`ROOM_FOR_FILES`].
+fn part_for_each(files: u64, mut has: Vec<u64>) -> u64 {
+    has.sort_unstable();
+    let (mut left, mut others) = (files, has.len() as u64);
+    for one in has {
+        if one * others > left {
+            return (left / others).min(ROOM_FOR_FILES);
+        }
+        (left, others) = (left - one, others - 1);
+    }
+    ROOM_FOR_FILES
+}
+
+/// `memory.max`, `memory.high` or `memory.min`. `None` without a limit.
 fn parse_limit(cgroup_dir: &Path, file: &str) -> Option<u64> {
     std::fs::read_to_string(cgroup_dir.join(file)).ok()?.trim().parse().ok()
 }
@@ -510,6 +548,41 @@ mod tests {
         assert_eq!(limit_all(dir.path(), None).ok(), Some(None));
         assert_eq!((held_back(), parse_limit(dir.path(), "memory.max")), (None, None));
         assert_eq!([591, 1_462, 3_169].map(|mib| held_back_from(mib * MIB) / MIB), [559, 1_416, 3_069]);
+    }
+
+    #[test]
+    fn each_container_keeps_some_of_its_files_while_memory_is_short() {
+        const MIB: u64 = 1 << 20;
+        let all = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let names = ["app", "other"];
+        // What each keeps itself, and its files.
+        let hold = |containers: [(u64, u64); 2]| {
+            for (name, (own, files)) in names.iter().zip(containers) {
+                let dir = all.path().join(name);
+                let stat = format!("anon {}\nfile {}\n", own * MIB, files * MIB);
+                let written = std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::fs::write(dir.join("memory.current"), ((own + files) * MIB).to_string()))
+                    .and_then(|()| std::fs::write(dir.join("memory.stat"), stat));
+                written.unwrap_or_else(|e| panic!("{e}"));
+            }
+        };
+        let kept = || names.map(|name| parse_limit(&all.path().join(name), "memory.min").map(|bytes| bytes / MIB));
+        hold([(100, 40), (20, 6)]);
+        keep_files(all.path(), None);
+        assert_eq!(kept(), [None, None], "there is nothing to take back");
+        keep_files(all.path(), Some(64 * MIB));
+        assert_eq!(kept(), [Some(132), Some(52)]);
+        hold([(103, 40), (30, 6)]);
+        keep_files(all.path(), Some(64 * MIB));
+        assert_eq!(kept(), [Some(132), Some(62)], "a little more is not worth it");
+        keep_files(all.path(), Some(30 * MIB));
+        assert_eq!(kept(), [Some(127), Some(54)]);
+        keep_files(all.path(), None);
+        assert_eq!(kept(), [Some(0), Some(0)]);
+        // Two routers and three apps on a server with 1 GB.
+        assert_eq!(part_for_each(64, vec![24, 4, 30, 4, 28]), 18);
+        assert_eq!([part_for_each(64 * MIB, vec![0; 9]), part_for_each(5, vec![])], [ROOM_FOR_FILES; 2]);
+        assert_eq!(part_for_each(0, vec![1; 3]), 0);
     }
 
     #[test]
