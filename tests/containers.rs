@@ -10,6 +10,7 @@
 //! - a health command runs as the container does, and one that does not end, or prints without
 //!   end, costs the node nothing;
 //! - a service that may come to an end is started again until it has, and then by no agent;
+//! - an image comes although its registry was away for a moment;
 //! - the services of a stack talk to each other by name, and no other stack does;
 //! - the disks of an app that writes all the time are saved as they were at one moment, by a program
 //!   that has them and little else of the node, and come back on others;
@@ -50,9 +51,10 @@ use oxarium_node::config::Config;
 use oxarium_node::identity::WireguardKey;
 use oxarium_node::network::NetworkDriver;
 use oxarium_node::network::host::HostNetwork;
-use oxarium_node::runtime::RuntimeDriver;
 use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
+use oxarium_node::runtime::{Puller, RuntimeDriver, RuntimeError};
 use oxarium_node::state::StateDir;
+use oxarium_node::validate::ImageRef;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use time::OffsetDateTime;
@@ -70,6 +72,9 @@ const BUSYBOX: &str =
 /// One program and nothing beside it.
 const WHOAMI: &str =
     "docker.io/traefik/whoami:v1.11@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab";
+/// Only the test of a registry that is away has it.
+const HELLO: &str =
+    "docker.io/library/hello-world:linux@sha256:5e22040d441e5fb3aed38368acbe8486b575d7018df38dbdfbc7311fbb2ef3a9";
 const MIB: u64 = 1 << 20;
 
 fn ok<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> T {
@@ -546,6 +551,47 @@ async fn a_service_that_may_end_is_started_again_until_it_has() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(ended(&node).is_some() && node.pid(1).await.is_none());
     assert_eq!(ok(std::fs::read_to_string(node.data(1).join("tries")), "its tries"), "try\ntry\n");
+    node.end().await;
+}
+
+/// Every connection that root opens to a registry is refused, until this is dropped.
+struct Away;
+
+impl Away {
+    fn new() -> Self {
+        let table = "add table inet oxarium_test_away";
+        let chain = "add chain inet oxarium_test_away out { type filter hook output priority 0; }";
+        let rule = "add rule inet oxarium_test_away out meta skuid 0 tcp dport 443 reject with tcp reset";
+        for line in [table, chain, rule] {
+            assert!(ok(Command::new("nft").arg(line).status(), "nft").success(), "{line}");
+        }
+        Self
+    }
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        let _ = Command::new("nft").arg("delete table inet oxarium_test_away").status();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn an_image_comes_although_its_registry_was_away() {
+    let node = Node::start().await;
+    let image: ImageRef = ok(HELLO.parse(), "image");
+    let away = Away::new();
+    // What containerd says of it is told from a registry's answer.
+    let once = node.runtime.pull(&image, None).await;
+    assert!(matches!(once, Err(RuntimeError::Transfer(_))), "{once:?}");
+    let back = async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        drop(away);
+    };
+    let puller = Arc::new(Puller::new(node.runtime.clone()));
+    let (came, ()) = tokio::join!(puller.ensure(&image, None), back);
+    ok(came, "the image after its registry is back");
+    assert!(ok(node.runtime.image_ready(&image).await, "image"));
     node.end().await;
 }
 
