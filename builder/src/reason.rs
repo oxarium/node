@@ -86,6 +86,20 @@ pub fn of(output: &[String]) -> String {
     format!("{space}{}", said(output).unwrap_or_else(|| of_buildkit(line).to_owned()))
 }
 
+/// Whether a program of the step that has failed got no more memory, by its own limit and not by the kernel's hand:
+/// Node takes half of what there is and no more.
+pub fn ran_out(output: &[String]) -> bool {
+    const SAYS: [&str; 6] = [
+        "JavaScript heap out of memory",
+        "fatal error: runtime: out of memory",
+        "java.lang.OutOfMemoryError",
+        "Cannot allocate memory",
+        "std::bad_alloc",
+        "ENOMEM",
+    ];
+    failed(output).is_some_and(|step| of_step(output, step).any(|line| SAYS.iter().any(|says| line.contains(says))))
+}
+
 /// `BuildKit`'s own words, without the way that the error took through it.
 fn of_buildkit(line: &str) -> &str {
     let way = ["error: ", "ERROR: ", "failed to build: ", "failed to solve: ", "failed to compute cache key: "];
@@ -419,6 +433,23 @@ mod tests {
                 .to_owned(),
         );
         out
+    }
+
+    #[test]
+    fn a_program_that_got_no_more_memory() {
+        let printed = "- Building admin panel\n\n<--- Last few GCs --->\n\n\
+                       FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n\
+                       ----- Native stack trace -----\n\n 1: 0x93a9b0  [node]\nAborted (core dumped)";
+        assert!(ran_out(&build(printed)));
+        assert_eq!(
+            of(&build(printed)),
+            "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory"
+        );
+        assert!(!ran_out(&build("Error: Cannot find module 'heap'")));
+        // One that was tried before and went another way.
+        let mut other = vec!["#8 0.2 JavaScript heap out of memory".to_owned()];
+        other.extend(build("error TS2322: no"));
+        assert!(!ran_out(&other));
     }
 
     #[test]

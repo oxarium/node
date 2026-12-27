@@ -27,7 +27,7 @@ make_it() {
     pnpm-package) package '{"packageManager": "pnpm@10.24.0", "scripts": {"start": "node index.js"}, "dependencies": {"express": "^5", "'$none'": "^1.0.0"}}'; echo 1 | put index.js; says="$none" ;;
     yarn-package) package '{"scripts": {"start": "node index.js"}, "dependencies": {"'$none'": "^1.0.0"}}'; printf '# yarn lockfile v1\n\n\n' | put yarn.lock; echo 1 | put index.js; says="$none" ;;
     bun-package) package '{"packageManager": "bun@1.5.0", "scripts": {"start": "bun index.js"}, "dependencies": {"'$none'": "^1.0.0"}}'; echo 1 | put index.js; says="$none" ;;
-    heap) package '{"scripts": {"build": "node --max-old-space-size=40 build.js", "start": "node index.js"}, "dependencies": {"express": "^5"}}'; echo 1 | put index.js; echo 'const all = []; for (;;) all.push(new Array(1000).fill({}).map(() => ({ a: 1 })))' | put build.js; says="heap out of memory" ;;
+    heap) package '{"scripts": {"build": "node --max-old-space-size=40 build.js", "start": "node index.js"}, "dependencies": {"express": "^5"}}'; echo 1 | put index.js; echo 'const all = []; for (;;) all.push(new Array(1000).fill({}).map(() => ({ a: 1 })))' | put build.js; says="out of memory: FATAL ERROR: Reached heap limit" ;;
     next-types) printf 'export default function Home() {\n  const price: number = "ten"\n  return <h1>{price}</h1>\n}\n' | page; says="app/page.tsx(2,9): error TS2322: Type 'string' is not assignable to type 'number'." ;;
     next-import) printf 'import thing from "%s"\nexport default function Home() { return <h1>{thing}</h1> }\n' $none | page; says="Can't resolve '$none'" ;;
     next-window) printf 'export default function Home() { return <h1>{window.innerWidth}</h1> }\n' | page; says="window is not defined" ;;

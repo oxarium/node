@@ -207,7 +207,9 @@ fn why() -> i32 {
             output.push(&line);
         }
     }
-    println!("{}", redactor.detail(&reason::of(&output.tail())));
+    let tail = output.tail();
+    let short = if reason::ran_out(&tail) { "out of memory: " } else { "" };
+    println!("{short}{}", redactor.detail(&reason::of(&tail)));
     0
 }
 
@@ -427,7 +429,7 @@ impl Build<'_> {
             .map_err(|e| self.internal("the BuildKit configuration", e))?;
         self.daemon = Some(
             buildkit::start_daemon(&dirs, &daemon_config, &self.reporter.redactor)
-                .map_err(|e| self.classify(0, format!("BuildKit: {e}")))?,
+                .map_err(|e| self.classify(0, false, format!("BuildKit: {e}")))?,
         );
         for plan in &plans {
             self.service(plan, &dirs)?;
@@ -522,11 +524,13 @@ impl Build<'_> {
         }
     }
 
-    /// `build_out_of_memory` when the cgroup counted an OOM kill since `before`.
-    fn classify(&self, before: u64, detail: String) -> Fail {
+    /// `build_out_of_memory` when the cgroup counted an OOM kill since `before`, or a program says that it `ran_out`.
+    fn classify(&self, before: u64, ran_out: bool, detail: String) -> Fail {
         let now = buildkit::oom_kills(&std::fs::read_to_string(MEMORY_EVENTS).unwrap_or_default());
         if now > before {
             Fail::new(Failure::BuildOutOfMemory, format!("the build was killed at its memory limit ({detail})"))
+        } else if ran_out {
+            Fail::new(Failure::BuildOutOfMemory, detail)
         } else {
             Fail::new(Failure::BuildFailed, detail)
         }
@@ -589,7 +593,7 @@ impl Build<'_> {
                 ));
                 set(&|s| s.build_env.clone_from(&missed));
             }
-            return Err(self.classify(oom_before, format!("service {name}: {why}")));
+            return Err(self.classify(oom_before, reason::ran_out(&tail), format!("service {name}: {why}")));
         }
         self.reporter.update(|s| s.phase = Phase::Pushing);
         let digest =
