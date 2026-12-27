@@ -495,8 +495,9 @@ async fn a_build_that_needs_more_than_it_has_says_so() {
     let cgroup = node.runtime.cgroup_dir(&format!("i-{}-g1", id("aaaa", 3))).unwrap_or_default();
     let set = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap_or_default().trim().to_owned();
     for (file, value) in [
-        ("memory.max", (512 * MIB).to_string()),
-        ("memory.high", (480 * MIB).to_string()),
+        // It waits for the disk at its limit, and the kernel ends it a little above.
+        ("memory.high", (512 * MIB).to_string()),
+        ("memory.max", (529 * MIB).to_string()),
         ("memory.swap.max", "0".into()),
         ("memory.oom.group", "1".into()),
         ("pids.max", "300".into()),

@@ -1199,7 +1199,9 @@ impl RuntimeDriver for Containerd {
                 Err(RuntimeError::NotFound(m)) => return Err(RuntimeError::Image(format!("layers not unpacked: {m}"))),
                 Err(e) => return Err(e),
             }
+            // What a build writes is in its workspace.
             if req.kind == WorkloadKind::App
+                && req.builder.is_none()
                 && req.spec.sandbox == Sandbox::Gvisor
                 && let Err(e) = self.add_tmp(&id, &mut spec).await
             {

@@ -413,10 +413,6 @@ pub fn build(
         resources["unified"] = json!({
             // An OOM ends the whole build, never one process of it.
             "memory.oom.group": "1",
-            // The pages of the workspace's file count as the build's memory until they are on the disk. A build that
-            // writes much at once fills its limit with them, and the kernel would end it although nothing is missing:
-            // from here on it makes the writer wait for the disk instead.
-            "memory.high": (memory - memory / 16).to_string(),
             "cpu.weight": profile.cpu_weight.clamp(1, 10_000).to_string()
         });
     } else if request.kind == crate::runtime::WorkloadKind::App {
@@ -830,7 +826,7 @@ mod tests {
         );
         assert_eq!(
             spec.pointer("/linux/resources/unified"),
-            Some(&json!({ "memory.oom.group": "1", "memory.high": (60u64 << 20).to_string(), "cpu.weight": "10" }))
+            Some(&json!({ "memory.oom.group": "1", "cpu.weight": "10" }))
         );
         assert_eq!(
             spec.pointer("/linux/resources/memory"),
