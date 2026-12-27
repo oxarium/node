@@ -81,6 +81,8 @@ vite-vue-yarn
 worker
 yii
 next-public
+old-yarn
+broken-lock
 t3
 pocketbase
 sqlite-bun

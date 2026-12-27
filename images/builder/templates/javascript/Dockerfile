@@ -45,9 +45,25 @@ try() {
     return "$(cat /tmp/ended)"
 }
 try by_lockfile && exit 0
-if grep -q 'code EUSAGE' /tmp/said; then
-    echo "package-lock.json does not fit package.json: installing by package.json."
-    try npm install && exit 0
+by_package() {
+    if [ -f pnpm-lock.yaml ] && command -v pnpm; then NPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true pnpm install --no-frozen-lockfile
+    elif [ -f yarn.lock ] && grep -q '^__metadata:' yarn.lock; then yarn install --no-immutable
+    elif [ -f yarn.lock ]; then yarn install --ignore-engines --non-interactive
+    elif [ -f bun.lock ] || [ -f bun.lockb ]; then bun install
+    else npm install; fi
+}
+if grep -qE 'code EUSAGE|lockfile needs to be updated|YN0028|ERR_PNPM_(OUTDATED_LOCKFILE|LOCKFILE_CONFIG_MISMATCH)|lockfile is frozen' /tmp/said; then
+    echo "The lockfile does not fit package.json: installing by package.json."
+    try by_package && exit 0
+fi
+if grep -q ERR_PNPM_BROKEN_LOCKFILE /tmp/said; then
+    echo "pnpm-lock.yaml cannot be read: installing by package.json."
+    rm -f pnpm-lock.yaml
+    NPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true try pnpm install --no-frozen-lockfile && exit 0
+fi
+if grep -q EBADDEVENGINES /tmp/said; then
+    echo "package.json asks for another npm than the one of this Node.js: installing with this one."
+    npm_config_force=true try npm ci && exit 0
 fi
 if ! command -v make >/dev/null && grep -qiE 'gyp|not found: make|spawn git|git: not found' /tmp/said; then
     echo "A package is built here or comes from Git: fetching a compiler and git, then once more."
