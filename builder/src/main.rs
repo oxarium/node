@@ -67,6 +67,8 @@ struct Places {
     workspace: PathBuf,
     templates: PathBuf,
     http_registries: Vec<String>,
+    /// The certificates that a repository's server is checked with, instead of the usual ones.
+    ca: Option<PathBuf>,
 }
 
 impl Places {
@@ -80,6 +82,7 @@ impl Places {
             http_registries: buildkit::http_registries(
                 &std::env::var("OXARIUM_BUILD_HTTP_REGISTRIES").unwrap_or_default(),
             ),
+            ca: std::env::var_os("OXARIUM_BUILD_CA").map(PathBuf::from),
         }
     }
 
@@ -308,11 +311,6 @@ impl Build<'_> {
         Fail::new(Failure::BuildFailed, format!("{what}: {e}"))
     }
 
-    /// The file with the certificates that this build trusts, where they are not only the usual ones.
-    fn ca(&self) -> Option<PathBuf> {
-        self.spec.ca.as_ref().map(|_| self.places.secrets().join("ca.pem"))
-    }
-
     /// The first half: brings the source and becomes the second one. Returns only when something went wrong.
     fn fetch(&self, given: Given, started: Instant) -> Result<(), Fail> {
         let (state, source, secrets) = (self.places.state(), self.places.source(), self.places.secrets());
@@ -325,9 +323,6 @@ impl Build<'_> {
         for dir in [&state, &state.join("run"), &state.join("home"), &state.join("tmp"), &source, &secrets] {
             private_dir(dir).map_err(|e| self.internal("the workspace cannot be prepared", e))?;
         }
-        if let (Some(own), Some(file)) = (&self.spec.ca, self.ca()) {
-            http::trust(own, &file).map_err(|e| self.internal("the certificates", e))?;
-        }
         let taken = self.source().map_err(|detail| Fail::new(Failure::SourceFetchFailed, detail))?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let given = Given { elapsed_ms, taken, ..given };
@@ -338,7 +333,7 @@ impl Build<'_> {
     fn run(&mut self) -> Result<(), Fail> {
         let spec = self.spec;
         let (state, secrets) = (self.places.state(), self.places.secrets());
-        let dirs = buildkit::Dirs { state: state.clone(), secrets: secrets.clone(), ca: self.ca() };
+        let dirs = buildkit::Dirs { state: state.clone(), secrets: secrets.clone() };
 
         self.reporter.update(|s| s.phase = Phase::Detecting);
         let checkout = paths::Checkout::open(&self.places.source()).map_err(|e| self.internal("the source", e))?;
@@ -461,12 +456,12 @@ impl Build<'_> {
 
     /// Brings the source, and says what was taken from a repository.
     fn source(&self) -> Result<Option<git::Taken>, String> {
-        let (source, ca) = (self.places.source(), self.ca());
+        let source = self.places.source();
         match self.spec.source.as_ref().ok_or("the build spec has no source")? {
             Source::Archive { url, sha256 } => {
                 self.reporter.log("fetching the source archive");
                 let archive = self.places.state().join("source.tar.zst");
-                let agent = http::agent(Duration::from_secs(self.spec.timeout_s), ca.as_deref())?;
+                let agent = http::agent(Duration::from_secs(self.spec.timeout_s), None)?;
                 let actual = http::download(&agent, url.expose(), &archive, MAX_SOURCE_BYTES)?;
                 if &actual != sha256 {
                     return Err("the source archive does not have the SHA-256 of the build spec".into());
@@ -487,7 +482,7 @@ impl Build<'_> {
                     private: &self.places.secrets().join("git"),
                     home: &self.places.state().join("home"),
                     into: &source,
-                    ca: ca.as_deref(),
+                    ca: self.places.ca.as_deref(),
                 };
                 let taken = git::fetch(repository, places, &self.reporter.redactor)?;
                 let branch = taken.branch.as_deref().map(|branch| format!(" of {branch}")).unwrap_or_default();
@@ -570,8 +565,7 @@ impl Build<'_> {
             })?;
         // The registry is asked for what it holds under that digest: its
         // compressed size, and the proof that the push arrived.
-        let agent =
-            http::agent(Duration::from_secs(60), self.ca().as_deref()).map_err(|e| self.internal("the registry", e))?;
+        let agent = http::agent(Duration::from_secs(60), None).map_err(|e| self.internal("the registry", e))?;
         let registry = http::Registry {
             agent: &agent,
             host: &spec.push.registry,
@@ -616,7 +610,7 @@ impl Build<'_> {
                 .and_then(|()| std::fs::rename(&unfinished, self.places.build_dir.join(ARTIFACTS)))
                 .map_err(|e| e.to_string());
         };
-        let agent = http::agent(Duration::from_secs(120), self.ca().as_deref())?;
+        let agent = http::agent(Duration::from_secs(120), None)?;
         http::put(&agent, url.expose(), &archive)?;
         self.reporter.log(&format!("artefact archive uploaded: {} bytes", archive.len()));
         Ok(())
