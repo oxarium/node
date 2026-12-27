@@ -419,6 +419,13 @@ pub trait RuntimeDriver: Send + Sync + 'static {
         self.signal(container_id, 9)
     }
 
+    /// Ends every process of the task without the runtime, and waits for nothing: the first part of
+    /// [`RuntimeDriver::end_now`], for a runtime that has to be started for the rest. `false`: nothing has ended, only the
+    /// runtime can do it.
+    fn kill_first(&self, _container_id: &str) -> bool {
+        false
+    }
+
     /// Stops and deletes the container and its writable layer. Idempotent.
     fn remove(&self, container_id: &str, timeout: Duration) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 

@@ -554,15 +554,7 @@ impl Containerd {
     /// it just keeps the runtime's books right. A task without a cgroup of
     /// its own is killed by the runtime alone, as before.
     async fn kill_now(&self, container_id: &str) -> Result<(), RuntimeError> {
-        self.exit_codes.forget(container_id);
-        let by_kernel = match self.own_cgroup(container_id) {
-            Some(dir) => crate::cgroup::kill_all(&dir).unwrap_or_else(|e| {
-                tracing::warn!(container = container_id, error = %e, "cannot kill the task's cgroup; asking the runtime");
-                false
-            }),
-            None => false,
-        };
-        if by_kernel {
+        if self.kill_by_kernel(container_id) {
             match tokio::time::timeout(KILL_NOTE_TIMEOUT, self.kill(container_id, 9)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
@@ -577,6 +569,16 @@ impl Containerd {
             return Err(RuntimeError::Other(format!("{container_id} did not exit after SIGKILL")));
         }
         Ok(())
+    }
+
+    /// `cgroup.kill` of the task's own cgroup. `false`: it has none, or the kernel cannot do that.
+    fn kill_by_kernel(&self, container_id: &str) -> bool {
+        self.exit_codes.forget(container_id);
+        let Some(dir) = self.own_cgroup(container_id) else { return false };
+        crate::cgroup::kill_all(&dir).unwrap_or_else(|e| {
+            tracing::warn!(container = container_id, error = %e, "cannot kill the task's cgroup; asking the runtime");
+            false
+        })
     }
 
     /// After a start: the OOM rules of the spec, read back ([`hold_oom_rules`]).
@@ -1271,6 +1273,7 @@ impl RuntimeDriver for Containerd {
             }
             self.remove_task(container_id).await?;
         }
+        self.ending.forget(container_id);
         let mut mounts = self.rootfs_mounts(container_id).await?;
         let (runtime, kind, direct_spec, rules) = self.runtime_and_kind(container_id).await?;
         if let (Some(spec), Some(direct)) = (direct_spec, &self.direct) {
@@ -1396,13 +1399,21 @@ impl RuntimeDriver for Containerd {
     }
 
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let _ends = self.ending.begin(container_id);
+        // Before the first question. Who asks for the state asks the sandbox, and containerd gives that two seconds.
+        self.kill_by_kernel(container_id);
         match self.task(container_id).await? {
-            Some(task) if !matches!(task.status, TaskStatus::Stopped { .. }) => {
-                let _ends = self.ending.begin(container_id);
-                self.kill_now(container_id).await
-            }
+            Some(task) if !matches!(task.status, TaskStatus::Stopped { .. }) => self.kill_now(container_id).await,
             _ => Ok(()),
         }
+    }
+
+    fn kill_first(&self, container_id: &str) -> bool {
+        let killed = self.kill_by_kernel(container_id);
+        if killed {
+            self.ending.expect(container_id);
+        }
+        killed
     }
 
     async fn inspect(&self, container_id: &str) -> Result<Option<ObservedWorkload>, RuntimeError> {
