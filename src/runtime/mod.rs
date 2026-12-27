@@ -420,11 +420,16 @@ pub trait RuntimeDriver: Send + Sync + 'static {
         self.signal(container_id, 9)
     }
 
-    /// Asked before an app is ended because its health checks have failed since `since`: `true` when the server stood
-    /// still in that time because another app had taken its memory. No app answers then, and the checks say nothing
-    /// about this one. The default knows of no such time.
-    fn stood_still(&self, _container_id: &str, _since: Instant) -> impl Future<Output = bool> + Send {
-        async { false }
+    /// [`RuntimeDriver::stop`] for an app whose health checks have failed since `since`. `false`: it was left alone,
+    /// for the server stood still in that time because another app had taken its memory. No app answers then, and the
+    /// checks say nothing about this one. The default knows of no such time.
+    fn stop_unwell(
+        &self,
+        container_id: &str,
+        timeout: Duration,
+        _since: Instant,
+    ) -> impl Future<Output = Result<bool, RuntimeError>> + Send {
+        async move { self.stop(container_id, timeout).await.map(|()| true) }
     }
 
     /// Stops and deletes the container and its writable layer. Idempotent.

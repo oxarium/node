@@ -84,7 +84,7 @@ struct RuntimeState {
     /// Stops still to refuse: the task goes on running, as a sandbox that
     /// does not end.
     refuse_stops: u32,
-    /// How often failed health checks are still the server's ([`RuntimeDriver::stood_still`]).
+    /// How often failed health checks are still the server's ([`RuntimeDriver::stop_unwell`]).
     stand_still: u32,
     /// How long a container that is removed drains first.
     drain: Duration,
@@ -581,12 +581,18 @@ impl RuntimeDriver for FakeRuntime {
         Ok(pid)
     }
 
-    async fn stood_still(&self, _container_id: &str, _since: tokio::time::Instant) -> bool {
-        self.with(|s| {
+    async fn stop_unwell(
+        &self,
+        container_id: &str,
+        timeout: Duration,
+        _since: tokio::time::Instant,
+    ) -> Result<bool, RuntimeError> {
+        let still = self.with(|s| {
             let still = s.stand_still > 0;
             s.stand_still = s.stand_still.saturating_sub(1);
             still
-        })
+        });
+        if still { Ok(false) } else { self.stop(container_id, timeout).await.map(|()| true) }
     }
 
     async fn stop(&self, container_id: &str, _timeout: Duration) -> Result<(), RuntimeError> {

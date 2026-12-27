@@ -974,7 +974,25 @@ async fn checks_that_failed_while_the_server_stood_still_do_not_restart_an_app()
     let v = within(&s, "unhealthy", Duration::from_secs(150), |v| v.phase == Phase::Restarting).await;
     assert_eq!(v.message.as_deref(), Some("unhealthy: timed out; restarting in 1s"));
     assert_eq!(w.runtime.checks().len() - before, 4, "two do not count, two more end it");
-    assert_eq!(w.runtime.stops(), vec![cid]);
+    assert_eq!(w.runtime.stops(), vec![cid.clone()]);
+    s.task.abort();
+
+    // One that may come to its end still may after it was left alone.
+    w.runtime.stand_still(1);
+    w.runtime.answer(Some(Ok(())));
+    let health = json!({ "command": ["/bin/check"], "interval_s": 5, "failure_threshold": 1 });
+    let ports = json!([{ "name": "main", "container_port": 5432, "protocol": "tcp" }]);
+    let seeder = spec(json!({ "restart": "on_failure", "ports": ports, "health": health }));
+    let s = w.start(OTHER, Ipv4Addr::new(10, 96, 7, 44), 1, &seeder);
+    let seeds = container_id(&running(&s).await);
+    w.runtime.answer(Some(Err("timed out")));
+    let before = w.runtime.checks().len();
+    eventually("asked", Duration::from_secs(40), || (w.runtime.checks().len() > before).then_some(())).await;
+    w.runtime.answer(Some(Ok(())));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!((view(&s).phase, w.runtime.stops()), (Phase::Running, vec![cid]));
+    w.exit(&seeds, 0);
+    until(&s, "its end", |v| v.phase == Phase::Stopped).await;
 }
 
 #[tokio::test(start_paused = true)]
