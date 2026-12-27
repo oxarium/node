@@ -14,6 +14,9 @@ pub struct Capacity {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     pub disk_bytes: u64,
+    /// What all containers together may hold. `None`: they have no limit together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_memory_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

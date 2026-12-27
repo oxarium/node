@@ -91,6 +91,9 @@ pub struct Config {
     /// Memory kept free when an instance wakes (`MemAvailable` below the
     /// instance's need plus this puts the longest-idle instance to sleep).
     pub wake_memory_reserve_bytes: u64,
+    /// What all containers together leave to the server itself ([`crate::cgroup::limit_all`]). 0: they have no limit
+    /// together. Unset: by the size of the server.
+    pub server_reserve_bytes: Option<u64>,
     /// Bytes per second a base backup may read (`WALG_DISK_RATE_LIMIT`;
     /// 0 = no limit). Background work shares the node (#38).
     pub backup_disk_rate_limit: u64,
@@ -146,6 +149,7 @@ impl Default for Config {
             log_chunk_seconds: 60,
             insecure_upload_hosts: Vec::new(),
             wake_memory_reserve_bytes: crate::app::pressure::DEFAULT_RESERVE_BYTES,
+            server_reserve_bytes: None,
             backup_disk_rate_limit: 64 * 1024 * 1024,
             wal_tail_seconds: 3,
             backup_network_rate_limit: 32 * 1024 * 1024,
@@ -222,6 +226,7 @@ struct FileConfig {
     log_chunk_seconds: Option<u64>,
     insecure_upload_hosts: Option<Vec<String>>,
     wake_memory_reserve_bytes: Option<u64>,
+    server_reserve_bytes: Option<u64>,
     backup_disk_rate_limit: Option<u64>,
     wal_tail_seconds: Option<u64>,
     backup_network_rate_limit: Option<u64>,
@@ -452,6 +457,14 @@ impl Config {
         if let Some(n) = reserve {
             c.wake_memory_reserve_bytes = n;
         }
+        c.server_reserve_bytes = match env("OXARIUM_NODE_SERVER_RESERVE_BYTES").map(|v| v.parse::<u64>()) {
+            Some(Ok(n)) => Some(n),
+            Some(Err(_)) => {
+                errors.push("server_reserve_bytes must be a number of bytes".to_owned());
+                None
+            }
+            None => file.server_reserve_bytes,
+        };
         for (name, env_name, file_value, target) in [
             (
                 "backup_disk_rate_limit",
@@ -634,6 +647,17 @@ mod tests {
             let err = idle(bad).err().unwrap_or_default();
             assert!(err.contains("containerd_"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn what_the_server_keeps_for_itself_follows_its_size_unless_somebody_says_it() {
+        let reserve =
+            |file: &str, env: &[(&str, &str)]| build(file, env, Overrides::default()).map(|c| c.server_reserve_bytes);
+        assert_eq!(reserve("", &[]), Ok(None));
+        assert_eq!(reserve("server_reserve_bytes = 0\n", &[]), Ok(Some(0)));
+        let env = "OXARIUM_NODE_SERVER_RESERVE_BYTES";
+        assert_eq!(reserve("server_reserve_bytes = 0\n", &[(env, "536870912")]), Ok(Some(512 << 20)));
+        assert!(reserve("", &[(env, "much")]).is_err_and(|e| e.contains("server_reserve_bytes")));
     }
 
     #[test]

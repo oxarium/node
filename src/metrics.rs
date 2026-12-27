@@ -81,10 +81,16 @@ pub fn disk_usage(path: &Path) -> (u64, u64) {
     }
 }
 
-pub fn capacity(disk_path: &Path) -> Capacity {
-    let (memory, _) = read_small(Path::new("/proc/meminfo")).map(|t| parse_meminfo(&t)).unwrap_or_default();
+/// `reserve`: what all containers together leave to the server ([`crate::cgroup::all_may_hold`]).
+pub fn capacity(disk_path: &Path, reserve: Option<u64>) -> Capacity {
+    let memory = mem_total().unwrap_or(0);
     let (used, avail) = disk_usage(disk_path);
-    Capacity { cpu_millis: cpu_count() * 1000, memory_bytes: memory, disk_bytes: used + avail }
+    Capacity {
+        cpu_millis: cpu_count() * 1000,
+        memory_bytes: memory,
+        disk_bytes: used + avail,
+        workload_memory_bytes: crate::cgroup::all_may_hold(memory, reserve),
+    }
 }
 
 /// Samples node usage; CPU is the busy share since the previous sample.

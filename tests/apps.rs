@@ -104,7 +104,7 @@ impl World {
             pids_limit: 1024,
             exits: exits_rx,
             changed: Arc::new(Notify::new()),
-            pressure: Pressure::new(reserve),
+            pressure: Pressure::new(reserve).within(Some(tmp.path().join("cgroup"))),
             clock,
             sample_interval: sample,
             logs,
@@ -1447,7 +1447,7 @@ async fn an_app_that_starts_and_one_that_runs_once_end_above_their_limit_too() {
 }
 
 /// Writes a cgroup's `memory.pressure` every 100 ms as if every process of it
-/// waited for memory `percent` of the time.
+/// waited for memory `percent` of the time, and that its own limit held it back.
 fn stall(dir: std::path::PathBuf, percent: Arc<std::sync::atomic::AtomicU64>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut total = 0u64;
@@ -1455,6 +1455,7 @@ fn stall(dir: std::path::PathBuf, percent: Arc<std::sync::atomic::AtomicU64>) ->
             total += 1_000 * percent.load(std::sync::atomic::Ordering::SeqCst);
             let line = |kind: &str| format!("{kind} avg10=0.00 avg60=0.00 avg300=0.00 total={total}\n");
             let _ = std::fs::write(dir.join("memory.pressure"), line("some") + &line("full"));
+            let _ = std::fs::write(dir.join("memory.events.local"), format!("high 0\nmax {total}\n"));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -1520,6 +1521,82 @@ async fn an_app_that_crawls_at_its_memory_limit_is_ended_as_out_of_memory() {
     // Well below the limit nothing more is looked at, and nothing ends.
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(w.runtime.ends().len(), 1);
+    writer.abort();
+}
+
+/// Below its own limit, but all containers together were at theirs: a higher limit would not help it, so its log says
+/// whose memory it was.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_ended_for_all_containers_together_says_so() {
+    let w = World::plain();
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 43), 1, &spec(json!({})));
+    let cid = container_id(&running(&s).await);
+    std::fs::write(w.cgroup(&cid).join("memory.events"), "low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    w.exit(&cid, 137);
+    let v = until(&s, "oom", |v| v.report.last_exit == Some(LastExit::Oom)).await;
+    assert!(v.message.unwrap_or_default().starts_with("out of memory (exit code 137)"));
+    running(&s).await;
+    let line =
+        "oom_killed: out of memory (exit code 137): all apps and databases together had used up the server's memory";
+    assert_eq!(w.system_lines(), ["started", line, "started"]);
+}
+
+/// All containers together at their limit where none gets on, while each is below its own: the app ends that has taken more
+/// than was counted for it, and not a larger one that has what it was promised. A limit that is full of cache, as it is on
+/// every busy server, ends nobody.
+#[tokio::test(start_paused = true)]
+async fn when_all_containers_together_have_no_more_memory_the_app_that_took_more_than_was_counted_ends() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const LIMIT: u64 = 512 << 20;
+    const LARGE: &str = "0193cccc-0000-7000-8000-000000000044";
+    let w = World::plain();
+    let counted = |mib: u64| {
+        let resources = json!({ "cpu_millis": 100, "memory_bytes": mib << 20, "memory_max_bytes": 1u64 << 30 });
+        spec(json!({ "resources": resources }))
+    };
+    let large = w.start(LARGE, Ipv4Addr::new(10, 96, 7, 44), 1, &counted(512));
+    let greedy = w.start(ID, Ipv4Addr::new(10, 96, 7, 45), 1, &counted(64));
+    let (large_id, greedy_id) = (container_id(&running(&large).await), container_id(&running(&greedy).await));
+    let write = |dir: &std::path::Path, name: &str, text: String| {
+        std::fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+    };
+    let all = w.cgroup("all").parent().unwrap_or_else(|| panic!("no parent")).to_owned();
+    // What they keep themselves; the rest is files, which the kernel could take back.
+    let keeps = |dir: &std::path::Path, own: u64, all: u64| {
+        write(dir, "memory.current", all.to_string());
+        write(dir, "memory.stat", format!("anon {own}\nfile {}\n", all - own));
+    };
+    keeps(&w.cgroup(&large_id), 300 << 20, 300 << 20);
+    keeps(&w.cgroup(&greedy_id), 200 << 20, 200 << 20);
+    keeps(&all, LIMIT / 2, LIMIT - 4096);
+    let percent = Arc::new(AtomicU64::new(20));
+    let writer = stall(all.clone(), percent.clone());
+    let watch = tokio::spawn(w.ctx.pressure.clone().watch(Some(0), Alarms::start()));
+    let none = || std::fs::read_to_string(all.join("memory.max")).ok().filter(|limit| limit == "max");
+    eventually("this server has no limit", WAIT, none).await;
+    write(&all, "memory.max", LIMIT.to_string());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(w.runtime.ends().is_empty(), "they get on");
+    percent.store(90, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(w.runtime.ends().is_empty(), "one reads more than fits, and the others have nothing to do");
+    // Hardly a file has room there: a look within five seconds, and two more. And a little more room: ten seconds of it.
+    for (times, own, most) in [(1, LIMIT - (12 << 20), 7), (2, LIMIT - (80 << 20), 17)] {
+        let began = tokio::time::Instant::now();
+        keeps(&all, own, LIMIT - 4096);
+        within(&greedy, "out of memory", Duration::from_secs(40), |_| w.runtime.ends().len() == times).await;
+        let took = began.elapsed();
+        keeps(&all, LIMIT / 2, LIMIT / 2);
+        assert!(took <= Duration::from_secs(most), "{took:?}");
+        let v = until(&greedy, "another start", |v| v.phase == Phase::Running && v.restarts as usize == times).await;
+        assert_eq!(v.report.last_exit, Some(LastExit::Oom));
+        // Once is enough, also for the task after it.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(w.runtime.ends(), vec![greedy_id.clone(); times]);
+    }
+    assert_eq!((view(&large).phase, view(&large).restarts), (Phase::Running, 0));
+    watch.abort();
     writer.abort();
 }
 

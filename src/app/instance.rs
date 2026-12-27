@@ -53,7 +53,9 @@ use super::stack::Names;
 use super::volumes::{VolumeLocks, other_writer};
 use super::{AppDesired, AppOp, AppView, OpResult, Phase, Uses, files};
 use crate::backoff::Backoff;
-use crate::cgroup::{MemoryLook, ROOM_FOR_FILES, StartBoost, hold_at, memory_look, oom_kills, room, set_room, tell_at};
+use crate::cgroup::{
+    MemoryLook, ROOM_FOR_FILES, StartBoost, hold_at, memory_look, oom_kills, own_ooms, room, set_room, tell_at,
+};
 use crate::network::{Flows, NetworkDriver, conntrack};
 use crate::protocol::ApiError;
 use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunState as RunOutcome};
@@ -249,6 +251,9 @@ struct Actor<R, N> {
     uses: Uses,
     /// Asked to sleep now by the memory-pressure rule.
     sleep_now: Arc<Notify>,
+    /// Told to end by it. Every task has its own, so that none ends for the one before it.
+    end_now: Arc<Notify>,
+    told_to_end: bool,
     view_tx: watch::Sender<AppView>,
     exits: watch::Receiver<u64>,
     resting: watch::Receiver<BTreeSet<String>>,
@@ -304,7 +309,7 @@ struct Actor<R, N> {
     sleep_requested: bool,
     files_dirty: bool,
     boost: Option<StartBoost>,
-    oom_baseline: u64,
+    oom_baseline: Ooms,
     connections: u32,
     memory_bytes: u64,
     cpu_millis: u32,
@@ -332,15 +337,15 @@ struct Actor<R, N> {
     /// The network namespace was set up for the start that follows (see
     /// [`Self::start`]).
     netns_fresh: bool,
-    /// Whether it is out of memory ([`crawl`]): the looks at it, when the
-    /// next one is due (only while the task is near its memory limit), and
-    /// whether it was ended for it (its exit is then an OOM).
+    /// Whether it is out of memory ([`crawl`]): the looks at it, and when the
+    /// next one is due (only while the task is near its memory limit).
     crawl: Crawl,
     next_memory_look: Option<Instant>,
-    out_of_memory: bool,
     /// Set while the task is not near its limit: who is told, and until when.
     held_back: Arc<Notify>,
     alarm: Option<Alarm>,
+    /// The agent ended the task for memory: its exit is then an OOM.
+    ended_for: Option<Limit>,
 }
 
 fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
@@ -424,6 +429,8 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         wake: wake.clone(),
         uses: uses.clone(),
         sleep_now: Arc::new(Notify::new()),
+        end_now: Arc::default(),
+        told_to_end: false,
         view_tx,
         kind: None,
         container: None,
@@ -462,7 +469,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         sleep_requested: false,
         files_dirty: true,
         boost: None,
-        oom_baseline: 0,
+        oom_baseline: Ooms::default(),
         connections: 0,
         memory_bytes: 0,
         cpu_millis: 0,
@@ -482,9 +489,9 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         netns_fresh: false,
         crawl: Crawl::default(),
         next_memory_look: None,
-        out_of_memory: false,
         held_back: Arc::new(Notify::new()),
         alarm: None,
+        ended_for: None,
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, uses, acks: acks_tx, task }
@@ -495,6 +502,36 @@ fn and_ended(what: String, ended: Result<(), String>) -> String {
     match ended {
         Ok(()) => what,
         Err(e) => format!("{what}; {e}"),
+    }
+}
+
+const ALL_TOGETHER: &str = "all apps and databases together had used up the server's memory";
+
+/// Which limit left a task no memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    Own,
+    /// That of all containers together, or the server had no more.
+    Common,
+}
+
+/// What the kernel has counted for a task's cgroup.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ooms {
+    /// How often its own limit left it no memory.
+    own: u64,
+    /// Its processes that ended for memory, whoever was at a limit.
+    kills: u64,
+}
+
+impl Ooms {
+    fn of(cgroup: Option<&Path>) -> Self {
+        let count = |read: fn(&Path) -> Option<u64>| cgroup.and_then(read).unwrap_or(0);
+        Self { own: count(own_ooms), kills: count(oom_kills) }
+    }
+
+    fn since(self, before: Self) -> Option<Limit> {
+        (self.kills > before.kills).then_some(if self.own > before.own { Limit::Own } else { Limit::Common })
     }
 }
 
@@ -551,6 +588,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     self.alarm = None;
                     self.next_memory_look = Some(Instant::now());
                 }
+                () = self.end_now.notified() => self.told_to_end = true,
                 Some(answer) = self.checks.join_next() => {
                     let (waited, answer) = answer.unwrap_or_else(|e| (Duration::ZERO, Err(e.to_string())));
                     self.start_deadline += waited;
@@ -752,9 +790,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Some((TaskStatus::Running | TaskStatus::Paused, pid)) => {
                 tracing::info!(instance = %self.id, container = %current.container_id, "adopted running app instance");
                 self.started_at = crate::metrics::process_start_time(pid);
-                self.oom_baseline = 0;
+                self.oom_baseline = Ooms::default();
                 self.persisted.sleeping = false;
                 self.set(Phase::Running, None);
+                self.may_be_told_to_end();
                 self.running_since = Some(now);
                 self.idle = IdleTracker::new(now);
                 self.next_sample = now + Duration::from_secs(1);
@@ -857,8 +896,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 Err(e) => tracing::warn!(instance = %self.id, error = %e, "cannot update the hosts file"),
             }
         }
-        // Before the exit check: the end it may cause is taken up in this step
-        // (`check_task` does not outlive the step).
+        // Before the exit check: the end that they may cause is taken up in this
+        // step (`check_task` does not outlive the step).
+        if std::mem::take(&mut self.told_to_end) {
+            self.end_out_of_memory(Limit::Common, "all containers together have no more").await;
+        }
         self.mind_memory(&d, kind).await;
         match kind {
             Kind::Service => self.step_service(&d, &app).await,
@@ -943,6 +985,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.next_memory_look = None;
         self.alarm = None;
         self.crawl.reset();
+        self.told_to_end = false;
+        self.end_now = Arc::default();
         self.ctx.pressure.remove(&self.id);
     }
 
@@ -1152,10 +1196,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         match self.ctx.runtime.start(&c.id).await {
             Ok(pid) => {
                 let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
-                self.oom_baseline = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
+                self.oom_baseline = Ooms::of(cgroup.as_deref());
                 // It may have changed since the container was made.
                 hold_at(cgroup.as_deref(), d.spec.resources.memory_limit());
                 self.next_memory_look = Some(Instant::now());
+                self.may_be_told_to_end();
                 match &app.build {
                     // A build keeps its CPU limit from the first moment.
                     Some(b) => {
@@ -1276,7 +1321,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         match self.ctx.runtime.inspect(&id).await {
             Ok(Some(w)) => match w.task.map(|t| t.status) {
                 // A sandbox that was killed says 128.
-                Some(TaskStatus::Stopped { .. }) if self.out_of_memory => Some(Some(KILLED)),
+                Some(TaskStatus::Stopped { .. }) if self.ended_for.is_some() => Some(Some(KILLED)),
                 Some(TaskStatus::Stopped { exit_code }) => Some(Some(exit_code)),
                 Some(_) => None,
                 None => Some(None),
@@ -1297,21 +1342,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// cgroup) is deleted.
     async fn record_exit(&mut self, code: Option<u32>) -> Option<LastExit> {
         // Ended by the agent for it, or killed by the kernel.
-        let mut oom = std::mem::take(&mut self.out_of_memory);
+        let mut short = self.ended_for.take();
         if let Some(c) = &self.container {
-            oom |= self
-                .ctx
-                .runtime
-                .cgroup_dir(&c.id)
-                .as_deref()
-                .and_then(oom_kills)
-                .is_some_and(|n| n > self.oom_baseline);
+            let dir = self.ctx.runtime.cgroup_dir(&c.id);
+            short = short.or(Ooms::of(dir.as_deref()).since(self.oom_baseline));
             if let Err(e) = self.ctx.runtime.delete_task(&c.id).await {
                 tracing::debug!(instance = %self.id, error = %e, "cannot delete the exited task");
             }
         }
         let last = match code {
-            _ if oom => Some(LastExit::Oom),
+            _ if short.is_some() => Some(LastExit::Oom),
             Some(0) => None,
             Some(code) if code > 128 => Some(LastExit::Signal),
             Some(_) => Some(LastExit::Error),
@@ -1321,7 +1361,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.persisted.exit_code = code;
         self.boost = None;
         let what = describe_exit(last, code);
-        self.ctx.logs.system(&self.id, if oom { format!("oom_killed: {what}") } else { what });
+        let line = match short {
+            None => what,
+            Some(Limit::Own) => format!("oom_killed: {what}"),
+            // A higher limit of its own would not help it.
+            Some(Limit::Common) => {
+                if self.is_build() {
+                    self.build_verdict = Some((BuildFailure::BuildOutOfMemory, ALL_TOGETHER.to_owned()));
+                }
+                format!("oom_killed: {what}: {ALL_TOGETHER}")
+            }
+        };
+        self.ctx.logs.system(&self.id, line);
         last
     }
 
@@ -1632,7 +1683,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return;
         }
         tracing::info!(instance = %self.id, for_memory, "putting idle app instance to sleep");
-        self.ctx.pressure.remove(&self.id);
+        self.ctx.pressure.set_idle(&self.id, None, &self.sleep_now);
         self.about_to_end(app).await;
         let began = Instant::now();
         match self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await {
@@ -1700,6 +1751,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         app.restart == Restart::OnFailure && ended.is_some_and(|hash| run_hash_matches(hash, &d.spec))
     }
 
+    /// It runs: it can be the one that has to go when all containers
+    /// together have no more memory ([`super::pressure`]).
+    fn may_be_told_to_end(&self) {
+        if let Some(cgroup) = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id)) {
+            let counted = self.desired.as_ref().map_or(0, |d| d.spec.resources.memory_bytes);
+            self.ctx.pressure.set_running(&self.id, cgroup, (!self.is_build()).then_some(counted), &self.end_now);
+        }
+    }
+
     /// Looks at the memory of the task when that is due, and ends one that is
     /// out of memory without the kernel's word ([`crawl`]).
     async fn mind_memory(&mut self, d: &AppDesired, kind: Kind) {
@@ -1714,7 +1774,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let mut look = memory_look(&dir);
         if !is_near(&look) && self.alarm.is_none() {
             // Back to the usual samples, unless the kernel tells before the next one. What it took just now it does not tell.
-            self.alarm = self.ctx.alarms.set(&dir, &self.held_back);
+            self.alarm = self.ctx.alarms.set(&dir.join("memory.events"), &self.held_back);
             look = memory_look(&dir);
         }
         self.next_memory_look = if is_near(&look) {
@@ -1732,11 +1792,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         match self.crawl.observe(now, look, limit) {
             Some(Finds::NeedsRoom) => self.give_room(&dir, limit),
-            Some(Finds::Above) => self.end_out_of_memory("it keeps more than its limit").await,
+            Some(Finds::Above) => self.end_out_of_memory(Limit::Own, "it keeps more than its limit").await,
             // One that runs once may take its time, and a build has limits of its own.
             Some(Finds::Crawls) if kind == Kind::OneOff => {}
             Some(Finds::Crawls) => {
-                self.end_out_of_memory("at its limit for 10 s, and waiting for memory at least half of that").await;
+                let why = "at its limit for 10 s, and waiting for memory at least half of that";
+                self.end_out_of_memory(Limit::Own, why).await;
             }
             None => {}
         }
@@ -1745,7 +1806,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// It reads the files that it uses again and again: more room for them, when the server has it.
     fn give_room(&mut self, dir: &Path, limit: u64) {
         let has = room(dir, limit);
-        let Some(more) = crawl::more_room(has, crate::metrics::mem_available()) else { return };
+        let Some(more) = crawl::more_room(has, self.ctx.pressure.available()) else { return };
         tracing::info!(instance = %self.id, mib = more >> 20, "app instance needs more room for its files above its limit");
         set_room(dir, limit, more);
         self.crawl.has_more_room(more - has);
@@ -1753,13 +1814,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     /// Every process is ended at once, and the exit then recorded as an OOM and
     /// handled by the usual rules.
-    async fn end_out_of_memory(&mut self, why: &str) {
+    async fn end_out_of_memory(&mut self, limit: Limit, why: &str) {
+        if !matches!(self.phase, Phase::Starting | Phase::Running) {
+            return;
+        }
         let Some(c) = self.container.clone() else { return };
         tracing::warn!(instance = %self.id, "app instance is out of memory: {why}; ending it");
         self.crawl.reset();
         match self.ctx.runtime.end_now(&c.id).await {
             Ok(()) => {
-                self.out_of_memory = true;
+                self.ended_for = Some(limit);
                 self.next_memory_look = None;
                 self.check_task = true;
             }
@@ -1773,7 +1837,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     async fn service_exited(&mut self, app: &AppSpec, code: Option<u32>) {
         let last = self.record_exit(code).await;
         if last == Some(LastExit::Oom) {
-            tracing::warn!(instance = %self.id, "app instance was killed for exceeding its memory limit");
+            tracing::warn!(instance = %self.id, "app instance ended for memory");
         }
         if last.is_none()
             && app.restart == Restart::OnFailure
@@ -2068,13 +2132,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             // The control plane has all of it. What came after that is the export of the layer cache, which may fail.
             Some(status) if status.is_done() && !self.owes_artifacts() => status,
             status => {
-                let verdict = if last == Some(LastExit::Oom) {
+                let too_large = || {
                     let limit = d.spec.resources.memory_bytes;
-                    let detail = format!("the build needed more than its {limit} bytes of memory");
-                    Some((BuildFailure::BuildOutOfMemory, detail))
-                } else {
-                    self.build_verdict.take()
+                    (BuildFailure::BuildOutOfMemory, format!("the build needed more than its {limit} bytes of memory"))
                 };
+                let verdict = self.build_verdict.take().or_else(|| (last == Some(LastExit::Oom)).then(too_large));
                 build::conclude(status, verdict, code, &describe_exit(last, code))
             }
         };
