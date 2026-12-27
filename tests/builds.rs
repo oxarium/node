@@ -277,6 +277,153 @@ impl Node {
     }
 }
 
+/// What is on the disk of all that lies below a folder, in MiB.
+fn on_disk(folder: &Path) -> u64 {
+    fn blocks(folder: &Path) -> u64 {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries
+            .filter_map(|e| Some((e.metadata().ok()?, e.path())))
+            .map(|(m, path)| m.blocks() + if m.is_dir() { blocks(&path) } else { 0 })
+            .sum()
+    }
+    blocks(folder) / 2048
+}
+
+/// What a cgroup holds and could not give back, in MiB.
+fn held(cgroup: &Path) -> u64 {
+    let stat = std::fs::read_to_string(cgroup.join("memory.stat")).unwrap_or_default();
+    let of = |name: &str| {
+        let line = stat.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+        line.and_then(|n| n.parse::<u64>().ok()).unwrap_or_default()
+    };
+    (of("anon") + of("shmem") + of("kernel") - of("slab_reclaimable").min(of("kernel"))) >> 20
+}
+
+/// Builds the projects of `$PROJECTS`: repositories with a file `NAME.json` beside each, `{ fails, seen }`. Each gets
+/// the first of `$SIZES` (MiB) that is enough, and is built once more after a small change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement"]
+async fn measure_what_projects_need() {
+    let folder = setting("PROJECTS", "source");
+    let sizes = std::env::var("SIZES").unwrap_or_else(|_| "512 768 1536 3072".into());
+    let sizes: Vec<u64> = sizes.split(' ').filter_map(|size| size.parse().ok()).collect();
+    let mut names: Vec<String> = ok(std::fs::read_dir(&folder), "the projects")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".json").map(str::to_owned))
+        .collect();
+    names.sort_unstable();
+    let internet = Internet::start();
+    let repository = Repository::new();
+    let git = |args: &[&str]| repository.git(&[&["-c", "safe.directory=*"][..], args].concat());
+    for name in &names {
+        let source = folder.join(name).display().to_string();
+        git(&["clone", "--quiet", "--bare", &source, &format!("served/{name}.git")]);
+    }
+    let https = Https::on(Internet::listen(443), &repository);
+    let builder = internet.builder(&https);
+    let static_base = internet.publish("oxarium-static:1", "oxarium/static");
+    let node = Node::with_registry().await;
+    let mut n = 0;
+    for name in &names {
+        let about = ok(std::fs::read(folder.join(format!("{name}.json"))), "what it expects");
+        let about: Value = ok(serde_json::from_slice(&about), "what it expects");
+        let fails = about["fails"].as_str().unwrap_or_default();
+        let source = json!({ "type": "git", "clone_url": https.url(&format!("/open/{name}.git")) });
+        let mut enough = None;
+        let mut build_with = async |size: u64, what: &str| {
+            n += 1;
+            let prefix = format!("{REGISTRY}/{name}");
+            let push = json!({ "registry": REGISTRY, "repository_prefix": prefix, "username": "oxa-build",
+                               "token": PUSH_TOKEN });
+            let more = json!({
+                "static_base": static_base, "push": push, "build_env": about["seen"],
+                "build_env_mark": "0123456789abcdef", "max_image_bytes": 4096 * MIB,
+                "resources": { "cpu_millis": 2000, "memory_bytes": size * MIB, "disk_bytes": 12288 * MIB, "pids": 512 }
+            });
+            node.set(vec![build(n, &builder, &source, &more)]);
+            let began = Instant::now();
+            let (mut memory, mut disk, mut phases) = (0, 0, Vec::<(String, u64)>::new());
+            let report = loop {
+                assert!(began.elapsed() < Duration::from_secs(1200), "{name} does not end");
+                let cgroup = node.runtime.cgroup_dir(&format!("i-{}-g1", id("aaaa", n))).unwrap_or_default();
+                memory = memory.max(held(&cgroup));
+                disk = disk.max(on_disk(&node.config.build_dir));
+                if let Some(instance) = node.reported("instances", &id("aaaa", n)) {
+                    let phase = instance["build"]["phase"].as_str().unwrap_or_default();
+                    if !phase.is_empty() && phases.last().is_none_or(|(last, _)| last != phase) {
+                        phases.push((phase.to_owned(), began.elapsed().as_secs()));
+                    }
+                    if instance["state"] == "stopped" || instance["state"] == "failed" {
+                        break instance["build"].clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            let seconds = began.elapsed().as_secs();
+            let detail = report["failure_detail"].as_str().unwrap_or_default().to_owned();
+            let refused = !fails.is_empty() && detail.contains(fails);
+            let end = match report["failure"].as_str() {
+                None => "built".to_owned(),
+                Some(_) if refused => "refused as it should be".to_owned(),
+                Some(failure) => format!("{failure} ({})", detail.replace('\n', " / ")),
+            };
+            let images: Vec<String> = report["services"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|service| {
+                    let size = service["image_bytes"].as_u64().unwrap_or_default() >> 20;
+                    format!("{} {} {size} MiB port {}", service["name"], service["framework"], service["port"])
+                })
+                .collect();
+            println!(
+                "project: {name} | {what} | {size} MiB | {end} | {seconds} s | held {memory} MiB | disk {disk} MiB | \
+                 {phases:?} | {}",
+                images.join(", ")
+            );
+            let good = report["failure"].is_null();
+            if !good && !refused {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let lines = node.cp.log_lines(&id("aaaa", n)).unwrap_or_default();
+                let lines: Vec<&str> = lines.iter().filter_map(|line| line["line"].as_str()).collect();
+                println!("== the last it said:\n{}\n== {report}", lines[lines.len().saturating_sub(60)..].join("\n"));
+            }
+            let first = report["services"][0].clone();
+            node.set(vec![]);
+            let left = || std::fs::read_dir(&node.config.build_dir).map_or(0, Iterator::count);
+            node.until("nothing of it is left on the disk", 120, || (left() == 0).then_some(())).await;
+            (good, refused, first)
+        };
+        for size in &sizes {
+            let (good, refused, first) = build_with(*size, "first").await;
+            if good {
+                enough = Some((*size, first));
+            }
+            if good || refused {
+                break;
+            }
+        }
+        let Some((size, first)) = enough else { continue };
+        let image = |first: &Value| {
+            let of = |field: &str| first[field].as_str().unwrap_or_default().to_owned();
+            format!("{REGISTRY}/{name}/{}@{}", of("name"), of("digest"))
+        };
+        // As the image of a server is fetched: the next step of this try runs it.
+        docker(&["pull", "--quiet", &image(&first)]);
+        docker(&["tag", &image(&first), &format!("tried-{name}")]);
+        let work = format!("work-{name}");
+        git(&["clone", "--quiet", &format!("served/{name}.git"), &work]);
+        let readme = repository.work().with_file_name(&work).join("README.md");
+        let text = std::fs::read_to_string(&readme).unwrap_or_default();
+        ok(std::fs::write(&readme, text + "\na small change\n"), "README.md");
+        git(&["-C", &work, "add", "--all"]);
+        git(&["-C", &work, "commit", "--quiet", "-m", "a small change"]);
+        git(&["-C", &work, "push", "--quiet", "origin", "HEAD"]);
+        build_with(size, "again").await;
+    }
+    node.end().await;
+}
+
 /// Not one of these may be in there.
 fn none_of(secrets: &[String], text: &str) {
     for secret in secrets {
