@@ -52,7 +52,7 @@ use common::{Client, Mortal};
 use data_encoding::BASE64;
 use node::{Agent, MIB, Node, app, id, ok, start_agent, tcp, visit, volume};
 use oxarium_node::agent::daemon::Exit;
-use oxarium_node::cgroup::memory_stall;
+use oxarium_node::cgroup::memory_look;
 use oxarium_node::runtime::containerd::Tmp;
 use oxarium_node::runtime::{Puller, RuntimeDriver, RuntimeError};
 use oxarium_node::validate::ImageRef;
@@ -177,7 +177,7 @@ async fn a_container_has_what_its_compose_file_says() {
     let limits = ["memory.high", "memory.max"].map(|name| {
         std::fs::read_to_string(cgroup.join(name)).unwrap_or_default().trim().parse::<u64>().unwrap_or_default() / MIB
     });
-    assert_eq!(limits, [768, 789], "it may take more than it counts, and waits there before the kernel ends it");
+    assert_eq!(limits, [800, 832], "it may keep more than it counts, and files have their room above that");
     println!("it sees {}", std::fs::read_to_string(out.join("memory")).unwrap_or_default());
     // Its shell alone is asked, and by its own signal: `sleep` would not end from it by itself.
     let began = Instant::now();
@@ -286,7 +286,7 @@ async fn an_app_at_its_memory_limit_waits_for_the_disk_and_ends_when_it_takes_mo
     for ((n, sandbox), cgroup) in ways.into_iter().zip(&cgroups) {
         let ready = node.data(n).join("ready");
         node.until(&format!("app {n} has written"), 180, || ready.exists().then_some(())).await;
-        let stalled = memory_stall(cgroup).and_then(|m| m.full_stall_us).unwrap_or_default() / 1000;
+        let stalled = memory_look(cgroup).and_then(|m| m.memory_us).unwrap_or_default() / 1000;
         println!("{sandbox}: 500 MiB in {} ms, waiting for {stalled} ms of them", began.elapsed().as_millis());
         assert!(began.elapsed() > Duration::from_secs(12), "its disk is not slow");
         let report = node.running(n, 1, 10).await;

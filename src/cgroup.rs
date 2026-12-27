@@ -140,24 +140,42 @@ pub fn set_memory(cgroup_dir: Option<&Path>, low: u64, max: Option<u64>) {
     }
 }
 
-/// What an app may take above its limit before the kernel ends it: a sixteenth, and a 64th of what is above 192 MiB.
-/// The further an app is in there, the longer it waits for each piece of memory. More room would hold more programs that
-/// write at the same time, but one that takes more and more memory would be there for longer: about four seconds with
-/// this much.
-pub fn room_above(limit: u64) -> u64 {
-    const FIRST: u64 = 192 << 20;
-    limit.min(FIRST) / 16 + limit.saturating_sub(FIRST) / 64
+/// What an app may hold of files above its limit, as a rule.
+pub const ROOM_FOR_FILES: u64 = 32 << 20;
+
+/// And at the most, when it uses more of them all the time: the pages of its own program above all, which can be a hundred
+/// mebibytes. Nobody knows that before; [`crate::app::crawl`] finds out.
+pub const MOST_ROOM_FOR_FILES: u64 = 256 << 20;
+
+/// And above that, before the kernel ends it. Who writes takes a mebibyte or two at a time, and many may do so at once.
+pub const ROOM_FOR_WRITERS: u64 = 32 << 20;
+
+/// Lets an app keep as much as its memory limit says, and gives it room above that for files, live.
+///
+/// Its own memory is what the limit is about ([`MemoryLook::own`]). The kernel knows only one number for that and for the
+/// files that the app reads and writes, and with the limit as `memory.max` it ends an app that writes a large file fast,
+/// wherever the file lies: until it is on the disk nobody can take it back, and the kernel holds a writer back by
+/// numbers that it brings up to date about every two seconds. So the app waits at `memory.high`, [`ROOM_FOR_FILES`] above
+/// its limit, for the disk, and the agent ends it when it keeps more than its limit itself ([`crate::app::crawl`]). One
+/// that takes memory faster than the agent looks ends at `memory.max`. One that has more room than usual keeps it. A
+/// failure is a warning: the task keeps what it has.
+pub fn hold_at(cgroup_dir: Option<&Path>, limit: u64) {
+    if let Some(dir) = cgroup_dir {
+        set_room(dir, limit, room(dir, limit));
+    }
 }
 
-/// Makes an app wait at its memory limit (`memory.high`) and ends it a little above ([`room_above`], `memory.max`), live.
-///
-/// With `memory.max` alone the kernel ends an app that writes a large file fast, wherever the file lies: until it is on
-/// the disk it is memory of the app that nobody can take back, and the kernel holds a writer back by numbers that it
-/// brings up to date about every two seconds. Who fills its limit sooner is over before. At `memory.high` it waits for
-/// the disk instead. A failure is a warning: the task keeps what it has.
-pub fn hold_at(cgroup_dir: Option<&Path>, limit: u64) {
-    let Some(dir) = cgroup_dir else { return };
-    for (file, bytes) in [("memory.max", limit.saturating_add(room_above(limit))), ("memory.high", limit)] {
+/// The room for files that an app with this limit has: the kernel knows it, also when the agent has started anew.
+pub fn room(cgroup_dir: &Path, limit: u64) -> u64 {
+    let high = std::fs::read_to_string(cgroup_dir.join("memory.high")).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    // "max" in a container that has just been made.
+    high.map_or(0, |high| high.saturating_sub(limit)).clamp(ROOM_FOR_FILES, MOST_ROOM_FOR_FILES)
+}
+
+/// Gives an app this much room for files above its limit, live.
+pub fn set_room(dir: &Path, limit: u64, room: u64) {
+    let high = limit.saturating_add(room);
+    for (file, bytes) in [("memory.max", high.saturating_add(ROOM_FOR_WRITERS)), ("memory.high", high)] {
         let (file, bytes) = (dir.join(file), bytes.to_string());
         // The kernel makes whoever writes it wait until the app is below it: not for nothing.
         if std::fs::read_to_string(&file).is_ok_and(|now| now.trim() == bytes) {
@@ -201,16 +219,6 @@ pub fn page_cache_bytes(cgroup_dir: &Path) -> Option<u64> {
 fn parse_page_cache(stat: &str) -> u64 {
     let field = |name: &str| field(stat, name).unwrap_or(0);
     field("file").saturating_sub(field("shmem"))
-}
-
-/// Whether what a task waits for at its memory limit is the disk: at least half of its page cache is not written yet
-/// (`file_dirty` and `file_writeback` of its `memory.stat`), and that is no trifle beside its memory.
-pub fn waits_for_disk(cgroup_dir: &Path) -> bool {
-    let Ok(stat) = std::fs::read_to_string(cgroup_dir.join("memory.stat")) else { return false };
-    let field = |name: &str| field(&stat, name).unwrap_or(0);
-    let unwritten = field("file_dirty").saturating_add(field("file_writeback"));
-    let cache = parse_page_cache(&stat);
-    unwritten.saturating_mul(2) >= cache && unwritten.saturating_mul(32) >= cache.saturating_add(field("anon"))
 }
 
 /// `oom_kill` of the cgroup's `memory.events`: how many processes of the
@@ -290,43 +298,40 @@ pub fn set_oom_group(cgroup_dir: &Path) -> std::io::Result<()> {
     std::fs::write(cgroup_dir.join("memory.oom.group"), "1")
 }
 
-/// How full a task's memory is and how long it waited for memory.
+/// What a task has of memory, and what it waited for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MemoryStall {
-    /// `memory.current`.
+pub struct MemoryLook {
+    /// `memory.current`: all of it.
     pub current: u64,
-    /// Its limit: the lower one of `memory.high` ([`hold_at`]) and `memory.max`; `None` when unlimited.
-    pub max: Option<u64>,
-    /// `total` of the `full` line of `memory.pressure`: microseconds in which
-    /// every process of the cgroup waited for memory. `None` without PSI.
-    pub full_stall_us: Option<u64>,
-    /// `high` and `max` of `memory.events` (times the limit was hit) and
-    /// `workingset_refault_file` of `memory.stat` (file pages read again
-    /// right after the kernel took them): only read without PSI.
-    pub limit_hits: u64,
-    pub refaults: u64,
+    /// What it keeps itself, and nobody can take back: its memory, files that lie in memory, and what the kernel keeps for
+    /// it. Added up from its parts, which are never above the whole: `memory.current` less the pages of files would be,
+    /// for a moment, when the one is newer than the other.
+    pub own: u64,
+    /// The pages of files that it uses, and those of them that are not on the disk yet.
+    pub files: u64,
+    pub unwritten: u64,
+    /// Pages of files that it has read again soon after the kernel had taken them from it.
+    pub back: u64,
+    /// Microseconds in which every process of it waited for memory (`total` of the `full` line of `memory.pressure`).
+    /// `None` when the kernel does not count them.
+    pub memory_us: Option<u64>,
 }
 
-/// `memory.current` of a cgroup. `None` when it is gone.
-pub fn memory_current(cgroup_dir: &Path) -> Option<u64> {
-    std::fs::read_to_string(cgroup_dir.join("memory.current")).ok()?.trim().parse().ok()
-}
-
-/// [`MemoryStall`] of a cgroup: four small files with PSI (`memory.current`,
-/// `memory.high`, `memory.max`, `memory.pressure`), two more without. `None`
-/// when the cgroup is gone.
-pub fn memory_stall(cgroup_dir: &Path) -> Option<MemoryStall> {
+/// [`MemoryLook`] of a cgroup: three small files. `None` when it is gone.
+pub fn memory_look(cgroup_dir: &Path) -> Option<MemoryLook> {
+    const OWN: [&str; 7] = ["anon", "shmem", "slab_unreclaimable", "kernel_stack", "pagetables", "percpu", "sock"];
     let read = |name: &str| std::fs::read_to_string(cgroup_dir.join(name)).ok();
     let current = read("memory.current")?.trim().parse().ok()?;
-    let max = ["memory.high", "memory.max"].into_iter().filter_map(|name| read(name)?.trim().parse().ok()).min();
-    let full_stall_us = read("memory.pressure").as_deref().and_then(parse_full_stall);
-    let (mut limit_hits, mut refaults) = (0, 0);
-    if full_stall_us.is_none() {
-        let events = read("memory.events").unwrap_or_default();
-        limit_hits = ["high", "max"].into_iter().filter_map(|name| field(&events, name)).sum();
-        refaults = read("memory.stat").as_deref().and_then(|t| field(t, "workingset_refault_file")).unwrap_or(0);
-    }
-    Some(MemoryStall { current, max, full_stall_us, limit_hits, refaults })
+    let stat = read("memory.stat").unwrap_or_default();
+    let of = |name: &str| field(&stat, name).unwrap_or(0);
+    Some(MemoryLook {
+        current,
+        own: OWN.into_iter().map(of).fold(0, u64::saturating_add),
+        files: parse_page_cache(&stat),
+        unwritten: of("file_dirty").saturating_add(of("file_writeback")),
+        back: of("workingset_refault_file"),
+        memory_us: read("memory.pressure").as_deref().and_then(parse_full_stall),
+    })
 }
 
 /// `total=` of the `full` line of a PSI file.
@@ -479,49 +484,44 @@ mod tests {
     }
 
     #[test]
-    fn how_long_a_task_waited_for_memory() {
+    fn what_a_task_has_of_memory_and_what_it_waited_for() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let root = dir.path();
         let write = |name: &str, v: &str| std::fs::write(root.join(name), v).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(memory_stall(root), None, "no cgroup");
+        assert_eq!(memory_look(root), None, "no cgroup");
         write("memory.current", "134000000\n");
-        write("memory.max", "max\n");
-        write("memory.high", "max\n");
-        write("memory.events", "low 0\nhigh 2\nmax 39\noom 0\noom_kill 0\n");
-        write("memory.stat", "anon 1\nworkingset_refault_anon 5\nworkingset_refault_file 900\n");
-        // Without PSI: the limit's hits and the refaults instead.
-        assert_eq!(
-            memory_stall(root),
-            Some(MemoryStall { current: 134_000_000, max: None, full_stall_us: None, limit_hits: 41, refaults: 900 })
+        // As the kernel writes it, less what nobody reads. `file` has `shmem` in it, and `kernel` what is named after it.
+        write(
+            "memory.stat",
+            "anon 15000000\nfile 118000000\nkernel 4000000\nkernel_stack 1000000\npagetables 1500000\nsec_pagetables 0\n\
+             percpu 300000\nsock 200000\nvmalloc 0\nshmem 100000000\nfile_mapped 90000000\nfile_dirty 4000000\n\
+             file_writeback 1000000\nslab_reclaimable 700000\nslab_unreclaimable 500000\nslab 1200000\n\
+             workingset_refault_anon 5\nworkingset_refault_file 900\npgscan 7000\npgsteal 1000\n",
         );
-        write("memory.max", "134217728\n");
+        let look = MemoryLook {
+            current: 134_000_000,
+            own: 118_500_000,
+            files: 18_000_000,
+            unwritten: 5_000_000,
+            back: 900,
+            memory_us: None,
+        };
+        assert_eq!(memory_look(root), Some(look), "a kernel without PSI");
         write(
             "memory.pressure",
-            "some avg10=80.00 avg60=20.00 avg300=5.00 total=9000000\nfull avg10=61.50 avg60=15.00 avg300=3.00 total=7000000\n",
+            "some avg10=61.50 avg60=15.00 avg300=3.00 total=9000000\nfull avg10=60.00 avg60=14.00 avg300=2.00 total=7000000\n",
         );
-        assert_eq!(
-            memory_stall(root),
-            Some(MemoryStall {
-                current: 134_000_000,
-                max: Some(134_217_728),
-                full_stall_us: Some(7_000_000),
-                limit_hits: 0,
-                refaults: 0
-            })
-        );
-        // Where it waits already is its limit.
-        write("memory.high", "126000000\n");
-        assert_eq!(memory_stall(root).and_then(|stall| stall.max), Some(126_000_000));
+        assert_eq!(memory_look(root), Some(MemoryLook { memory_us: Some(7_000_000), ..look }));
         assert_eq!(parse_full_stall("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n"), None);
     }
 
     #[test]
-    fn an_app_waits_at_its_limit_and_ends_a_little_above() {
+    fn an_app_has_room_for_files_above_its_limit() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        for (limit, room) in [(64, 4), (192, 12), (256, 13), (1024, 25), (8192, 137)] {
+        for limit in [64, 256, 8192] {
             hold_at(Some(dir.path()), limit << 20);
             let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
-            let expected = ((limit << 20).to_string(), ((limit + room) << 20).to_string());
+            let expected = (((limit + 32) << 20).to_string(), ((limit + 64) << 20).to_string());
             assert_eq!((read("memory.high"), read("memory.max")), expected, "{limit} MiB");
         }
         // A cgroup that is gone: a warning, nothing else.
@@ -530,27 +530,27 @@ mod tests {
     }
 
     #[test]
-    fn who_waits_for_the_disk_has_written_what_is_not_there_yet() {
+    fn an_app_that_has_more_room_keeps_it_when_its_limit_is_written_again() {
+        const LIMIT: u64 = 256 << 20;
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let waits = |anon: u64, file: u64, dirty: u64, writeback: u64| {
-            let mib = |n: u64| n << 20;
-            let stat = format!(
-                "anon {}\nfile {}\nshmem {}\nfile_mapped 5\nfile_dirty {}\nfile_writeback {}\n",
-                mib(anon),
-                mib(file + 3),
-                mib(3),
-                mib(dirty),
-                mib(writeback)
-            );
-            std::fs::write(dir.path().join("memory.stat"), stat).unwrap_or_else(|e| panic!("{e}"));
-            waits_for_disk(dir.path())
-        };
-        assert!(!waits_for_disk(dir.path()), "a cgroup that is gone");
-        assert!(waits(20, 170, 60, 90), "a large file on its way");
-        assert!(waits(170, 20, 2, 9), "and beside much memory of its own");
-        assert!(!waits(20, 170, 5, 60), "most of the cache could go at once");
-        assert!(!waits(185, 5, 4, 0), "its own code and a line in a log");
-        assert!(!waits(190, 0, 0, 0), "no cache at all");
+        let dir = dir.path();
+        // A container that has just been made.
+        std::fs::write(dir.join("memory.high"), "max\n").unwrap_or_else(|e| panic!("{e}"));
+        hold_at(Some(dir), LIMIT);
+        assert_eq!(room(dir, LIMIT), ROOM_FOR_FILES);
+        for more in [96 << 20, MOST_ROOM_FOR_FILES] {
+            set_room(dir, LIMIT, more);
+            hold_at(Some(dir), LIMIT);
+            assert_eq!(room(dir, LIMIT), more);
+            let max = std::fs::read_to_string(dir.join("memory.max")).unwrap_or_default();
+            assert_eq!(max, (LIMIT + more + ROOM_FOR_WRITERS).to_string());
+        }
+        // Another limit: neither less than usual nor more than there may be.
+        hold_at(Some(dir), 4 * LIMIT);
+        assert_eq!(room(dir, 4 * LIMIT), ROOM_FOR_FILES);
+        hold_at(Some(dir), LIMIT);
+        assert_eq!(room(dir, LIMIT), MOST_ROOM_FOR_FILES);
+        assert_eq!(room(&dir.join("gone"), LIMIT), ROOM_FOR_FILES);
     }
 
     #[test]

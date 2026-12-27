@@ -7,7 +7,8 @@
 //! exists, hands it its spec and operations and merges its view into the
 //! report. The task pulls the image, creates and starts the container,
 //! waits for it to be ready, checks its health, restarts it when it exits
-//! ([`crash`]), puts it to sleep when nothing is connected ([`idle`]),
+//! ([`crash`]) or is out of memory ([`crawl`]), puts it to sleep when
+//! nothing is connected ([`idle`]),
 //! wakes it for the wake API, runs one-offs once and cron instances once
 //! per due minute ([`cron`]).
 //!
@@ -16,6 +17,7 @@
 //! memory is short), [`still`] (nobody writes to a volume for a moment),
 //! [`disks`] and [`dumps`] (backups of the volumes and of the databases).
 
+pub mod alarm;
 pub mod build;
 pub mod container;
 pub mod crash;

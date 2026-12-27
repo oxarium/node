@@ -25,16 +25,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, WatchDescriptor};
-use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
+use nix::sys::inotify::{AddWatchFlags, WatchDescriptor};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -43,6 +40,7 @@ use super::{
     CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, NotStarted, ObservedWorkload, ProcessId,
     Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskStatus, Window,
 };
+use crate::inotify::Changes;
 use crate::validate::{ImageRef, Sandbox};
 
 /// How long containerd may take to answer after its start.
@@ -589,43 +587,24 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
     }
 }
 
-/// The inotify descriptor, for [`AsyncFd`].
-struct InotifyFd(Inotify);
-
-impl AsRawFd for InotifyFd {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0.as_fd().as_raw_fd()
-    }
-}
-
 /// Watches `cgroup.events` files. The kernel sends a modify event when a
 /// value in it changes, `populated` among them: 0 once every process of
 /// the cgroup is gone, which is how a container's task ends (its init dies
 /// and the kernel kills the rest of its pid namespace). No polling, and a
 /// reused pid cannot fool it.
 struct CgroupWatch {
-    fd: AsyncFd<InotifyFd>,
+    changes: Changes,
     files: HashMap<WatchDescriptor, PathBuf>,
 }
 
 impl CgroupWatch {
     fn new(files: &[PathBuf]) -> std::io::Result<Self> {
-        let inotify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC).map_err(std::io::Error::from)?;
+        let changes = Changes::new()?;
         let mut watched = HashMap::new();
         for file in files {
-            let wd = inotify.add_watch(file.as_path(), AddWatchFlags::IN_MODIFY).map_err(std::io::Error::from)?;
-            watched.insert(wd, file.clone());
+            watched.insert(changes.add(file, AddWatchFlags::IN_MODIFY)?, file.clone());
         }
-        // tokio 1.54 deprecates the safe constructor for types that merely
-        // implement `AsRawFd` (tokio#8587: such a type could close or swap
-        // its descriptor while it is registered). `InotifyFd` owns its
-        // descriptor, never closes or replaces it, and lives inside the
-        // `AsyncFd` until both are dropped, which is the contract of
-        // `register_with_interest`; that one is `unsafe fn`, and this crate
-        // forbids unsafe code.
-        #[allow(deprecated)]
-        let fd = AsyncFd::with_interest(InotifyFd(inotify), Interest::READABLE)?;
-        Ok(Self { fd, files: watched })
+        Ok(Self { changes, files: watched })
     }
 
     /// Returns once one of the cgroups is empty (or gone).
@@ -635,15 +614,9 @@ impl CgroupWatch {
             return Ok(());
         }
         loop {
-            let mut guard = self.fd.readable().await?;
-            match guard.try_io(|fd| fd.get_ref().0.read_events().map_err(std::io::Error::from)) {
-                Ok(Ok(events)) => {
-                    if events.iter().any(|e| self.files.get(&e.wd).is_none_or(|f| !populated(f))) {
-                        return Ok(());
-                    }
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => {}
+            let events = self.changes.next().await?;
+            if events.iter().any(|e| self.files.get(&e.wd).is_none_or(|f| !populated(f))) {
+                return Ok(());
             }
         }
     }

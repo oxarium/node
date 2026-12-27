@@ -38,6 +38,7 @@ pub mod disks;
 pub mod exec;
 pub mod identity;
 pub mod in_turn;
+mod inotify;
 pub mod logs;
 pub mod metrics;
 pub mod named;

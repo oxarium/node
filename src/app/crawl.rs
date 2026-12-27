@@ -1,37 +1,37 @@
-//! An app that only crawls at its memory limit counts as out of memory.
+//! When an app is out of memory without the kernel's word, and when it needs more room for its files.
 //!
-//! At its limit, the kernel takes a file page away each time the task asks
-//! for memory (its own code, its files) and kills nothing while there is one
-//! to take: the task reads the page back at once and waits for memory most of
-//! the time. Nothing answers, for minutes, until the kernel finally kills one
-//! process of it. So an app or a cron run whose memory has been at its limit
-//! (at least [`AT_LIMIT_PERCENT`]) for [`WINDOW`] and that waited for memory
-//! at least [`MIN_STALL_PERCENT`] of that time is ended like an OOM.
+//! **It keeps more than its limit.** The limit of an app is about what it keeps itself ([`MemoryLook::own`]). Files that
+//! it reads and writes have room above it, and the kernel knows only one number for both ([`crate::cgroup::hold_at`]): so
+//! the agent looks, and ends it as the kernel would.
 //!
-//! "Waited" is PSI's `full` line of `memory.pressure` (every process of the
-//! cgroup waiting at once), from its `total` (microseconds) over the window
-//! rather than from `avg10`: `avg10` is a moving average that needs about 7 s
-//! of a full stall to reach 50. Without PSI in the kernel: the limit was hit
-//! again during the window (`max` of `memory.events`) and at least
-//! [`MIN_REFAULTS_PER_S`] file pages a second were read again right after the
-//! kernel took them (`workingset_refault_file`).
+//! **It reads itself again.** The pages of its own program are files too. When the room is too small for those that an app
+//! uses all the time, the kernel takes them as soon as they are read, and the app reads them again, a hundred thousand of
+//! them a second, and gets nowhere: nothing answers, for minutes. So one that has read [`MIN_BACK_PER_S`] pages a second
+//! that were taken from it just before gets twice the room above its limit, and twice that at the next look when it was not
+//! enough, up to [`MOST_ROOM_FOR_FILES`] and no more than the server has. They are pages of files: the kernel takes them
+//! back when somebody else needs memory.
 //!
-//! An app that writes faster than the disk waits at its limit too
-//! ([`crate::cgroup::hold_at`]), for as long as it writes, and that is no
-//! crawl: when a look finds that it stood still and that it is the disk that
-//! it waits for ([`crate::cgroup::waits_for_disk`]), the window begins anew.
+//! **It only crawls.** Where that does not help, or the server has nothing to give, an app or a cron run that has been at
+//! its limit ([`AT_LIMIT_PERCENT`]) for [`WINDOW`] and waited for memory at least [`MIN_WAIT_PERCENT`] of that time is ended
+//! like an OOM. "Waited" is the `full` line of `memory.pressure` (every process of the cgroup waiting at once), from its
+//! `total` (microseconds) over the window rather than from `avg10`: `avg10` is a moving average that needs about 7 s of a
+//! full stall to reach 50. One that reads files larger than its memory waits for the disk, and that is its right. Where the
+//! kernel does not count it, one that reads itself again at every look of the window has to do instead.
 //!
-//! Only apps (services and cron runs) are looked at this way: a database may
-//! live at its limit on purpose, and a build has limits of its own. Looking
-//! costs nothing below [`WATCH_FROM_PERCENT`] (the usual samples read the
-//! memory anyway); above it, three small files every [`CHECK_EVERY`].
+//! An app that writes faster than the disk waits at its limit too, for as long as it writes, and that is no crawl: when a
+//! look finds that it stood still and that most of its files are not written yet, the window begins anew.
+//!
+//! Only apps (services and cron runs) are looked at for a crawl: a database may live at its limit on purpose, and a build
+//! has limits of its own. Looking costs nothing below [`WATCH_FROM_PERCENT`] (the usual samples read the memory anyway, and
+//! the kernel tells when it holds an app back: [`super::alarm`]); above it, three small files every [`CHECK_EVERY`].
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::cgroup::MemoryStall;
+use super::pressure::DEFAULT_RESERVE_BYTES;
+use crate::cgroup::{MOST_ROOM_FOR_FILES, MemoryLook, ROOM_FOR_FILES};
 
 /// From this share of its limit on, a task is looked at every [`CHECK_EVERY`].
 pub const WATCH_FROM_PERCENT: u64 = 90;
@@ -39,70 +39,113 @@ pub const WATCH_FROM_PERCENT: u64 = 90;
 pub const AT_LIMIT_PERCENT: u64 = 95;
 pub const WINDOW: Duration = Duration::from_secs(10);
 pub const CHECK_EVERY: Duration = Duration::from_secs(1);
-pub const MIN_STALL_PERCENT: u64 = 50;
-pub const MIN_REFAULTS_PER_S: u64 = 1_000;
+pub const MIN_WAIT_PERCENT: u64 = 50;
+pub const MIN_BACK_PER_S: u64 = 1_000;
+/// Where pages are larger than this, new room counts as full a little later.
+const PAGE: u64 = 4096;
 
-fn share_at_least(m: &MemoryStall, percent: u64) -> bool {
-    m.max.is_some_and(|max| max > 0 && m.current.saturating_mul(100) >= max.saturating_mul(percent))
+/// What a look finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finds {
+    /// It reads again what the kernel has just taken from it.
+    NeedsRoom,
+    /// It is out of memory: it keeps more than its limit.
+    Above,
+    /// It is out of memory: it is at its limit and gets nowhere.
+    Crawls,
 }
 
-/// Whether a task is near enough to its limit to be looked at closely.
-pub fn near_limit(m: &MemoryStall) -> bool {
-    share_at_least(m, WATCH_FROM_PERCENT)
+/// The room for files that an app gets that has `room` and needs more, on a server with so much memory `available`: twice
+/// as much, but what the starts of the others need stays, and a step that is hardly one is none.
+pub fn more_room(room: u64, available: Option<u64>) -> Option<u64> {
+    let there = available.map_or(MOST_ROOM_FOR_FILES, |bytes| bytes.saturating_sub(DEFAULT_RESERVE_BYTES));
+    let more = room.saturating_mul(2).min(MOST_ROOM_FOR_FILES).min(there / ROOM_FOR_FILES * ROOM_FOR_FILES);
+    (more > room).then_some(more)
 }
 
-/// Whether `current` (bytes) is near the `limit` of a spec: the usual sample
-/// starts the close look with it.
+fn at_least(part: u64, percent: u64, whole: u64) -> bool {
+    part.saturating_mul(100) >= whole.saturating_mul(percent)
+}
+
+/// Whether a task with `current` bytes is near enough to its `limit` to be looked at closely.
 pub fn near(current: u64, limit: u64) -> bool {
-    limit > 0 && current.saturating_mul(100) >= limit.saturating_mul(WATCH_FROM_PERCENT)
+    limit > 0 && at_least(current, WATCH_FROM_PERCENT, limit)
 }
 
-/// The looks of one task while it is at its limit.
+/// The looks at one task while it is at its limit.
 #[derive(Debug, Default)]
 pub struct Crawl {
-    looks: VecDeque<(Instant, MemoryStall)>,
+    looks: VecDeque<(Instant, MemoryLook)>,
+    /// So many pages it reads again only to fill the room that it has just got.
+    fills: u64,
 }
 
 impl Crawl {
     pub fn reset(&mut self) {
-        self.looks.clear();
+        *self = Self::default();
     }
 
-    /// Whether the task mostly waited for memory since the look before.
-    pub fn stood_still(&self, now: Instant, look: &MemoryStall) -> bool {
-        self.looks.back().is_some_and(|(at, before)| waited(before, look, now.duration_since(*at)))
+    /// It has so many bytes more room for its files now. The next look says whether that is enough, and the window begins
+    /// anew.
+    pub fn has_more_room(&mut self, bytes: u64) {
+        self.looks.drain(..self.looks.len().saturating_sub(1));
+        self.fills = bytes / PAGE;
     }
 
-    /// One look (`None`: the cgroup is gone). `true` when the task has been
-    /// at its limit for the whole [`WINDOW`] and crawled during it.
-    pub fn observe(&mut self, now: Instant, look: Option<MemoryStall>) -> bool {
-        let Some(look) = look.filter(|m| share_at_least(m, AT_LIMIT_PERCENT)) else {
-            self.looks.clear();
-            return false;
+    /// One look at a task with this `limit` (`None`: the cgroup is gone), and what it says.
+    pub fn observe(&mut self, now: Instant, look: Option<MemoryLook>, limit: u64) -> Option<Finds> {
+        let Some(look) = look.filter(|look| limit > 0 && at_least(look.current, AT_LIMIT_PERCENT, limit)) else {
+            self.reset();
+            return None;
         };
+        if look.own > limit {
+            return Some(Finds::Above);
+        }
+        let mut needs_room = false;
+        if let Some((at, before)) = self.looks.back() {
+            let (span, back) = (now.duration_since(*at), look.back.saturating_sub(before.back));
+            // Who has that much of files and reads them again has larger ones, and waits for the disk.
+            needs_room = look.files < MOST_ROOM_FOR_FILES && again_and_again(back.saturating_sub(self.fills), span);
+            self.fills = self.fills.saturating_sub(back);
+            if waited_for_memory(before, &look, span) == Some(true) && writes(&look) {
+                self.looks.clear();
+            }
+        }
         self.looks.push_back((now, look));
         // The newest look at least a window old is the base; older ones go.
         while self.looks.len() >= 2 && self.looks.get(1).is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW) {
             self.looks.pop_front();
         }
-        let Some(&(since, base)) = self.looks.front() else { return false };
-        let span = now.duration_since(since);
-        span >= WINDOW && waited(&base, &look, span)
+        let (since, base) = self.looks.front()?;
+        let span = now.duration_since(*since);
+        let every_time = || {
+            let next = self.looks.iter().skip(1);
+            let mut pairs = self.looks.iter().zip(next);
+            pairs.all(|((at, a), (then, b))| again_and_again(b.back.saturating_sub(a.back), then.duration_since(*at)))
+        };
+        let crawls = || waited_for_memory(base, &look, span).unwrap_or_else(every_time);
+        if span >= WINDOW && crawls() {
+            return Some(Finds::Crawls);
+        }
+        needs_room.then_some(Finds::NeedsRoom)
     }
 }
 
-/// Whether a task waited for memory for most of the time between two looks.
-fn waited(before: &MemoryStall, after: &MemoryStall, span: Duration) -> bool {
-    match (before.full_stall_us, after.full_stall_us) {
-        (Some(before), Some(after)) => {
-            let span_us = u64::try_from(span.as_micros()).unwrap_or(u64::MAX);
-            after.saturating_sub(before).saturating_mul(100) >= span_us.saturating_mul(MIN_STALL_PERCENT)
-        }
-        _ => {
-            let refaults = after.refaults.saturating_sub(before.refaults);
-            after.limit_hits > before.limit_hits && refaults >= MIN_REFAULTS_PER_S.saturating_mul(span.as_secs())
-        }
-    }
+/// Whether most of the files of a task are not on the disk yet, and that is no trifle beside its memory.
+fn writes(look: &MemoryLook) -> bool {
+    look.unwritten.saturating_mul(2) >= look.files
+        && look.unwritten.saturating_mul(32) >= look.files.saturating_add(look.own)
+}
+
+/// Whether a task waited for memory most of the time between two looks. `None` when the kernel does not count it.
+fn waited_for_memory(before: &MemoryLook, after: &MemoryLook, span: Duration) -> Option<bool> {
+    let waited = after.memory_us?.saturating_sub(before.memory_us?);
+    Some(at_least(waited, MIN_WAIT_PERCENT, u64::try_from(span.as_micros()).unwrap_or(u64::MAX)))
+}
+
+/// Whether so many pages, read again soon after the kernel had taken them, are much for this time.
+fn again_and_again(back: u64, span: Duration) -> bool {
+    back > 0 && u128::from(back) * 1000 >= u128::from(MIN_BACK_PER_S) * span.as_millis()
 }
 
 #[cfg(test)]
@@ -111,24 +154,22 @@ mod tests {
 
     const LIMIT: u64 = 128 << 20;
 
-    fn psi(current: u64, stall_us: u64) -> Option<MemoryStall> {
-        Some(MemoryStall { current, max: Some(LIMIT), full_stall_us: Some(stall_us), ..MemoryStall::default() })
-    }
-
-    fn no_psi(current: u64, limit_hits: u64, refaults: u64) -> Option<MemoryStall> {
-        Some(MemoryStall { current, max: Some(LIMIT), full_stall_us: None, limit_hits, refaults })
+    /// A look at one that keeps half of its limit and has waited so long for memory.
+    fn waits(current: u64, memory_us: u64) -> Option<MemoryLook> {
+        let half = LIMIT / 2;
+        Some(MemoryLook { current, own: half, files: half, memory_us: Some(memory_us), ..MemoryLook::default() })
     }
 
     #[test]
-    fn a_task_that_crawls_at_its_limit_for_ten_seconds_is_out_of_memory() {
+    fn a_task_that_waits_for_memory_at_its_limit_for_ten_seconds_is_out_of_memory() {
         let start = Instant::now();
         let mut crawl = Crawl::default();
         let at = |s: u64| start + Duration::from_secs(s);
         // At its limit and waiting for memory 80 % of every second.
         for s in 0..10 {
-            assert!(!crawl.observe(at(s), psi(LIMIT - 1, s * 800_000)), "not yet at {s} s");
+            assert_eq!(crawl.observe(at(s), waits(LIMIT - 1, s * 800_000), LIMIT), None, "not yet at {s} s");
         }
-        assert!(crawl.observe(at(10), psi(LIMIT - 1, 8_000_000)), "10 s at the limit, 80 % stalled");
+        assert_eq!(crawl.observe(at(10), waits(LIMIT - 1, 8_000_000), LIMIT), Some(Finds::Crawls));
     }
 
     #[test]
@@ -137,7 +178,7 @@ mod tests {
         let mut crawl = Crawl::default();
         // At its limit for a minute, waiting 20 % of the time (a cache that fills its limit).
         for s in 0..=60 {
-            assert!(!crawl.observe(start + Duration::from_secs(s), psi(LIMIT, s * 200_000)));
+            assert_eq!(crawl.observe(start + Duration::from_secs(s), waits(LIMIT, s * 200_000), LIMIT), None);
         }
     }
 
@@ -147,17 +188,18 @@ mod tests {
         let mut crawl = Crawl::default();
         let at = |s: u64| start + Duration::from_secs(s);
         for s in 0..6 {
-            assert!(!crawl.observe(at(s), psi(LIMIT, s * 1_000_000)));
+            assert_eq!(crawl.observe(at(s), waits(LIMIT, s * 1_000_000), LIMIT), None);
         }
         // Below 95 % for one look: the window begins anew.
-        assert!(!crawl.observe(at(6), psi(LIMIT / 2, 6_000_000)));
+        assert_eq!(crawl.observe(at(6), waits(LIMIT / 2, 6_000_000), LIMIT), None);
         for s in 7..17 {
-            assert!(!crawl.observe(at(s), psi(LIMIT, s * 1_000_000)), "{s}");
+            assert_eq!(crawl.observe(at(s), waits(LIMIT, s * 1_000_000), LIMIT), None, "{s}");
         }
-        assert!(crawl.observe(at(17), psi(LIMIT, 17_000_000)));
-        // A cgroup that is gone ends the looks too.
-        assert!(!crawl.observe(at(18), None));
-        assert!(!crawl.observe(at(19), psi(LIMIT, 19_000_000)));
+        assert_eq!(crawl.observe(at(17), waits(LIMIT, 17_000_000), LIMIT), Some(Finds::Crawls));
+        // A cgroup that is gone ends the looks too, and nothing is near no limit.
+        assert_eq!(crawl.observe(at(18), None, LIMIT), None);
+        assert_eq!(crawl.observe(at(19), waits(LIMIT, 19_000_000), LIMIT), None);
+        assert_eq!(crawl.observe(at(29), waits(LIMIT, 29_000_000), 0), None);
     }
 
     #[test]
@@ -166,15 +208,15 @@ mod tests {
         let mut crawl = Crawl::default();
         let at = |s: u64| start + Duration::from_secs(s);
         // 20 s at the limit with little waiting, then it starts to crawl.
-        let mut stall = 0;
+        let mut waited = 0;
         for s in 0..=20 {
-            stall += 100_000;
-            assert!(!crawl.observe(at(s), psi(LIMIT, stall)));
+            waited += 100_000;
+            assert_eq!(crawl.observe(at(s), waits(LIMIT, waited), LIMIT), None);
         }
         let mut fired = None;
         for s in 21..=40 {
-            stall += 900_000;
-            if crawl.observe(at(s), psi(LIMIT, stall)) {
+            waited += 900_000;
+            if crawl.observe(at(s), waits(LIMIT, waited), LIMIT).is_some() {
                 fired = Some(s);
                 break;
             }
@@ -184,35 +226,115 @@ mod tests {
     }
 
     #[test]
-    fn without_psi_the_limit_hits_and_refaults_count() {
-        let start = Instant::now();
+    fn what_an_app_keeps_itself_is_all_that_its_limit_is_about() {
         let mut crawl = Crawl::default();
-        let at = |s: u64| start + Duration::from_secs(s);
-        for s in 0..10 {
-            assert!(!crawl.observe(at(s), no_psi(LIMIT, 100 + s, s * 12_000)));
-        }
-        assert!(crawl.observe(at(10), no_psi(LIMIT, 110, 120_000)), "12 000 refaults a second");
-        let mut calm = Crawl::default();
-        for s in 0..=20 {
-            assert!(!calm.observe(at(s), no_psi(LIMIT, 100 + s, s * 10)), "few refaults: it works");
-        }
-        let mut quiet = Crawl::default();
-        for s in 0..=20 {
-            assert!(!quiet.observe(at(s), no_psi(LIMIT, 100, s * 12_000)), "the limit was not hit again");
-        }
+        let look = |own, files| Some(MemoryLook { current: own + files, own, files, ..MemoryLook::default() });
+        assert_eq!(crawl.observe(Instant::now(), look(LIMIT, 40 << 20), LIMIT), None, "files have room above it");
+        assert_eq!(crawl.observe(Instant::now(), look(1 << 20, LIMIT + (31 << 20)), LIMIT), None);
+        assert_eq!(crawl.observe(Instant::now(), look(LIMIT + 4096, 0), LIMIT), Some(Finds::Above));
+    }
+
+    /// What the looks find in a minute, each with its second, when every second is like this.
+    fn finds(files: u64, back: u64, memory_ms: Option<u64>) -> Vec<(u64, Finds)> {
+        let (start, mut crawl) = (Instant::now(), Crawl::default());
+        let look = |s: u64| {
+            let look = MemoryLook { current: LIMIT + files, own: LIMIT - 4096, files, ..MemoryLook::default() };
+            MemoryLook { back: s * back, memory_us: memory_ms.map(|ms| s * ms * 1000), ..look }
+        };
+        let find = |s| crawl.observe(start + Duration::from_secs(s), Some(look(s)), LIMIT).map(|found| (s, found));
+        (0..=60).filter_map(find).collect()
     }
 
     #[test]
-    fn who_stood_still_since_the_last_look() {
-        let start = Instant::now();
-        let mut crawl = Crawl::default();
-        let stood_still = |crawl: &Crawl, stall_us| {
-            let look = psi(LIMIT, stall_us).unwrap_or_default();
-            crawl.stood_still(start + Duration::from_secs(1), &look)
+    fn a_task_that_reads_its_own_program_again_and_again_needs_more_room() {
+        // One that hung for minutes on Linux 7.0: it waited for the disk, as the kernel says.
+        let hangs = finds(60 << 20, 110_000, Some(50));
+        assert_eq!((hangs.len(), hangs.first()), (60, Some(&(1, Finds::NeedsRoom))));
+        // It writes a large file, or reads one for the first time.
+        assert!(finds(60 << 20, 900, Some(50)).is_empty());
+        assert!(finds(60 << 20, 0, Some(50)).is_empty());
+        // It reads a file again and again that is larger than any room.
+        assert!(finds(MOST_ROOM_FOR_FILES, 110_000, Some(50)).is_empty());
+        // And where the kernel says that it waits for memory, it gets nowhere even so.
+        let crawls = finds(60 << 20, 110_000, Some(600));
+        assert_eq!((crawls.first(), crawls.get(9)), (Some(&(1, Finds::NeedsRoom)), Some(&(10, Finds::Crawls))));
+        assert_eq!(finds(MOST_ROOM_FOR_FILES, 0, Some(600)).first(), Some(&(10, Finds::Crawls)));
+        // A kernel that does not count that.
+        assert_eq!(finds(MOST_ROOM_FOR_FILES, 110_000, None).first(), Some(&(10, Finds::Crawls)));
+        assert!(finds(60 << 20, 900, None).is_empty());
+    }
+
+    #[test]
+    fn who_begins_to_read_itself_again_gets_room_before_anybody_ends_it() {
+        // At its limit for half a minute without trouble, on a kernel that does not count who waits.
+        let (start, mut crawl) = (Instant::now(), Crawl::default());
+        let mut look = |s: u64, back: u64| {
+            let look = MemoryLook { current: LIMIT, own: LIMIT - 4096, files: 60 << 20, back, ..MemoryLook::default() };
+            crawl.observe(start + Duration::from_secs(s), Some(look), LIMIT)
         };
-        assert!(!stood_still(&crawl, 900_000), "the first look");
-        assert!(!crawl.observe(start, psi(LIMIT, 100_000)));
-        assert!(stood_still(&crawl, 600_000) && !stood_still(&crawl, 590_000));
+        assert!((0..=30).all(|s| look(s, 0).is_none()));
+        // The server has no more: ten seconds of it are a crawl, and a pause begins them anew.
+        for s in 31..=35 {
+            assert_eq!(look(s, (s - 30) * 100_000), Some(Finds::NeedsRoom), "{s}");
+        }
+        assert_eq!(look(36, 500_000), None);
+        for s in 37..=45 {
+            assert_eq!(look(s, (s - 31) * 100_000), Some(Finds::NeedsRoom), "{s}");
+        }
+        assert_eq!(look(46, 1_500_000), Some(Finds::Crawls));
+    }
+
+    #[test]
+    fn what_fills_its_new_room_does_not_say_that_it_needs_more() {
+        let (start, mut crawl) = (Instant::now(), Crawl::default());
+        // A look, and so many MiB more after it.
+        let mut look = |s: u64, back: u64, more: u64| {
+            let look = MemoryLook { current: LIMIT, own: LIMIT - 4096, files: 60 << 20, back, ..MemoryLook::default() };
+            let found = crawl.observe(start + Duration::from_secs(s), Some(look), LIMIT);
+            if more > 0 {
+                crawl.has_more_room(more << 20);
+            }
+            found
+        };
+        assert_eq!(look(0, 0, 0), None);
+        assert_eq!(look(1, 50_000, 32), Some(Finds::NeedsRoom));
+        // 32 MiB are 8,192 pages.
+        assert_eq!(look(2, 59_000, 0), None, "it was enough");
+        assert_eq!(look(3, 59_500, 0), None);
+        assert_eq!(look(4, 61_000, 64), Some(Finds::NeedsRoom), "a second time, later");
+        // And one for which it is not enough.
+        assert_eq!(look(5, 161_000, 0), Some(Finds::NeedsRoom));
+    }
+
+    #[test]
+    fn an_app_gets_twice_the_room_as_long_as_the_server_has_it() {
+        let more = |room: u64, available: Option<u64>| {
+            more_room(room << 20, available.map(|mib| mib << 20)).map(|bytes| bytes >> 20)
+        };
+        assert_eq!([32, 64, 128, 256].map(|room| more(room, Some(4000))), [Some(64), Some(128), Some(256), None]);
+        assert_eq!(more(64, Some(200)), Some(128), "64 MiB stay for the others");
+        assert_eq!(more(128, Some(200)), None);
+        assert_eq!(more(128, Some(300)), Some(224), "all that there is, in steps of 32");
+        assert_eq!((more(32, Some(120)), more(32, Some(10))), (None, None), "nothing to give");
+        assert_eq!(more(32, None), Some(64));
+    }
+
+    #[test]
+    fn who_stands_still_until_its_files_are_written_does_not_crawl() {
+        let ends = |own: u64, files: u64, unwritten: u64| {
+            let (start, mut crawl) = (Instant::now(), Crawl::default());
+            (0..=60).find(|&s| {
+                let (own, files, unwritten) = (own << 20, files << 20, unwritten << 20);
+                let look = MemoryLook { current: LIMIT, own, files, unwritten, ..MemoryLook::default() };
+                let look = MemoryLook { memory_us: Some(s * 900_000), ..look };
+                crawl.observe(start + Duration::from_secs(s), Some(look), LIMIT).is_some()
+            })
+        };
+        assert_eq!(ends(20, 170, 150), None, "a large file on its way");
+        assert_eq!(ends(100, 20, 11), None, "and beside much memory of its own");
+        assert_eq!(ends(20, 170, 65), Some(10), "most of its files could go at once");
+        assert_eq!(ends(120, 5, 3), Some(10), "its own program and a line in a log");
+        assert_eq!(ends(128, 0, 0), Some(10), "no files at all");
     }
 
     #[test]
@@ -220,9 +342,5 @@ mod tests {
         assert!(near(LIMIT / 10 * 9 + 1024, LIMIT));
         assert!(!near(LIMIT / 2, LIMIT));
         assert!(!near(1, 0), "no limit, nothing to watch");
-        let m = |current, max| MemoryStall { current, max, ..MemoryStall::default() };
-        assert!(near_limit(&m(LIMIT, Some(LIMIT))));
-        assert!(!near_limit(&m(LIMIT, None)), "unlimited");
-        assert!(!near_limit(&m(LIMIT / 2, Some(LIMIT))));
     }
 }

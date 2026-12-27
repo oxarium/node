@@ -7,8 +7,8 @@
 //!   out, also those that ran before the agent;
 //! - a sandbox whose sentry does not answer (SIGSTOP) still stops within its
 //!   grace time and 2 s;
-//! - a sandbox that crawls at its memory limit is seen by the crawl rule
-//!   (or killed by the kernel as a whole) and ended at once;
+//! - an app that nearly fills its limit itself has room for its program and for a large file, and one that keeps more than
+//!   its limit is seen, and ended at once;
 //! - one that the kernel ended is deleted as soon as it is seen gone;
 //! - the first one of a server ends as every other;
 //! - what ends at once says its own exit code, and a command that is not there
@@ -35,8 +35,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use oxarium_node::app::crawl::Crawl;
-use oxarium_node::cgroup::{hold_at, memory_stall, oom_group, processes};
+use oxarium_node::app::crawl::{Crawl, Finds, more_room};
+use oxarium_node::cgroup::{hold_at, memory_look, oom_group, processes, room, set_room};
 use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig, Tmp};
 use oxarium_node::runtime::{
     BindMount, BuilderProfile, CreateRequest, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
@@ -48,37 +48,36 @@ const IMAGE: &str =
     "docker.io/library/python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e";
 const MIB: u64 = 1 << 20;
 const SLEEP: &str = "import time\ntime.sleep(3600)\n";
-/// Takes memory a mebibyte at a time, 64 KiB at a time after SIGUSR2, until
-/// SIGUSR1, then reads its own files for ever. What it holds leaves too little
-/// for the code and the files that the sandbox and it read all the time: that
-/// is the crawl.
-const CRAWL: &str = r#"
-import os, signal, sys, time
-stop, step = False, 1 << 20
-def enough(*_):
-    global stop
-    stop = True
-def slower(*_):
-    global step
-    step = 64 << 10
-signal.signal(signal.SIGUSR1, enough)
-signal.signal(signal.SIGUSR2, slower)
-held = []
-while not stop:
-    b = bytearray(step)
-    for i in range(0, len(b), 4096):
-        b[i] = 1
-    held.append(b)
-    time.sleep(0.05)
-print("holding", sum(map(len, held)) >> 20, "MiB", flush=True)
-files = [os.path.join(r, f) for p in sys.path if os.path.isdir(p) for r, _, fs in os.walk(p) for f in fs]
+/// Takes memory, 50 MiB a second, until it is told that it is enough (SIGUSR1). Then a file of `MIB` mebibytes goes
+/// through `/tmp`, and for each two of them it uses `PAGES` pages here and there in `/program`, as a program is used:
+/// mapped, and never whole.
+const PROGRAM: &str = r#"
+import mmap, os, random, signal, time
+pages, mib, over = int(os.environ["PAGES"]), int(os.environ["MIB"]), []
+signal.signal(signal.SIGUSR1, lambda *_: over.append(1))
+program = mmap.mmap(os.open("/program", os.O_RDONLY), 0, mmap.MAP_PRIVATE, mmap.PROT_READ)
+rng = random.Random(1)
+used = [rng.randrange(len(program) >> 12) << 12 for _ in range(pages)]
+def use(n):
+    for page in used[n % 64::64]:
+        program[page]
+kept, part = [], os.urandom(32 << 10)
+while not over:
+    kept.append(bytearray(os.urandom(4096) * 64))
+    time.sleep(0.005)
+print("enough", flush=True)
+with open("/tmp/large", "wb", buffering=0) as f:
+    for n in range(mib << 5):
+        f.write(part)
+        use(n)
+with open("/tmp/large", "rb", buffering=0) as f:
+    n = 0
+    while f.read(32 << 10):
+        use(n)
+        n += 1
+print("well", flush=True)
 while True:
-    for f in files:
-        try:
-            with open(f, "rb") as h:
-                h.read()
-        except OSError:
-            pass
+    time.sleep(1)
 "#;
 
 fn ok<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> T {
@@ -292,6 +291,8 @@ fn cmdlines() -> String {
 const WAITING: &str = "/sys/fs/cgroup/oxarium/health";
 /// More than any health command here needs.
 const LIMIT: Duration = Duration::from_secs(20);
+/// The memory limit of an app that nearly fills it.
+const LIMIT_MIB: u64 = 256;
 
 async fn check(runtime: &Containerd, id: &str, command: &[&str], limit: Duration) -> Result<(), String> {
     let command: Vec<String> = command.iter().map(|&word| word.into()).collect();
@@ -909,73 +910,111 @@ async fn a_sandbox_the_kernel_ended_is_deleted_at_once() {
     sandbox.remove().await;
 }
 
+/// An app that will run [`PROGRAM`], and its program of 100 MiB.
+async fn created_with(name: &str, pages: u32, mib: u32) -> (Sandbox, tempfile::TempDir) {
+    let program = ok(tempfile::tempdir(), "tempdir");
+    let file = program.path().join("program");
+    let make = "head -c 100M /dev/urandom > $0 && chmod 644 $0 && sync $0";
+    assert!(ok(Command::new("sh").args(["-c", make]).arg(&file).status(), "a program").success());
+    let mount = BindMount { source: file.clone(), destination: "/program".into(), read_only: true };
+    let mut sandbox = Sandbox::created(name, &["python3", "-c", PROGRAM], LIMIT_MIB * MIB, vec![mount]).await;
+    ok(sandbox.runtime.remove(&sandbox.id, Duration::from_secs(1)).await, "remove");
+    let more = [("PAGES", pages), ("MIB", mib)].map(|(name, value)| (name.to_owned(), value.to_string()));
+    sandbox.request.spec.env.extend(more);
+    ok(sandbox.runtime.create(&sandbox.request).await, "create");
+    // Nobody has read the program yet: what the app reads of it is its own.
+    let forgot = Command::new("dd").arg(format!("if={}", file.display())).args(["iflag=nocache", "count=0"]).status();
+    assert!(ok(forgot, "dd").success());
+    (sandbox, program)
+}
+
+/// One that keeps this many percent of its limit itself.
+async fn nearly_full(name: &str, pages: u32, mib: u32, percent: u64) -> (Sandbox, tempfile::TempDir) {
+    let (sandbox, program) = created_with(name, pages, mib).await;
+    sandbox.start_held().await;
+    let (dir, deadline) = (sandbox.cgroup(), Instant::now() + Duration::from_secs(60));
+    while memory_look(&dir).is_none_or(|look| look.own * 100 < LIMIT_MIB * MIB * percent) {
+        assert!(Instant::now() < deadline && sandbox.running().await, "it takes too little: {:?}", memory_look(&dir));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ok(sandbox.runtime.signal(&sandbox.id, 10).await, "SIGUSR1");
+    (sandbox, program)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
-async fn a_sandbox_that_crawls_at_its_limit_is_ended_at_once() {
-    let sandbox = Sandbox::start("crawl", CRAWL, 128 * MIB).await;
-    let dir = sandbox.cgroup();
+async fn an_app_that_nearly_fills_its_limit_has_room_for_its_program_and_a_large_file() {
+    let (sandbox, _program) = nearly_full("room", 2000, 300, 95).await;
+    let (dir, began) = (sandbox.cgroup(), Instant::now());
     let mut crawl = Crawl::default();
-    let (mut slowed, mut told, mut at_limit, mut stalled) = (false, false, None::<Instant>, None::<u64>);
-    let deadline = Instant::now() + Duration::from_secs(180);
-    // Looked at every 100 ms (it takes 20 MiB/s), the rule fed once a second as the agent does.
-    let mut tick = 0u32;
-    let outcome = loop {
-        assert!(Instant::now() < deadline, "neither the crawl rule nor the kernel ended it: {:?}", memory_stall(&dir));
-        let look = memory_stall(&dir);
-        if let Some(m) = look
-            && let Some(max) = m.max
-        {
-            // Near the limit: slower, and enough once the kernel makes it wait for memory.
-            if !slowed && m.current * 100 >= max * 85 {
-                ok(sandbox.runtime.signal(&sandbox.id, 12).await, "SIGUSR2");
-                slowed = true;
+    let mut most = 0;
+    // The agent looks once a second.
+    while !sandbox.said().ends_with("well\n") {
+        let look = memory_look(&dir);
+        most = most.max(look.map_or(0, |look| look.own));
+        match crawl.observe(tokio::time::Instant::now(), look, LIMIT_MIB * MIB) {
+            Some(Finds::NeedsRoom) => {
+                let has = room(&dir, LIMIT_MIB * MIB);
+                if let Some(more) = more_room(has, None) {
+                    println!("room: {} MiB after {} ms: {look:?}", more / MIB, began.elapsed().as_millis());
+                    set_room(&dir, LIMIT_MIB * MIB, more);
+                    crawl.has_more_room(more - has);
+                }
             }
-            let waits = m.full_stall_us.zip(stalled).is_some_and(|(now, before)| now > before);
-            stalled = m.full_stall_us;
-            if slowed && !told && waits {
-                ok(sandbox.runtime.signal(&sandbox.id, 10).await, "SIGUSR1");
-                println!("crawl: waits for memory at {} KiB of {}: told to stop taking", m.current >> 10, max >> 10);
-                told = true;
-            }
-            if m.current * 100 >= max * 95 {
-                at_limit.get_or_insert_with(Instant::now);
-            }
+            None => {}
+            found => panic!("it is not out of memory: {found:?}, {look:?}"),
         }
-        if tick.is_multiple_of(10) && crawl.observe(tokio::time::Instant::now(), look) {
-            break "the crawl rule";
+        assert!(began.elapsed() < Duration::from_secs(60) && sandbox.running().await, "it gets nowhere: {look:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("room: through after {} s; it kept {} of {LIMIT_MIB} MiB", began.elapsed().as_secs(), most / MIB);
+    assert_eq!(field(&dir, "memory.events", "oom_kill"), 0);
+    assert!(most * 100 >= LIMIT_MIB * MIB * 95, "the test proves nothing");
+    sandbox.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_sandbox_that_keeps_more_than_its_limit_is_ended_at_once() {
+    // It takes fifty mebibytes a second, and nobody tells it that this is enough.
+    let (sandbox, _program) = created_with("leak", 0, 0).await;
+    sandbox.start_held().await;
+    let (dir, deadline) = (sandbox.cgroup(), Instant::now() + Duration::from_secs(60));
+    let mut crawl = Crawl::default();
+    let mut near = None::<Instant>;
+    let look = loop {
+        let look = memory_look(&dir);
+        assert!(Instant::now() < deadline && sandbox.running().await, "the agent has not seen it: {look:?}");
+        if look.is_some_and(|look| look.own * 100 >= LIMIT_MIB * MIB * 95) {
+            near.get_or_insert_with(Instant::now);
         }
-        if !sandbox.running().await {
-            break "the kernel";
+        match crawl.observe(tokio::time::Instant::now(), look, LIMIT_MIB * MIB) {
+            Some(Finds::Above) => break look.unwrap_or_default(),
+            Some(Finds::Crawls) => panic!("it does not crawl: {look:?}"),
+            None | Some(Finds::NeedsRoom) => {}
         }
-        tick += 1;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     };
-    let since = at_limit.map(|t| t.elapsed()).unwrap_or_default();
+    let since = near.map(|t| t.elapsed()).unwrap_or_default();
     let began = Instant::now();
     ok(sandbox.runtime.end_now(&sandbox.id).await, "end_now");
     let ended = began.elapsed();
     println!(
-        "crawl: {outcome} after {} ms at the limit; ended in {} ms; oom_kill {}, oom_group_kill {}",
+        "leak: {} KiB above its limit, {} ms after 95 % of it; ended in {} ms; oom_kill {}",
+        look.own.saturating_sub(LIMIT_MIB * MIB) >> 10,
         since.as_millis(),
         ended.as_millis(),
         field(&dir, "memory.events", "oom_kill"),
-        field(&dir, "memory.events", "oom_group_kill"),
     );
+    assert!(since < Duration::from_secs(5), "{since:?}");
     assert!(ended < Duration::from_secs(2), "{ended:?}");
     assert!(processes(&dir).is_empty(), "every process is gone");
-    if outcome == "the kernel" {
-        assert!(field(&dir, "memory.events", "oom_group_kill") > 0, "the kernel ended the sandbox as a whole");
-    }
     // Back at once.
     ok(sandbox.runtime.delete_task(&sandbox.id).await, "delete");
     let began = Instant::now();
     sandbox.start_held().await;
     let task = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect").and_then(|w| w.task);
     assert!(task.as_ref().is_some_and(|t| t.status == TaskStatus::Running), "{task:?}");
-    println!(
-        "crawl: started again in {} ms; away {} ms from the limit",
-        began.elapsed().as_millis(),
-        (since + ended + began.elapsed()).as_millis()
-    );
+    println!("leak: started again in {} ms", began.elapsed().as_millis());
     sandbox.remove().await;
 }
