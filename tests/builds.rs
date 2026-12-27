@@ -668,9 +668,11 @@ async fn a_build_that_needs_more_than_it_has_says_so() {
     .await;
     let cgroup = node.runtime.cgroup_dir(&format!("i-{}-g1", id("aaaa", 3))).unwrap_or_default();
     let set = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap_or_default().trim().to_owned();
+    // The kernel tells at its limit. Its files have 32 MiB above that then, and one that writes faster than the disk as
+    // much again.
+    let high = set("memory.high");
+    assert!([512, 544].map(|mib| (mib * MIB).to_string()).contains(&high), "memory.high: {high}");
     for (file, value) in [
-        // Its files have 32 MiB above its limit, and one that writes faster than the disk as much again.
-        ("memory.high", (544 * MIB).to_string()),
         ("memory.max", (576 * MIB).to_string()),
         ("memory.swap.max", "0".into()),
         ("memory.oom.group", "1".into()),

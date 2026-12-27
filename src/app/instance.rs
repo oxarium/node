@@ -53,7 +53,7 @@ use super::stack::Names;
 use super::volumes::{VolumeLocks, other_writer};
 use super::{AppDesired, AppOp, AppView, OpResult, Phase, Uses, files};
 use crate::backoff::Backoff;
-use crate::cgroup::{MemoryLook, ROOM_FOR_FILES, StartBoost, hold_at, memory_look, oom_kills, room, set_room};
+use crate::cgroup::{MemoryLook, ROOM_FOR_FILES, StartBoost, hold_at, memory_look, oom_kills, room, set_room, tell_at};
 use crate::network::{Flows, NetworkDriver, conntrack};
 use crate::protocol::ApiError;
 use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunState as RunOutcome};
@@ -1673,10 +1673,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             look = memory_look(&dir);
         }
         self.next_memory_look = if is_near(&look) {
+            hold_at(Some(&dir), limit);
             Some(now + crawl::CHECK_EVERY)
         } else {
-            if look.is_some() {
-                // More room than usual is there for as long as it is used.
+            // Room is there for as long as it is used. Without an alarm nobody would give it back in time.
+            if look.is_some() && self.alarm.is_some() {
+                tell_at(&dir, limit);
+            } else if look.is_some() {
                 set_room(&dir, limit, ROOM_FOR_FILES);
             }
             // A service has samples, and those ask for the next one.

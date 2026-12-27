@@ -1,7 +1,7 @@
-//! The kernel tells as soon as it holds an app's memory back.
+//! The kernel tells as soon as an app has taken all of its limit.
 //!
 //! The usual looks at an app are 15 seconds apart, and one that leaks is above its limit in less. `memory.events` of its
-//! cgroup counts each time that the kernel makes it wait ([`crate::cgroup::hold_at`]), and inotify tells that it has
+//! cgroup counts each time that the kernel makes it wait ([`crate::cgroup::tell_at`]), and inotify tells that it has
 //! changed. One inotify is enough for all apps, and it must not be more: a server has only 128 for each of its users.
 
 use std::collections::HashMap;

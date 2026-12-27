@@ -168,14 +168,25 @@ pub fn hold_at(cgroup_dir: Option<&Path>, limit: u64) {
 /// The room for files that an app with this limit has: the kernel knows it, also when the agent has started anew.
 pub fn room(cgroup_dir: &Path, limit: u64) -> u64 {
     let high = std::fs::read_to_string(cgroup_dir.join("memory.high")).ok().and_then(|v| v.trim().parse::<u64>().ok());
-    // "max" in a container that has just been made.
+    // "max" in a container that has just been made, and the limit itself in one that was far from it.
     high.map_or(0, |high| high.saturating_sub(limit)).clamp(ROOM_FOR_FILES, MOST_ROOM_FOR_FILES)
 }
 
 /// Gives an app this much room for files above its limit, live.
 pub fn set_room(dir: &Path, limit: u64, room: u64) {
     let high = limit.saturating_add(room);
-    for (file, bytes) in [("memory.max", high.saturating_add(ROOM_FOR_WRITERS)), ("memory.high", high)] {
+    write_limits(dir, high, high.saturating_add(ROOM_FOR_WRITERS));
+}
+
+/// For an app that is far from its limit: the kernel holds it back as soon as it has taken all of that, its files counted
+/// with it, and thereby tells the agent ([`crate::app::alarm`]), which gives it its room then ([`hold_at`]). So one that
+/// leaks is looked at before it can keep more than its limit, however slowly it goes.
+pub fn tell_at(dir: &Path, limit: u64) {
+    write_limits(dir, limit, limit.saturating_add(ROOM_FOR_FILES).saturating_add(ROOM_FOR_WRITERS));
+}
+
+fn write_limits(dir: &Path, high: u64, max: u64) {
+    for (file, bytes) in [("memory.max", max), ("memory.high", high)] {
         let (file, bytes) = (dir.join(file), bytes.to_string());
         // The kernel makes whoever writes it wait until the app is below it: not for nothing.
         if std::fs::read_to_string(&file).is_ok_and(|now| now.trim() == bytes) {
@@ -551,6 +562,21 @@ mod tests {
         hold_at(Some(dir), LIMIT);
         assert_eq!(room(dir, LIMIT), MOST_ROOM_FOR_FILES);
         assert_eq!(room(&dir.join("gone"), LIMIT), ROOM_FOR_FILES);
+    }
+
+    #[test]
+    fn the_kernel_tells_at_the_limit_of_an_app_that_is_far_from_it() {
+        const LIMIT: u64 = 256 << 20;
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = dir.path();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let most = (LIMIT + ROOM_FOR_FILES + ROOM_FOR_WRITERS).to_string();
+        set_room(dir, LIMIT, MOST_ROOM_FOR_FILES);
+        tell_at(dir, LIMIT);
+        assert_eq!((read("memory.high"), read("memory.max")), (LIMIT.to_string(), most.clone()));
+        // Then it has its room again.
+        hold_at(Some(dir), LIMIT);
+        assert_eq!((read("memory.high"), read("memory.max")), ((LIMIT + ROOM_FOR_FILES).to_string(), most));
     }
 
     #[test]
