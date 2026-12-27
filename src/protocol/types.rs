@@ -533,6 +533,8 @@ pub enum PrefetchState {
 pub struct Report {
     pub observed_generation: u64,
     pub agent_version: String,
+    /// What the server has, as measured when this agent started.
+    pub capacity: Capacity,
     pub usage: Usage,
     pub instances: Vec<InstanceReport>,
     pub operations: Vec<OperationReport>,

@@ -192,8 +192,10 @@ async fn lifecycle_adoption_offline_replacement_operations_and_fencing() {
     assert!(report["started_at"].is_string());
     assert_eq!(runtime.running().len(), 1);
     assert!(network.applied().is_some_and(|n| n.instance_subnet.to_string() == subnet));
-    let observed = cp.node(&node).and_then(|n| n.last_report).map(|r| r["observed_generation"].clone());
-    assert!(observed.is_some_and(|g| g.as_u64() >= Some(2)));
+    let said = cp.node(&node).and_then(|n| n.last_report).unwrap_or_default();
+    assert!(said["observed_generation"].as_u64() >= Some(2), "{said}");
+    // Each report says what the server has: it may have been made larger since it joined.
+    assert_eq!(said["capacity"], json!(oxarium_node::metrics::capacity(&config.disk_path)), "{said}");
 
     // 2. Agent restart adopts the container: no restart.
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);

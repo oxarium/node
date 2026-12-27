@@ -1,4 +1,4 @@
-//! Usage numbers for the report and capacity for the join, read from
+//! Usage numbers for the report and capacity for it and the join, read from
 //! `/proc`, `statvfs` and cgroup v2 files. No subprocesses, no allocation
 //! beyond small strings.
 

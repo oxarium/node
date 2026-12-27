@@ -666,6 +666,9 @@ async fn report_loop<N: NetworkDriver>(
     accepts: Accepts,
     log_chunks: ChunkStore,
 ) {
+    // Measured once. The host of a virtual machine may take some of its memory back for a while, and that makes no other
+    // server of it. One that was made larger or smaller has been started again, and this agent with it.
+    let capacity = crate::metrics::capacity(&disk_path);
     let mut sampler = UsageSampler::new(disk_path);
     let mut interval = DEFAULT_REPORT_INTERVAL;
     let mut backoff = Backoff::control_plane();
@@ -696,6 +699,7 @@ async fn report_loop<N: NetworkDriver>(
         let report = Report {
             observed_generation: status.observed_generation,
             agent_version: crate::AGENT_VERSION.to_owned(),
+            capacity: capacity.clone(),
             usage: sampler.sample(),
             instances: status.instances,
             operations: status.operations.into_iter().chain(accepts.commands.reports()).collect(),
