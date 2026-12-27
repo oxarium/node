@@ -2,10 +2,11 @@
 Description=Oxarium image registry (CNCF Distribution; started and ended by its proxy)
 Documentation=https://distribution.github.io/distribution/
 # Never started on its own: oxarium-registry-proxy.service brings it up with the first connection
-# and it ends with the proxy (BindsTo). Idle, nothing of it runs.
+# and each ends with the other (BindsTo). Idle, nothing of it runs.
 BindsTo=oxarium-registry-proxy.service
 After=network-online.target oxarium-backend.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
