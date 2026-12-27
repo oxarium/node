@@ -21,6 +21,7 @@ pub mod image;
 mod processes;
 mod rootfs;
 mod sentry;
+mod shim;
 pub mod spec;
 mod tmp;
 
@@ -98,6 +99,13 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(180);
 const KILL_NOTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a task has to be gone after SIGKILL.
 const KILLED_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long every process of a task may be gone before its shim says that the task has ended. Usually that is some
+/// milliseconds.
+const SHIM_TELLS_WITHIN: Duration = Duration::from_secs(5);
+/// And how long it may take after that to delete the task.
+const SHIM_DELETES_WITHIN: Duration = Duration::from_secs(10);
+/// containerd cleans up after a shim that is gone, and gives itself five seconds for it.
+const SHIM_CLEANED_WITHIN: Duration = Duration::from_secs(6);
 /// The pauses between the rounds over a started task's processes
 /// ([`hold_oom_rules`]): a gVisor sandbox starts its helpers right after it.
 const OOM_RULE_ROUNDS_MS: [u64; 5] = [0, 20, 100, 400, 1500];
@@ -555,7 +563,10 @@ impl Containerd {
     /// answer would hold the kill), so its answer is waited for only briefly:
     /// it just keeps the runtime's books right. A task without a cgroup of
     /// its own is killed by the runtime alone, as before.
-    async fn kill_now(&self, container_id: &str) -> Result<(), RuntimeError> {
+    ///
+    /// `false`: no process of it is left, and its shim does not say that it has ended. The shim of a sandbox that was
+    /// created and never started, because the agent ended in between, does not know it.
+    async fn kill_now(&self, container_id: &str, status: TaskStatus) -> Result<bool, RuntimeError> {
         if self.kill_by_kernel(container_id) {
             match tokio::time::timeout(KILL_NOTE_TIMEOUT, self.kill(container_id, 9)).await {
                 Ok(Ok(())) => {}
@@ -567,10 +578,21 @@ impl Containerd {
         } else {
             self.kill(container_id, 9).await?;
         }
-        if !self.wait_exit(container_id, KILLED_EXIT_TIMEOUT).await {
-            return Err(RuntimeError::Other(format!("{container_id} did not exit after SIGKILL")));
+        let patience = if status == TaskStatus::Created { Duration::ZERO } else { SHIM_TELLS_WITHIN };
+        tokio::select! {
+            biased;
+            told = self.wait_exit(container_id, KILLED_EXIT_TIMEOUT) => {
+                if told { Ok(true) } else { Err(RuntimeError::Other(format!("{container_id} did not exit after SIGKILL"))) }
+            }
+            () = self.empty_for(container_id, patience) => Ok(false),
         }
-        Ok(())
+    }
+
+    /// Until every process of the task has been gone for `patience`, as the kernel says. For ever, when one of them stays,
+    /// or the task has no cgroup of its own.
+    async fn empty_for(&self, container_id: &str, patience: Duration) {
+        let is_empty = || self.own_cgroup(container_id).is_some_and(|dir| crate::cgroup::is_empty(&dir));
+        holds_for(is_empty, patience).await;
     }
 
     /// `cgroup.kill` of the task's own cgroup. `false`: it has none, or the kernel cannot do that.
@@ -874,26 +896,24 @@ impl Containerd {
         tokio::time::timeout(timeout, wait).await.is_ok()
     }
 
-    async fn remove_task(&self, container_id: &str) -> Result<(), RuntimeError> {
-        let removed = self.drop_task(container_id).await;
+    /// `told`: its shim has said that it has ended, or may still do so ([`Self::kill_now`]).
+    async fn remove_task(&self, container_id: &str, told: bool) -> Result<(), RuntimeError> {
+        let removed = self.drop_task(container_id, told).await;
         // Its cgroup went with it: the workloads' guarantee is the sum of those left.
         crate::cgroup::protect_children(&self.config.cgroup_root.join("oxarium"));
         removed
     }
 
-    async fn drop_task(&self, container_id: &str) -> Result<(), RuntimeError> {
+    async fn drop_task(&self, container_id: &str, told: bool) -> Result<(), RuntimeError> {
         if let Some(direct) = self.direct_task(container_id) {
             return direct.delete(container_id).await;
         }
+        let limit = if told { DELETE_TIMEOUT } else { SHIM_DELETES_WITHIN };
         let mut again = true;
-        loop {
-            match with_timeout(
-                DELETE_TIMEOUT,
-                self.tasks().delete(tasks::DeleteTaskRequest { container_id: container_id.to_owned() }),
-            )
-            .await
-            {
-                Ok(_) => break,
+        let by_its_shim = loop {
+            let request = tasks::DeleteTaskRequest { container_id: container_id.to_owned() };
+            match with_timeout(limit, self.tasks().delete(request)).await {
+                Ok(_) => break true,
                 Err(RuntimeError::NotFound(_)) => return Ok(()),
                 // A sandbox is "stopped" for runsc as soon as it is gone; its shim
                 // notes the end some milliseconds later and deletes nothing before.
@@ -901,19 +921,58 @@ impl Containerd {
                     again = false;
                     self.wait_exit(container_id, KILL_NOTE_TIMEOUT).await;
                 }
+                Err(e) if self.is_shim_lost(container_id, &e, told) => {
+                    self.end_shim(container_id).await?;
+                    break false;
+                }
                 Err(e) => return Err(e),
             }
-        }
+        };
         // The shim unmounted the root filesystem. The kernel leaves its mark of
         // a volatile mount behind also then; only a mount that nobody ended may
         // keep it (see `start`).
-        if let Ok(mounts) = self.rootfs_mounts(container_id).await {
+        if by_its_shim && let Ok(mounts) = self.rootfs_mounts(container_id).await {
             clear_volatile_marker(&mounts, container_id);
         }
         if let Some(Err(e)) = self.config.tmp.as_ref().map(|tmp| tmp.clear(container_id)) {
             tracing::warn!(container = container_id, error = %e, "cannot remove what was in its /tmp");
         }
         Ok(())
+    }
+
+    /// Whether nothing more is to be expected of the shim, which has not deleted the task and has said `e`: it does not
+    /// answer, or takes the task for a running one, and no process of the task is left.
+    fn is_shim_lost(&self, container_id: &str, e: &RuntimeError, told: bool) -> bool {
+        let is_silent = matches!(e, RuntimeError::Unavailable(m) if m == TIMED_OUT);
+        let is_wrong = matches!(e, RuntimeError::Other(m) if m.contains("cannot delete a running"));
+        // The kernel removes no cgroup that still has a process.
+        let is_over = self.own_cgroup(container_id).is_none_or(|dir| crate::cgroup::is_empty(&dir));
+        is_over && (is_silent || is_wrong && !told)
+    }
+
+    /// Ends the shim of a task that has no process any more. containerd notices that, has the runtime delete what is left
+    /// of the container, and forgets the task. The next start gets an empty layer, as after a crash of the server.
+    async fn end_shim(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let (namespace, id) = (self.config.namespace.clone(), container_id.to_owned());
+        let ended = tokio::task::spawn_blocking(move || shim::end(&namespace, &id))
+            .await
+            .map_err(|e| RuntimeError::Other(e.to_string()))?
+            .map_err(|e| RuntimeError::Other(format!("cannot end the shim of {container_id}: {e}")))?;
+        if !ended {
+            return Err(RuntimeError::Other(format!(
+                "{container_id} has ended, and containerd waits for a shim that is gone"
+            )));
+        }
+        tracing::warn!(container = container_id, "it has ended and its shim does not know it: ended the shim");
+        // Who asks before containerd is through disturbs it.
+        tokio::time::sleep(SHIM_CLEANED_WITHIN).await;
+        match self.task(container_id).await? {
+            None => Ok(()),
+            Some(task) => Err(RuntimeError::Other(format!(
+                "{container_id} has ended, and containerd says {:?} without its shim",
+                task.status
+            ))),
+        }
     }
 
     /// Gives an app in gVisor its `/tmp` ([`tmp`]). `false`: it or its image has something there already.
@@ -999,6 +1058,18 @@ impl Containerd {
             }
         }
         Ok((content_bytes, usage))
+    }
+}
+
+/// Until `holds` has been true for `patience` without a break.
+async fn holds_for(holds: impl Fn() -> bool, patience: Duration) {
+    let mut since = None;
+    loop {
+        since = holds().then(|| since.unwrap_or_else(tokio::time::Instant::now));
+        if since.is_some_and(|since| since.elapsed() >= patience) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1275,7 +1346,11 @@ impl RuntimeDriver for Containerd {
             if matches!(task.status, TaskStatus::Running | TaskStatus::Paused) {
                 return Ok(task.pid);
             }
-            self.remove_task(container_id).await?;
+            // Nobody has said whether it has ended. The kernel knows whether anything of it is left.
+            let is_left = self.empty_for(container_id, SHIM_TELLS_WITHIN);
+            let is_over = task.status == TaskStatus::Unknown
+                && tokio::time::timeout(SHIM_TELLS_WITHIN + KILL_NOTE_TIMEOUT, is_left).await.is_ok();
+            self.remove_task(container_id, !is_over).await?;
         }
         self.ending.forget(container_id);
         let mut mounts = self.rootfs_mounts(container_id).await?;
@@ -1337,7 +1412,7 @@ impl RuntimeDriver for Containerd {
             // visible to `Get`: delete it and create again, once.
             Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => {
                 tracing::warn!(container = container_id, "removing a half-deleted task");
-                self.remove_task(container_id).await?;
+                self.remove_task(container_id, true).await?;
                 with_timeout(CALL_TIMEOUT, self.tasks().create(request)).await?
             }
             result => result?,
@@ -1362,7 +1437,7 @@ impl RuntimeDriver for Containerd {
             if !by_kernel {
                 let _ = self.kill(container_id, 9).await;
             }
-            let _ = self.remove_task(container_id).await;
+            let _ = self.remove_task(container_id, !by_kernel).await;
             return Err(e);
         }
         if let Some(sentry) = sentry {
@@ -1376,14 +1451,17 @@ impl RuntimeDriver for Containerd {
         // The grace time counts from here: a shim that does not answer its
         // state call has already taken a part of it.
         let began = tokio::time::Instant::now();
-        let Some(task) = self.task(container_id).await? else { return Ok(()) };
+        let Some(TaskState { status, .. }) = self.task(container_id).await? else { return Ok(()) };
+        let mut told = true;
         // Unknown is a task whose shim did not answer in time (a sandbox that
         // does not answer holds `runsc state`): it may well live, so it is ended.
-        if !matches!(task.status, TaskStatus::Stopped { .. }) {
+        if !matches!(status, TaskStatus::Stopped { .. }) {
             let _ends = self.ending.begin(container_id);
             // A signal through the runtime, within the grace time as a whole: a
             // sandbox that is asked and does not answer gets no longer than that.
-            let left = timeout.saturating_sub(began.elapsed());
+            // In one that was only created there is nobody to ask.
+            let grace = if status == TaskStatus::Created { Duration::ZERO } else { timeout };
+            let left = grace.saturating_sub(began.elapsed());
             let exited = !left.is_zero() && {
                 match tokio::time::timeout(left, self.ask_to_end(container_id)).await {
                     Ok(Ok(())) => self.wait_exit(container_id, timeout.saturating_sub(began.elapsed())).await,
@@ -1395,20 +1473,24 @@ impl RuntimeDriver for Containerd {
                 }
             };
             if !exited {
-                tracing::info!(container = container_id, "graceful stop timed out; sending SIGKILL");
-                self.kill_now(container_id).await?;
+                tracing::info!(container = container_id, ?status, "graceful stop timed out; sending SIGKILL");
+                told = self.kill_now(container_id, status).await?;
             }
         }
-        self.remove_task(container_id).await
+        self.remove_task(container_id, told).await
     }
 
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
         let _ends = self.ending.begin(container_id);
         // Before the first question. Who asks for the state asks the sandbox, and containerd gives that two seconds.
         self.kill_by_kernel(container_id);
-        match self.task(container_id).await? {
-            Some(task) if !matches!(task.status, TaskStatus::Stopped { .. }) => self.kill_now(container_id).await,
-            _ => Ok(()),
+        match self.task(container_id).await?.map(|task| task.status) {
+            None | Some(TaskStatus::Stopped { .. }) => Ok(()),
+            Some(status) => match self.kill_now(container_id, status).await? {
+                true => Ok(()),
+                // Whoever looks for its end would never see it.
+                false => self.remove_task(container_id, false).await,
+            },
         }
     }
 
@@ -1449,7 +1531,7 @@ impl RuntimeDriver for Containerd {
     }
 
     async fn delete_task(&self, container_id: &str) -> Result<(), RuntimeError> {
-        self.remove_task(container_id).await
+        self.remove_task(container_id, true).await
     }
 
     async fn exec(&self, container_id: &str, req: ExecRequest) -> Result<ExecOutput, RuntimeError> {
@@ -2028,6 +2110,10 @@ mod tests {
         changed: Mutex<Vec<(Vec<String>, containers::Container)>>,
         /// The containers have ended a moment ago, and this is what their shim notes, if it does. `None`: they have no task.
         ended: Option<Option<u32>>,
+        /// They have a task that was never started, and whose end nobody notes.
+        created: bool,
+        /// The tasks that were deleted.
+        deleted: Mutex<Vec<String>>,
     }
 
     #[test]
@@ -2153,8 +2239,18 @@ mod tests {
                 "/containerd.services.tasks.v1.Tasks/Get" => {
                     let id = tasks::GetRequest::decode(asked).unwrap().container_id;
                     // Go's zero time.
-                    let process = self.ended.map(|_| just_ended(id, -62_135_596_800));
+                    let mut process = self.ended.map(|_| just_ended(id.clone(), -62_135_596_800));
+                    if self.created {
+                        let status = ProcStatus::Created.into();
+                        process =
+                            Some(api::containerd::v1::types::Process { id, pid: 42, status, ..Default::default() });
+                    }
                     vec![tasks::GetResponse { process }.encode_to_vec()]
+                }
+                "/containerd.services.tasks.v1.Tasks/Delete" => {
+                    let id = tasks::DeleteTaskRequest::decode(asked).unwrap().container_id;
+                    self.deleted.lock().unwrap().push(id);
+                    vec![vec![]]
                 }
                 "/containerd.services.tasks.v1.Tasks/List" => {
                     let ended = self.containers.iter().filter(|_| self.ended.is_some());
@@ -2182,7 +2278,7 @@ mod tests {
                         async move {
                             let call = request.uri().path().to_owned();
                             let asked = request.into_body().collect().await?.to_bytes();
-                            if call.ends_with("Tasks/Wait") && fake.ended == Some(None) {
+                            if call.ends_with("Tasks/Wait") && (fake.created || fake.ended == Some(None)) {
                                 std::future::pending::<()>().await;
                             }
                             let messages = fake.answer(&call, &asked[5..]).into_iter().map(|message| {
@@ -2270,6 +2366,66 @@ mod tests {
             let listed = containerd.list().await.unwrap().remove(0).task.map(|task| task.status);
             assert_eq!(listed, Some(expected));
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn what_was_created_and_never_started_ends_without_a_word_of_its_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { created: true, ..Default::default() });
+        let containerd = fake.serve(dir.path());
+        for id in ["i-1-g1", "i-2-g1"] {
+            let cgroup = dir.path().join("oxarium").join(id);
+            std::fs::create_dir_all(&cgroup).unwrap();
+            std::fs::write(cgroup.join("cgroup.kill"), "").unwrap();
+            std::fs::write(cgroup.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        }
+        let began = std::time::Instant::now();
+        // Nobody in there needs its grace time.
+        containerd.stop("i-1-g1", Duration::from_secs(60)).await.unwrap();
+        containerd.end_now("i-2-g1").await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+        assert_eq!(*fake.deleted.lock().unwrap(), ["i-1-g1", "i-2-g1"]);
+        for id in ["i-1-g1", "i-2-g1"] {
+            assert_eq!(std::fs::read(dir.path().join("oxarium").join(id).join("cgroup.kill")).unwrap(), b"1");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shim_has_some_seconds_from_the_moment_in_which_its_task_is_empty() {
+        let began = tokio::time::Instant::now();
+        // For two seconds, then there is a process again, and none from the fifth second on.
+        let is_empty = || matches!(began.elapsed().as_secs(), 1 | 2 | 5..);
+        holds_for(is_empty, Duration::from_secs(5)).await;
+        let took = began.elapsed().as_secs_f64();
+        assert!((10.0..10.2).contains(&took), "{took}");
+        // One that does not end is not given up, however short the patience is.
+        let ends = holds_for(|| false, Duration::ZERO);
+        assert!(tokio::time::timeout(Duration::from_secs(60), ends).await.is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_shim_is_given_up_only_when_nothing_of_its_task_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let containerd = Arc::new(Fake::default()).serve(dir.path());
+        let cgroup = dir.path().join("oxarium/i-1-g1");
+        std::fs::create_dir_all(&cgroup).unwrap();
+        let no_answer = RuntimeError::Unavailable(TIMED_OUT.to_owned());
+        let runs = RuntimeError::Other("containerd: Unknown: cannot delete a running container".to_owned());
+        let others = [
+            RuntimeError::Unavailable("transport error".to_owned()),
+            RuntimeError::Other("containerd: Unknown: failed rootfs umount: device or resource busy".to_owned()),
+        ];
+        let lost = |e: &RuntimeError| [true, false].map(|told| containerd.is_shim_lost("i-1-g1", e, told));
+        for (populated, answers) in [(1, [[false, false], [false, false]]), (0, [[true, true], [false, true]])] {
+            std::fs::write(cgroup.join("cgroup.events"), format!("populated {populated}\nfrozen 0\n")).unwrap();
+            assert_eq!([lost(&no_answer), lost(&runs)], answers, "populated {populated}");
+            assert!(others.iter().all(|e| lost(e) == [false, false]));
+        }
+        // The runtime has already removed the cgroup.
+        std::fs::remove_dir_all(&cgroup).unwrap();
+        assert_eq!([lost(&no_answer), lost(&runs)], [[true, true], [false, true]]);
     }
 
     #[tokio::test]

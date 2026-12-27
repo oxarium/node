@@ -7,6 +7,8 @@
 //!   out, also those that ran before the agent;
 //! - a sandbox whose sentry does not answer (SIGSTOP) still stops within its
 //!   grace time and 2 s;
+//! - a start that was cut off at any moment, and a shim that does not answer
+//!   (SIGSTOP), are not in the way of an end or of the next start;
 //! - an app that nearly fills its limit itself has room for its program and for a large file, and one that keeps more than
 //!   its limit is seen, and ended at once;
 //! - one that the kernel ended is deleted as soon as it is seen gone;
@@ -28,6 +30,7 @@
 //! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), with the versions
 //! the installer pins.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -306,17 +309,27 @@ fn cmdline(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-/// The command lines of all processes of the server.
+/// All processes of the server.
+fn all_processes() -> impl Iterator<Item = u32> {
+    ok(std::fs::read_dir("/proc"), "/proc").flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+}
+
+/// And their command lines.
 fn cmdlines() -> String {
-    let pids = ok(std::fs::read_dir("/proc"), "/proc").flatten();
-    let pids = pids.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
-    pids.map(cmdline).collect::<Vec<_>>().join("\n")
+    all_processes().map(cmdline).collect::<Vec<_>>().join("\n")
+}
+
+/// It answers nothing from now on.
+fn hold(pid: u32) {
+    assert!(ok(Command::new("kill").args(["-STOP", &pid.to_string()]).status(), "kill -STOP").success());
 }
 
 /// Where each runsc is that waits for a health command.
 const WAITING: &str = "/sys/fs/cgroup/oxarium/health";
 /// More than any health command here needs.
 const LIMIT: Duration = Duration::from_secs(20);
+/// So many starts are cut off, each one a little later.
+const CUTS: u32 = 24;
 /// The memory limit of an app that nearly fills it.
 const LIMIT_MIB: u64 = 256;
 
@@ -892,9 +905,7 @@ async fn a_sandbox_that_does_not_answer_still_stops() {
     // The sentry: `runsc-sandbox boot …`. Stopped, it answers nothing.
     let sentry: Vec<u32> = processes(&dir).into_iter().filter(|p| cmdline(*p).contains(" boot ")).collect();
     assert!(!sentry.is_empty(), "no sentry among {:?}", processes(&dir));
-    for pid in &sentry {
-        assert!(ok(Command::new("kill").args(["-STOP", &pid.to_string()]).status(), "kill -STOP").success());
-    }
+    sentry.into_iter().for_each(hold);
     let asked = Instant::now();
     let seen = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect");
     println!("stopped: after {} ms nobody knows whether it runs", asked.elapsed().as_millis());
@@ -917,6 +928,82 @@ async fn a_sandbox_that_does_not_answer_still_stops() {
     assert!(took < grace + Duration::from_secs(2), "{took:?}");
     assert!(processes(&dir).is_empty(), "every process is gone");
     sandbox.remove().await;
+}
+
+/// An agent that ends while it starts an app leaves what is there at that moment. That may be a sandbox that has been
+/// created and not started: nobody is told of its end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn what_a_start_leaves_that_was_cut_off_can_be_ended() {
+    let sandbox = Sandbox::created("cut", &["python3", "-c", SLEEP], 128 * MIB, Vec::new()).await;
+    let began = Instant::now();
+    sandbox.start_held().await;
+    let whole = began.elapsed();
+    ok(sandbox.runtime.stop(&sandbox.id, Duration::ZERO).await, "stop");
+    let (mut found, mut in_the_way) = (BTreeMap::<String, u32>::new(), Vec::new());
+    for part in 0..CUTS {
+        let cut = whole * part / CUTS;
+        let _ = tokio::time::timeout(cut, sandbox.runtime.start(&sandbox.id)).await;
+        let task = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect").and_then(|w| w.task);
+        let left = format!("{:?}", task.map(|task| task.status));
+        let began = Instant::now();
+        let ended = sandbox.runtime.stop(&sandbox.id, Duration::ZERO).await;
+        if ended.is_err() || began.elapsed() > Duration::from_secs(5) {
+            in_the_way.push(format!("{left} after {cut:?}: {ended:?} in {:?}", began.elapsed()));
+        }
+        *found.entry(left).or_default() += 1;
+    }
+    println!("cut: {CUTS} starts were cut off within {whole:?}; there was {found:?}");
+    assert!(in_the_way.is_empty(), "{in_the_way:#?}");
+    // containerd may still clean up after the last one, and the agent starts again as well when it could not.
+    for _ in 0..5 {
+        if sandbox.runtime.start(&sandbox.id).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(sandbox.running().await, "{}", sandbox.how_it_is().await);
+    sandbox.remove().await;
+}
+
+/// containerd waits for a shim for as long as it is there. It needs runc beside the shims.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd, runc and runsc: CI runs it as root"]
+async fn what_has_a_shim_that_does_not_answer_ends_and_starts_again() {
+    let app = Sandbox::start("shim", SLEEP, 128 * MIB).await;
+    // A database has another shim.
+    let mut request = app.request.clone();
+    request.key = WorkloadKey::new(format!("0193dddd-0000-7000-8003-{:012x}", std::process::id()), 1);
+    (request.spec.sandbox, request.kind, request.locked_down) = (validate::Sandbox::Runc, WorkloadKind::Postgres, true);
+    let ids = [app.id.clone(), request.key.container_id()];
+    ok(app.runtime.create(&request).await, "create");
+    ok(app.runtime.start(&ids[1]).await, "start");
+    for id in &ids {
+        let is_shim = |line: String| line.contains("/containerd-shim-") && line.contains(id.as_str());
+        let shims: Vec<u32> = all_processes().filter(|pid| is_shim(cmdline(*pid))).collect();
+        assert_eq!(shims.len(), 1, "the shims of {id}: {shims:?}");
+        shims.into_iter().for_each(hold);
+    }
+    let end = async |id: &str| {
+        let began = Instant::now();
+        ok(app.runtime.stop(id, Duration::from_secs(1)).await, "stop");
+        println!("shim: {id} was ended without its shim in {} ms", began.elapsed().as_millis());
+        began.elapsed()
+    };
+    let (first, second) = tokio::join!(end(&ids[0]), end(&ids[1]));
+    assert!(first.max(second) < Duration::from_secs(40), "{first:?} {second:?}");
+    let mounts = ok(std::fs::read_to_string("/proc/self/mountinfo"), "mountinfo");
+    let programs = cmdlines();
+    for id in &ids {
+        assert!(!programs.contains(id.as_str()) && !mounts.contains(id.as_str()), "something is left of {id}");
+        ok(app.runtime.start(id).await, "the next start");
+        assert!(
+            ok(app.runtime.inspect(id).await, "inspect").is_some_and(|w| w.runs() == Some(true)),
+            "{id} runs again"
+        );
+    }
+    ok(app.runtime.remove(&ids[1], Duration::from_secs(1)).await, "remove");
+    app.remove().await;
 }
 
 /// runsc tells that a sandbox is gone some milliseconds before its shim has noted it, and the shim

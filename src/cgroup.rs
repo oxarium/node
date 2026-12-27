@@ -278,6 +278,12 @@ pub fn is_frozen(cgroup_dir: &Path) -> bool {
     }
 }
 
+/// Whether the cgroup and those below it have no process any more, also none that the kernel cannot end yet. `false` when
+/// the kernel does not say so.
+pub fn is_empty(cgroup_dir: &Path) -> bool {
+    std::fs::read_to_string(cgroup_dir.join("cgroup.events")).is_ok_and(|v| field(&v, "populated") == Some(0))
+}
+
 fn is_gone(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(nix::errno::Errno::ENODEV as i32)
 }
@@ -492,6 +498,11 @@ mod tests {
         pids.sort_unstable();
         assert_eq!(pids, vec![10, 11, 12]);
         assert!(processes(&root.join("gone")).is_empty());
+        for (events, empty) in [("populated 1\nfrozen 0\n", false), ("populated 0\nfrozen 0\n", true), ("", false)] {
+            write(&root.join("cgroup.events"), events);
+            assert_eq!(is_empty(root), empty, "{events:?}");
+        }
+        assert!(!is_empty(&root.join("gone")), "nobody has said so");
         assert_eq!(oom_group(root), None);
         set_oom_group(root).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(oom_group(root), Some(true));
