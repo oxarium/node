@@ -36,6 +36,7 @@ pub mod config;
 pub mod disks;
 pub mod exec;
 pub mod identity;
+mod inotify;
 pub mod logs;
 pub mod metrics;
 pub mod named;

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{FakeNetwork, FakeRuntime, eventually};
+use oxarium_node::app::alarm::Alarms;
 use oxarium_node::app::instance::{AppContext, Clock, Spawned, spawn};
 use oxarium_node::app::pressure::Pressure;
 use oxarium_node::app::{AppDesired, AppOp, AppView, OpResult, Phase};
@@ -79,6 +80,7 @@ impl World {
             budget: oxarium_node::budget::Budget::new(None),
             storage: Arc::new(AnyStorage::Dir(DirStorage::new(tmp.path().join("volumes")))),
             volume_locks: Default::default(),
+            alarms: Alarms::start(),
         });
         Self { _tmp: tmp, runtime, network, ctx, exits, log_events: std::sync::Mutex::new(log_events) }
     }
@@ -1221,9 +1223,9 @@ async fn a_limit_apart_from_what_an_app_counts_changes_while_it_runs() {
     let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).unwrap_or_default();
     let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 27), 1, &of(1 << 30));
     running(&s).await;
-    // It waits at its limit, and the kernel ends it a little above.
+    // Above it is room for files, and for those who write.
     let limits = || (read("memory.high"), read("memory.max"));
-    let expected = |max: u64| (max.to_string(), (max + oxarium_node::cgroup::room_above(max)).to_string());
+    let expected = |max: u64| ((max + (32 << 20)).to_string(), (max + (64 << 20)).to_string());
     assert_eq!(limits(), expected(1 << 30));
 
     s.desired.send_replace(Some(desired(2, &of(2 << 30))));
@@ -1231,6 +1233,142 @@ async fn a_limit_apart_from_what_an_app_counts_changes_while_it_runs() {
     eventually("the new limit", WAIT, || Some(()).filter(|()| limits() == expected(2 << 30))).await;
     assert_eq!(container_id(&v), cid);
     assert_eq!(w.runtime.running().iter().map(|c| c.starts).collect::<Vec<_>>(), [1]);
+}
+
+/// What a cgroup has of memory: what its processes keep themselves, and pages of files.
+fn holds(cgroup: &std::path::Path, own: u64, files: u64) {
+    let write = |name: &str, text: String| std::fs::write(cgroup.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+    write("memory.stat", format!("anon {}\nfile {files}\npagetables {}\nshmem 0\n", own - own / 64, own / 64));
+    write("memory.current", (own + files).to_string());
+}
+
+/// Counts once more in a cgroup that the kernel has made it wait.
+fn hold_back(cgroup: &std::path::Path) {
+    let file = cgroup.join("memory.events");
+    let times = std::fs::read_to_string(&file).unwrap_or_default().lines().count();
+    std::fs::write(&file, "high 1\n".repeat(times + 1)).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The limit of an app is about what it keeps itself. The usual looks at one are too far apart for one that leaks: the
+/// kernel tells when it makes it wait.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_keeps_more_than_its_limit_is_ended_at_once() {
+    const LIMIT: u64 = 32 << 20;
+    let w = World::new(Clock::system(), Duration::from_secs(3600), 0);
+    let cid = format!("i-{ID}-g1");
+    let cgroup = w.cgroup(&cid);
+    holds(&cgroup, 1 << 20, 0);
+    hold_back(&cgroup);
+    let ends = |many: usize| {
+        let runtime = w.runtime.clone();
+        async move { eventually("the end", WAIT, || Some(()).filter(|()| runtime.ends().len() == many)).await }
+    };
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 28), 1, &spec(json!({})));
+    running(&s).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    // Files may fill all the room that there is.
+    holds(&cgroup, LIMIT - 4096, 32 << 20);
+    hold_back(&cgroup);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(w.runtime.ends().is_empty(), "it keeps no more than its limit");
+    let began = tokio::time::Instant::now();
+    holds(&cgroup, LIMIT + 4096, 0);
+    ends(1).await;
+    assert!(began.elapsed() <= Duration::from_millis(1200), "a look a second: {:?}", began.elapsed());
+    holds(&cgroup, 1 << 20, 0);
+    let v = until(&s, "out of memory", |v| v.report.last_exit == Some(LastExit::Oom)).await;
+    assert_eq!(v.report.exit_code, Some(137));
+    let v = running(&s).await;
+    assert_eq!((v.restarts, v.report.last_exit), (1, Some(LastExit::Oom)), "restarted by the usual rules");
+
+    // Far from its limit nobody looks for an hour, and the kernel's word is enough.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    holds(&cgroup, LIMIT + 4096, 0);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(w.runtime.ends().len(), 1, "nobody has looked");
+    let began = tokio::time::Instant::now();
+    hold_back(&cgroup);
+    ends(2).await;
+    assert!(began.elapsed() <= Duration::from_millis(500), "{:?}", began.elapsed());
+    holds(&cgroup, 1 << 20, 0);
+    until(&s, "started again", |v| v.phase == Phase::Running && v.restarts == 2).await;
+    let lines = w.system_lines();
+    assert_eq!(
+        lines.iter().filter(|line| *line == "oom_killed: out of memory (exit code 137)").count(),
+        2,
+        "{lines:?}"
+    );
+}
+
+/// The pages of an app's own program are files as well. One that reads them again and again gets more room for them, and
+/// has it for as long as it is at its limit.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_reads_itself_again_and_again_has_more_room_while_it_needs_it() {
+    const LIMIT: u64 = 32 << 20;
+    let w = World::plain();
+    let cid = format!("i-{ID}-g1");
+    let cgroup = w.cgroup(&cid);
+    holds(&cgroup, 1 << 20, 0);
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 29), 1, &spec(json!({})));
+    running(&s).await;
+    let high = || {
+        let text = std::fs::read_to_string(cgroup.join("memory.high")).unwrap_or_default();
+        text.parse::<u64>().unwrap_or_default().saturating_sub(LIMIT) >> 20
+    };
+    // At its limit it reads files, and none of them twice.
+    holds(&cgroup, LIMIT - 4096, 32 << 20);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(high(), 32);
+    // Twenty thousand pages a second, again and again: at each look twice the room.
+    let stat = std::fs::read_to_string(cgroup.join("memory.stat")).unwrap_or_default();
+    let (began, mut seen) = (tokio::time::Instant::now(), vec![32]);
+    while high() < 256 {
+        let back = began.elapsed().as_millis() * 20;
+        let more = format!("{stat}workingset_refault_file {back}\n");
+        std::fs::write(cgroup.join("memory.stat"), more).unwrap_or_else(|e| panic!("{e}"));
+        assert!(began.elapsed() < Duration::from_secs(8), "{seen:?} MiB");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if seen.last() != Some(&high()) {
+            seen.push(high());
+        }
+    }
+    assert_eq!(seen, [32, 64, 128, 256]);
+    assert!(began.elapsed() <= Duration::from_millis(4200), "{:?}", began.elapsed());
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!((high(), w.runtime.ends().len()), (256, 0), "it is still at its limit");
+    holds(&cgroup, LIMIT / 2, 0);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(high(), 32);
+}
+
+/// One that is not ready yet, and one that runs once, have the same limit.
+#[tokio::test]
+async fn an_app_that_starts_and_one_that_runs_once_end_above_their_limit_too() {
+    const LIMIT: u64 = 32 << 20;
+    let w = World::new(Clock::system(), Duration::from_secs(3600), 0);
+    let ports = json!([{ "name": "main", "container_port": 9, "protocol": "tcp" }]);
+    let health = json!({ "http_path": "/", "port": 9, "interval_s": 1, "timeout_s": 1, "failure_threshold": 2, "start_timeout_s": 600 });
+    let ways = [
+        (1, Phase::Starting, json!({ "ports": ports, "health": health })),
+        (2, Phase::Running, json!({ "restart": "never" })),
+    ];
+    for (n, phase, extra) in ways {
+        let id = format!("0193bbbb-0000-7000-8000-00000000000{n}");
+        let cgroup = w.cgroup(&format!("i-{id}-g1"));
+        holds(&cgroup, 1 << 20, 0);
+        hold_back(&cgroup);
+        let s = w.start(&id, Ipv4Addr::new(127, 0, 0, 1), 1, &spec(extra));
+        until(&s, "its task", |v| v.phase == phase).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        holds(&cgroup, LIMIT + 4096, 0);
+        hold_back(&cgroup);
+        let v = until(&s, "out of memory", |v| v.report.last_exit == Some(LastExit::Oom)).await;
+        assert_eq!(v.report.exit_code, Some(137), "{n}: {v:?}");
+        assert_eq!(w.runtime.ends().len(), n);
+        s.desired.send_replace(None);
+        until(&s, "gone", |v| v.phase == Phase::Gone).await;
+    }
 }
 
 /// Writes a cgroup's `memory.pressure` every 100 ms as if every process of it
@@ -1261,8 +1399,6 @@ async fn an_app_that_crawls_at_its_memory_limit_is_ended_as_out_of_memory() {
     let cgroup = w.cgroup(&cid);
     let write =
         |name: &str, value: u64| std::fs::write(cgroup.join(name), value.to_string()).unwrap_or_else(|e| panic!("{e}"));
-    write("memory.high", LIMIT);
-    write("memory.max", LIMIT + oxarium_node::cgroup::room_above(LIMIT));
     let stat = |name: &str, unwritten: u64| {
         let text = format!("anon {}\nfile {}\n{name} {unwritten}\n", 12 << 20, 20 << 20);
         std::fs::write(cgroup.join("memory.stat"), text).unwrap_or_else(|e| panic!("{e}"));

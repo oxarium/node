@@ -40,9 +40,10 @@ use tokio::sync::{
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
+use super::alarm::{Alarm, Alarms};
 use super::build::{self, BuildFailure, BuildReport, BuildSpec};
 use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
-use super::crawl::{self, Crawl};
+use super::crawl::{self, Crawl, Finds};
 use super::cron::minute_of;
 use super::idle::IdleTracker;
 use super::pressure::Pressure;
@@ -52,7 +53,7 @@ use super::stack::Names;
 use super::volumes::{VolumeLocks, other_writer};
 use super::{AppDesired, AppOp, AppView, OpResult, Phase, Uses, files};
 use crate::backoff::Backoff;
-use crate::cgroup::{StartBoost, oom_kills};
+use crate::cgroup::{MemoryLook, ROOM_FOR_FILES, StartBoost, hold_at, memory_look, oom_kills, room, set_room};
 use crate::network::{Flows, NetworkDriver, conntrack};
 use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunState as RunOutcome};
 use crate::reconciler::support;
@@ -63,7 +64,7 @@ use crate::runtime::{
 use crate::secret::redact;
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver};
-use crate::validate::{ContainerSpec, DEFAULT_START_TIMEOUT_S, HealthCheck, RunState, Sandbox};
+use crate::validate::{DEFAULT_START_TIMEOUT_S, HealthCheck, RunState, Sandbox};
 
 /// The CPU limit of a starting task is lifted for this long at most.
 const START_BOOST: Duration = Duration::from_secs(15);
@@ -90,6 +91,8 @@ const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
 const VOLUME_RETRY: Duration = Duration::from_secs(1);
 const VOLUME_WAIT: &str = "waiting for its other version to end: both write to the same volume";
 const RESTS: &str = "ended for a backup of its volumes, starts again after it";
+/// The exit code of a task that was ended by SIGKILL.
+const KILLED: u32 = 128 + 9;
 /// A shared connection count may be this old.
 const SAMPLE_MAX_AGE: Duration = Duration::from_secs(5);
 /// Runs kept for the report until the control plane accepted them.
@@ -150,6 +153,7 @@ pub struct AppContext<R, N> {
     pub budget: crate::budget::Budget,
     pub storage: Arc<AnyStorage>,
     pub volume_locks: Arc<VolumeLocks>,
+    pub alarms: Alarms,
 }
 
 /// The reconciler's side of a running instance task.
@@ -309,26 +313,19 @@ struct Actor<R, N> {
     /// The network namespace was set up for the start that follows (see
     /// [`Self::start`]).
     netns_fresh: bool,
-    /// The crawl rule ([`crawl`]): its looks, when the next one is due (only
-    /// while the task is near its memory limit), and whether it ended the
-    /// task (its exit is then an OOM).
+    /// Whether it is out of memory ([`crawl`]): the looks at it, when the
+    /// next one is due (only while the task is near its memory limit), and
+    /// whether it was ended for it (its exit is then an OOM).
     crawl: Crawl,
-    next_crawl_check: Option<Instant>,
-    crawl_oom: bool,
+    next_memory_look: Option<Instant>,
+    out_of_memory: bool,
+    /// Set while the task is not near its limit: who is told, and until when.
+    held_back: Arc<Notify>,
+    alarm: Option<Alarm>,
 }
 
 fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
     state.root().join("apps").join(format!("{id}.json"))
-}
-
-/// The memory limit of a task, written after every start: it may have changed since the container was made. The
-/// platform's own services hold themselves below theirs; an app waits at it ([`crate::cgroup::hold_at`]).
-fn limit_memory(cgroup: Option<&Path>, spec: &ContainerSpec) {
-    match (spec.identity, spec.resources.memory_max_bytes) {
-        (None, _) => crate::cgroup::hold_at(cgroup, spec.resources.memory_limit()),
-        (Some(_), Some(max)) => crate::cgroup::set_memory(cgroup, 0, Some(max)),
-        (Some(_), None) => {}
-    }
 }
 
 fn secs(n: u32) -> Duration {
@@ -460,8 +457,10 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         next_disk_check: now,
         netns_fresh: false,
         crawl: Crawl::default(),
-        next_crawl_check: None,
-        crawl_oom: false,
+        next_memory_look: None,
+        out_of_memory: false,
+        held_back: Arc::new(Notify::new()),
+        alarm: None,
     };
     let task = tokio::spawn(actor.run(observed));
     Spawned { view: view_rx, desired: desired_tx, ops: ops_tx, wake, uses, acks: acks_tx, task }
@@ -524,6 +523,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     }
                 }
                 () = self.sleep_now.notified() => self.sleep_requested = true,
+                () = self.held_back.notified() => {
+                    self.alarm = None;
+                    self.next_memory_look = Some(Instant::now());
+                }
                 Some(answer) = self.checks.join_next() => {
                     let (waited, answer) = answer.unwrap_or_else(|e| (Duration::ZERO, Err(e.to_string())));
                     self.start_deadline += waited;
@@ -542,6 +545,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Some(r) = self.retry_at {
             at = at.min(r);
         }
+        if let Some(look) = self.next_memory_look
+            && matches!(self.phase, Phase::Starting | Phase::Running)
+        {
+            at = at.min(look);
+        }
         match self.phase {
             Phase::Starting => {
                 at = at.min(self.start_deadline).min(self.last_inspect + INSPECT_STARTING);
@@ -551,9 +559,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
             Phase::Running if self.kind == Some(Kind::Service) => {
                 at = at.min(self.next_sample).min(self.last_inspect + INSPECT_RUNNING);
-                if let Some(look) = self.next_crawl_check {
-                    at = at.min(look);
-                }
                 if let Some(h) = self.next_health
                     && self.checks.is_empty()
                 {
@@ -569,12 +574,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 at = at.min(self.last_inspect + INSPECT_RUN);
                 if let Some(deadline) = self.run_deadline {
                     at = at.min(deadline);
-                }
-                if self.cron().is_some() {
-                    at = at.min(self.next_sample);
-                    if let Some(look) = self.next_crawl_check {
-                        at = at.min(look);
-                    }
                 }
                 if self.is_build() {
                     at = at.min(self.next_build_poll).min(self.next_disk_check);
@@ -731,6 +730,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.running_since = Some(now);
                 self.idle = IdleTracker::new(now);
                 self.next_sample = now + Duration::from_secs(1);
+                self.next_memory_look = Some(now);
                 self.last_inspect = now;
                 // It may have been on its way still. Its command knows, and is asked at once.
                 if let Some(health) = self.health_command() {
@@ -813,7 +813,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         {
             // `hosts` and the memory limit converge in place, also while the instance runs.
             if self.started_at.is_some() {
-                limit_memory(self.ctx.runtime.cgroup_dir(&c.id).as_deref(), &d.spec);
+                hold_at(self.ctx.runtime.cgroup_dir(&c.id).as_deref(), d.spec.resources.memory_limit());
+                self.next_memory_look = Some(Instant::now());
             }
             match self.write_files(&app, &c.id) {
                 Ok(changed) => {
@@ -825,6 +826,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 Err(e) => tracing::warn!(instance = %self.id, error = %e, "cannot update the hosts file"),
             }
         }
+        // Before the exit check: the end it may cause is taken up in this step
+        // (`check_task` does not outlive the step).
+        self.mind_memory(&d, kind).await;
         match kind {
             Kind::Service => self.step_service(&d, &app).await,
             Kind::OneOff => self.step_oneoff(&d, &app).await,
@@ -905,7 +909,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.build_permit = None;
         self.build_busy = None;
         self.run_deadline = None;
-        self.next_crawl_check = None;
+        self.next_memory_look = None;
+        self.alarm = None;
         self.crawl.reset();
         self.ctx.pressure.remove(&self.id);
     }
@@ -1118,7 +1123,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Ok(pid) => {
                 let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
                 self.oom_baseline = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
-                limit_memory(cgroup.as_deref(), &d.spec);
+                // It may have changed since the container was made.
+                hold_at(cgroup.as_deref(), d.spec.resources.memory_limit());
+                self.next_memory_look = Some(Instant::now());
                 match &app.build {
                     // A build keeps its CPU limit from the first moment.
                     Some(b) => {
@@ -1237,6 +1244,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.last_inspect = Instant::now();
         match self.ctx.runtime.inspect(&id).await {
             Ok(Some(w)) => match w.task.map(|t| t.status) {
+                // A sandbox that was killed says 128.
+                Some(TaskStatus::Stopped { .. }) if self.out_of_memory => Some(Some(KILLED)),
                 Some(TaskStatus::Stopped { exit_code }) => Some(Some(exit_code)),
                 Some(_) => None,
                 None => Some(None),
@@ -1256,8 +1265,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// counter of the cgroup is read before the task (and with it the
     /// cgroup) is deleted.
     async fn record_exit(&mut self, code: Option<u32>) -> Option<LastExit> {
-        // Ended by the crawl rule, or killed by the kernel.
-        let mut oom = std::mem::take(&mut self.crawl_oom);
+        // Ended by the agent for it, or killed by the kernel.
+        let mut oom = std::mem::take(&mut self.out_of_memory);
         if let Some(c) = &self.container {
             oom |= self
                 .ctx
@@ -1433,11 +1442,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     /// `running`: exit detection, health checks, the idle rule.
     async fn supervise(&mut self, d: &AppDesired, app: &AppSpec) {
-        // Before the exit check: the end it may cause is taken up in this step
-        // (`check_task` does not outlive the step).
-        if self.crawling() {
-            self.end_crawling().await;
-        }
         if self.inspect_due(INSPECT_RUNNING)
             && let Some(code) = self.task_exit().await
         {
@@ -1547,12 +1551,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Some(c) = &self.container
             && let Some(usage) = self.ctx.runtime.cgroup_dir(&c.id).as_deref().and_then(crate::metrics::cgroup_usage)
         {
-            // What it takes above its limit for a moment is nobody's number.
+            // What it has of files above its limit is nobody's number.
             let limit = d.spec.resources.memory_limit();
             self.memory_bytes = usage.memory_bytes.min(limit);
             self.persisted.memory_bytes = self.memory_bytes;
             if crawl::near(usage.memory_bytes, limit) {
-                self.next_crawl_check.get_or_insert(now);
+                self.next_memory_look.get_or_insert(now);
             }
             if let Some((at, before)) = self.last_cpu {
                 let wall = now.duration_since(at).as_micros().max(1) as u64;
@@ -1629,43 +1633,69 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         app.restart == Restart::OnFailure && ended.is_some_and(|hash| run_hash_matches(hash, &d.spec))
     }
 
-    /// The crawl rule ([`crawl`]), when a look is due: `true` when the task
-    /// is out of memory without the kernel's kill.
-    fn crawling(&mut self) -> bool {
+    /// Looks at the memory of the task when that is due, and ends one that is
+    /// out of memory without the kernel's word ([`crawl`]).
+    async fn mind_memory(&mut self, d: &AppDesired, kind: Kind) {
         let now = Instant::now();
-        if self.next_crawl_check.is_none_or(|at| at > now) {
-            return false;
+        if self.next_memory_look.is_none_or(|at| at > now) {
+            return;
         }
-        let dir = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id));
-        let look = dir.as_deref().and_then(crate::cgroup::memory_stall);
-        if look.as_ref().is_some_and(|look| self.crawl.stood_still(now, look))
-            && dir.as_deref().is_some_and(crate::cgroup::waits_for_disk)
-        {
-            self.crawl.reset();
+        self.next_memory_look = None;
+        let Some(dir) = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id)) else { return };
+        let limit = d.spec.resources.memory_limit();
+        let is_near = |look: &Option<MemoryLook>| look.as_ref().is_some_and(|look| crawl::near(look.current, limit));
+        let mut look = memory_look(&dir);
+        if !is_near(&look) && self.alarm.is_none() {
+            // Back to the usual samples, unless the kernel tells before the next one. What it took just now it does not tell.
+            self.alarm = self.ctx.alarms.set(&dir, &self.held_back);
+            look = memory_look(&dir);
         }
-        // Below 90 % again: back to the usual samples.
-        self.next_crawl_check = look.as_ref().filter(|m| crawl::near_limit(m)).map(|_| now + crawl::CHECK_EVERY);
-        self.crawl.observe(now, look)
+        self.next_memory_look = if is_near(&look) {
+            Some(now + crawl::CHECK_EVERY)
+        } else {
+            if look.is_some() {
+                // More room than usual is there for as long as it is used.
+                set_room(&dir, limit, ROOM_FOR_FILES);
+            }
+            // A service has samples, and those ask for the next one.
+            (kind != Kind::Service).then_some(now + self.ctx.sample_interval)
+        };
+        match self.crawl.observe(now, look, limit) {
+            Some(Finds::NeedsRoom) => self.give_room(&dir, limit),
+            Some(Finds::Above) => self.end_out_of_memory("it keeps more than its limit").await,
+            // One that runs once may take its time, and a build has limits of its own.
+            Some(Finds::Crawls) if kind == Kind::OneOff => {}
+            Some(Finds::Crawls) => {
+                self.end_out_of_memory("at its limit for 10 s, and waiting for memory at least half of that").await;
+            }
+            None => {}
+        }
     }
 
-    /// Out of memory by the crawl rule: every process ended at once, the
-    /// exit then recorded as an OOM and handled by the usual rules.
-    async fn end_crawling(&mut self) {
+    /// It reads the files that it uses again and again: more room for them, when the server has it.
+    fn give_room(&mut self, dir: &Path, limit: u64) {
+        let has = room(dir, limit);
+        let Some(more) = crawl::more_room(has, crate::metrics::mem_available()) else { return };
+        tracing::info!(instance = %self.id, mib = more >> 20, "app instance needs more room for its files above its limit");
+        set_room(dir, limit, more);
+        self.crawl.has_more_room(more - has);
+    }
+
+    /// Every process is ended at once, and the exit then recorded as an OOM and
+    /// handled by the usual rules.
+    async fn end_out_of_memory(&mut self, why: &str) {
         let Some(c) = self.container.clone() else { return };
-        tracing::warn!(
-            instance = %self.id,
-            "app instance is out of memory: at its limit for 10 s and waiting for memory at least half of that; ending it"
-        );
+        tracing::warn!(instance = %self.id, "app instance is out of memory: {why}; ending it");
         self.crawl.reset();
         match self.ctx.runtime.end_now(&c.id).await {
             Ok(()) => {
-                self.crawl_oom = true;
-                self.next_crawl_check = None;
+                self.out_of_memory = true;
+                self.next_memory_look = None;
                 self.check_task = true;
             }
             Err(e) => {
                 tracing::warn!(instance = %self.id, error = %e, "cannot end the instance that is out of memory");
-                self.next_crawl_check = Some(Instant::now() + crawl::CHECK_EVERY);
+                self.next_memory_look = Some(Instant::now() + crawl::CHECK_EVERY);
             }
         }
     }
@@ -1967,22 +1997,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 let elapsed = Duration::try_from(now - started.or(self.started_at).unwrap_or(now)).unwrap_or_default();
                 self.run_deadline = Some(Instant::now() + secs(cron.timeout_s).saturating_sub(elapsed));
-            }
-            if self.next_crawl_check.is_none() && self.next_sample <= Instant::now() {
-                // A run's memory, as a service's sample: near its limit it is looked at closely.
-                self.next_sample = Instant::now() + self.ctx.sample_interval;
-                let dir = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id));
-                if dir
-                    .as_deref()
-                    .and_then(crate::cgroup::memory_current)
-                    .is_some_and(|current| crawl::near(current, d.spec.resources.memory_limit()))
-                {
-                    self.next_crawl_check = Some(Instant::now());
-                }
-            }
-            // Its end, if any, is taken up just below, in this step.
-            if self.crawling() {
-                self.end_crawling().await;
             }
             if self.inspect_due(INSPECT_RUN)
                 && let Some(code) = self.task_exit().await

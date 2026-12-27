@@ -54,6 +54,7 @@ use self::addresses::{Addresses, NoAddress};
 use self::ahead::Ahead;
 use self::identity::{CertificateIssuer, Identities};
 use self::operations::OperationLog;
+use crate::app::alarm::Alarms;
 use crate::app::container::{Stack, Volume};
 use crate::app::disks::{self, Job, Jobs};
 use crate::app::instance::{self as app_instance, AppContext, Clock};
@@ -488,6 +489,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             budget: budget.clone(),
             storage: services.storage.clone(),
             volume_locks: Default::default(),
+            alarms: Alarms::start(),
         });
         let (acks_tx, acks_rx) = mpsc::unbounded_channel();
         let pg_ctx = Arc::new(PgContext {
