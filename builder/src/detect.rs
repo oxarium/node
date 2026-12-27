@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::choice::Unclear;
 use crate::paths::Checkout;
-use crate::{go, javascript, php, python, rust};
+use crate::{go, javascript, php, port, python, rust};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builder {
@@ -83,8 +83,11 @@ pub struct Found {
     pub keep: Option<&'static str>,
     /// What its scripts do to the tables of its database, before each release.
     pub release: Option<String>,
-    /// Nobody says that it starts so: a file of a usual name is there, as a package for others has it too.
+    /// Nobody says that it runs by itself: there is no more than what a package for others has too, such as a file of a
+    /// usual name, or a build.
     pub guessed: bool,
+    /// Its own Dockerfile names no port.
+    pub silent: bool,
     /// More that the builder's Dockerfile asks for.
     pub args: Vec<(&'static str, String)>,
 }
@@ -101,6 +104,7 @@ impl Found {
             keep: None,
             release: None,
             guessed: false,
+            silent: false,
             args: Vec::new(),
         }
     }
@@ -126,7 +130,8 @@ pub fn text(checkout: &Checkout, dir: &Path, names: &[&str]) -> Option<String> {
 pub fn detect(checkout: &Checkout, dir: &Path) -> Result<Option<Found>, Unclear> {
     let has = |name: &str| checkout.has_file(dir, name);
     if has("Dockerfile") {
-        return Ok(Some(Found::new(Builder::Dockerfile)));
+        let silent = text(checkout, dir, &["Dockerfile"]).is_some_and(|own| port::is_silent(&own));
+        return Ok(Some(Found { silent, ..Found::new(Builder::Dockerfile) }));
     }
     // Before package.json: PHP projects build their styles with it.
     if let Some(folder) = php::served(checkout, dir) {
