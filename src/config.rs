@@ -71,6 +71,9 @@ pub struct Config {
     pub advertise_address: Option<IpAddr>,
     pub labels: BTreeMap<String, String>,
     pub resync_interval: Duration,
+    /// So long nobody may know whether a database or one of the platform's containers runs that ran at the last look.
+    /// Then it starts again. (Shorter only for tests.)
+    pub unknown_for: Duration,
     pub max_log_bytes: u64,
     /// Age at which a log chunk is closed (contract: 60 s; shorter only
     /// for tests).
@@ -135,6 +138,7 @@ impl Default for Config {
             advertise_address: None,
             labels: BTreeMap::new(),
             resync_interval: Duration::from_secs(10),
+            unknown_for: Duration::from_secs(60),
             max_log_bytes: 16 * 1024 * 1024,
             build_dir: PathBuf::from("/var/lib/oxarium-node/builds"),
             max_builds: 2,

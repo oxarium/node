@@ -16,7 +16,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cluster::Cluster;
 use common::{FakeNetwork, FakeRuntime, eventually};
@@ -690,7 +690,7 @@ async fn a_database_stays_in_the_rules_until_it_is_gone() {
 async fn a_workload_goes_on_while_nobody_knows_whether_it_runs() {
     let tmp = tempfile::tempdir().unwrap();
     let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
-    let config = node_config(&tmp.path().join("n"));
+    let config = Config { unknown_for: Duration::from_secs(5), ..node_config(&tmp.path().join("n")) };
     let node = join_node(&cp, &config).await;
     let runtime = Arc::new(FakeRuntime::default());
     let network = Arc::new(FakeNetwork::default());
@@ -713,6 +713,17 @@ async fn a_workload_goes_on_while_nobody_knows_whether_it_runs() {
     runtime.crash(&container, 137);
     runtime.nobody_knows(false);
     eventually("it starts again", WAIT, || runtime.container(id).filter(|(_, c)| c.starts == 2)).await;
+    eventually("it runs again", WAIT, || runs().filter(|i| i["restarts"] == 1)).await;
+
+    // One of which nobody hears anything for too long starts again as well, and not before.
+    let silent = Instant::now();
+    runtime.nobody_knows(true);
+    let starts = || runtime.container(id).map(|(_, c)| c.starts);
+    eventually("it starts once more", WAIT, || starts().filter(|starts| *starts > 2)).await;
+    assert!(silent.elapsed() >= config.unknown_for, "after {:?}", silent.elapsed());
+    // That one has as long as the one before.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(starts(), Some(3));
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
@@ -859,34 +870,46 @@ async fn a_copy_goes_on_with_its_backup_under_the_next_agent() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
-/// The same for a database, whose server does not answer either at such a moment.
+/// The same for a database. As long as its server answers it goes on, however long nobody knows; and when that says
+/// nothing either, it starts again after a while.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs root"]
+#[ignore = "needs root and PostgreSQL 18 (OXA_TEST_PG_BIN)"]
 #[allow(clippy::unwrap_used)]
 async fn a_database_goes_on_while_nobody_knows_whether_it_runs() {
     let tmp = tempfile::tempdir().unwrap();
-    let (cp, config, node, id, _) = node_with_copy(tmp.path(), json!({ "mode": "new" })).await;
+    let (cp, config, node, id, volume) = node_with_copy(tmp.path(), json!({ "mode": "new" })).await;
+    let config = Config { unknown_for: Duration::from_secs(4), ..config };
     let runtime = Arc::new(FakeRuntime::default());
     let network = Arc::new(FakeNetwork::default());
     let first = start_mortal_agent(&config, &runtime, &network);
     let started = || runtime.container(id).filter(|(_, c)| c.first_start.is_some());
-    let (container, _) = eventually("its container runs", COPY_WAIT, started).await;
+    eventually("its container runs", COPY_WAIT, started).await;
     first.shutdown_background();
 
-    // The next agent takes it for a database that runs. There is no server in it that could answer.
+    // The next agent takes it for a database that runs.
+    let server = CopyServer::start(tmp.path(), &volume);
     let agent = start_agent(&config, &runtime, &network);
     let runs = || reported_instance(&cp, &node, id).filter(|i| i["state"] == "running");
     let before = eventually("the next agent has it", COPY_WAIT, runs).await["restarts"].clone();
-    runtime.nobody_knows(true);
-    runtime.crash("another", 0);
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // The end of another one of the node makes the agent look.
+    let nobody_knows = |unknown| {
+        runtime.nobody_knows(unknown);
+        runtime.crash("another", 0);
+    };
+    nobody_knows(true);
+    tokio::time::sleep(config.unknown_for * 3).await;
     assert_eq!(runs().map(|i| i["restarts"].clone()), Some(before.clone()));
     assert_eq!(runtime.container(id).map(|(_, c)| c.starts), Some(1));
 
-    runtime.crash(&container, 1);
-    runtime.nobody_knows(false);
+    nobody_knows(false);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    drop(server);
+    let silent = Instant::now();
+    nobody_knows(true);
     let restarts = || reported_instance(&cp, &node, id).map(|i| i["restarts"].clone()).filter(|now| *now != before);
     eventually("its end is counted", COPY_WAIT, restarts).await;
+    assert!(silent.elapsed() >= config.unknown_for, "after {:?}", silent.elapsed());
+    eventually("it starts again", COPY_WAIT, || runtime.container(id).filter(|(_, c)| c.starts > 1)).await;
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 

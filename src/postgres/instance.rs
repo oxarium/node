@@ -119,6 +119,8 @@ pub struct PgContext<R, N> {
     /// How often a paid (PITR) database ships the WAL it is writing
     /// ([`walg::wal_tail_push`]); `None` turns it off.
     pub wal_tail: Option<Duration>,
+    /// See [`crate::config::Config::unknown_for`].
+    pub unknown_for: Duration,
     /// Puts a backup download's dump to its presigned URL.
     pub uploader: Arc<crate::logs::upload::Uploader>,
     /// New clusters initialising at once on this node (`initdb` and the
@@ -475,6 +477,8 @@ struct Actor<R, N> {
     sleep_soon: bool,
     files_dirty: bool,
     check_task: bool,
+    /// Since then nobody knows whether the task runs, and the server has not answered either.
+    unknown_since: Option<Instant>,
     /// Held while a new cluster initialises.
     init_permit: Option<OwnedSemaphorePermit>,
     /// The node's background turn, held by a restore verification from its
@@ -626,6 +630,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         sleep_soon: false,
         files_dirty: true,
         check_task: false,
+        unknown_since: None,
         init_permit: None,
         verify_permit: None,
         last_cpu: None,
@@ -1360,6 +1365,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // A limit still lifted for the previous task is written back first.
         self.boost = None;
         self.last_cpu = None;
+        self.unknown_since = None;
         self.persisted.report.cpu_millis = None;
         if let Err(e) = self.write_files(d, false) {
             self.fail(e);
@@ -2032,10 +2038,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return;
         }
         let Some(c) = self.container.clone() else { return };
-        let running = self.task_running(&c.id).await;
-        // Nobody knows: asked again a second later. A database that is only slow goes on.
-        self.check_task |= running.is_none();
-        if running == Some(false) {
+        let ended = match self.task_running(&c.id).await {
+            Some(running) => {
+                self.unknown_since = None;
+                !running
+            }
+            // Nobody knows: asked again a second later. A database that is only slow goes on.
+            None => {
+                self.check_task = true;
+                self.silent_for_long().await
+            }
+        };
+        if ended {
             let killed = self.count_oom_kills(&c.id);
             let kind = if killed { "oom_killed" } else { self.exit_kind(&c.id).await };
             let reason = self.exit_reason(&c.id).await;
@@ -2045,6 +2059,23 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.save().await;
             self.started_at = None;
             self.fail(format!("{reason}; restarting"));
+        }
+    }
+
+    /// Nobody knows whether the task runs. It counts as ended when that has lasted long enough and its server has said
+    /// nothing meanwhile, nor does so now.
+    async fn silent_for_long(&mut self) -> bool {
+        if self.unknown_since.get_or_insert_with(Instant::now).elapsed() < self.ctx.unknown_for {
+            return false;
+        }
+        self.unknown_since = None;
+        match self.connect(sql::ADMIN_DB).await {
+            Ok(conn) => {
+                conn.close().await;
+                false
+            }
+            // Also one that is still starting, or has no place for one more, says so itself.
+            Err(e) => e.code().is_none(),
         }
     }
 
@@ -2096,6 +2127,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.detect_exit().await;
             return;
         };
+        self.unknown_since = None;
         let col = |i: usize| row.get(i).cloned().flatten();
         let num = |i: usize| col(i).and_then(|v| v.parse::<i64>().ok());
         let clients = num(0).unwrap_or(0).max(0) as u32;

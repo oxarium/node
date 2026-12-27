@@ -94,8 +94,6 @@ const LOG_CAP_INTERVAL: Duration = Duration::from_secs(60);
 /// serve: the new one has to listen first, and the control plane hears of it while its
 /// connections through the old one still last.
 const HANDOVER: Duration = Duration::from_secs(1);
-/// So long nobody may know whether a workload runs that ran at the last look; then it starts again.
-const UNKNOWN_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -106,6 +104,8 @@ pub struct Settings {
     pub instance_dns: Vec<Ipv4Addr>,
     pub max_log_bytes: u64,
     pub resync_interval: Duration,
+    /// See [`crate::config::Config::unknown_for`].
+    pub unknown_for: Duration,
     /// Static `/etc/hosts` entries for instances (dev only).
     pub extra_hosts: Vec<(String, Ipv4Addr)>,
     /// Injected into workloads with an identity.
@@ -324,7 +324,7 @@ struct Tracker {
     healthy: Option<bool>,
     address: Option<Ipv4Addr>,
     running_since: Option<Instant>,
-    /// Since then nobody knows whether it still runs ([`UNKNOWN_FOR`]).
+    /// Since then nobody knows whether it still runs ([`Settings::unknown_for`]).
     unknown_since: Option<Instant>,
     /// When the older generation that still runs is told to stop.
     retire_at: Option<Instant>,
@@ -381,9 +381,9 @@ impl Tracker {
         self.retry_at.is_some_and(|at| at > Instant::now())
     }
 
-    /// Nobody knows whether it runs: whether it counts as running for now.
-    fn may_still_run(&mut self) -> bool {
-        self.running_since.is_some() && self.unknown_since.get_or_insert_with(Instant::now).elapsed() < UNKNOWN_FOR
+    /// Nobody knows whether it runs: whether it counts as running for now, which it does `so_long`.
+    fn may_still_run(&mut self, so_long: Duration) -> bool {
+        self.running_since.is_some() && self.unknown_since.get_or_insert_with(Instant::now).elapsed() < so_long
     }
 
     fn report(&self, id: &str) -> InstanceReport {
@@ -519,6 +519,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             budget,
             backup_limits: settings.backup_limits,
             wal_tail: settings.wal_tail,
+            unknown_for: settings.unknown_for,
             uploader: Arc::new(crate::logs::upload::Uploader::new(settings.insecure_upload_hosts.clone())),
             init_slots: Arc::new(Semaphore::new(4)),
             pressure,
@@ -1000,7 +1001,9 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         match current {
             Some(c) if c.is_running() => self.converge_running(d, &c),
             // As it was at the last look, until there is another.
-            Some(c) if c.runs().is_none() && self.trackers.get_mut(&d.id).is_some_and(Tracker::may_still_run) => {}
+            Some(c)
+                if c.runs().is_none()
+                    && self.trackers.get_mut(&d.id).is_some_and(|t| t.may_still_run(self.settings.unknown_for)) => {}
             Some(c) => self.converge_not_running(d, &c).await,
             None => self.converge_absent(d).await,
         }
@@ -1100,6 +1103,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         t.address = c.address;
         t.healthy = None;
         t.running_since = None;
+        t.unknown_since = None;
         if t.health.next_at.is_some() || t.health.in_flight {
             t.health = Health { epoch: t.health.epoch.wrapping_add(1), ..Health::default() };
         }
