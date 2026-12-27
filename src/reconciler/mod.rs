@@ -39,7 +39,7 @@ pub mod support;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -466,7 +466,9 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         let (exits_tx, exits_rx) = watch::channel(0u64);
         let pg_changed = Arc::new(Notify::new());
         let puller = Arc::new(Puller::new(runtime.clone()));
-        let pressure = Pressure::new(settings.wake_memory_reserve_bytes);
+        // The cgroup that those of all containers are in.
+        let all = runtime.cgroup_dir("all").and_then(|one| one.parent().map(Path::to_owned));
+        let pressure = Pressure::new(settings.wake_memory_reserve_bytes).within(all);
         // One background-work budget for the node (#38).
         let budget = crate::budget::Budget::system();
         let app_ctx = Arc::new(AppContext {
@@ -570,6 +572,14 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             acks_tx,
             acks_rx,
         })
+    }
+
+    pub fn pressure(&self) -> Pressure {
+        self.app_ctx.pressure.clone()
+    }
+
+    pub fn alarms(&self) -> Alarms {
+        self.app_ctx.alarms.clone()
     }
 
     /// The handle through which the reporter confirms accepted reports.

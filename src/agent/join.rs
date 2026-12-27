@@ -108,7 +108,7 @@ pub async fn join(config: &Config, args: JoinArgs) -> Result<NodeRecord, AgentEr
         agent_version: crate::AGENT_VERSION.to_owned(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
-        capacity: crate::metrics::capacity(&config.disk_path),
+        capacity: crate::metrics::capacity(&config.disk_path, config.server_reserve_bytes),
         labels: config.labels.clone(),
         advertise_address: advertise.to_string(),
         wireguard: WireguardJoin { public_key: wg.public_base64(), listen_port: config.wireguard_listen_port },
