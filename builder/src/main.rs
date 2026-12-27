@@ -19,6 +19,7 @@
 mod address;
 mod artifact;
 mod buildkit;
+mod choice;
 mod command;
 mod config;
 mod detect;
@@ -177,6 +178,7 @@ impl Reporter {
         self.update(|status| {
             status.failure = Some(fail.failure);
             status.failure_detail = Some(detail);
+            status.choice = fail.choice.clone();
             for service in &mut status.services {
                 if service.state == "building" {
                     service.state = "failed";
@@ -402,6 +404,7 @@ impl Build<'_> {
                     state: "pending",
                     builder: Some(plan.builder.as_str()),
                     framework: plan.framework,
+                    root: plan.root.clone(),
                     needs: plan.needs.clone(),
                     runtime: Some(plan.builder.runtime()),
                     digest: None,
