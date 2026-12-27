@@ -14,7 +14,7 @@ use oxarium_node::identity::WireguardKey;
 use oxarium_node::network::NetworkDriver;
 use oxarium_node::network::host::HostNetwork;
 use oxarium_node::runtime::RuntimeDriver;
-use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
+use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig, Tmp};
 use oxarium_node::state::StateDir;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -109,6 +109,7 @@ pub fn containerd(config: &Config) -> Containerd {
             registry_hosts_dir: None,
             direct_runc: None,
             program: setting("OXA_TEST_PROGRAM", "/usr/local/bin/oxarium-node"),
+            tmp: Some(Tmp::below(&config.state_dir)),
         }),
         "containerd",
     )

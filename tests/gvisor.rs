@@ -16,7 +16,9 @@
 //! - a health command that runsc starts for the agent sees and says the same as
 //!   one that containerd starts, and nothing stays of it;
 //! - a build has a workspace of its own, on the disk and with a limit, that keeps
-//!   what the layers of an image need.
+//!   what the layers of an image need;
+//! - what an app puts into `/tmp` lies on the disk, ends where the agent says,
+//!   and is gone at the next start.
 //!
 //! And what the agent asks of this containerd: all containers are listed,
 //! however long their specs are together.
@@ -35,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use oxarium_node::app::crawl::Crawl;
 use oxarium_node::cgroup::{hold_at, memory_stall, oom_group, processes};
-use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
+use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig, Tmp};
 use oxarium_node::runtime::{
     BindMount, BuilderProfile, CreateRequest, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
@@ -120,9 +122,13 @@ fn shims() -> PathBuf {
 
 /// The runtime as an agent has it. It finds runsc and the shims in `programs`.
 fn runtime(dir: &Path, programs: Vec<PathBuf>) -> Containerd {
+    ok(Containerd::new(config(dir, programs)), "containerd")
+}
+
+fn config(dir: &Path, programs: Vec<PathBuf>) -> ContainerdConfig {
     let socket =
         std::env::var("OXA_TEST_CONTAINERD_SOCKET").unwrap_or_else(|_| "/run/containerd/containerd.sock".into());
-    let config = ContainerdConfig {
+    ContainerdConfig {
         socket: socket.into(),
         namespace: "oxarium-gvisor-test".into(),
         snapshotter: "overlayfs".into(),
@@ -134,8 +140,8 @@ fn runtime(dir: &Path, programs: Vec<PathBuf>) -> Containerd {
         registry_hosts_dir: None,
         direct_runc: None,
         program: "/nowhere".into(),
-    };
-    ok(Containerd::new(config), "containerd")
+        tmp: Some(Tmp { dir: dir.join("tmp"), bytes: 1024 * MIB }),
+    }
 }
 
 impl Sandbox {
@@ -228,6 +234,27 @@ impl Sandbox {
 
     async fn running(&self) -> bool {
         ok(self.runtime.inspect(&self.id).await, "inspect").is_some_and(|w| w.is_running())
+    }
+
+    /// What it has written to its output, in all its runs.
+    fn said(&self) -> String {
+        let log = self.dir.path().join(format!("logs/{}.stdout.log", self.id));
+        ok(std::fs::read_to_string(log), "its log")
+    }
+
+    /// Waits until it has said this and nothing else.
+    async fn says(&self, expected: &str) {
+        let began = Instant::now();
+        while self.said() != expected {
+            let waits = began.elapsed() < Duration::from_secs(60) && self.running().await;
+            assert!(waits || self.said() == expected, "it has said {:?} instead of {expected:?}", self.said());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The files that the sandbox keeps on the disk for its `/tmp`.
+    fn tmp_files(&self) -> std::io::Result<usize> {
+        Ok(std::fs::read_dir(self.dir.path().join("tmp").join(&self.id))?.count())
     }
 
     async fn remove(self) {
@@ -633,6 +660,129 @@ async fn a_command_that_is_not_there_is_told_at_once() {
 /// What a command sees: its user and directory, its variables, limits and rights, and an input that is at its end.
 const SEES: &str = "{ id; pwd; env | sort; ulimit -a; grep -E '^(Groups|Cap|NoNewPrivs|Seccomp)' /proc/self/status; \
                     cat; echo over; } > /told/$0";
+
+/// What is in `/tmp` at the start, then a file there that is larger than what the app may use.
+const LARGE: &str = r#"
+import os, time
+at, room = os.stat("/tmp"), os.statvfs("/tmp")
+size = room.f_blocks * room.f_frsize >> 20
+print(f"{at.st_mode & 0o7777:o} of {at.st_uid}:{at.st_gid} with {size} MiB for {os.getuid()}:", os.listdir("/tmp"), flush=True)
+part = os.urandom(1 << 20)
+with open("/tmp/large", "wb") as file:
+    for _ in range(500):
+        file.write(part)
+with open("/tmp/large", "rb") as file:
+    while read := file.read(1 << 20):
+        assert read == part
+print(os.path.getsize("/tmp/large") >> 20, "MiB", flush=True)
+time.sleep(3600)
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn what_an_app_puts_into_tmp_is_no_memory_of_it() {
+    let sandbox = Sandbox::created("tmp", &["python3", "-c", LARGE], 192 * MIB, Vec::new()).await;
+    let mut expected = String::new();
+    for round in 1..=3 {
+        sandbox.start_held().await;
+        let began = Instant::now();
+        expected.push_str("1777 of 0:0 with 1024 MiB for 65534: []\n500 MiB\n");
+        sandbox.says(&expected).await;
+        println!("tmp: 500 MiB written and read in {} ms", began.elapsed().as_millis());
+        assert_eq!(ok(sandbox.tmp_files(), "its folder"), 1);
+        if round == 2 {
+            // It has no time to put anything away.
+            ok(std::fs::write(sandbox.cgroup().join("cgroup.kill"), "1"), "cgroup.kill");
+            while sandbox.running().await {}
+            ok(sandbox.runtime.delete_task(&sandbox.id).await, "delete");
+        } else {
+            ok(sandbox.runtime.stop(&sandbox.id, Duration::from_secs(5)).await, "stop");
+        }
+        assert_eq!(ok(sandbox.tmp_files(), "its folder"), 0, "round {round}");
+    }
+    ok(sandbox.runtime.remove(&sandbox.id, Duration::from_secs(1)).await, "remove");
+    assert!(sandbox.tmp_files().is_err(), "the folder went with it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn tmp_is_full_where_the_agent_says_so() {
+    let script = "dd if=/dev/zero of=/tmp/large bs=1M count=65 2>&1 | grep -o 'No space.*'; stat -c %s /tmp/large";
+    let sandbox = Sandbox::created("full", &["true"], 128 * MIB, Vec::new()).await;
+    let mut little = config(sandbox.dir.path(), vec![shims()]);
+    little.tmp = Some(Tmp { dir: sandbox.dir.path().join("tmp"), bytes: 64 * MIB });
+    let mut request = sandbox.request.clone();
+    request.spec.command = Some(["sh", "-c", script].map(str::to_owned).to_vec());
+    ok(sandbox.runtime.remove(&sandbox.id, Duration::from_secs(1)).await, "remove");
+    ok(ok(Containerd::new(little), "containerd").create(&request).await, "create");
+    assert_eq!(sandbox.run().await, Some(TaskStatus::Stopped { exit_code: 0 }));
+    assert_eq!(sandbox.said(), format!("No space left on device\n{}\n", 64 * MIB));
+    sandbox.remove().await;
+}
+
+/// The agent before this one left `/tmp` to gVisor.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn an_app_of_an_older_agent_has_its_tmp_on_the_disk_from_its_next_start_on() {
+    let script = "df -m /tmp | tail -1 | awk '{ print ($2 == 1024) ? \"disk\" : \"memory\" }'; sleep 3600";
+    let sandbox = Sandbox::created("older", &["sh", "-c", script], 128 * MIB, Vec::new()).await;
+    ok(sandbox.runtime.remove(&sandbox.id, Duration::from_secs(1)).await, "remove");
+    let mut older = config(sandbox.dir.path(), vec![shims()]);
+    older.tmp = None;
+    let older = ok(Containerd::new(older), "containerd");
+    ok(older.create(&sandbox.request).await, "create");
+    let pid = ok(older.start(&sandbox.id).await, "start");
+    sandbox.says("memory\n").await;
+
+    let next = runtime(sandbox.dir.path(), vec![shims()]);
+    let began = Instant::now();
+    let listed = ok(next.list().await, "list");
+    println!("older: the next agent's first list took {} ms", began.elapsed().as_millis());
+    let task = listed.into_iter().find(|w| w.container_id == sandbox.id).and_then(|w| w.task);
+    assert_eq!(task.map(|task| task.pid), Some(pid), "it goes on");
+    ok(next.stop(&sandbox.id, Duration::from_secs(1)).await, "stop");
+    ok(next.start(&sandbox.id).await, "start");
+    sandbox.says("memory\ndisk\n").await;
+    // It stays so, also with an agent that knows nothing of it: that one may come back.
+    ok(next.stop(&sandbox.id, Duration::from_secs(1)).await, "stop");
+    ok(older.start(&sandbox.id).await, "start");
+    sandbox.says("memory\ndisk\ndisk\n").await;
+    sandbox.remove().await;
+}
+
+/// Needs Docker, to make the image.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd, runsc and Docker: CI runs it as root"]
+async fn an_image_with_files_in_tmp_keeps_them() {
+    let sandbox = Sandbox::created("image", &["true"], 128 * MIB, Vec::new()).await;
+    ok(sandbox.runtime.remove(&sandbox.id, Duration::from_secs(1)).await, "remove");
+    let recipe = sandbox.dir.path().join("Dockerfile");
+    ok(std::fs::write(&recipe, format!("FROM {IMAGE}\nRUN echo of the image > /tmp/file\n")), "Dockerfile");
+    let archive = sandbox.dir.path().join("image.tar");
+    let made =
+        "docker build -q -t oxa-tmp-test:1 - < $0 && docker save -o $1 oxa-tmp-test:1 && docker rmi -f oxa-tmp-test:1";
+    let made = Command::new("sh").args(["-c", made]).arg(&recipe).arg(&archive).status();
+    assert!(ok(made, "docker").success());
+    let ctr = |args: &[&str]| {
+        let mut ctr = Command::new(shims().join("ctr"));
+        ctr.args(["--address", &config(Path::new("/"), Vec::new()).socket.to_string_lossy()]);
+        assert!(ok(ctr.args(["--namespace", "oxarium-gvisor-test"]).args(args).status(), "ctr").success());
+    };
+    ctr(&["images", "import", &archive.to_string_lossy()]);
+    let mut request = sandbox.request.clone();
+    request.key = WorkloadKey::new("0193dddd-0000-7000-8003-000000000001", 1);
+    request.spec.image = ok("docker.io/library/oxa-tmp-test:1".parse(), "image reference");
+    let script = "cat /tmp/file; dd if=/dev/zero of=/tmp/large bs=1M count=300 2>/dev/null; stat -c %s /tmp/large";
+    request.spec.command = Some(["sh", "-c", script].map(str::to_owned).to_vec());
+    let own = Sandbox { id: request.key.container_id(), request, ..sandbox };
+    let _ = own.runtime.remove(&own.id, Duration::from_secs(1)).await;
+    ok(own.runtime.create(&own.request).await, "create");
+    let ended = own.run().await;
+    let said = own.said();
+    ok(own.runtime.remove(&own.id, Duration::from_secs(1)).await, "remove");
+    ctr(&["images", "rm", own.request.spec.image.as_str()]);
+    assert_eq!((ended, said), (Some(TaskStatus::Stopped { exit_code: 0 }), format!("of the image\n{}\n", 300 * MIB)));
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]

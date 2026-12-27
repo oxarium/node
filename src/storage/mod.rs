@@ -124,6 +124,11 @@ pub fn disk_reserve(total_bytes: u64) -> u64 {
     (total_bytes / 20).clamp(GIB, 10 * GIB)
 }
 
+/// How much one app may have in its `/tmp`: an eighth of the file system, so that no app fills it with that alone.
+pub fn tmp_limit(total_bytes: u64) -> u64 {
+    (total_bytes / 8).max(GIB)
+}
+
 /// Whether the databases are read-only for the disk: on below the reserve, off again from one
 /// and a half times it.
 pub fn disk_short(space: DiskSpace, was_short: bool) -> bool {
@@ -376,6 +381,12 @@ mod tests {
         assert_eq!(disk_reserve(10 * GIB), GIB, "a small disk: at least 1 GiB");
         assert_eq!(disk_reserve(100 * GIB), 5 * GIB);
         assert_eq!(disk_reserve(1 << 40), 10 * GIB, "a large disk: at most 10 GiB");
+    }
+
+    #[test]
+    fn an_app_has_an_eighth_of_the_disk_for_its_tmp() {
+        assert_eq!(tmp_limit(40 * GIB), 5 * GIB);
+        assert_eq!(tmp_limit(4 * GIB), GIB, "at least 1 GiB");
     }
 
     #[test]
