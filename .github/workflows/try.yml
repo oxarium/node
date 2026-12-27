@@ -1,4 +1,4 @@
-# When the kernel ends a program that writes a lot.
+# What an app has that lives at its memory limit, with the kernels that servers have.
 name: try
 
 on:
@@ -10,13 +10,14 @@ permissions:
 
 jobs:
   writes:
-    name: A file on ${{ matrix.system }}
+    name: At the limit on ${{ matrix.system }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        system: [ubuntu2604, ubuntu2404-hwe, debian13-backports]
+        system: [debian12, ubuntu2204, ubuntu2404, debian13]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

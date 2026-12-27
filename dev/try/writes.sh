@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# writes.py on a server of each size: writes.sh <system>. Wants the public repository oxarium/oxarium in ./front.
+# lives.py on a server with 4 GB: writes.sh <system>. Wants the public repository oxarium/oxarium in ./front.
 set -euo pipefail
 work=$RUNNER_TEMP/vm again="" system=$1
 vm=front/tests/one-server/vm.sh
@@ -44,13 +44,7 @@ case $1 in
     there 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq linux-virtual-hwe-24.04 >/dev/null'
     off ;;
 esac
-for memory in 1024 2048 4096 8192; do
-  boot $memory
-  there 'uname -r; sudo sysctl vm.dirty_ratio vm.dirty_background_ratio; sudo cat /sys/kernel/mm/lru_gen/enabled' || true
-  there 'sudo python3 - 5' < dev/try/writes.py
-  # The same with the kernel's older page lists.
-  if there 'echo n | sudo tee /sys/kernel/mm/lru_gen/enabled'; then
-    there 'sudo python3 - 5 today' < dev/try/writes.py
-  fi
-  off
-done
+boot 4096
+there 'uname -r; nproc; sudo cat /sys/kernel/mm/lru_gen/enabled' || true
+there 'sudo python3 - 6' < dev/try/lives.py
+off
