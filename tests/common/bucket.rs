@@ -9,6 +9,7 @@ use std::fmt::{Display, Write as _};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -78,6 +79,8 @@ pub struct Shop {
     /// Methods and paths, one for each request.
     pub asked: Mutex<Vec<String>>,
     pub without_ranges: bool,
+    /// See [`holds`](Self::holds).
+    pub held: Mutex<Option<(Method, usize)>>,
 }
 
 type Answer = Response<BoxBody<Bytes, io::Error>>;
@@ -188,6 +191,9 @@ impl Shop {
         let Ok(body) = body.collect().await else { return Ok(refusal(400, "IncompleteBody")) };
         let request = Request::from_parts(parts, body.to_bytes());
         lock(&self.asked).push(format!("{} {}", request.method(), request.uri().path()));
+        while self.is_held(&request) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let fault = lock(&self.faults).pop_front();
         Ok(match fault {
             Some(Fault::Says(status, code)) => refusal(status, code),
@@ -228,6 +234,31 @@ impl Shop {
     pub fn goes_wrong(&self, faults: &[Fault]) {
         lock(&self.faults).extend(faults);
         lock(&self.asked).clear();
+    }
+
+    /// The next `first` requests with this method for packs are answered, and those after them wait until
+    /// it [goes on](Self::goes_on): so whoever sends them is on its way for as long as a test looks at it.
+    pub fn holds(&self, method: Method, first: usize) {
+        *lock(&self.held) = Some((method, first));
+    }
+
+    pub fn goes_on(&self) {
+        *lock(&self.held) = None;
+    }
+
+    fn is_held(&self, request: &Request<Bytes>) -> bool {
+        let mut held = lock(&self.held);
+        let is_meant = |method: &Method| request.method() == method && request.uri().path().contains("/packs/");
+        match &mut *held {
+            Some((method, left)) if is_meant(method) => match left.checked_sub(1) {
+                Some(rest) => {
+                    *left = rest;
+                    false
+                }
+                None => true,
+            },
+            _ => false,
+        }
     }
 
     pub fn asked(&self) -> usize {
