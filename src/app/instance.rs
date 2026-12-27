@@ -268,6 +268,8 @@ struct Actor<R, N> {
     crash_latched: Option<String>,
     /// The next start is a restart after a failure.
     restart_pending: bool,
+    /// What went wrong the last time: its message while it is started once more.
+    failed_with: Option<String>,
     /// The task was started by a wake and is not ready yet. It is reported
     /// as `sleeping` until it is: to the control plane and the routers
     /// `sleeping` means "call the wake API, then send the request", which
@@ -433,6 +435,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         crash,
         crash_latched: None,
         restart_pending: false,
+        failed_with: None,
         waking: false,
         setup_backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(60)),
         pull_backoff: Backoff::new(PULL_BACKOFF_MIN, PULL_BACKOFF_MAX),
@@ -1182,7 +1185,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 (self.answer, self.unwell) = (None, None);
                 self.healthy = None;
                 self.waking = wake;
-                self.set(Phase::Starting, None);
+                let failed_with = self.failed_with.take().filter(|_| restarted);
+                self.set(Phase::Starting, failed_with);
                 tracing::info!(instance = %self.id, container = %c.id, pid, wake, "app instance started");
                 self.ctx.logs.system(&self.id, if wake { "woke" } else { "started" });
                 if restarted || told || ended {
@@ -1772,6 +1776,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         } else {
             tracing::warn!(instance = %self.id, error = %what, restart_s = wait, "app instance failed; restarting with backoff");
             self.set(Phase::Restarting, Some(format!("{what}; restarting in {wait}s")));
+            self.failed_with = Some(what);
         }
         self.save().await;
     }

@@ -943,7 +943,7 @@ async fn failed_health_checks_and_start_timeouts_restart_the_instance() {
     assert_eq!(view(&s).phase, Phase::Starting);
     healthy.store(true, Ordering::SeqCst);
     let v = running(&s).await;
-    assert_eq!((v.restarts, v.healthy), (1, Some(true)));
+    assert_eq!((v.restarts, v.healthy, v.message), (1, Some(true), None));
 
     // Not ready within `start_timeout_s` (the port accepts, nothing
     // answers): a failure like a crash.
@@ -955,11 +955,12 @@ async fn failed_health_checks_and_start_timeouts_restart_the_instance() {
     );
     let s = w.start(OTHER, LOCAL, 1, &slow);
     let v = until(&s, "start timeout", |v| v.phase == Phase::Restarting).await;
-    let said = format!(
-        "start_timeout: not ready within 1s: GET /healthz on port {port}: no response within 1s; restarting in 1s"
-    );
-    assert_eq!(v.message, Some(said));
+    let why = format!("start_timeout: not ready within 1s: GET /healthz on port {port}: no response within 1s");
+    assert_eq!(v.message, Some(format!("{why}; restarting in 1s")));
     assert!(w.runtime.stops().iter().any(|c| c.contains(OTHER)), "the task that never got ready is stopped");
+    // Why it is started once more, while it is.
+    let v = until(&s, "the next try", |v| v.phase == Phase::Starting).await;
+    assert_eq!((v.state, v.message), (InstanceState::Starting, Some(why)));
 }
 
 /// A service whose file says that a command tells how it is.
