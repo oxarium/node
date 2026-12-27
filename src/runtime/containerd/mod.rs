@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use prost::Message;
@@ -136,6 +137,8 @@ pub struct Containerd {
     exit_codes: ExitCodes,
     /// Runs health commands in gVisor sandboxes. `None`: it is not there, and containerd runs them all.
     runsc: Option<Arc<Runsc>>,
+    /// Whether what was there before the agent has its place ([`Containerd::place`]).
+    placed: AtomicBool,
 }
 
 fn status(e: tonic::Status) -> RuntimeError {
@@ -275,6 +278,7 @@ impl Containerd {
             starts: Default::default(),
             exit_codes: Default::default(),
             runsc: runsc.map(Arc::new),
+            placed: Default::default(),
         })
     }
 
@@ -523,7 +527,7 @@ impl Containerd {
             .and_then(|c| c.spec.as_ref())
             .map(|spec| spec.value.clone());
         let rules =
-            container.as_ref().and_then(|c| c.spec.as_ref()).map(|s| OomRules::of(&s.value)).unwrap_or_default();
+            container.as_ref().and_then(|c| c.spec.as_ref()).map(|s| OomRules::of(kind, &s.value)).unwrap_or_default();
         Ok((container.and_then(|c| c.runtime).map(|r| r.name), kind, direct_spec, rules))
     }
 
@@ -576,6 +580,44 @@ impl Containerd {
     fn hold_to_spec(&self, container_id: &str, rules: OomRules) {
         if let Some(dir) = self.own_cgroup(container_id) {
             hold_oom_rules(container_id.to_owned(), dir, rules);
+        }
+    }
+
+    /// Gives what was there before the agent its place in the order in which the kernel ends things: the processes that
+    /// run, and the spec for the next start. The agent that started them may have had other rules, or ended too early.
+    async fn place(&self, found: Vec<Found>) {
+        let running = found.iter().filter_map(|one| Some((one.score_adj, self.own_cgroup(&one.id)?)));
+        let mut wrong: Vec<(i32, PathBuf)> = running.filter(|(score, dir)| is_misplaced(dir, *score)).collect();
+        let count = wrong.len();
+        if count > 0 {
+            let set = match &self.helpers {
+                Some(runner) => runner.set_oom_score_adj(&wrong).await,
+                None => Err(RuntimeError::Unavailable("there is no runc".into())),
+            };
+            wrong.retain(|(score, dir)| is_misplaced(dir, *score));
+            match set {
+                Ok(()) if wrong.is_empty() => {
+                    tracing::info!(containers = count, "containers from before the agent have today's oom_score_adj");
+                }
+                set => {
+                    let error = set.err();
+                    tracing::warn!(
+                        containers = wrong.len(),
+                        ?error,
+                        "these get today's oom_score_adj at their next start"
+                    );
+                }
+            }
+        }
+        for Found { id, spec, .. } in found {
+            let Some(spec) = spec else { continue };
+            let update = containers::UpdateContainerRequest {
+                container: Some(containers::Container { id: id.clone(), spec: Some(spec), ..Default::default() }),
+                update_mask: Some(prost_types::FieldMask { paths: vec!["spec".to_owned()] }),
+            };
+            if let Err(e) = with_timeout(CALL_TIMEOUT, self.containers().update(update)).await {
+                tracing::warn!(container = %id, error = %e, "cannot change the oom_score_adj of its next start");
+            }
         }
     }
 
@@ -975,18 +1017,24 @@ impl RuntimeDriver for Containerd {
     }
 
     async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
+        let first = !self.placed.load(Ordering::Relaxed);
         // One container in a message, and only what is used of it is held: each brings its whole spec, and
         // containerd sends no answer of more than 16 MiB.
         let listed = async {
             let request = containers::ListContainersRequest { filters: vec![] };
             let mut stream = self.containers().list_stream(request).await?.into_inner();
-            let mut ours = Vec::new();
+            let (mut ours, mut found) = (Vec::new(), Vec::new());
             while let Some(message) = stream.message().await? {
-                ours.extend(message.container.as_ref().and_then(observed));
+                let Some(container) = message.container else { continue };
+                let Some(workload) = observed(&container) else { continue };
+                if first {
+                    found.extend(Found::of(workload.kind, container));
+                }
+                ours.push(workload);
             }
-            Ok(ours)
+            Ok((ours, found))
         };
-        let mut listed = with_timeout(CALL_TIMEOUT, listed).await?;
+        let (mut listed, found) = with_timeout(CALL_TIMEOUT, listed).await?;
         let processes =
             with_timeout(CALL_TIMEOUT, self.tasks().list(tasks::ListTasksRequest { filter: String::new() }))
                 .await?
@@ -999,6 +1047,10 @@ impl RuntimeDriver for Containerd {
         }
         for w in &mut listed {
             w.task = by_id.get(w.container_id.as_str()).cloned();
+        }
+        if first {
+            self.place(found).await;
+            self.placed.store(true, Ordering::Relaxed);
         }
         Ok(listed)
     }
@@ -1522,10 +1574,10 @@ impl RuntimeDriver for Containerd {
     }
 }
 
-/// What a container's spec says the kernel is to do with its task at an OOM.
+/// What the kernel is to do with a container's task at an OOM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct OomRules {
-    /// `process.oomScoreAdj`.
+    /// Its place in the order of [`spec::oom_score_adj`].
     score_adj: Option<i32>,
     /// `linux.resources.unified["memory.oom.group"]` = "1".
     group: bool,
@@ -1536,6 +1588,7 @@ struct OomRules {
 #[serde(default)]
 struct OomSpec {
     process: OomProcess,
+    mounts: Vec<OomMount>,
     linux: OomLinux,
 }
 
@@ -1548,8 +1601,21 @@ struct OomProcess {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
+struct OomMount {
+    destination: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct OomLinux {
+    namespaces: Vec<OomNamespace>,
     resources: OomResources,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OomNamespace {
+    r#type: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -1566,13 +1632,47 @@ struct OomUnified {
 }
 
 impl OomRules {
-    fn of(spec: &[u8]) -> Self {
-        let OomSpec { process, linux } = serde_json::from_slice(spec).unwrap_or_default();
-        Self { score_adj: process.score_adj, group: linux.resources.unified.group.as_deref() == Some("1") }
+    /// Those of a container with this spec. A container can be older than the agent, and its spec then says what
+    /// another agent thought of its place: only for an app, which may be a build, is it asked.
+    fn of(kind: WorkloadKind, spec: &[u8]) -> Self {
+        let OomSpec { process, mounts, linux } = serde_json::from_slice(spec).unwrap_or_default();
+        // It has a service identity, and the server's network instead of one of its own.
+        let is_router = mounts.iter().any(|m| m.destination == crate::reconciler::identity::MOUNT_PATH)
+            && !linux.namespaces.iter().any(|n| n.r#type == "network");
+        let score_adj = match kind {
+            WorkloadKind::App => process.score_adj,
+            WorkloadKind::Postgres => Some(spec::OOM_SCORE_ADJ_DATABASE),
+            WorkloadKind::Container if is_router => Some(spec::OOM_SCORE_ADJ_ROUTER),
+            WorkloadKind::Container => Some(spec::OOM_SCORE_ADJ),
+        };
+        Self { score_adj, group: linux.resources.unified.group.as_deref() == Some("1") }
     }
 }
 
-/// Makes the kernel's OOM rules of a started task what its spec says, and
+/// A container that was there before the agent.
+struct Found {
+    id: String,
+    score_adj: i32,
+    /// Its spec with that place, when it says another one.
+    spec: Option<Any>,
+}
+
+impl Found {
+    fn of(kind: WorkloadKind, container: containers::Container) -> Option<Self> {
+        let Any { type_url, value } = container.spec?;
+        let score_adj = OomRules::of(kind, &value).score_adj?;
+        let changed = || {
+            let mut spec: serde_json::Value = serde_json::from_slice(&value).ok()?;
+            let place = spec.pointer_mut("/process/oomScoreAdj").filter(|now| **now != score_adj)?;
+            *place = score_adj.into();
+            serde_json::to_vec(&spec).ok()
+        };
+        let spec = changed().map(|value| Any { type_url, value });
+        Some(Self { id: container.id, score_adj, spec })
+    }
+}
+
+/// Makes the kernel's OOM rules of a started task what they should be, and
 /// says where the runtime had not:
 /// - `memory.oom.group`: runc and runsc both apply the spec's `unified` map
 ///   (runsc: `runsc/cgroup/cgroup_v2.go`); read back all the same.
@@ -1623,9 +1723,12 @@ fn hold_oom_rules(container_id: String, dir: PathBuf, rules: OomRules) {
     });
 }
 
-/// Sets `/proc/<pid>/oom_score_adj` to `score` if it differs, for a process
-/// still in the cgroup `own` (its id may have been taken again since the
-/// cgroup was read). `true` when it was set.
+/// Whether a process of the cgroup has another `oom_score_adj` than `score`.
+fn is_misplaced(cgroup_dir: &Path, score: i32) -> bool {
+    let now = |pid| std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).ok()?.trim().parse::<i32>().ok();
+    crate::cgroup::processes(cgroup_dir).into_iter().filter_map(now).any(|now| now != score)
+}
+
 /// Whether the cgroup path `path` is `own` or below it, by whole components:
 /// `/oxarium/i-x-g10` is not in `/oxarium/i-x-g1`. A prefix before `own` is the
 /// agent's own view of the hierarchy (a cgroup namespace).
@@ -1636,6 +1739,9 @@ fn in_cgroup(path: &str, own: &str) -> bool {
     })
 }
 
+/// Sets `/proc/<pid>/oom_score_adj` to `score` if it differs, for a process
+/// still in the cgroup `own` (its id may have been taken again since the
+/// cgroup was read). `true` when it was set.
 fn set_oom_score_adj(pid: u32, score: i32, own: &str) -> bool {
     let in_own = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .is_ok_and(|c| c.lines().any(|l| l.strip_prefix("0::").is_some_and(|p| in_cgroup(p, own))));
@@ -1825,6 +1931,8 @@ mod tests {
         containers: Vec<containers::Container>,
         /// The containers that were made, by id.
         made: Mutex<Vec<String>>,
+        /// What was changed of which container.
+        changed: Mutex<Vec<(Vec<String>, containers::Container)>>,
     }
 
     #[test]
@@ -1910,6 +2018,11 @@ mod tests {
                     self.made.lock().unwrap().push(made.id);
                     vec![vec![]]
                 }
+                "/containerd.services.containers.v1.Containers/Update" => {
+                    let asked = containers::UpdateContainerRequest::decode(asked).unwrap();
+                    self.changed.lock().unwrap().push((asked.update_mask.unwrap().paths, asked.container.unwrap()));
+                    vec![vec![]]
+                }
                 _ => vec![vec![]],
             }
         }
@@ -1987,6 +2100,48 @@ mod tests {
         let containerd = Arc::new(Fake { containers: all, ..Default::default() }).serve(dir.path());
         let listed: Vec<WorkloadKey> = containerd.list().await.unwrap().into_iter().map(|w| w.key).collect();
         assert_eq!(listed, keys);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn what_an_older_agent_has_made_gets_todays_place_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = |n: u32, kind: WorkloadKind, score_adj: i32| {
+            let key = WorkloadKey::new(format!("0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeee{n}"), 1);
+            let spec = serde_json::json!({
+                "process": { "args": ["/app"], "oomScoreAdj": score_adj },
+                "linux": { "namespaces": [{ "type": "network", "path": "/run/netns/x" }] },
+            });
+            containers::Container {
+                id: key.container_id(),
+                labels: HashMap::from([
+                    (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                    (LABEL_INSTANCE.to_owned(), key.instance_id.clone()),
+                    (LABEL_GENERATION.to_owned(), key.generation.to_string()),
+                    (LABEL_KIND.to_owned(), kind.as_str().to_owned()),
+                ]),
+                spec: Some(Any { type_url: SPEC_TYPE_URL.to_owned(), value: serde_json::to_vec(&spec).unwrap() }),
+                ..Default::default()
+            }
+        };
+        let old = stored(1, WorkloadKind::Postgres, 300);
+        let containers = vec![stored(0, WorkloadKind::App, 500), old.clone(), stored(2, WorkloadKind::Postgres, 200)];
+        let fake = Arc::new(Fake { containers, ..Default::default() });
+        let containerd = fake.serve(dir.path());
+        for _ in 0..2 {
+            assert_eq!(containerd.list().await.unwrap().len(), 3);
+        }
+        let changed = fake.changed.lock().unwrap();
+        let [(what, container)] = changed.as_slice() else { panic!("{changed:?}") };
+        assert_eq!((what.as_slice(), &container.id), (["spec".to_owned()].as_slice(), &old.id));
+        let spec = |c: &containers::Container| {
+            let spec = c.spec.clone().unwrap();
+            assert_eq!(spec.type_url, SPEC_TYPE_URL);
+            serde_json::from_slice::<serde_json::Value>(&spec.value).unwrap()
+        };
+        let mut expected = spec(&old);
+        expected["process"]["oomScoreAdj"] = 200.into();
+        assert_eq!(spec(container), expected);
     }
 
     #[tokio::test]
@@ -2122,16 +2277,17 @@ mod tests {
     }
 
     #[test]
-    fn the_oom_rules_come_from_the_spec() {
+    fn the_oom_rules_come_from_the_kind_and_the_spec() {
         let spec = |v: serde_json::Value| serde_json::to_vec(&v).unwrap_or_default();
         let app = spec(serde_json::json!({
             "process": { "oomScoreAdj": 500 },
             "linux": { "resources": { "unified": { "memory.oom.group": "1" } } }
         }));
-        assert_eq!(OomRules::of(&app), OomRules { score_adj: Some(500), group: true });
+        assert_eq!(OomRules::of(WorkloadKind::App, &app), OomRules { score_adj: Some(500), group: true });
         let database = spec(serde_json::json!({ "process": { "oomScoreAdj": 300 }, "linux": { "resources": {} } }));
-        assert_eq!(OomRules::of(&database), OomRules { score_adj: Some(300), group: false });
-        assert_eq!(OomRules::of(b"not json"), OomRules::default());
+        let rules = OomRules { score_adj: Some(200), group: false };
+        assert_eq!(OomRules::of(WorkloadKind::Postgres, &database), rules);
+        assert_eq!(OomRules::of(WorkloadKind::App, b"not json"), OomRules::default());
     }
 
     #[test]

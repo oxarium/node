@@ -235,14 +235,25 @@ impl ProcessIdentity {
     }
 }
 
-/// Whom the kernel ends first when the server runs out of memory (fleet-protocol.md "Fit on a
-/// `system` node"): an app before a database, both before the platform (the control plane runs at
-/// -300 outside containerd). A database keeps its guarantee longer.
+/// Whom the kernel ends first when memory runs out (fleet-protocol.md "Fit on a `system` node"): a build, then an app,
+/// then a database, and a router last, because everybody's connections go through it. All of them go before the
+/// platform (the control plane runs at -300 outside containerd). It is no strict order: 100 points weigh as much as a
+/// tenth of the memory that ran out.
+pub const OOM_SCORE_ADJ_BUILD: i32 = 700;
 pub const OOM_SCORE_ADJ: i32 = 500;
-pub const OOM_SCORE_ADJ_DATABASE: i32 = 300;
+pub const OOM_SCORE_ADJ_DATABASE: i32 = 200;
+pub const OOM_SCORE_ADJ_ROUTER: i32 = 0;
 
-pub fn oom_score_adj(kind: crate::runtime::WorkloadKind) -> i32 {
-    if kind == crate::runtime::WorkloadKind::Postgres { OOM_SCORE_ADJ_DATABASE } else { OOM_SCORE_ADJ }
+pub fn oom_score_adj(request: &CreateRequest) -> i32 {
+    use crate::runtime::WorkloadKind;
+    match request.kind {
+        _ if request.builder.is_some() => OOM_SCORE_ADJ_BUILD,
+        WorkloadKind::Container if request.spec.identity.is_some_and(ServiceIdentity::is_router) => {
+            OOM_SCORE_ADJ_ROUTER
+        }
+        WorkloadKind::Postgres => OOM_SCORE_ADJ_DATABASE,
+        WorkloadKind::App | WorkloadKind::Container => OOM_SCORE_ADJ,
+    }
 }
 
 pub fn build(
@@ -404,7 +415,7 @@ pub fn build(
             },
             "rlimits": [ { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 } ],
             "noNewPrivileges": request.builder.is_none(),
-            "oomScoreAdj": oom_score_adj(request.kind)
+            "oomScoreAdj": oom_score_adj(request)
         },
         "root": { "path": "rootfs", "readonly": request.locked_down },
         "hostname": request.hostname,
@@ -850,13 +861,89 @@ mod tests {
         // Its limit is its own: only what has an identity gets room beside it.
         assert_eq!(spec.pointer("/linux/resources/memory/limit"), Some(&json!(64u64 << 20)));
         // A database goes after an app when the kernel has to end something.
-        assert_eq!(spec.pointer("/process/oomScoreAdj"), Some(&json!(300)));
+        assert_eq!(spec.pointer("/process/oomScoreAdj"), Some(&json!(200)));
         assert!(spec.pointer("/linux/resources/unified").is_none());
         assert_eq!(spec.pointer("/root/readonly"), Some(&json!(true)));
         let mounts = spec.pointer("/mounts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         assert!(mounts.iter().any(|m| m["destination"] == "/var/lib/postgresql"
             && m["options"].as_array().is_some_and(|o| o.contains(&json!("rw")))));
         assert!(mounts.iter().any(|m| m["destination"] == "/tmp"));
+    }
+
+    #[test]
+    fn a_container_that_is_there_already_has_the_place_that_a_new_one_gets() {
+        use crate::runtime::{BuilderProfile, WorkloadKind};
+
+        let mut request = CreateRequest {
+            key: WorkloadKey::new("0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee", 3),
+            spec: ContainerSpec {
+                image: "alpine".parse().unwrap_or_else(|e| panic!("{e}")),
+                command: None,
+                args: None,
+                env: BTreeMap::new(),
+                resources: Resources {
+                    cpu_millis: 250,
+                    memory_bytes: 64 << 20,
+                    cpu_max_millis: None,
+                    memory_max_bytes: None,
+                },
+                ports: vec![],
+                sandbox: Sandbox::Runc,
+                health: None,
+                identity: None,
+                network: NetworkMode::Bridge,
+                host_ports: vec![],
+                egress_to: None,
+                app: None,
+            },
+            spec_hash: String::new(),
+            network: WorkloadNetwork::Bridge {
+                address: Ipv4Addr::new(10, 96, 7, 2),
+                netns_path: PathBuf::from("/run/oxarium-node/netns/x"),
+            },
+            hostname: "h".into(),
+            etc_dir: PathBuf::from("/run/oxarium-node/instances/x"),
+            pids_limit: 4096,
+            kind: WorkloadKind::App,
+            mounts: vec![],
+            volumes: vec![],
+            user: None,
+            locked_down: false,
+            volume: None,
+            builder: None,
+        };
+        let place = |request: &CreateRequest, expected: i32| {
+            let user = ProcessIdentity::new(1000, 1000);
+            let mut spec = build(request, &image(), &user, "/oxarium/x").unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(spec["process"]["oomScoreAdj"], expected, "{:?} {:?}", request.kind, request.spec.identity);
+            // An agent before this one may have made it, by rules of its own.
+            if request.kind != WorkloadKind::App {
+                spec["process"]["oomScoreAdj"] = json!(300);
+            }
+            let stored = serde_json::to_vec(&spec).unwrap_or_default();
+            assert_eq!(super::super::OomRules::of(request.kind, &stored).score_adj, Some(expected));
+        };
+        place(&request, 500);
+        request.builder = Some(BuilderProfile { cpu_weight: 10 });
+        place(&request, 700);
+        request.builder = None;
+        request.kind = WorkloadKind::Postgres;
+        place(&request, 200);
+        request.kind = WorkloadKind::Container;
+        place(&request, 500);
+        // What has a service identity: the Data API's service has an address of its own, the routers have the server's.
+        request.mounts.push(BindMount {
+            source: "/var/lib/oxarium-node/identity/x".into(),
+            destination: crate::reconciler::identity::MOUNT_PATH.into(),
+            read_only: true,
+        });
+        request.spec.identity = Some(ServiceIdentity::Data);
+        place(&request, 500);
+        request.network = WorkloadNetwork::Host;
+        for router in [ServiceIdentity::DbRouter, ServiceIdentity::HttpRouter] {
+            request.spec.identity = Some(router);
+            place(&request, 0);
+        }
     }
 
     #[test]

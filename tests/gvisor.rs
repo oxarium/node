@@ -3,6 +3,8 @@
 //!
 //! - a started sandbox ends as a whole at an OOM (`memory.oom.group`) and
 //!   every process of it has the spec's `oom_score_adj`;
+//! - a build, an app, a database and a router go in this order when memory runs
+//!   out, also those that ran before the agent;
 //! - a sandbox whose sentry does not answer (SIGSTOP) still stops within its
 //!   grace time and 2 s;
 //! - a sandbox that crawls at its memory limit is seen by the crawl rule
@@ -33,9 +35,9 @@ use oxarium_node::app::crawl::Crawl;
 use oxarium_node::cgroup::{memory_stall, oom_group, processes};
 use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
 use oxarium_node::runtime::{
-    BindMount, CreateRequest, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
+    BindMount, BuilderProfile, CreateRequest, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
-use oxarium_node::validate::{ImageRef, parse_container_spec};
+use oxarium_node::validate::{self, ImageRef, NetworkMode, ServiceIdentity, parse_container_spec};
 use serde_json::json;
 
 const IMAGE: &str =
@@ -109,6 +111,11 @@ struct Sandbox {
     dir: tempfile::TempDir,
 }
 
+/// Where runc, runsc and their shims are.
+fn shims() -> PathBuf {
+    std::env::var("OXA_TEST_SHIM_DIR").unwrap_or_else(|_| "/usr/local/bin".into()).into()
+}
+
 /// The runtime as an agent has it. It finds runsc and the shims in `programs`.
 fn runtime(dir: &Path, programs: Vec<PathBuf>) -> Containerd {
     let socket =
@@ -142,7 +149,6 @@ impl Sandbox {
     /// One that will run `command`.
     async fn created(name: &str, command: &[&str], memory: u64, mounts: Vec<BindMount>) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let shims = std::env::var("OXA_TEST_SHIM_DIR").unwrap_or_else(|_| "/usr/local/bin".into());
         let dir = ok(tempfile::tempdir(), "tempdir");
         for sub in ["logs", "run", "etc"] {
             ok(std::fs::create_dir_all(dir.path().join(sub)), sub);
@@ -151,7 +157,7 @@ impl Sandbox {
         ok(std::fs::write(etc.join("resolv.conf"), "nameserver 127.0.0.1\n"), "resolv.conf");
         ok(std::fs::write(etc.join("hosts"), "127.0.0.1 localhost\n"), "hosts");
         ok(std::fs::write(etc.join("hostname"), format!("{name}\n")), "hostname");
-        let runtime = runtime(dir.path(), vec![shims.into()]);
+        let runtime = runtime(dir.path(), vec![shims()]);
         assert!(runtime.sandbox_available(oxarium_node::validate::Sandbox::Gvisor), "no runsc shim");
         let image: ImageRef = ok(IMAGE.parse(), "image reference");
         if !ok(runtime.image_ready(&image).await, "image") {
@@ -273,6 +279,86 @@ async fn a_sandbox_holds_to_its_spec_at_an_oom() {
     ok(sandbox.runtime.stop(&sandbox.id, Duration::from_secs(5)).await, "stop");
     println!("rules: a plain stop took {} ms", began.elapsed().as_millis());
     sandbox.remove().await;
+}
+
+/// It needs runc beside the shims.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd, runc and runsc: CI runs it as root"]
+async fn each_kind_of_container_has_its_place_when_memory_runs_out() {
+    let app = Sandbox::start("places", SLEEP, 128 * MIB).await;
+    let mut all = vec![(500, app.id.clone())];
+    for n in 0..3u8 {
+        let mut request = app.request.clone();
+        request.key = WorkloadKey::new(format!("0193dddd-0000-7000-8002-{n:012x}"), 1);
+        request.spec.sandbox = validate::Sandbox::Runc;
+        let score = match n {
+            0 => {
+                request.builder = Some(BuilderProfile { cpu_weight: 10 });
+                700
+            }
+            1 => {
+                (request.kind, request.locked_down) = (WorkloadKind::Postgres, true);
+                200
+            }
+            _ => {
+                request.kind = WorkloadKind::Container;
+                request.spec.identity = Some(ServiceIdentity::HttpRouter);
+                (request.spec.network, request.network) = (NetworkMode::Host, WorkloadNetwork::Host);
+                request.mounts.push(BindMount {
+                    source: app.dir.path().join("etc"),
+                    destination: "/run/oxarium/identity".into(),
+                    read_only: true,
+                });
+                0
+            }
+        };
+        let id = request.key.container_id();
+        // One of an earlier run that did not end.
+        let _ = app.runtime.remove(&id, Duration::from_secs(1)).await;
+        ok(app.runtime.create(&request).await, "create");
+        ok(app.runtime.start(&id).await, "start");
+        all.push((score, id));
+    }
+    // The rounds over the processes end within about two seconds.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let scores = |id: &str| -> Vec<Option<i32>> {
+        let pids = processes(&app.runtime.cgroup_dir(id).unwrap_or_else(|| panic!("no cgroup")));
+        pids.into_iter().map(score).collect()
+    };
+    let holds = || {
+        for (expected, id) in &all {
+            let found = scores(id);
+            println!("places: {id} is to have {expected}: {found:?}");
+            assert!(!found.is_empty() && found.iter().all(|score| *score == Some(*expected)), "{id}: {found:?}");
+        }
+    };
+    holds();
+    // As if an older agent had started them, by other rules: runc sets a score with a right that the agent does not
+    // have, and without it nobody can put the process further back again.
+    let pids = all.iter().filter_map(|(_, id)| app.runtime.cgroup_dir(id)).flat_map(|dir| processes(&dir));
+    let mut older = Command::new("systemd-run");
+    older.args([
+        "--quiet",
+        "--wait",
+        "--collect",
+        "--",
+        "/bin/sh",
+        "-c",
+        "for pid; do echo 900 > /proc/$pid/oom_score_adj; done",
+    ]);
+    older.arg("sh").args(pids.map(|pid| pid.to_string()));
+    assert!(ok(older.status(), "systemd-run").success());
+    assert!(all.iter().flat_map(|(_, id)| scores(id)).all(|score| score == Some(900)));
+    let next = runtime(app.dir.path(), vec![shims()]);
+    let began = Instant::now();
+    let listed = ok(next.list().await, "list");
+    println!("places: the next agent's first list took {} ms", began.elapsed().as_millis());
+    assert!(all.iter().all(|(_, id)| listed.iter().any(|one| one.container_id == *id)));
+    holds();
+    for (_, id) in &all[1..] {
+        ok(app.runtime.remove(id, Duration::from_secs(1)).await, "remove");
+    }
+    app.remove().await;
 }
 
 /// containerd sends no answer of more than 16 MiB.

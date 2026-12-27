@@ -46,6 +46,14 @@ const RUNC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR: usize = 2000;
 /// `PATH` of the runc commands (runc looks up nothing else).
 const RUNC_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Sets the `oom_score_adj` of all processes of a cgroup, for pairs of a score and the cgroup's directory. In two
+/// rounds: a process may have started another one just before its turn.
+const SET_OOM_SCORE_ADJ: &str = r#"while [ $# -gt 1 ]; do
+  for round in 1 2; do
+    while read -r pid; do echo "$1" > "/proc/$pid/oom_score_adj"; done < "$2/cgroup.procs"
+  done
+  shift 2
+done 2>/dev/null"#;
 
 /// A running task: its pid and the start time the kernel recorded for it
 /// (so a reused pid is not mistaken for it).
@@ -305,6 +313,35 @@ impl Direct {
         }
     }
 
+    /// Gives all processes of these cgroups an `oom_score_adj`. Through the launcher, because it takes a right that the
+    /// agent's unit leaves out (CAP_SYS_RESOURCE) to lower one.
+    pub async fn set_oom_score_adj(&self, cgroups: &[(i32, PathBuf)]) -> Result<(), RuntimeError> {
+        let mut command = match &self.launcher {
+            Launcher::Systemd(systemd_run) => {
+                let mut command = tokio::process::Command::new(systemd_run);
+                command.args([
+                    "--quiet",
+                    "--wait",
+                    "--collect",
+                    "--description=oxarium oom_score_adj",
+                    "--",
+                    "/bin/sh",
+                ]);
+                command
+            }
+            Launcher::Agent => tokio::process::Command::new("/bin/sh"),
+        };
+        command.env_clear().env("PATH", RUNC_PATH).args(["-c", SET_OOM_SCORE_ADJ, "sh"]);
+        for (score, dir) in cgroups {
+            command.arg(score.to_string()).arg(dir);
+        }
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        match tokio::time::timeout(RUNC_TIMEOUT, command.status()).await {
+            Ok(done) => done.map(drop).map_err(|e| other("cannot run a shell", e)),
+            Err(_) => Err(RuntimeError::Unavailable("a shell timed out".into())),
+        }
+    }
+
     fn missing(output: &std::process::Output) -> bool {
         let err = String::from_utf8_lossy(&output.stderr);
         err.contains("does not exist") || err.contains("not exist")
@@ -535,6 +572,33 @@ mod tests {
         assert_eq!((reused.status, reused.pid), stopped);
         let never = task_state(&RuncRecord { init_process_pid: 0, init_process_start: 0 }, |_| Some(0));
         assert_eq!((never.status, never.pid), stopped);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn all_processes_of_a_cgroup_get_their_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let sleep = || tokio::process::Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+        let (one, two, other) = (sleep(), sleep(), sleep());
+        let id = |child: &tokio::process::Child| child.id().unwrap();
+        let score = |child: &tokio::process::Child| {
+            fs::read_to_string(format!("/proc/{}/oom_score_adj", id(child))).unwrap().trim().to_owned()
+        };
+        let before = score(&other);
+        // Everybody may put a process of their own further to the front.
+        let running = [id(&one), u32::MAX, id(&two)].map(|pid| pid.to_string()).to_vec();
+        let cgroups = [(900, "a", running), (950, "gone", vec![]), (950, "b", vec![])];
+        let cgroups = cgroups.map(|(score, name, pids)| {
+            let at = dir.path().join(name);
+            if name != "gone" {
+                fs::create_dir(&at).unwrap();
+                fs::write(at.join("cgroup.procs"), pids.join("\n") + "\n").unwrap();
+            }
+            (score, at)
+        });
+        let direct = Direct::new("/nowhere".into(), Launcher::Agent, dir.path());
+        direct.set_oom_score_adj(&cgroups).await.unwrap();
+        assert_eq!([score(&one), score(&two), score(&other)], ["900".to_owned(), "900".to_owned(), before]);
     }
 
     #[test]
