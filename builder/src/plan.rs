@@ -274,39 +274,42 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<Place, Fail> {
     if runs || !matches!(written, "." | "./") {
         return nothing(found.take());
     }
-    let mut folders = Vec::new();
-    for (directory, is_dir) in checkout.entries(&root) {
-        if !is_dir {
-            continue;
-        }
-        let path = root.join(&directory);
-        if matches!(directory.as_str(), "apps" | "packages" | "services") {
-            let inside = checkout.entries(&path).into_iter().filter(|(_, is_dir)| *is_dir);
-            folders.extend(inside.map(|(app, _)| format!("{directory}/{app}")));
-        }
-        folders.push(directory);
+    let inside = |path: &Path| checkout.entries(path).into_iter().filter(|(_, is_dir)| *is_dir).map(|(name, _)| name);
+    let mut folders: BTreeSet<String> = inside(&root).collect();
+    let usual = ["apps", "packages", "services"].map(str::to_owned);
+    for above in usual.into_iter().chain(javascript::folders(checkout, &root)) {
+        let Ok(Some(path)) = checkout.resolve(&root, &above) else { continue };
+        folders.extend(inside(&path).map(|name| format!("{above}/{name}")));
     }
     let mut apps: Vec<(String, Found)> = Vec::new();
     let mut several: Vec<Unclear> = Vec::new();
-    for path in folders {
-        match detect::detect(checkout, &root.join(&path)) {
+    for path in &folders {
+        match detect::detect(checkout, &root.join(path)) {
             Ok(Some(found))
                 if found.start.is_some()
                     || found.builder.runtime() == "static"
                     || matches!(found.builder, Builder::Dockerfile | Builder::Nextjs) =>
             {
-                apps.push((path, found));
+                apps.push((path.clone(), found));
             }
             Err(why) if !why.apps.is_empty() => {
                 let detail = format!("in {path}, with root = {path:?}: {}", why.detail);
-                several.push(below(&path)(Unclear { detail, ..why }));
+                several.push(below(path)(Unclear { detail, ..why }));
             }
             _ => {}
         }
     }
-    // The packages that apps stand on have a file of a usual name too, and nobody starts it.
-    if apps.iter().any(|(_, found)| !found.guessed) {
-        apps.retain(|(_, found)| !found.guessed);
+    // The packages that apps stand on have a file of a usual name or a build too, and nobody starts them.
+    let packages: Vec<_> = folders.iter().filter_map(|path| javascript::package(checkout, &root.join(path))).collect();
+    let is_app = |(path, found): &(String, Found)| {
+        let above = path.rsplit('/').nth(1);
+        let package = || javascript::package(checkout, &root.join(path));
+        !found.guessed
+            || matches!(above, Some("apps" | "services"))
+            || (above != Some("packages") && package().is_none_or(|package| !package.is_for(&packages)))
+    };
+    if apps.iter().any(is_app) {
+        apps.retain(is_app);
     }
     match apps.len() {
         0 if several.is_empty() => nothing(found.take()),
@@ -769,6 +772,51 @@ mod tests {
         spec["services"] = serde_json::json!([{ "name": "web", "root": "apps/web" }]);
         let (_tmp, plans) = plan_of(&spec, None, &files);
         assert_eq!(plans.unwrap()[0].root, None);
+    }
+
+    #[test]
+    fn what_others_stand_on_is_no_app() {
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        let top = r#"{"workspaces": ["apps/*", "packages/*", "sites/*"], "scripts": {"build": "turbo run build"}}"#;
+        // Nobody says how it starts, and it lies where the apps lie.
+        let api =
+            r#"{"name": "api", "exports": {}, "dependencies": {"hono": "5", "shared": "*"}, "scripts": {"dev": "x"}}"#;
+        let web =
+            r#"{"name": "web", "dependencies": {"next": "16", "@a/ui": "*"}, "scripts": {"build": "next build"}}"#;
+        let shop = r#"{"name": "shop", "devDependencies": {"vite": "8"}, "scripts": {"build": "vite build"}}"#;
+        let files = [
+            ("package.json", top),
+            ("apps/api/package.json", api),
+            ("apps/api/src/index.ts", ""),
+            ("apps/web/package.json", web),
+            ("packages/ui/package.json", r#"{"name": "@a/ui", "exports": {}, "dependencies": {"next": "16"}}"#),
+            ("packages/words/package.json", r#"{"name": "words", "scripts": {"build": "tsc"}}"#),
+            ("server/package.json", r#"{"name": "server", "scripts": {"dev": "nodemon index.js"}}"#),
+            ("server/index.js", ""),
+            ("shared/package.json", r#"{"name": "shared", "main": "index.js"}"#),
+            ("shared/index.js", ""),
+            ("sites/shop/package.json", shop),
+        ];
+        let why = plan_of(&spec, None, &files).1.unwrap_err();
+        let roots: Vec<String> = why.choice.unwrap().apps.into_iter().map(|app| app.root).collect();
+        assert_eq!(roots, ["apps/api", "apps/web", "server", "sites/shop"]);
+        // One that stands on nobody's word runs when it is the only one.
+        let (_tmp, plans) = plan_of(&spec, None, &files[6..8]);
+        assert_eq!(plans.unwrap()[0].start.as_deref(), Some("node index.js"));
+    }
+
+    #[test]
+    fn a_dockerfile_of_a_worker_names_no_port() {
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        let files = [
+            ("vote/Dockerfile", "FROM python\nEXPOSE 80\n"),
+            ("worker/Dockerfile", "FROM node AS build\nEXPOSE 9229\nFROM node\nCMD [\"node\", \"a.js\"]\n"),
+        ];
+        let choice = plan_of(&spec, None, &files).1.unwrap_err().choice.unwrap();
+        let kinds: Vec<_> = choice.apps.iter().map(|app| (app.name.as_str(), app.kind)).collect();
+        assert_eq!(kinds, [("vote", "web"), ("worker", "worker")]);
     }
 
     #[test]

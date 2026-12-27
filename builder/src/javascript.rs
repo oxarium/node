@@ -20,6 +20,10 @@ pub struct Package {
     pub name: Option<String>,
     /// It is the top of several packages.
     workspaces: bool,
+    /// Where they lie, as it says: `apps/*`.
+    members: Vec<String>,
+    /// It is there for others: they import it.
+    imported: bool,
     /// What it runs with, and the version it names.
     needs: BTreeMap<String, String>,
     /// What it is developed with.
@@ -45,9 +49,12 @@ pub fn package(checkout: &Checkout, dir: &Path) -> Option<Package> {
             .collect()
     };
     let one = |path: &str| json.pointer(path).and_then(Value::as_str).map(|s| s.trim().to_owned());
+    let members = json.pointer("/workspaces/packages").or_else(|| json.get("workspaces")).and_then(Value::as_array);
     Some(Package {
         name: one("/name"),
         workspaces: json.get("workspaces").is_some(),
+        members: members.into_iter().flatten().filter_map(|path| path.as_str().map(str::to_owned)).collect(),
+        imported: ["exports", "types", "typings"].iter().any(|key| json.get(key).is_some()),
         needs: strings("dependencies"),
         tools: strings("devDependencies"),
         scripts: strings("scripts"),
@@ -91,6 +98,43 @@ impl Package {
     pub fn builds_below(&self) -> bool {
         self.workspaces && !self.builds()
     }
+
+    /// Whether the last that its build does is the build of other packages: `turbo run build`, `pnpm -r build`.
+    fn builds_others(&self) -> bool {
+        let mut all = Vec::new();
+        flat(self, self.script("build").unwrap_or_default(), "", 0, &mut all);
+        let Some(last) = all.last() else { return false };
+        let mut words = program(without_runner(last)).split_whitespace();
+        let of_packages: &[&str] = match words.next().unwrap_or_default() {
+            "turbo" | "nx" | "lerna" | "moon" | "rush" => return true,
+            "npm" => &["-w", "-ws", "--workspace", "--workspaces"],
+            "pnpm" => &["-r", "-F", "--recursive", "--filter"],
+            "yarn" => &["workspace", "workspaces"],
+            "bun" => &["-F", "--filter", "--workspaces"],
+            _ => return false,
+        };
+        words.any(|word| of_packages.contains(&word.split('=').next().unwrap_or(word)))
+    }
+
+    /// Whether it is there for others: it says so, or one of these needs it.
+    pub fn is_for(&self, others: &[Self]) -> bool {
+        self.imported || self.name.as_ref().is_some_and(|name| others.iter().any(|other| other.has(name)))
+    }
+}
+
+/// The folders whose folders are the packages of the workspace in `dir`, as it says: `apps` of `apps/*`.
+pub fn folders(checkout: &Checkout, dir: &Path) -> Vec<String> {
+    let mut members = package(checkout, dir).map(|package| package.members).unwrap_or_default();
+    // Of this file no more than its lists: `  - "apps/*"`.
+    let listed = text(checkout, dir, &["pnpm-workspace.yaml"]).unwrap_or_default();
+    members.extend(listed.lines().filter_map(|line| Some(line.trim().strip_prefix("- ")?.to_owned())));
+    let folder = |member: &String| {
+        let member = member.split(" #").next().unwrap_or_default().trim().trim_matches(['"', '\'']);
+        let folder = member.trim_start_matches("./").trim_end_matches(['*', '/']);
+        let is_one = member.ends_with('*') && !folder.contains(['*', '!']) && crate::paths::is_contained(folder);
+        is_one.then(|| folder.to_owned())
+    };
+    members.iter().filter_map(folder).collect()
 }
 
 /// The workspace that the package in `dir` belongs to, when that is a
@@ -872,12 +916,19 @@ pub fn runs(command: &str, bun: bool) -> Builder {
 /// `Err`: known, and why it cannot run as it is.
 pub fn detect(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Option<Found>, String> {
     let mut found = known(checkout, dir, package)?;
+    let start = package.started_by(&["start:prod", "start:production", "start"]);
     if found.release.is_none() && found.builder.runtime() == "container" {
-        let start = package.started_by(&["start:prod", "start:production", "start"]);
-        found.release = start.and_then(|start| start.release());
+        found.release = start.as_ref().and_then(Start::release);
     }
+    found.guessed |= package.imported && start.is_none();
     let top = package.workspaces || checkout.has_file(dir, "pnpm-workspace.yaml");
-    Ok((!top || found.framework.is_some() || found.start.is_some()).then_some(found))
+    // What the packages are tested or written with may stand there too.
+    let is_app = if package.builds_others() {
+        start.is_some()
+    } else {
+        found.start.is_some() || (found.framework.is_some() && !found.guessed)
+    };
+    Ok((!top || is_app).then_some(found))
 }
 
 fn known(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Found, String> {
@@ -1069,7 +1120,10 @@ fn known(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Found, St
         let library =
             LIBRARIES.iter().find(|(package_name, _)| package.has(package_name)).map_or("Vite", |(_, name)| name);
         let output = folder(setting(&config(checkout, dir, "vite"), "outDir")).unwrap_or_else(|| "dist".to_owned());
-        return Ok(files(Some(library), "vite build", output, true));
+        // Tests need it too, where there is no page.
+        let is_built = package.says(&["build", "dev", "start", "preview"], "vite");
+        let guessed = !is_built && !checkout.has_file(dir, "index.html");
+        return Ok(Found { guessed, ..files(Some(library), "vite build", output, true) });
     }
     let main = package.main.iter().map(String::as_str);
     let usual = [
@@ -1094,9 +1148,10 @@ fn known(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Found, St
         return Ok(Found { guessed: true, ..server(name, "", command(&format!("{runtime} {file}"))) });
     }
     // Something that only builds: its pages are looked for when they are there.
-    if package.script("build").is_some() || checkout.has_file(dir, "index.html") {
+    let has_page = checkout.has_file(dir, "index.html");
+    if package.script("build").is_some() || has_page {
         let build = package.script("build").is_none().then(|| "true".to_owned());
-        return Ok(Found { build, ..Found::new(Builder::Vite) });
+        return Ok(Found { build, guessed: !has_page, ..Found::new(Builder::Vite) });
     }
     Ok(Found { framework: name, ..Found::new(if bun { Builder::Bun } else { Builder::Node }) })
 }
@@ -1539,6 +1594,50 @@ mod tests {
         assert_eq!(what(&[("package.json", r#"{"scripts": {"build": "x"}}"#), ("pnpm-workspace.yaml", "")]), Ok(None));
         let app = r#"{"workspaces": ["packages/*"], "dependencies": {"next": "16"}}"#;
         assert_eq!(found(app, &[]).framework, Some("Next.js"));
+
+        // What is there for the packages, or for their tests, says nothing about the top.
+        let top = |build: &str, more: &str| {
+            let tools = r#""devDependencies": {"vite": "8", "next": "16"}"#;
+            let scripts = format!(r#"{{"build": "{build}", "test": "vitest"{more}}}"#);
+            what(&[("package.json", &format!(r#"{{"workspaces": ["apps/*"], {tools}, "scripts": {scripts}}}"#))])
+                .unwrap()
+        };
+        let handed_on = [
+            "turbo run build",
+            "prisma generate && turbo build",
+            "nx run-many -t build",
+            "pnpm -r build",
+            "pnpm --filter=web build",
+            "npm run build --workspaces",
+            "npm run build -w apps/web",
+            "yarn workspaces foreach -A run build",
+            "bun run --filter '*' build",
+        ];
+        for build in handed_on {
+            assert_eq!(top(build, ""), None, "{build}");
+        }
+        let started = top("turbo run build", r#", "start": "node apps/api/dist/main.js""#).unwrap();
+        assert_eq!(started.start.as_deref(), Some("node apps/api/dist/main.js"));
+        for build in ["next build", "pnpm --filter ui build && next build"] {
+            assert_eq!(top(build, "").unwrap().framework, Some("Next.js"), "{build}");
+        }
+        let tested = r#"{"workspaces": ["apps/*"], "devDependencies": {"vite": "8"}, "scripts": {"test": "vitest"}}"#;
+        assert_eq!(what(&[("package.json", tested)]), Ok(None));
+        assert_eq!(found(tested, &[("index.html", "")]).framework, Some("Vite"));
+    }
+
+    #[test]
+    fn where_a_workspace_has_its_packages() {
+        let of = |files: &[(&str, &str)]| {
+            let (_tmp, checkout) = dir(files);
+            folders(&checkout, checkout.root())
+        };
+        let npm = r#"{"workspaces": ["apps/*", "./sites/**", "web", "!apps/old", "*", "../x/*", "a/*/b/*"]}"#;
+        assert_eq!(of(&[("package.json", npm)]), ["apps", "sites"]);
+        assert_eq!(of(&[("package.json", r#"{"workspaces": {"packages": ["ee/apps/*"]}}"#)]), ["ee/apps"]);
+        let pnpm = "packages:\n  - \"apps/*\"\n  - 'libs/**' # shared\n  - web\nonlyBuiltDependencies:\n  - esbuild\n";
+        assert_eq!(of(&[("package.json", "{}"), ("pnpm-workspace.yaml", pnpm)]), ["apps", "libs"]);
+        assert!(of(&[("go.mod", "module x")]).is_empty());
     }
 
     fn tools_of(package: &str, files: &[(&str, &str)], start: Option<&str>) -> Tools {

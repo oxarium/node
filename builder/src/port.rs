@@ -48,8 +48,8 @@ pub fn in_command(command: &str) -> Option<u16> {
     port
 }
 
-/// The port that a project's own Dockerfile exposes, in its last stage. What it stands on may expose others: nginx does.
-pub fn in_dockerfile(dockerfile: &str) -> Option<u16> {
+/// What a project's own Dockerfile exposes, in its last stage. What it stands on may expose others: nginx does.
+fn exposed(dockerfile: &str) -> Vec<&str> {
     let mut exposed: Vec<&str> = Vec::new();
     for (word, rest) in dockerfile.lines().filter_map(|line| line.trim().split_once(char::is_whitespace)) {
         if word.eq_ignore_ascii_case("FROM") {
@@ -58,6 +58,17 @@ pub fn in_dockerfile(dockerfile: &str) -> Option<u16> {
             exposed.extend(rest.split_whitespace());
         }
     }
+    exposed
+}
+
+/// Whether a project's own Dockerfile names no port at all.
+pub fn is_silent(dockerfile: &str) -> bool {
+    exposed(dockerfile).is_empty()
+}
+
+/// The port that a project's own Dockerfile exposes.
+pub fn in_dockerfile(dockerfile: &str) -> Option<u16> {
+    let exposed = exposed(dockerfile);
     // What a variable stands for is known when the image is there.
     if exposed.iter().any(|port| port.contains('$')) { None } else { of_exposed(exposed.into_iter()) }
 }
