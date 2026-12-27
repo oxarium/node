@@ -329,7 +329,7 @@ const WAITING: &str = "/sys/fs/cgroup/oxarium/health";
 /// More than any health command here needs.
 const LIMIT: Duration = Duration::from_secs(20);
 /// So many starts are cut off, each one a little later.
-const CUTS: u32 = 24;
+const CUTS: u32 = 200;
 /// The memory limit of an app that nearly fills it.
 const LIMIT_MIB: u64 = 256;
 
