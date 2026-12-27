@@ -1,0 +1,14 @@
+[Unit]
+Description=Oxarium: the upgrade that an operator asked for in the console
+Documentation=https://github.com/oxarium/oxarium/blob/main/docs/usage.md
+After=network-online.target
+
+[Service]
+Type=oneshot
+# UPGRADE_FROM=<release dir>: a release that lies on this server, instead of the one on GitHub.
+EnvironmentFile=-/etc/oxarium/upgrade.env
+ExecStart=/usr/local/sbin/oxarium-install upgrade-asked
+# However it ended, the console does not go on saying that it runs.
+ExecStopPost=/usr/local/sbin/oxarium-install upgrade-ended
+# The backup before it may take a while; after this long nothing of it moves any more.
+TimeoutStartSec=2h

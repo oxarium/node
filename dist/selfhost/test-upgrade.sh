@@ -37,7 +37,7 @@ platform_first_backup() { note "first backup"; }
 platform_key_notice() { note "the key"; }
 own_storage_by_default() { note "own storage"; }
 for f in need_root tmp_room tmpdir protect_platform apply_containerd ensure_pg_hba huge_pages upgrade_registry \
-  apply_postgres_conf; do
+  apply_postgres_conf upgrade_units; do
   eval "$f() { :; }"
 done
 

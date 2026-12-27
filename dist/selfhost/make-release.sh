@@ -64,7 +64,8 @@ for f in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium
   containerd.service containerd.toml postgresql.conf oxarium-analytics.service oxarium-garage.service \
   oxarium-storage.socket oxarium-storage.service \
   oxarium-registry.socket oxarium-registry-proxy.service oxarium-registry.service oxarium-registry-gc.service \
-  oxarium-registry-gc.timer oxarium-platform-backup.service oxarium-platform-backup.timer; do
+  oxarium-registry-gc.timer oxarium-platform-backup.service oxarium-platform-backup.timer \
+  oxarium-upgrade.path oxarium-upgrade.service; do
   install -m 0644 "$here/$f" "$out/selfhost/$f"
 done
 install -m 0644 "$here/../oxarium-node.service" "$out/selfhost/oxarium-node.service"

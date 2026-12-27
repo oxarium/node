@@ -44,6 +44,8 @@
 #   oxarium-install install ... [--yes]  (the recovery key is not printed: 'recovery-key' shows it)
 #   oxarium-install upgrade (--version <v> [--base-url <url>] | --from <release dir>) [--no-backup] [--yes]
 #                                 (a platform backup first; without one no upgrade, unless --no-backup)
+#   oxarium-install upgrade-asked | upgrade-ended
+#                                 (called by oxarium-upgrade.service: an operator asked in the console)
 #   oxarium-install rollback
 #   oxarium-install status        (what runs, whether end users can sign in, storage, backup, memory)
 #   oxarium-install certificates [--retry]
@@ -1601,6 +1603,7 @@ cmd_install() {
 
   # The recovery key (a restore brought its own), the backup's units and timer.
   platform_backup_install
+  upgrade_units
 
   # Behind a provider's NAT the server knows only its private address.
   local at="${public_address:-$address}" names="*.apps.$domain and *.auth.$domain"
@@ -2010,6 +2013,7 @@ cmd_upgrade() {
   install -m 0755 "$RELEASE_DIR/selfhost/oxarium-install" /usr/local/sbin/oxarium-install
   # The release's backup units; a server from before them gets the key and its first backup.
   platform_backup_install
+  upgrade_units
   ! $first || platform_first_backup
   # Keep the running release and the one before it.
   local r
@@ -2020,6 +2024,70 @@ cmd_upgrade() {
   log "release $new is running ($old kept for rollback)"
   own_storage_by_default
   ! $first || platform_key_notice
+}
+
+# --- an upgrade that the console asks for ----------------------------------------
+
+# The console cannot install anything: it runs without rights, and gets none for this. An operator's click puts a version
+# into a file of the console's own. oxarium-upgrade.path waits for that file, and oxarium-upgrade.service, which is root,
+# decides what comes of it (self-host.md "A new version").
+UPGRADE_UNITS="oxarium-upgrade.path oxarium-upgrade.service"
+UPGRADE_ASKED=/run/oxarium-backend/upgrade
+UPGRADE_SAID=/run/oxarium-upgrade
+upgrade_units() {
+  [ -f "$RELEASE_DIR/selfhost/oxarium-upgrade.path" ] || return 0   # a release from before them
+  local u
+  for u in $UPGRADE_UNITS; do install -m 0644 "$RELEASE_DIR/selfhost/$u" "$UNITS/$u"; done
+  systemctl daemon-reload
+  systemctl enable -q --now oxarium-upgrade.path
+}
+
+# What the console may know of it.
+upgrade_says() { # version started_at state why
+  install -d -m 0755 "$UPGRADE_SAID"
+  printf 'version=%s\nstarted_at=%s\nstate=%s\nerror=%s\n' "$1" "$2" "$3" "$4" > "$UPGRADE_SAID/state.new"
+  chmod 0644 "$UPGRADE_SAID/state.new" && mv -T "$UPGRADE_SAID/state.new" "$UPGRADE_SAID/state"
+}
+# The line of the docs, with the new release's own installer. UPGRADE_FROM names a release that lies on this server.
+upgrade_run() { # version
+  if [ -n "${UPGRADE_FROM:-}" ]; then
+    [ "$(jq -r .version "$UPGRADE_FROM/manifest.json")" = "$1" ] || die "$UPGRADE_FROM holds another release than $1"
+    bash "$UPGRADE_FROM/selfhost/oxarium-install" upgrade --from "$UPGRADE_FROM" --yes
+  else
+    fetch "$BASE_URL_DEFAULT/v$1/install.sh" "$TMP/install.sh"
+    sh "$TMP/install.sh" upgrade --version "$1" --yes
+  fi
+}
+# The file was written by a program that strangers talk to. So it is gone before anything else happens, a link in its place
+# leads nowhere, nobody is told what stood in it, and all that can come of it is a newer full release of ours.
+cmd_upgrade_asked() {
+  need_root
+  local asked runs since why
+  asked=$(timeout 5 dd if="$UPGRADE_ASKED" iflag=nofollow,nonblock bs=64 count=1 status=none 2>/dev/null | tr -d '\0') || true
+  rm -rf -- "$UPGRADE_ASKED"
+  runs=$(version_of current) || die "not installed"
+  [[ "$asked" =~ ^(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}$ ]] || die "what the console asked for is no release"
+  if [ "$asked" = "$runs" ] || ! not_older "$asked" "$runs"; then
+    die "the console asked for a release that is not newer than $runs, which runs"
+  fi
+  log "upgrade to $asked, asked for in the console"
+  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  upgrade_says "$asked" "$since" running ""
+  tmpdir
+  if upgrade_run "$asked" 2>&1 | tee "$TMP/said"; then
+    rm -f "$UPGRADE_SAID/state"
+    return 0
+  fi
+  why=$(sed -n 's/^oxarium\(-install\)\{0,1\}: //p' "$TMP/said" | tail -n 1 | tr -d '[:cntrl:]' | cut -c 1-500)
+  upgrade_says "$asked" "$since" failed "$why"
+  exit 1
+}
+# One that was killed, or that ran out of time, is not running any more.
+cmd_upgrade_ended() {
+  need_root
+  local said="$UPGRADE_SAID/state"
+  [ "$(env_value "$said" state)" = running ] || return 0
+  upgrade_says "$(env_value "$said" version)" "$(env_value "$said" started_at)" failed "it was stopped before its end"
 }
 
 cmd_rollback() {
@@ -2247,6 +2315,7 @@ cmd_uninstall() {
   [ "${1:-}" = --purge ] && purge=true
   ! $purge || platform_key_purge_warning
   log "stopping Oxarium"
+  systemctl disable -q --now $UPGRADE_UNITS 2>/dev/null || true
   # A backup run under way ends first: it reads the database and the release.
   platform_backup_uninstall "$purge"
   systemctl disable -q --now oxarium-node 2>/dev/null || true
@@ -2304,6 +2373,8 @@ cmd_uninstall() {
   local r
   for r in $REGISTRY_UNITS; do rm -f "$UNITS/$r"; done
   rm -f /usr/local/bin/oxarium-registry
+  for r in $UPGRADE_UNITS; do rm -f "$UNITS/$r"; done
+  rm -rf "$UPGRADE_SAID"
   rm -f "$UNITS"/oxarium-backend.service "$UNITS"/oxarium-{api,agent,auth}.socket "$UNITS/oxarium-node.service"
   rm -f /usr/local/bin/oxarium-node /usr/local/sbin/oxarium-install "$TMPFILES_CONF"
   if [ -f "$RESOLVED_CONF" ]; then
@@ -3002,6 +3073,8 @@ case "${1:-}" in install | upgrade | rollback | domain | own-storage | restore |
 case "${1:-}" in
   install) shift; cmd_install "$@" ;;
   upgrade) shift; cmd_upgrade "$@" ;;
+  upgrade-asked) cmd_upgrade_asked ;;
+  upgrade-ended) cmd_upgrade_ended ;;
   rollback) shift; cmd_rollback ;;
   status) shift; cmd_status ;;
   certificates) shift; cmd_certificates "$@" ;;

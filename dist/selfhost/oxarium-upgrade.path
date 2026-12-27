@@ -1,0 +1,10 @@
+[Unit]
+Description=Oxarium: an operator asks for an upgrade in the console
+Documentation=https://github.com/oxarium/oxarium/blob/main/docs/usage.md
+
+[Path]
+# The console may write here, and nothing more: what becomes of it is for the service to say, which is root.
+PathExists=/run/oxarium-backend/upgrade
+
+[Install]
+WantedBy=multi-user.target
