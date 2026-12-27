@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::git::Taken;
+use crate::needs::Needs;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +29,9 @@ pub enum Failure {
     BuildFailed,
     BuildOutOfMemory,
     BuildTimeout,
+    /// The project's file lists variables for its builds that this one does not see. The control plane adds them and
+    /// begins once more.
+    BuildEnvMissed,
 }
 
 impl Failure {
@@ -41,6 +45,7 @@ impl Failure {
             Self::BuildFailed => 6,
             Self::BuildOutOfMemory => 7,
             Self::BuildTimeout => 8,
+            Self::BuildEnvMissed => 9,
         }
     }
 }
@@ -64,10 +69,19 @@ pub struct ServiceStatus {
     /// `pending`, `building`, `succeeded`, `failed`.
     pub state: &'static str,
     pub builder: Option<&'static str>,
+    /// What it is made with, as people call it: `Laravel`.
+    pub framework: Option<&'static str>,
+    /// What it needs beside its code.
+    pub needs: Needs,
     pub runtime: Option<&'static str>,
     pub digest: Option<String>,
     pub image_bytes: Option<u64>,
+    /// The one port that the image says it listens on (`EXPOSE`).
+    pub port: Option<u16>,
     pub start: Option<String>,
+    /// Variables of the project that this build missed: the file lists them, or it failed and the code reads them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub build_env: Vec<String>,
     pub duration_ms: Option<u64>,
 }
 
@@ -146,18 +160,27 @@ mod tests {
             name: "web".into(),
             state: "succeeded",
             builder: Some("nextjs"),
+            framework: Some("Next.js"),
+            needs: Needs {
+                database: Some([("DB_HOST".into(), "host".into())].into()),
+                release: Some("prisma migrate deploy".into()),
+                ..Needs::default()
+            },
             runtime: Some("container"),
             digest: Some(format!("sha256:{}", "ab".repeat(32))),
             image_bytes: Some(81234567),
+            port: Some(8080),
             start: Some("next start -p $PORT".into()),
+            build_env: Vec::new(),
             duration_ms: Some(84211),
         });
         file.write(&status).unwrap();
         assert_eq!(
             read(),
             serde_json::json!({ "phase": "done", "current_service": null, "failure": null, "failure_detail": null,
-                "services": [ { "name": "web", "state": "succeeded", "builder": "nextjs", "runtime": "container",
-                    "digest": format!("sha256:{}", "ab".repeat(32)), "image_bytes": 81234567, "start": "next start -p $PORT",
+                "services": [ { "name": "web", "state": "succeeded", "builder": "nextjs", "framework": "Next.js", "runtime": "container",
+                    "needs": { "database": { "DB_HOST": "host" }, "release": "prisma migrate deploy" },
+                    "digest": format!("sha256:{}", "ab".repeat(32)), "image_bytes": 81234567, "port": 8080, "start": "next start -p $PORT",
                     "duration_ms": 84211 } ] })
         );
         status.failure = Some(Failure::BuildOutOfMemory);
@@ -180,6 +203,7 @@ mod tests {
             (Failure::SourceFetchFailed, "source_fetch_failed"),
             (Failure::BuildFailed, "build_failed"),
             (Failure::BuildTimeout, "build_timeout"),
+            (Failure::BuildEnvMissed, "build_env_missed"),
         ] {
             assert_eq!(serde_json::to_value(failure).unwrap(), name);
             assert_ne!(failure.exit_code(), 0);

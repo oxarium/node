@@ -2,11 +2,16 @@
 //! (the file wins, a service only in the file is built too), each with its
 //! detected builder, build context, Dockerfile and arguments.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::command;
 use crate::config::{self, Config};
-use crate::detect::{self, Builder};
+use crate::detect::{self, Builder, Found};
+use crate::javascript;
+use crate::needs::{self, Needs};
 use crate::paths::Checkout;
+use crate::port;
 use crate::spec::{Spec, SpecService};
 use crate::status::{Fail, Failure};
 
@@ -17,6 +22,10 @@ pub struct ServicePlan {
     /// Where it is pushed, without tag.
     pub repository: String,
     pub builder: Builder,
+    /// What the project is made with, as people call it.
+    pub framework: Option<&'static str>,
+    /// What it needs beside its code.
+    pub needs: Needs,
     /// The start command reported (`None`: the image's own, or none needed).
     pub start: Option<String>,
     /// Build context: a directory inside the checkout.
@@ -24,25 +33,76 @@ pub struct ServicePlan {
     /// Directory and name of the Dockerfile (a template's or the user's).
     pub dockerfile_dir: PathBuf,
     pub dockerfile_name: String,
+    /// The stage that is the result. `None`: the last one.
+    pub target: Option<&'static str>,
     /// `--opt build-arg:` values.
     pub args: Vec<(String, String)>,
-    /// The `build_env` variables it sees. `None`: all of the spec.
-    pub build_env: Option<Vec<String>>,
+    /// Out of what the project has and its builds do not see: what the file lists for this one.
+    pub missed: Vec<String>,
+    /// The same of what the code reads.
+    pub unseen: Vec<String>,
+    /// Variables that the project's own Dockerfile mounts as secrets, each by its name.
+    pub secrets: Vec<String>,
+}
+
+impl ServicePlan {
+    /// The plan as somebody reads it, or a script.
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "name": self.name, "builder": self.builder.as_str(), "framework": self.framework, "needs": self.needs,
+            "runtime": self.builder.runtime(), "start": self.start, "context": self.context,
+            "dockerfile": self.dockerfile_dir.join(&self.dockerfile_name), "target": self.target,
+            "args": self.args.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+        })
+        .to_string()
+    }
 }
 
 /// The services to build, in name order, each a merge of the two sources.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Merged {
     name: String,
-    root: String,
+    /// `None`: nobody named one.
+    root: Option<String>,
     builder: Option<Builder>,
     dockerfile: Option<String>,
     build: Option<String>,
     start: Option<String>,
     output: Option<String>,
-    port: u32,
+    port: Option<u32>,
     repository: String,
     build_env: Option<Vec<String>>,
+    /// The file's release command, for the service whose image it runs in.
+    release: Option<String>,
+}
+
+/// How a program says that something is not there which a variable would hold.
+const MISSES: [&str; 11] = [
+    "environment",
+    "env var",
+    "api key",
+    "apikey",
+    "api_key",
+    "credential",
+    "not set",
+    "not provided",
+    "is required",
+    "is missing",
+    "missing required",
+];
+
+/// Which of the variables that a build does not see may be why it has failed. Those that its last lines name, or
+/// all of them where these say that something is not there. A build fails for other reasons too.
+pub fn missed_by(unseen: &[String], output: &[String]) -> Vec<String> {
+    let words: BTreeSet<&str> =
+        output.iter().flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')).collect();
+    let named: Vec<String> = unseen.iter().filter(|name| words.contains(name.as_str())).cloned().collect();
+    if !named.is_empty() {
+        return named;
+    }
+    let misses =
+        output.iter().map(|line| line.to_ascii_lowercase()).any(|line| MISSES.iter().any(|m| line.contains(m)));
+    if misses { unseen.to_vec() } else { Vec::new() }
 }
 
 fn invalid(detail: impl Into<String>) -> Fail {
@@ -76,11 +136,12 @@ fn merge(spec: &Spec, config: Option<&Config>) -> Result<Vec<Merged>, Fail> {
                 invalid(format!("service {name}: builder must be one of {}", config::BUILDERS.join(", ")))
             })?),
         };
-        let root = pick(&from_file.root, &from_spec.root).unwrap_or_else(|| ".".to_owned());
+        let root = pick(&from_file.root, &from_spec.root);
         let dockerfile = pick(&from_file.dockerfile, &from_spec.dockerfile);
         let output = pick(&from_file.output, &from_spec.output);
         // The file was checked when it was parsed; the spec's values are checked here.
-        for (key, value) in [("root", Some(&root)), ("dockerfile", dockerfile.as_ref()), ("output", output.as_ref())] {
+        for (key, value) in [("root", root.as_ref()), ("dockerfile", dockerfile.as_ref()), ("output", output.as_ref())]
+        {
             if value.is_some_and(|v| !crate::paths::is_contained(v)) {
                 return Err(invalid(format!("service {name}: {key} must be a relative path inside the repository")));
             }
@@ -92,8 +153,8 @@ fn merge(spec: &Spec, config: Option<&Config>) -> Result<Vec<Merged>, Fail> {
                 return Err(invalid(format!("service {name}: {key} must be one line of at most 1000 bytes")));
             }
         }
-        let port = from_file.port.or(from_spec.port).unwrap_or(8080);
-        if !(1..=65535).contains(&port) {
+        let port = from_file.port.or(from_spec.port);
+        if port.is_some_and(|port| !(1..=65535).contains(&port)) {
             return Err(invalid(format!("service {name}: port must be a number from 1 to 65535")));
         }
         let repository =
@@ -109,7 +170,17 @@ fn merge(spec: &Spec, config: Option<&Config>) -> Result<Vec<Merged>, Fail> {
             port,
             repository,
             build_env: from_file.build_env.clone(),
+            release: None,
         });
+    }
+    if let Some(release) = config.and_then(|config| config.release.as_ref()) {
+        let of = match &release.service {
+            Some(service) => merged.iter_mut().find(|m| m.name == *service),
+            None => merged.first_mut(),
+        };
+        if let Some(of) = of {
+            of.release = Some(release.command.clone());
+        }
     }
     Ok(merged)
 }
@@ -124,29 +195,101 @@ pub fn plan(
     merge(spec, config)?.into_iter().map(|m| service(spec, m, checkout, templates)).collect()
 }
 
+/// The service's directory and what it is.
+fn find(m: &Merged, checkout: &Checkout) -> Result<(PathBuf, Found), Fail> {
+    let name = &m.name;
+    let written = m.root.as_deref().unwrap_or(".");
+    let root = directory(checkout, checkout.root(), written, name, "root")?;
+    if let Some(builder) = m.builder {
+        let found = detect::named(checkout, &root, builder);
+        return Ok((root, found));
+    }
+    let failed = |detail: String| Fail::new(Failure::DetectionFailed, format!("service {name}: {detail}"));
+    let found = match detect::detect(checkout, &root) {
+        // Which of several programs it is, `build` says.
+        Err(_) if m.build.is_some() && checkout.has_file(&root, "go.mod") => {
+            Some(detect::named(checkout, &root, Builder::Go))
+        }
+        Err(_) if m.build.is_some() && checkout.has_file(&root, "Cargo.toml") => {
+            Some(detect::named(checkout, &root, Builder::Rust))
+        }
+        found => found.map_err(failed)?,
+    };
+    if let Some(found) = found {
+        return Ok((root, found));
+    }
+    let nothing = || failed(format!("no known framework in {written:?}"));
+    // Nobody said where the service lies: it may be the one app of the repository, a directory below.
+    if !matches!(written, "." | "./") {
+        return Err(nothing());
+    }
+    let mut below = Vec::new();
+    for (directory, is_dir) in checkout.entries(&root) {
+        if !is_dir {
+            continue;
+        }
+        let path = root.join(&directory);
+        if matches!(directory.as_str(), "apps" | "packages" | "services") {
+            let inside = checkout.entries(&path).into_iter().filter(|(_, is_dir)| *is_dir);
+            below.extend(inside.map(|(app, _)| format!("{directory}/{app}")));
+        }
+        below.push(directory);
+    }
+    let mut apps: Vec<(String, Found)> = below
+        .into_iter()
+        .filter_map(|path| Some((path.clone(), detect::detect(checkout, &root.join(&path)).ok()??)))
+        .filter(|(_, found)| {
+            found.start.is_some()
+                || found.builder.runtime() == "static"
+                || matches!(found.builder, Builder::Dockerfile | Builder::Nextjs)
+        })
+        .collect();
+    match apps.len() {
+        0 => Err(nothing()),
+        1 => {
+            let (path, found) = apps.remove(0);
+            Ok((root.join(path), found))
+        }
+        _ => {
+            let list: Vec<String> = apps
+                .iter()
+                .take(8)
+                .map(|(path, found)| format!("{path} ({})", found.framework.unwrap_or(found.builder.as_str())))
+                .collect();
+            Err(failed(format!(
+                "this repository holds more than one app: {}. Name the directory of one as root in oxarium.toml",
+                list.join(", ")
+            )))
+        }
+    }
+}
+
+fn directory(checkout: &Checkout, base: &Path, path: &str, name: &str, what: &str) -> Result<PathBuf, Fail> {
+    match checkout.resolve(base, path).map_err(|e| invalid(format!("service {name}: {what} {e}")))? {
+        Some(dir) if dir.is_dir() => Ok(dir),
+        _ => Err(invalid(format!("service {name}: {what} {path:?} is not a directory of the repository"))),
+    }
+}
+
 fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Result<ServicePlan, Fail> {
     let name = &m.name;
-    let directory = |relative_to: &Path, path: &str, what: &str| -> Result<PathBuf, Fail> {
-        match checkout.resolve(relative_to, path).map_err(|e| invalid(format!("service {name}: {what} {e}")))? {
-            Some(dir) if dir.is_dir() => Ok(dir),
-            _ => Err(invalid(format!("service {name}: {what} {path:?} is not a directory of the repository"))),
-        }
-    };
-    let root = directory(checkout.root(), &m.root, "root")?;
-    let builder = match m.builder {
-        Some(builder) => builder,
-        None => detect::detect(checkout, &root).ok_or_else(|| {
-            Fail::new(Failure::DetectionFailed, format!("service {name}: no known framework in {:?}", m.root))
-        })?,
-    };
+    let (root, found) = find(&m, checkout)?;
+    let mut builder = found.builder;
     let unsupported = |key: &str, hint: &str| {
-        invalid(format!("service {name}: {key} is not used by the {} builder; {hint}", builder.as_str()))
+        let builder = found.builder.as_str();
+        invalid(format!("service {name}: {key} is not used by the {builder} builder; {hint}"))
     };
-    let mut args = Vec::new();
+    let mut args: Vec<(String, String)> = Vec::new();
     let mut context = root.clone();
     let mut dockerfile_dir = templates.join(builder.as_str());
     let mut dockerfile_name = "Dockerfile".to_owned();
-    let mut start = m.start.clone();
+    let mut target = None;
+    let procfile = |kind: &str| {
+        let text = detect::text(checkout, &root, &["Procfile"])?;
+        command::of_a_procfile(&text, kind).filter(|_| builder == Builder::Python)
+    };
+    let mut start = m.start.clone().or_else(|| procfile("web")).or_else(|| found.start.clone());
+    let output = m.output.clone().or_else(|| found.output.clone());
     let static_base = || {
         spec.static_base.clone().map(|base| ("STATIC_BASE".to_owned(), base)).ok_or_else(|| {
             Fail::new(
@@ -155,22 +298,42 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
             )
         })
     };
-    let required_start = |start: Option<String>| {
-        start.ok_or_else(|| {
-            Fail::new(
-                Failure::StartCommandRequired,
-                format!(
-                    "service {name}: the {} builder needs a start command (start in oxarium.toml)",
-                    builder.as_str()
-                ),
-            )
-        })
-    };
-    let build_arg = |args: &mut Vec<(String, String)>| {
-        if let Some(build) = &m.build {
-            args.push(("BUILD".to_owned(), build.clone()));
-        }
-    };
+    if start.is_none() && matches!(builder, Builder::Node | Builder::Bun | Builder::Python | Builder::Php) {
+        return Err(Fail::new(
+            Failure::StartCommandRequired,
+            format!("service {name}: the {} builder needs a start command (start in oxarium.toml)", builder.as_str()),
+        ));
+    }
+    // An app of a JavaScript workspace is installed and built with all of it.
+    let whole = matches!(builder, Builder::Nextjs | Builder::Vite | Builder::Node | Builder::Bun)
+        .then(|| javascript::workspace(checkout, &root))
+        .flatten();
+    let top = whole.clone().unwrap_or_else(|| root.clone());
+    let package = javascript::package(checkout, &root).unwrap_or_default();
+    let mut needs = needs::needs(checkout, whole.as_deref(), &root, builder, found.framework, start.as_deref());
+    // What the scripts say themselves counts more than what a framework usually does.
+    let mut build = m.build.clone().or_else(|| found.build.clone());
+    let mut tables = found.release.clone();
+    if let (None, None, true, Some((rest, own))) =
+        (&whole, &build, builder.runtime() == "container" && builder != Builder::Dockerfile, package.build_apart())
+    {
+        build = Some(rest);
+        tables =
+            Some(tables.filter(|tables| *tables != own).map_or(own.clone(), |tables| format!("{own} && {tables}")));
+    }
+    if let (None, true, Some(first)) = (&whole, m.build.is_none(), needs::writes_a_client(checkout, &root, &package)) {
+        build = Some(format!("{first} && {}", build.as_deref().unwrap_or("npm run build --if-present")));
+    }
+    needs.release = tables.or_else(|| procfile("release")).or(needs.release);
+    if m.release.is_some() {
+        // The file has the word, and the control plane reads it there.
+        needs.release = None;
+    }
+    let release = m.release.clone().or_else(|| needs.release.clone());
+    if let Some(build) = build {
+        args.push(("BUILD".to_owned(), build));
+    }
+    args.extend(found.args.iter().map(|(key, value)| ((*key).to_owned(), value.clone())));
     match builder {
         Builder::Dockerfile => {
             let path = m.dockerfile.as_deref().unwrap_or("Dockerfile");
@@ -191,63 +354,128 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
                 }
                 _ => return Err(invalid(format!("service {name}: dockerfile {path:?} has no usable name"))),
             }
+            args.clear();
         }
         Builder::Static => {
             if m.build.is_some() {
                 return Err(unsupported("build", "use builder = \"vite\" or a Dockerfile"));
             }
-            context = directory(&root, m.output.as_deref().unwrap_or("."), "output")?;
+            context = directory(checkout, &root, output.as_deref().unwrap_or("."), name, "output")?;
             args.push(static_base()?);
             start = None;
         }
-        Builder::Vite => {
-            args.push(static_base()?);
-            args.push(("OUTPUT".to_owned(), m.output.clone().unwrap_or_else(|| "dist".to_owned())));
-            build_arg(&mut args);
-            start = None;
-        }
-        Builder::Nextjs => {
-            if m.start.is_some() {
-                return Err(unsupported(
-                    "start",
-                    "the standalone server is started with node server.js (use builder = \"node\" for another command)",
-                ));
+        Builder::Nextjs | Builder::Vite | Builder::Node | Builder::Bun => {
+            dockerfile_dir = templates.join("javascript");
+            target = Some(match builder {
+                Builder::Nextjs => {
+                    if m.start.is_some() {
+                        return Err(unsupported(
+                            "start",
+                            "the standalone server is started with node server.js (use builder = \"node\" for another command)",
+                        ));
+                    }
+                    start = Some("node server.js".to_owned());
+                    if release.is_some() { "next-release" } else { "next" }
+                }
+                Builder::Vite => {
+                    args.push(static_base()?);
+                    args.push(("OUTPUT".to_owned(), output.unwrap_or_default()));
+                    if found.spa {
+                        args.push(("SPA".to_owned(), "1".to_owned()));
+                    }
+                    start = None;
+                    "files"
+                }
+                _ => {
+                    if let (Some(start), None) = (&m.start, m.builder) {
+                        builder = javascript::runs(start, builder == Builder::Bun);
+                    }
+                    if let (Some(keep), None, None) = (found.keep, &m.start, &release) {
+                        args.push(("KEEP".to_owned(), keep.to_owned()));
+                    }
+                    if builder == Builder::Bun { "bun-server" } else { "server" }
+                }
+            });
+            let tools = javascript::tools(checkout, whole.as_deref(), &root, &package, start.as_deref());
+            if let Some(whole) = whole {
+                let below = root.strip_prefix(&whole).ok().and_then(Path::to_str).unwrap_or_default();
+                args.push(("DIR".to_owned(), below.to_owned()));
+                if let (false, Some(build)) = (args.iter().any(|(key, _)| key == "BUILD"), &tools.build_with) {
+                    args.push(("BUILD".to_owned(), build.clone()));
+                }
+                context = whole;
             }
-            build_arg(&mut args);
-            start = Some("node server.js".to_owned());
-        }
-        Builder::Node | Builder::Bun => {
-            let script = || detect::package(checkout, &root).and_then(|p| p.start);
-            start = Some(required_start(m.start.clone().or_else(script))?);
-            build_arg(&mut args);
-        }
-        Builder::Go | Builder::Rust => {
-            if m.build.is_some() {
-                return Err(unsupported("build", "use a Dockerfile for another build command"));
+            args.push(("NODE".to_owned(), tools.node.to_string()));
+            args.push(("MANAGER".to_owned(), tools.manager.to_owned()));
+            args.push(("MANAGER_PACKAGE".to_owned(), tools.manager_package));
+            args.push(("SYSTEM".to_owned(), tools.system.to_owned()));
+            if tools.all_packages || release.as_deref().is_some_and(|command| package.starts_with_tools(command)) {
+                args.push(("PACKAGES".to_owned(), "all".to_owned()));
             }
-            start = Some(m.start.clone().unwrap_or_else(|| "/app/server".to_owned()));
+            // Some code looks for these as soon as it is read, and a build reads all of it.
+            let database = needs.database.as_ref().map(|_| "DATABASE_URL");
+            let names: Vec<&str> = needs.secrets.keys().map(String::as_str).chain(database).collect();
+            args.push(("STAND_INS".to_owned(), names.join(" ")));
         }
-        Builder::Python => {
-            start = Some(required_start(m.start.clone())?);
-            build_arg(&mut args);
+        Builder::Php => {
+            args.push(("ROOT".to_owned(), output.unwrap_or_else(|| ".".to_owned())));
+            args.push(("ASSETS".to_owned(), if package.builds() { "npm" } else { "none" }.to_owned()));
         }
+        Builder::Go | Builder::Rust | Builder::Python => {}
     }
     if builder != Builder::Dockerfile {
-        args.push(("PORT".to_owned(), m.port.to_string()));
+        if let (Some(command), None) = (&start, &m.start)
+            && let Some(name) = port::other_name(checkout, &root, builder)
+        {
+            start = Some(format!("{name}=$PORT {command}"));
+        }
+        // Where nobody named one: the one that the code names, else 8080.
+        let told = start.as_ref().is_some_and(|start| start.contains("PORT"));
+        let written = || port::written(checkout, &root, builder).filter(|_| !told).map(u32::from);
+        args.push(("PORT".to_owned(), m.port.or_else(written).unwrap_or(8080).to_string()));
         if let (Some(start), false) = (&start, builder == Builder::Nextjs) {
-            args.push(("START".to_owned(), start.clone()));
+            args.push(("START".to_owned(), command::in_place(start)));
         }
     }
+    // An argument that says nothing is the Dockerfile's own default.
+    args.retain(|(_, value)| !value.is_empty());
+    let mut secrets = Vec::new();
+    let unseen = if builder == Builder::Dockerfile {
+        let text = detect::text(checkout, &dockerfile_dir, &[&dockerfile_name]).unwrap_or_default();
+        let wanted = command::of_a_dockerfile(&text);
+        for (name, value) in &spec.build_env {
+            if wanted.args.contains(name) {
+                args.push((name.clone(), value.expose().to_owned()));
+            }
+            if wanted.secrets.contains(name) {
+                secrets.push(name.clone());
+            }
+        }
+        let known = |name: &&String| wanted.args.contains(*name) || wanted.secrets.contains(*name);
+        spec.build_env_unseen.iter().filter(known).cloned().collect()
+    } else {
+        if let (Some(mark), true) = (&spec.build_env_mark, builder != Builder::Static) {
+            args.push(("BUILD_ENV_MARK".to_owned(), mark.clone()));
+        }
+        needs::named_in(checkout, &top, builder, &spec.build_env_unseen)
+    };
+    let listed = m.build_env.unwrap_or_default();
+    let missed = spec.build_env_unseen.iter().filter(|name| listed.contains(name)).cloned().collect();
     Ok(ServicePlan {
         name: m.name,
         repository: m.repository,
         builder,
+        framework: found.framework,
+        needs,
         start,
         context,
         dockerfile_dir,
         dockerfile_name,
+        target,
         args,
-        build_env: m.build_env,
+        missed,
+        unseen,
+        secrets,
     })
 }
 
@@ -279,6 +507,85 @@ mod tests {
     const NODE: &str = r#"{"dependencies": {"hono": "5"}, "scripts": {"start": "node src/index.js"}}"#;
 
     #[test]
+    fn what_waits_for_the_release() {
+        let schema =
+            "generator client {\n  output = \"../generated\"\n}\ndatasource db {\n  provider = \"postgresql\"\n}\n";
+        let plan = |toml: Option<&str>, package: &str| {
+            let mut spec = document();
+            spec["services"] = serde_json::json!([]);
+            let (_tmp, plans) =
+                plan_of(&spec, toml, &[("package.json", package), ("prisma/schema.prisma", schema), ("a.js", "")]);
+            plans.unwrap().remove(0)
+        };
+        let next = r#"{"dependencies": {"next": "16"}, "devDependencies": {"prisma": "7"}, "scripts": {"build": "prisma migrate deploy && next build"}}"#;
+        let found = plan(None, next);
+        assert_eq!((found.target, arg(&found, "BUILD")), (Some("next-release"), Some("prisma generate && next build")));
+        assert_eq!(
+            (found.needs.release.as_deref(), found.needs.database.is_some()),
+            (Some("prisma migrate deploy"), true)
+        );
+        assert_eq!(arg(&found, "STAND_INS"), Some("DATABASE_URL"));
+        // The file has the word, and its command runs in the same image.
+        let told = plan(Some("[release]\ncommand = \"npx prisma db push\"\n"), next);
+        assert_eq!((told.target, told.needs.release), (Some("next-release"), None));
+
+        let node = r#"{"devDependencies": {"prisma": "7"}, "scripts": {"postinstall": "prisma generate", "start": "prisma migrate deploy && node a.js"}}"#;
+        let found = plan(None, node);
+        assert_eq!(
+            (found.start.as_deref(), found.needs.release.as_deref()),
+            (Some("node a.js"), Some("prisma migrate deploy"))
+        );
+        assert_eq!((arg(&found, "PACKAGES"), arg(&found, "BUILD")), (Some("all"), None));
+    }
+
+    #[test]
+    fn a_procfile_says_how_python_starts() {
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        let files = [
+            ("requirements.txt", "Django"),
+            ("manage.py", "'DJANGO_SETTINGS_MODULE', 'shop.settings'"),
+            ("Procfile", "web: gunicorn shop.wsgi --workers 3\nrelease: ./release.sh\n"),
+        ];
+        let plan = plan_of(&spec, None, &files).1.unwrap().remove(0);
+        assert_eq!(
+            (plan.start.as_deref(), plan.needs.release.as_deref()),
+            (Some("gunicorn shop.wsgi --workers 3"), Some("./release.sh"))
+        );
+    }
+
+    #[test]
+    fn a_repository_of_two_next_apps() {
+        let app = r#"{"dependencies": {"next": "16"}, "scripts": {"build": "next build", "start": "next start"}}"#;
+        let top =
+            r#"{"workspaces": ["apps/*"], "scripts": {"build": "turbo run build"}, "devDependencies": {"turbo": "2"}}"#;
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        let files = [("package.json", top), ("apps/docs/package.json", app), ("apps/web/package.json", app)];
+        let why = plan_of(&spec, None, &files).1.unwrap_err();
+        assert!(why.detail.contains("more than one app: apps/docs (Next.js), apps/web (Next.js)"), "{why:?}");
+        let (_tmp, plans) = plan_of(&spec, None, &files[..2]);
+        assert_eq!(plans.unwrap()[0].builder, Builder::Nextjs);
+    }
+
+    #[test]
+    fn the_port_that_the_code_names() {
+        let port = |toml: Option<&str>, start: &str, code: &str| {
+            let package = format!(r#"{{"scripts": {{"start": "{start}"}}}}"#);
+            let mut spec = document();
+            spec["services"] = serde_json::json!([]);
+            let (_tmp, plans) = plan_of(&spec, toml, &[("package.json", &package), ("index.js", code)]);
+            arg(&plans.unwrap()[0], "PORT").unwrap().to_owned()
+        };
+        assert_eq!(port(None, "node index.js", "app.listen(3000)"), "3000");
+        assert_eq!(port(None, "node index.js", "app.listen(process.env.PORT ?? 3000)"), "8080");
+        assert_eq!(port(None, "x --port $PORT", "metrics.listen(9000)"), "8080");
+        assert_eq!(port(None, "node index.js", "app.listen(process.env.APP_PORT || 3000)"), "8080");
+        let file = "[services.web]\nkind = \"web\"\nport = 4000\n";
+        assert_eq!(port(Some(file), "node index.js", "app.listen(3000)"), "4000");
+    }
+
+    #[test]
     fn spec_only_detection_fills_what_is_null() {
         let (tmp, plans) = plan_of(&document(), None, &[("apps/web/package.json", NODE)]);
         let plans = plans.unwrap();
@@ -287,13 +594,16 @@ mod tests {
         assert_eq!((web.name.as_str(), web.builder), ("web", Builder::Node));
         assert_eq!(web.repository, "registry.example.com/p4k9x2m7qa/web");
         assert_eq!(web.context, tmp.path().canonicalize().unwrap().join("apps/web"));
-        assert_eq!(web.dockerfile_dir, Path::new(TEMPLATES).join("node"));
+        assert_eq!(web.dockerfile_dir, Path::new(TEMPLATES).join("javascript"));
+        assert_eq!((web.framework, web.target), (Some("Hono"), Some("server")));
         assert_eq!(web.start.as_deref(), Some("node src/index.js"));
+        let args: Vec<(&str, &str)> = web.args.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        let mark = ("BUILD_ENV_MARK", "0123456789abcdef");
         assert_eq!(
-            web.args,
-            [("PORT".to_owned(), "8080".to_owned()), ("START".to_owned(), "node src/index.js".to_owned())]
+            args,
+            [("NODE", "24"), ("MANAGER", "npm"), ("PORT", "8080"), ("START", "exec node src/index.js"), mark]
         );
-        assert_eq!(web.build_env, None);
+        assert!(web.missed.is_empty() && web.unseen.is_empty() && web.secrets.is_empty());
     }
 
     #[test]
@@ -309,7 +619,7 @@ root = "front"
 builder = "node"
 start = "node new.js"
 build = "npm run compile"
-build_env = ["NEXT_PUBLIC_API_URL"]
+build_env = ["SENTRY_AUTH_TOKEN", "STRIPE_SECRET_KEY", "NOWHERE"]
 [services.api]
 kind = "api"
 root = "back"
@@ -330,11 +640,8 @@ port = 9000
         let (api, legacy, web) = (&plans[0], &plans[1], &plans[2]);
         // Only in the file: pushed to <repository_prefix>/<name>.
         assert_eq!(api.repository, "registry.example.com/p4k9x2m7qa/api");
-        assert_eq!(
-            (api.builder, api.start.as_deref(), arg(api, "PORT")),
-            (Builder::Go, Some("/app/server"), Some("9000"))
-        );
-        assert_eq!(api.build_env, None);
+        assert_eq!((api.builder, api.start.as_deref(), arg(api, "PORT")), (Builder::Go, Some("server"), Some("9000")));
+        assert!(api.missed.is_empty());
         // Only in the spec: built as the spec says.
         assert_eq!(legacy.repository, "registry.example.com/p4k9x2m7qa/legacy-repo");
         assert_eq!((legacy.builder, legacy.start.as_deref()), (Builder::Static, None));
@@ -344,9 +651,35 @@ port = 9000
         assert_eq!((web.builder, web.start.as_deref()), (Builder::Node, Some("node new.js")));
         assert_eq!(
             (arg(web, "BUILD"), arg(web, "START"), arg(web, "PORT")),
-            (Some("npm run compile"), Some("node new.js"), Some("3000"))
+            (Some("npm run compile"), Some("exec node new.js"), Some("3000"))
         );
-        assert_eq!(web.build_env, Some(vec!["NEXT_PUBLIC_API_URL".to_owned()]));
+        assert_eq!(web.missed, ["STRIPE_SECRET_KEY"], "one is there already, and one is nowhere");
+    }
+
+    #[test]
+    fn what_a_failed_build_may_have_missed() {
+        let unseen = ["DATABASE_URL", "STRIPE_SECRET_KEY"].map(str::to_owned);
+        let missed = |output: &str| missed_by(&unseen, &output.lines().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(missed("Error: STRIPE_SECRET_KEY is not set"), ["STRIPE_SECRET_KEY"]);
+        assert_eq!(missed("compiled\nError: Neither apiKey nor config.authenticator provided"), unseen);
+        assert!(missed("Type error: Property 'x' does not exist on type 'Y'.").is_empty());
+        assert!(missed("Module not found: Can't resolve 'left-pad'").is_empty());
+    }
+
+    #[test]
+    fn variables_for_a_dockerfile_of_ones_own() {
+        let mut spec = document();
+        spec["build_env"] = serde_json::json!({
+            "NEXT_PUBLIC_API_URL": "https://api.example.com", "NPM_TOKEN": "npm_1", "UNUSED": "1",
+        });
+        spec["build_env_unseen"] = serde_json::json!(["STRIPE_SECRET_KEY", "OTHER"]);
+        let dockerfile = "FROM node:24\nARG NEXT_PUBLIC_API_URL\narg STRIPE_SECRET_KEY=none\n\
+            RUN --mount=type=secret,id=NPM_TOKEN,env=NPM_TOKEN npm ci\nCMD node .\n";
+        let (_tmp, plans) = plan_of(&spec, None, &[("apps/web/Dockerfile", dockerfile)]);
+        let web = plans.unwrap().remove(0);
+        assert_eq!(web.builder, Builder::Dockerfile);
+        assert_eq!(web.args, [("NEXT_PUBLIC_API_URL".to_owned(), "https://api.example.com".to_owned())]);
+        assert_eq!((web.secrets, web.unseen), (vec!["NPM_TOKEN".to_owned()], vec!["STRIPE_SECRET_KEY".to_owned()]));
     }
 
     #[test]
@@ -375,13 +708,28 @@ port = 9000
 
         let p = one(&[("package.json", next)], web);
         assert_eq!((p.builder, p.start.as_deref(), arg(&p, "START")), (Builder::Nextjs, Some("node server.js"), None));
+        assert_eq!((p.target, arg(&p, "BUILD")), (Some("next"), None));
         let p = one(&[("package.json", vite)], &format!("{web}output = \"build\"\n"));
         assert_eq!((p.builder, p.start.as_deref(), arg(&p, "OUTPUT")), (Builder::Vite, None, Some("build")));
+        assert_eq!((p.target, arg(&p, "SPA"), arg(&p, "BUILD")), (Some("files"), Some("1"), Some("vite build")));
         assert!(arg(&p, "STATIC_BASE").is_some());
+        // Bun installs, and what starts it says what runs it.
         let p = one(&[("package.json", NODE), ("bun.lock", "")], web);
-        assert_eq!((p.builder, p.start.as_deref()), (Builder::Bun, Some("node src/index.js")));
-        let p = one(&[("Cargo.toml", "")], &format!("{web}start = \"/app/server --serve\"\n"));
-        assert_eq!((p.builder, arg(&p, "START")), (Builder::Rust, Some("/app/server --serve")));
+        assert_eq!((p.builder, p.target, arg(&p, "MANAGER")), (Builder::Node, Some("server"), Some("bun")));
+        let p = one(&[("package.json", NODE), ("bun.lock", "")], &format!("{web}start = \"bun src/index.js\"\n"));
+        assert_eq!((p.builder, p.target), (Builder::Bun, Some("bun-server")));
+        let p = one(&[("package.json", NODE)], &format!("{web}builder = \"bun\"\n"));
+        assert_eq!(
+            (p.builder, p.target, p.start.as_deref()),
+            (Builder::Bun, Some("bun-server"), Some("node src/index.js"))
+        );
+        let p = one(&[("Cargo.toml", "")], &format!("{web}start = \"server --serve\"\n"));
+        assert_eq!((p.builder, arg(&p, "START")), (Builder::Rust, Some("exec server --serve")));
+        // A PHP project, with styles that npm builds.
+        let styles = r#"{"scripts": {"build": "vite build"}}"#;
+        let p = one(&[("public/index.php", ""), ("package.json", styles)], web);
+        assert_eq!((p.builder, arg(&p, "ROOT"), arg(&p, "ASSETS")), (Builder::Php, Some("public"), Some("npm")));
+        assert_eq!((p.start.as_deref(), arg(&p, "START")), (Some("serve"), Some("exec serve")));
         let p = one(&[("requirements.txt", "")], &format!("{web}start = \"gunicorn app:app\"\n"));
         assert_eq!((p.builder, p.start.as_deref()), (Builder::Python, Some("gunicorn app:app")));
         // `builder` overrides detection.
@@ -406,7 +754,12 @@ port = 9000
         assert_eq!(failure(&[("pyproject.toml", "")], web).0, Failure::StartCommandRequired);
         assert_eq!(failure(&[("index.html", "")], "[services.web]\nroot = \"missing\"\n").0, Failure::ConfigInvalid);
         assert_eq!(failure(&[("go.mod", "")], &format!("{web}builder = \"dockerfile\"\n")).0, Failure::ConfigInvalid);
-        assert_eq!(failure(&[("go.mod", "")], &format!("{web}build = \"make\"\n")).0, Failure::ConfigInvalid);
+        assert_eq!(failure(&[("index.html", "")], &format!("{web}build = \"make\"\n")).0, Failure::ConfigInvalid);
+        // Two programs, and the build command that says which.
+        let two = [("go.mod", "module x"), ("cmd/a/main.go", "package main"), ("cmd/b/main.go", "package main")];
+        assert_eq!(failure(&two, web).0, Failure::DetectionFailed);
+        let p = one(&two, &format!("{web}build = \"go build -o server ./cmd/b\"\n"));
+        assert_eq!((p.builder, arg(&p, "BUILD")), (Builder::Go, Some("go build -o server ./cmd/b")));
         assert_eq!(
             failure(&[("package.json", next)], &format!("{web}start = \"next start\"\n")).0,
             Failure::ConfigInvalid
@@ -414,6 +767,60 @@ port = 9000
         let mut spec = document();
         spec.as_object_mut().unwrap().remove("static_base");
         assert_eq!(plan_of(&spec, Some(web), &[("index.html", "")]).1.unwrap_err().failure, Failure::BuildFailed);
+    }
+
+    /// A project whose one service, `web`, says nothing of itself.
+    fn unnamed(files: &[(&str, &str)]) -> Result<ServicePlan, Fail> {
+        let mut spec = document();
+        spec["services"] = serde_json::json!([]);
+        plan_of(&spec, None, files).1.map(|mut plans| plans.remove(0))
+    }
+
+    #[test]
+    fn the_one_app_of_a_repository_is_found_below_its_top() {
+        let tools = r#"{"devDependencies": {"prettier": "3"}}"#;
+        for files in [
+            vec![("README.md", ""), ("web/package.json", NODE)],
+            vec![("frontend/package.json", NODE), ("docs/README.md", "")],
+            vec![("apps/web/package.json", NODE), ("packages/ui/package.json", tools)],
+        ] {
+            let found = unnamed(&files).unwrap();
+            assert_eq!((found.builder, found.framework), (Builder::Node, Some("Hono")), "{files:?}");
+        }
+        // Which of two it is, nobody can know: it says what is there.
+        let two = unnamed(&[("api/go.mod", "module x"), ("web/package.json", NODE)]).unwrap_err();
+        assert_eq!(two.failure, Failure::DetectionFailed);
+        assert!(two.detail.contains("api (go), web (Hono)"), "{}", two.detail);
+        assert_eq!(unnamed(&[("README.md", "")]).unwrap_err().failure, Failure::DetectionFailed);
+        // A root that somebody named is the root.
+        let named = plan_of(&document(), Some("[services.web]\nroot = \"site\"\n"), &[("site/web/package.json", NODE)]);
+        assert_eq!(named.1.unwrap_err().failure, Failure::DetectionFailed);
+    }
+
+    #[test]
+    fn an_app_of_a_workspace_is_built_from_the_top() {
+        let top = r#"{"workspaces": ["apps/*", "packages/*"]}"#;
+        let next = r#"{"name": "web", "dependencies": {"next": "16", "ui": "*"}, "scripts": {"build": "next build"}}"#;
+        let (tmp, plans) = plan_of(
+            &document(),
+            None,
+            &[("package.json", top), ("pnpm-lock.yaml", "lockfileVersion: '9.0'"), ("apps/web/package.json", next)],
+        );
+        let web = plans.unwrap().remove(0);
+        assert_eq!(web.context, tmp.path().canonicalize().unwrap());
+        assert_eq!(
+            (web.builder, arg(&web, "DIR"), arg(&web, "MANAGER")),
+            (Builder::Nextjs, Some("apps/web"), Some("pnpm"))
+        );
+        assert_eq!(arg(&web, "BUILD"), Some("cd /app && pnpm --filter web... run build"));
+    }
+
+    #[test]
+    fn a_plan_as_somebody_reads_it() {
+        let json: serde_json::Value =
+            serde_json::from_str(&unnamed(&[("package.json", NODE)]).unwrap().to_json()).unwrap();
+        assert_eq!((&json["framework"], &json["runtime"]), (&"Hono".into(), &"container".into()));
+        assert_eq!((&json["target"], &json["args"]["START"]), (&"server".into(), &"exec node src/index.js".into()));
     }
 
     #[test]
