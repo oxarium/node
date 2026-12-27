@@ -207,7 +207,8 @@ impl Bucket {
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        if ask.method == Method::PUT {
+        // Said for a deletion as well: the server's own storage refuses a body without its length, also an empty one.
+        if ask.method != Method::GET {
             request = request.header(header::CONTENT_LENGTH, ask.content.length());
         }
         request.body(ask.content.clone().sent(self.sent.clone()))

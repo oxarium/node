@@ -131,6 +131,10 @@ fn signed(request: &Request<Bytes>) -> Result<(), String> {
 
 impl Shop {
     fn answer(&self, request: &Request<Bytes>) -> Answer {
+        // As the server's own storage does it.
+        if request.headers().contains_key("transfer-encoding") {
+            return refusal(411, "MissingContentLength");
+        }
         if let Err(e) = signed(request) {
             println!("{} {}: {e}", request.method(), request.uri());
             return refusal(403, "SignatureDoesNotMatch");
