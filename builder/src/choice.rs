@@ -126,6 +126,14 @@ pub fn programs(
     apps.collect()
 }
 
+/// All of them, each still with a name of its own.
+pub fn together(mut apps: Vec<App>, more: impl IntoIterator<Item = App>) -> Vec<App> {
+    let mut taken = Taken(apps.iter().map(|app| app.name.clone()).collect());
+    let more = more.into_iter().take(MAX_APPS.saturating_sub(apps.len()));
+    apps.extend(more.map(|app| App { name: taken.next(&app.name), ..app }));
+    apps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +161,16 @@ mod tests {
         let said: Vec<_> = apps.iter().map(|app| (app.name.as_str(), app.kind, app.build.as_deref())).collect();
         let api = ("api", "web", Some("go build -o server ./cmd/api"));
         assert_eq!(said, [api, ("mail-worker", "worker", Some("go build -o server ./cmd/Mail_Worker"))]);
+    }
+
+    #[test]
+    fn folders_and_programs_stand_in_one_list() {
+        let folders = [("apps/api".to_owned(), Found::new(Builder::Node))];
+        let programs = programs(Builder::Go, &[("api", None), ("jobs", None)], |name| format!("go build ./cmd/{name}"));
+        let all = together(in_folders(&folders), programs.clone());
+        let names: Vec<&str> = all.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(names, ["api", "api-2", "jobs"]);
+        assert_eq!(together(vec![all[0].clone(); MAX_APPS], programs).len(), MAX_APPS);
     }
 
     #[test]
