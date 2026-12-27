@@ -30,11 +30,13 @@ echo "ok: from $HTTP_ROUTER_WHOLE_FROM MiB on an install leaves the HTTP router 
 # --- what is left of a server's memory ---
 (cd / && runuser -u postgres -- createdb oxarium) || fail "no Postgres, or a server of Oxarium: not here"
 trap 'cd / && runuser -u postgres -- dropdb oxarium' EXIT
+# It joined with 1 GB and has 2 now. What it joined with counts no more.
+mem_mb() { echo 1974; }
 platform_db "
   CREATE TABLE nodes (id int PRIMARY KEY, pool text, status text, memory_bytes bigint);
   CREATE TABLE system_workloads (id int, name text);
   CREATE TABLE instances (node_id int, workload_id int, kind text, spec jsonb, memory_bytes bigint);
-  INSERT INTO nodes VALUES (1, 'system', 'ready', 1974::bigint << 20), (2, 'system', 'removed', 512::bigint << 20);
+  INSERT INTO nodes VALUES (1, 'system', 'ready', 964::bigint << 20), (2, 'system', 'removed', 512::bigint << 20);
   INSERT INTO system_workloads VALUES (1, 'db-router'), (2, 'http-router'), (3, 'data')"
 left() { # what, its workload, kind, spec and MiB, what is left then
   platform_db "INSERT INTO instances VALUES (1, $2, '$3', '$4', $5::bigint << 20)"
@@ -51,3 +53,8 @@ left "a build" NULL build '{"sleep_after_s": 300}' 1024 246
 left "the Data API's service" 3 container '{}' 64 182
 left "one more than there is room for" NULL postgres '{}' 512 -330
 echo "ok: what is left is counted as the scheduler counts it"
+mem_mb() { echo 3908; }
+is "what is left once it has 4 GB" "$(memory_left)" 1604
+mem_mb() { echo 964; }
+is "what is left with 1 GB again" "$(memory_left)" -1340
+echo "ok: with the memory that the server has now"
