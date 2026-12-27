@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::command;
 use crate::config::{self, Config};
 use crate::detect::{self, Builder, Found};
+use crate::disk::{self, Project};
 use crate::javascript;
 use crate::needs::{self, Needs};
 use crate::paths::Checkout;
@@ -70,6 +71,8 @@ struct Merged {
     start: Option<String>,
     output: Option<String>,
     port: Option<u32>,
+    /// The folders of its disks.
+    disks: Vec<String>,
     repository: String,
     build_env: Option<Vec<String>>,
     /// The file's release command, for the service whose image it runs in.
@@ -157,6 +160,7 @@ fn merge(spec: &Spec, config: Option<&Config>) -> Result<Vec<Merged>, Fail> {
         if port.is_some_and(|port| !(1..=65535).contains(&port)) {
             return Err(invalid(format!("service {name}: port must be a number from 1 to 65535")));
         }
+        let disks = from_file.disks.as_ref().or(from_spec.disks.as_ref());
         let repository =
             from_spec.repository.clone().unwrap_or_else(|| format!("{}/{name}", spec.push.repository_prefix));
         merged.push(Merged {
@@ -168,6 +172,7 @@ fn merge(spec: &Spec, config: Option<&Config>) -> Result<Vec<Merged>, Fail> {
             start,
             output,
             port,
+            disks: disks.into_iter().flat_map(|disks| disks.values().cloned()).collect(),
             repository,
             build_env: from_file.build_env.clone(),
             release: None,
@@ -310,7 +315,22 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         .flatten();
     let top = whole.clone().unwrap_or_else(|| root.clone());
     let package = javascript::package(checkout, &root).unwrap_or_default();
-    let mut needs = needs::needs(checkout, whole.as_deref(), &root, builder, found.framework, start.as_deref());
+    let written = (builder == Builder::Dockerfile)
+        .then(|| detect::text(checkout, &root, &[m.dockerfile.as_deref().unwrap_or("Dockerfile")]))
+        .flatten();
+    let below = whole.as_deref().and_then(|whole| root.strip_prefix(whole).ok()?.to_str()).unwrap_or_default();
+    let inside = format!("/app/{below}");
+    let project = Project {
+        checkout,
+        dir: &root,
+        inside: inside.trim_end_matches('/'),
+        builder,
+        framework: found.framework,
+        start: start.as_deref(),
+        dockerfile: written.as_deref(),
+        disks: &m.disks,
+    };
+    let mut needs = needs::needs(project, whole.as_deref());
     // What the scripts say themselves counts more than what a framework usually does.
     let mut build = m.build.clone().or_else(|| found.build.clone());
     let mut tables = found.release.clone();
@@ -329,7 +349,9 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         // The file has the word, and the control plane reads it there.
         needs.release = None;
     }
-    let release = m.release.clone().or_else(|| needs.release.clone());
+    // The command before a release does not see a disk: what makes the tables of a file runs where the code does.
+    let at_start = needs.release.take_if(|_| needs.disk.is_some());
+    let release = m.release.as_ref().or(needs.release.as_ref()).or(at_start.as_ref()).cloned();
     if let Some(build) = build {
         args.push(("BUILD".to_owned(), build));
     }
@@ -375,6 +397,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
                         ));
                     }
                     start = Some("node server.js".to_owned());
+                    args.push(("BEFORE".to_owned(), at_start.clone().unwrap_or_default()));
                     if release.is_some() { "next-release" } else { "next" }
                 }
                 Builder::Vite => {
@@ -390,20 +413,19 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
                     if let (Some(start), None) = (&m.start, m.builder) {
                         builder = javascript::runs(start, builder == Builder::Bun);
                     }
-                    if let (Some(keep), None, None) = (found.keep, &m.start, &release) {
+                    if let (Some(keep), None, None, None) = (found.keep, &m.start, &release, &needs.disk) {
                         args.push(("KEEP".to_owned(), keep.to_owned()));
                     }
                     if builder == Builder::Bun { "bun-server" } else { "server" }
                 }
             });
             let tools = javascript::tools(checkout, whole.as_deref(), &root, &package, start.as_deref());
-            if let Some(whole) = whole {
-                let below = root.strip_prefix(&whole).ok().and_then(Path::to_str).unwrap_or_default();
+            if let Some(whole) = &whole {
                 args.push(("DIR".to_owned(), below.to_owned()));
                 if let (false, Some(build)) = (args.iter().any(|(key, _)| key == "BUILD"), &tools.build_with) {
                     args.push(("BUILD".to_owned(), build.clone()));
                 }
-                context = whole;
+                context.clone_from(whole);
             }
             args.push(("NODE".to_owned(), tools.node.to_string()));
             args.push(("MANAGER".to_owned(), tools.manager.to_owned()));
@@ -413,8 +435,10 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
                 args.push(("PACKAGES".to_owned(), "all".to_owned()));
             }
             // Some code looks for these as soon as it is read, and a build reads all of it.
-            let database = needs.database.as_ref().map(|_| "DATABASE_URL");
-            let names: Vec<&str> = needs.secrets.keys().map(String::as_str).chain(database).collect();
+            let database = needs.database.as_ref().map(|_| "DATABASE_URL".to_owned());
+            let files = needs.disk.iter().flat_map(|disk| &disk.variables);
+            let files = files.map(|(name, value)| format!("{name}={}", disk::while_built(value)));
+            let names: Vec<String> = needs.secrets.keys().cloned().chain(database).chain(files).collect();
             args.push(("STAND_INS".to_owned(), names.join(" ")));
         }
         Builder::Php => {
@@ -429,6 +453,9 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         {
             start = Some(format!("{name}=$PORT {command}"));
         }
+        if let (Some(before), Some(command)) = (&at_start, &start) {
+            start = Some(format!("{before} && {command}"));
+        }
         // Where nobody named one: the one that the code names, else 8080.
         let told = start.as_ref().is_some_and(|start| start.contains("PORT"));
         let written = || port::written(checkout, &root, builder).filter(|_| !told).map(u32::from);
@@ -436,6 +463,12 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         if let (Some(start), false) = (&start, builder == Builder::Nextjs) {
             args.push(("START".to_owned(), command::in_place(start)));
         }
+    }
+    let writes = !matches!(builder, Builder::Nextjs | Builder::Php);
+    let disk = needs.disk.as_ref().filter(|_| builder != Builder::Dockerfile);
+    if let Some((kept, room)) = disk.and_then(|disk| disk::room(disk, writes)) {
+        args.push(("KEPT".to_owned(), kept));
+        args.push(("ROOM".to_owned(), room.to_owned()));
     }
     // An argument that says nothing is the Dockerfile's own default.
     args.retain(|(_, value)| !value.is_empty());
@@ -536,6 +569,47 @@ mod tests {
             (Some("node a.js"), Some("prisma migrate deploy"))
         );
         assert_eq!((arg(&found, "PACKAGES"), arg(&found, "BUILD")), (Some("all"), None));
+    }
+
+    /// The command before a release does not see the disk that the file is on.
+    #[test]
+    fn a_database_that_is_a_file() {
+        let plan = |toml: Option<&str>, files: &[(&str, &str)]| {
+            let mut spec = document();
+            spec["services"] = serde_json::json!([]);
+            plan_of(&spec, toml, files).1.unwrap().remove(0)
+        };
+        let prisma = "datasource db {\n  provider = \"sqlite\"\n}\n";
+        let config = "defineConfig({\n  datasource: { url: process.env.DATABASE_URL },\n})";
+        let next = r#"{"dependencies": {"next": "16"}, "devDependencies": {"prisma": "7"}, "scripts": {"build": "next build"}}"#;
+        let files = [("package.json", next), ("prisma/schema.prisma", prisma), ("prisma.config.ts", config)];
+        let found = plan(None, &files);
+        assert_eq!((found.target, found.needs.release.as_deref()), (Some("next-release"), None));
+        assert_eq!((arg(&found, "BEFORE"), arg(&found, "PACKAGES")), (Some("prisma db push"), Some("all")));
+        assert_eq!((arg(&found, "STAND_INS"), arg(&found, "ROOM")), (Some("DATABASE_URL=file:/tmp/app.db"), None));
+        assert_eq!(found.start.as_deref(), Some("prisma db push && node server.js"));
+
+        let named = |toml: Option<&str>| {
+            plan(toml, &[("package.json", next), ("lib/db.ts", "import 'node:sqlite'\nopen('store/shop.db')")])
+        };
+        let found = named(None);
+        assert_eq!((found.target, arg(&found, "KEPT"), arg(&found, "BEFORE")), (Some("next"), Some("store/"), None));
+        assert!(arg(&found, "ROOM").is_some_and(|room| room.contains("ln -s")));
+        // Whoever has set a disk where the file is needs no link there.
+        let set = named(Some("[services.web]\ndisks = { store = \"/app/store\" }\n"));
+        assert_eq!(
+            (set.needs.disk.unwrap().path.as_deref(), arg(&found, "KEPT")),
+            (Some("/app/store"), Some("store/"))
+        );
+        assert_eq!(set.args.iter().find(|(name, _)| matches!(name.as_str(), "KEPT" | "ROOM")), None);
+
+        let node = r#"{"dependencies": {"drizzle-orm": "1", "better-sqlite3": "12"}, "devDependencies": {"drizzle-kit": "1"}, "scripts": {"start": "node a.js"}}"#;
+        let config = "defineConfig({\n  dialect: 'sqlite',\n  dbCredentials: { url: process.env.DB_FILE_NAME! },\n})";
+        let files =
+            [("package.json", node), ("drizzle.config.ts", config), ("drizzle/meta/_journal.json", "{}"), ("a.js", "")];
+        let found = plan(None, &files);
+        assert_eq!(found.start.as_deref(), Some("drizzle-kit migrate && node a.js"));
+        assert_eq!((found.needs.release, found.needs.disk.is_some()), (None, true));
     }
 
     #[test]

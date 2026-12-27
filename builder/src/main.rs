@@ -21,6 +21,7 @@ mod buildkit;
 mod command;
 mod config;
 mod detect;
+mod disk;
 mod fetch;
 mod git;
 mod go;

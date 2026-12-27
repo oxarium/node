@@ -65,7 +65,7 @@ pub fn needs(checkout: &Checkout, dir: &Path, framework: Option<&str>) -> Known 
         database,
         speaks: vec!["postgres"],
         release: release.map(str::to_owned),
-        disk: false,
+        disk: None,
     };
     let key = Some(("APP_KEY", "base64:32"));
     match framework {

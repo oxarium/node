@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::detect::{Builder, text};
+use crate::disk::{self, Disk, Project};
 use crate::javascript::{self, Package};
 use crate::paths::Checkout;
 use crate::spec::valid_env_key;
@@ -24,9 +25,9 @@ pub struct Needs {
     /// What brings the tables up to date, before each release.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
-    /// It keeps its data in files of its own, SQLite's for example.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub disk: bool,
+    /// It keeps its data in a file of its own, SQLite's for example.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<Disk>,
     /// What else it works with, by the name of the add-on: `redis`, `mysql`, `mongodb`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub addons: BTreeMap<&'static str, Names>,
@@ -65,8 +66,16 @@ impl Needs {
         if let Some(command) = &self.release {
             said.push(format!("before each release: {command}"));
         }
-        if self.disk {
-            said.push("it keeps its data in files, which the next deployment does not have".to_owned());
+        if let Some(disk) = self.disk.as_ref().filter(|disk| !disk.only_read) {
+            let mut line = "it keeps its data in a file, which needs a disk".to_owned();
+            if let Some(path) = &disk.path {
+                line += &format!(" at {path}");
+            }
+            let names: Vec<&str> = disk.variables.keys().map(String::as_str).collect();
+            if !names.is_empty() {
+                line += &format!("; {} says where the file is", names.join(", "));
+            }
+            said.push(line);
         }
         if !self.variables.is_empty() {
             let names: Vec<&str> = self.variables.iter().map(|asked| asked.name.as_str()).collect();
@@ -172,7 +181,7 @@ const EXAMPLES: [&str; 10] = [
 ];
 
 /// The lines of a `.env`: names and what stands behind them.
-fn lines(text: &str) -> Vec<(String, String)> {
+pub fn lines(text: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -354,15 +363,9 @@ fn read_by_the_code(checkout: &Checkout, dir: &Path, builder: Builder) -> BTreeS
     names
 }
 
-/// `whole`: the top of the workspace that `dir` belongs to.
-pub fn needs(
-    checkout: &Checkout,
-    whole: Option<&Path>,
-    dir: &Path,
-    builder: Builder,
-    framework: Option<&str>,
-    start: Option<&str>,
-) -> Needs {
+/// `whole`: the top of the workspace that it belongs to.
+pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
+    let Project { checkout, dir, builder, framework, start, .. } = project;
     let mut needs = Needs::default();
     let runs = builder.runtime() == "container";
     let example = |dir: &Path| text(checkout, dir, &EXAMPLES);
@@ -431,7 +434,7 @@ pub fn needs(
     }
     // A name for the password alone leads nowhere.
     kinds.retain(|_, names| names.values().any(|part| matches!(part.as_str(), "host" | "url")));
-    needs.disk = kinds.remove("sqlite").is_some();
+    let in_a_file = kinds.remove("sqlite").is_some();
     needs.database = kinds.remove("postgres").or_else(|| known.database.then(Names::new));
     if let Some(names) = &mut needs.database {
         // Every environment with a database has this one.
@@ -442,13 +445,17 @@ pub fn needs(
         }
     }
     needs.addons = kinds;
+    if runs && needs.database.is_none() {
+        needs.disk = project.disk(&listed, known.disk.or_else(|| in_a_file.then(Disk::default)));
+    }
     // A Dockerfile brings what it needs, and says itself when it runs it.
-    needs.release = known.release.filter(|_| needs.database.is_some() && builder != Builder::Dockerfile);
-    needs.disk |= known.disk || (runs && opens_sqlite(checkout, dir, builder));
-    needs.disk &= needs.database.is_none();
+    let keeps = needs.database.is_some() || needs.disk.is_some();
+    needs.release = known.release.filter(|_| keeps && builder != Builder::Dockerfile);
 
-    let taken =
-        |name: &String| needs.database.iter().chain(needs.addons.values()).any(|names| names.contains_key(name));
+    let taken = |name: &String| {
+        let of_a_database = needs.database.iter().chain(needs.addons.values()).any(|names| names.contains_key(name));
+        of_a_database || needs.disk.as_ref().is_some_and(|disk| disk.variables.contains_key(name))
+    };
     listed.retain(|(name, _)| {
         let given = GIVEN.contains(&name.as_str()) && (name != "DATABASE_URL" || needs.database.is_some());
         // Laravel's own names: its configuration has an answer for each of them.
@@ -477,26 +484,13 @@ pub struct Known {
     /// What it has drivers for: then the address that it reads is one of these.
     pub speaks: Vec<&'static str>,
     pub release: Option<String>,
-    pub disk: bool,
+    /// Where its data lies, when it lies in a file.
+    pub disk: Option<Disk>,
 }
 
 /// The kinds of database that it has a driver for.
 pub fn speaks(drivers: &[(&'static str, &[&str])], has: impl Fn(&str) -> bool) -> Vec<&'static str> {
     drivers.iter().filter(|(_, names)| names.iter().any(|name| has(name))).map(|(kind, _)| *kind).collect()
-}
-
-/// Whether it stands on SQLite: its data is a file beside the code.
-fn opens_sqlite(checkout: &Checkout, dir: &Path, builder: Builder) -> bool {
-    let (files, words): (&[&str], &[&str]) = match builder {
-        Builder::Go => (&["go.mod"], &["sqlite", "pocketbase"]),
-        Builder::Rust => (&["Cargo.toml"], &["rusqlite", "sqlite"]),
-        Builder::Dockerfile => (&["Gemfile"], &["sqlite3"]),
-        Builder::Nextjs | Builder::Node | Builder::Bun => {
-            (&["package.json"], &["\"better-sqlite3\"", "\"sqlite3\"", "\"sqlite\""])
-        }
-        _ => return false,
-    };
-    text(checkout, dir, files).is_some_and(|list| words.iter().any(|word| list.contains(word)))
 }
 
 /// The schema of Prisma, in one file or in a folder of them.
@@ -561,9 +555,14 @@ fn of_a_package(
     if package.has("prisma") || package.has("@prisma/client") {
         // In a workspace the schema often lies in a package of its own: that one brings its tables up to date.
         if let Some(schema) = prisma_schema(checkout, dir) {
-            known.disk = prisma_provider(&schema) == Some("sqlite");
-            if matches!(prisma_provider(&schema), Some("postgresql" | "postgres")) {
-                known.database = true;
+            let in_a_file = prisma_provider(&schema) == Some("sqlite");
+            if in_a_file {
+                let config = text(checkout, dir, &["prisma.config.ts", "prisma.config.js", "prisma.config.mjs"]);
+                let folder = if checkout.has_file(dir, "schema.prisma") { "" } else { "prisma" };
+                known.disk = Some(disk::of_prisma(&schema, folder, &config.unwrap_or_default()));
+            }
+            if in_a_file || matches!(prisma_provider(&schema), Some("postgresql" | "postgres")) {
+                known.database = !in_a_file;
                 let has_migrations = checkout.has_file(dir, "prisma/migrations/migration_lock.toml")
                     || !checkout.files(dir, "migration.sql", 1).is_empty();
                 // Without migrations the tables follow the schema, and what would lose data is refused.
@@ -578,13 +577,19 @@ fn of_a_package(
         let config = config.unwrap_or_default();
         let postgres = ["postgresql", "\"pg\"", "'pg'"].iter().any(|name| config.contains(name));
         known.database |= postgres;
+        let in_a_file = ["\"sqlite\"", "'sqlite'"].iter().any(|name| config.contains(name));
+        if in_a_file {
+            let kind = if package.has("@libsql/client") { "file:" } else { "" };
+            known.disk = Some(disk::named_by(&[&config], kind));
+        }
         // Many a project does it at its start, with the function that Drizzle has for it.
         let at_start = [".ts", ".js", ".mjs"].iter().any(|end| {
             let files = checkout.files(dir, end, MAX_FILES);
             files.iter().any(|file| text(checkout, dir, &[file]).is_some_and(|code| code.contains("/migrator")))
         });
         let has_migrations = !checkout.files(dir, "meta/_journal.json", 1).is_empty();
-        if postgres && has_migrations && !at_start && package.has("drizzle-kit") && !own("drizzle-kit") {
+        let one = postgres || in_a_file;
+        if one && has_migrations && !at_start && package.has("drizzle-kit") && !own("drizzle-kit") {
             known.release = Some("drizzle-kit migrate".to_owned());
         }
     } else if package.has("@adonisjs/lucid") && !checkout.files(&dir.join("database/migrations"), ".ts", 1).is_empty() {
@@ -600,7 +605,20 @@ mod tests {
 
     fn of(builder: Builder, framework: Option<&str>, start: Option<&str>, files: &[(&str, &str)]) -> Needs {
         let (_tmp, checkout) = dir(files);
-        needs(&checkout, None, checkout.root(), builder, framework, start)
+        let dir = checkout.root();
+        needs(
+            Project {
+                checkout: &checkout,
+                dir,
+                inside: "/app",
+                builder,
+                framework,
+                start,
+                dockerfile: None,
+                disks: &[],
+            },
+            None,
+        )
     }
 
     fn keys(needs: &Needs) -> Vec<&str> {
@@ -692,8 +710,19 @@ mod tests {
         assert_eq!(names(compose.database.as_ref().unwrap()), [("DIRECT_URL", "direct_url")]);
         assert_eq!(asked(&compose), [("MONGO_INITDB_ROOT_USERNAME", "a")]);
         // A file beside the code.
-        let file = of("{}", "DATABASE_URL=file:./dev.db", "");
-        assert_eq!((file.database, file.disk, file.addons.len()), (None, true, 0));
+        let file = of("{}", "DATABASE_URL=file:./dev.db\nMAIL=a", "");
+        let disk = file.disk.as_ref().unwrap();
+        assert_eq!((file.database.is_none(), file.addons.len(), asked(&file)), (true, 0, vec![("MAIL", "a")]));
+        assert_eq!(
+            (disk.path.as_deref(), names(&disk.variables)),
+            (Some("/data"), vec![("DATABASE_URL", "file:/data/dev.db")])
+        );
+        assert_eq!(
+            file.sentences()[0],
+            "it keeps its data in a file, which needs a disk at /data; DATABASE_URL says where the file is"
+        );
+        // One beside PostgreSQL is for its tests, or for an earlier time.
+        assert_eq!(of(pg, "DATABASE_URL=postgres://a@b/c\nOLD=file:./dev.db", "").disk, None);
     }
 
     #[test]
@@ -793,7 +822,7 @@ mod tests {
             let mut all = vec![("package.json", package)];
             all.extend_from_slice(files);
             let needs = of(Builder::Node, None, start, &all);
-            (needs.database.is_some(), needs.release, needs.disk)
+            (needs.database.is_some(), needs.release, needs.disk.is_some())
         };
         let some = |text: &str| Some(text.to_owned());
         let prisma = r#"{"dependencies": {"@prisma/client": "7"}, "devDependencies": {"prisma": "7"}}"#;
@@ -807,7 +836,9 @@ mod tests {
         let migrated = [("prisma/schema.prisma", postgres.as_str()), ("prisma/migrations/1_init/migration.sql", "")];
         assert_eq!(of(prisma, None, &migrated), (true, some("prisma migrate deploy"), false));
         assert_eq!(of(prisma, Some("prisma migrate deploy && node a.js"), &migrated), (true, None, false));
-        assert_eq!(of(prisma, None, &[("prisma/schema.prisma", &schema("sqlite"))]), (false, None, true));
+        // Its tables are in that file: who makes them, the plan says.
+        let push = some("prisma db push");
+        assert_eq!(of(prisma, None, &[("prisma/schema.prisma", &schema("sqlite"))]), (false, push, true));
         assert_eq!(of(prisma, None, &[("prisma/schema.prisma", &schema("mysql"))]), (false, None, false));
 
         let drizzle =
@@ -819,5 +850,33 @@ mod tests {
         let itself = ("src/db.ts", "import { migrate } from 'drizzle-orm/node-postgres/migrator';");
         assert_eq!(of(drizzle, None, &[config, journal, itself]), (true, None, false));
         assert_eq!(of(r#"{"dependencies": {"better-sqlite3": "12"}}"#, None, &[]), (false, None, true));
+        let config = ("drizzle.config.ts", "defineConfig({ dialect: 'sqlite' })");
+        assert_eq!(of(drizzle, None, &[config, journal]), (false, some("drizzle-kit migrate"), true));
+    }
+
+    /// Without an example the variable stands where the address is asked for.
+    #[test]
+    fn where_the_file_is_said() {
+        let of = |package: &str, files: &[(&str, &str)]| {
+            let mut all = vec![("package.json", package)];
+            all.extend_from_slice(files);
+            let disk = of(Builder::Node, None, None, &all).disk.unwrap();
+            disk.variables.into_iter().next().map(|(name, value)| format!("{name}={value}"))
+        };
+        let prisma = r#"{"devDependencies": {"prisma": "7"}}"#;
+        let old = "datasource db {\n  provider = \"sqlite\"\n  url      = env(\"DB_FILE\")\n}";
+        let new = "datasource db {\n  provider = \"sqlite\"\n}";
+        let new = &*format!("{new}\nmodel Link {{\n  url String @unique\n}}");
+        let config = "export default defineConfig({ datasource: {\n  url: process.env[\"DATABASE_URL\"],\n} })";
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(of(prisma, &[("prisma/schema.prisma", old)]), some("DB_FILE=file:/data/app.db"));
+        let files = [("prisma/schema.prisma", new), ("prisma.config.ts", config)];
+        assert_eq!(of(prisma, &files), some("DATABASE_URL=file:/data/app.db"));
+        assert_eq!(of(prisma, &[("prisma/schema.prisma", new)]), None);
+        let config = "defineConfig({\n  dialect: 'sqlite',\n  dbCredentials: { url: process.env.DB_FILE_NAME! },\n})";
+        let drizzle = |driver: &str| format!(r#"{{"dependencies": {{"drizzle-orm": "0.45", "{driver}": "1"}}}}"#);
+        let files = [("drizzle.config.ts", config)];
+        assert_eq!(of(&drizzle("@libsql/client"), &files), some("DB_FILE_NAME=file:/data/app.db"));
+        assert_eq!(of(&drizzle("better-sqlite3"), &files), some("DB_FILE_NAME=/data/app.db"));
     }
 }

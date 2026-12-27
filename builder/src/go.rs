@@ -83,9 +83,12 @@ pub fn found(checkout: &Checkout, dir: &Path) -> Result<Found, String> {
     let module = list.lines().find_map(|line| line.trim().strip_prefix("module ")).unwrap_or_default().trim();
     let package = program(checkout, dir, module)?;
     let c = WITH_C.iter().any(|module| requires(module));
+    let framework = FRAMEWORKS.iter().find(|(module, _)| requires(module)).map(|(_, name)| *name);
+    // Its program says what it can do, and does nothing, until it is told to serve.
+    let serve = if framework == Some("PocketBase") { " serve --http=0.0.0.0:$PORT" } else { "" };
     Ok(Found {
-        framework: FRAMEWORKS.iter().find(|(module, _)| requires(module)).map(|(_, name)| *name),
-        start: Some("server".to_owned()),
+        framework,
+        start: Some(format!("server{serve}")),
         args: vec![("PACKAGE", package), ("CGO", if c { "1" } else { "" }.to_owned())],
         ..Found::new(Builder::Go)
     })
@@ -132,6 +135,8 @@ mod tests {
             (echo.framework, echo.start.as_deref(), arg(&echo, "CGO").as_str()),
             (Some("Echo"), Some("server"), "1")
         );
+        let pocketbase = of("module x\nrequire github.com/pocketbase/pocketbase v0.36.0\n");
+        assert_eq!(pocketbase.start.as_deref(), Some("server serve --http=0.0.0.0:$PORT"));
         let none = of("module github.com/gin-gonic/gin\n");
         assert_eq!((none.framework, arg(&none, "CGO").as_str()), (None, ""));
     }
