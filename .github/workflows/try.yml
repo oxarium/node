@@ -1,0 +1,36 @@
+# When the kernel ends a program that writes a lot.
+name: try
+
+on:
+  push:
+    branches: ["try/writes"]
+
+permissions:
+  contents: read
+
+jobs:
+  writes:
+    name: A file on ${{ matrix.system }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [debian13, debian12, ubuntu2404, ubuntu2204]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { repository: oxarium/oxarium, path: front }
+      - run: dev/try/writes.sh ${{ matrix.system }}
+  database:
+    name: A database, machine ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [0, 1]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: uname -r; free -m; lscpu | grep 'Model name'
+      - run: sudo python3 dev/try/database.py ${{ matrix.machine }} 3
