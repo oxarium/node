@@ -96,6 +96,9 @@ RUN install-packages || { echo "Installing needs more than the lists of packages
 COPY . .
 RUN if [ -f /install-again ]; then install-packages || { echo "Error: the packages could not be installed"; exit 1; }; fi
 WORKDIR /app/${DIR}
+# `node --env-file=.env` and others do not start without the file that a computer keeps its variables in. Here they are
+# there without it, and an empty one is enough.
+RUN for file in .env $(grep -ohE -e '--env-file[= ][^ "\\]+' package.json | sed 's/^--env-file.//'); do [ -e "$file" ] || : >"$file" || :; done
 # The build command (`build` of oxarium.toml, else what detection found). Empty:
 # the package's own build script, if there is one.
 ARG BUILD=""
@@ -203,9 +206,29 @@ ARG ADD=""
 RUN [ -z "$ADD" ] || npm install -g --silent $ADD
 ARG DIR=""
 WORKDIR /app/${DIR}
+# Whoever visits comes from outside of the container, where a server on localhost is out of reach. Fastify and others
+# take localhost when nobody names an address: here $PORT is open to everybody then.
+COPY <<'SCRIPT' /usr/local/lib/listen-for-visitors.cjs
+"use strict";
+const { Server } = require("node:net");
+const listen = Server.prototype.listen;
+const inside = ["localhost", "127.0.0.1", "::1"];
+let open = false;
+Server.prototype.listen = function (...asked) {
+  const [first, host] = asked;
+  const by = first !== null && typeof first === "object" ? first : { port: first, host };
+  if (!open && String(by.port) === process.env.PORT && inside.includes(by.host)) {
+    open = true;
+    if (by === first) asked[0] = { ...first, host: "0.0.0.0" };
+    else asked[1] = "0.0.0.0";
+  }
+  return listen.apply(this, asked);
+};
+SCRIPT
 # Every interface: some servers listen only to the machine itself otherwise. Angular answers only hosts
 # that it is told, and nothing comes here but requests for this app's own addresses.
 ENV NODE_ENV=production HOST=0.0.0.0 FASTIFY_ADDRESS=0.0.0.0 NG_ALLOWED_HOSTS=* AUTH_TRUST_HOST=true \
+    NODE_OPTIONS=--require=/usr/local/lib/listen-for-visitors.cjs \
     CHECKPOINT_DISABLE=1 PRISMA_HIDE_UPDATE_MESSAGE=1 PATH=/app/${DIR}/node_modules/.bin:/app/node_modules/.bin:$PATH
 # What the code keeps in files beside itself (`KEPT`) lies in /data instead, where a disk can be: `ROOM` is the command
 # that puts a link in the place of each.
