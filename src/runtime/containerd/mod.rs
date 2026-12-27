@@ -16,6 +16,7 @@
 mod api;
 mod channel;
 mod direct;
+mod health;
 pub mod image;
 mod processes;
 mod rootfs;
@@ -25,6 +26,7 @@ pub mod spec;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
@@ -48,6 +50,7 @@ use self::api::containerd::types::Platform;
 use self::api::containerd::types::transfer::{ImageStore, OciRegistry, RegistryResolver, UnpackConfiguration};
 use self::api::containerd::v1::types::Status as ProcStatus;
 use self::channel::UdsChannel;
+use self::health::Runsc;
 use self::image::{ImageConfig, ImageUser, Resolved, Whom};
 use self::sentry::ExitCodes;
 
@@ -72,8 +75,6 @@ const SIGKILL: u32 = 9;
 const TIMED_OUT: &str = "containerd call timed out";
 /// How long a process that was started beside a container's first one has to be gone after SIGKILL.
 const EXEC_END: Duration = Duration::from_secs(10);
-/// A container has one health check at a time.
-const HEALTH_EXEC_ID: &str = "oxarium-health";
 const SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const PROCESS_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
 const RUNC_SHIM: &str = "io.containerd.runc.v2";
@@ -133,6 +134,8 @@ pub struct Containerd {
     ending: processes::Ending,
     starts: Named<tokio::sync::Mutex<()>>,
     exit_codes: ExitCodes,
+    /// Runs health commands in gVisor sandboxes. `None`: it is not there, and containerd runs them all.
+    runsc: Option<Arc<Runsc>>,
 }
 
 fn status(e: tonic::Status) -> RuntimeError {
@@ -187,17 +190,6 @@ async fn with_timeout<T>(
     match tokio::time::timeout(duration, fut).await {
         Ok(result) => result.map_err(status),
         Err(_) => Err(RuntimeError::Unavailable(TIMED_OUT.to_owned())),
-    }
-}
-
-/// Why one more process could not be started in a container, if that is what an error says.
-fn not_started(e: &RuntimeError) -> Option<&str> {
-    match e {
-        // `status` takes a program with "connect" in its name for a lost connection.
-        RuntimeError::Other(m) | RuntimeError::Unavailable(m) => {
-            m.split_once("runtime exec failed: ").map(|(_, why)| why)
-        }
-        _ => None,
     }
 }
 
@@ -267,6 +259,11 @@ impl Containerd {
         let launcher = config.direct_runc.clone().unwrap_or_else(Launcher::found);
         let helpers = Direct::find_runc(&config.shim_search_path)
             .map(|runc| Direct::new(runc, launcher, &config.run_dir.join("helpers")));
+        let runsc = config.shim_search_path.iter().map(|dir| dir.join("runsc")).find(|program| program.is_file());
+        let runsc = runsc
+            .map(|program| Runsc::new(program, &config.namespace, &config.run_dir, &config.cgroup_root))
+            .transpose()
+            .map_err(|e| RuntimeError::Other(format!("the directory of the health commands: {e}")))?;
         rootfs::clear_views(&config.run_dir.join("views"));
         Ok(Self {
             channel,
@@ -277,6 +274,7 @@ impl Containerd {
             ending: Default::default(),
             starts: Default::default(),
             exit_codes: Default::default(),
+            runsc: runsc.map(Arc::new),
         })
     }
 
@@ -1341,35 +1339,19 @@ impl RuntimeDriver for Containerd {
         command: &[String],
         timeout: Duration,
     ) -> Result<(), RuntimeError> {
-        let get = containers::GetContainerRequest { id: container_id.to_owned() };
-        let container = with_timeout(CALL_TIMEOUT, self.containers().get(get)).await?.into_inner().container;
-        let spec = container.and_then(|c| c.spec).unwrap_or_default().value;
-        let process = spec::own_process(&spec, command).map_err(|e| RuntimeError::Other(e.to_string()))?;
-        // The /dev/null of a shim that is told nothing can only be read: `curl` ends with 23 there.
-        let nowhere = || ["/dev/null"; 2].map(str::to_owned);
-        let run = || self.run_in(container_id, HEALTH_EXEC_ID, &process, nowhere(), timeout);
-        let mut ended = run().await;
-        if matches!(&ended, Err(RuntimeError::Other(m)) if m.contains("AlreadyExists")) {
-            self.end_exec(container_id, HEALTH_EXEC_ID).await;
-            ended = run().await;
-        }
-        let unwell = match ended {
-            Ok(Some(0)) => return Ok(()),
-            Ok(Some(code)) => format!("its command ended with code {code}"),
-            Ok(None) => format!("its command did not end within {} s", timeout.as_secs()),
-            // containerd answered a moment ago.
-            Err(RuntimeError::Unavailable(m)) if m == TIMED_OUT => "the container does not answer".to_owned(),
-            Err(e) => match not_started(&e) {
-                Some(why) => format!("its command cannot start: {why}"),
-                None => return Err(e),
-            },
-        };
-        Err(RuntimeError::Other(unwell))
+        self.check_health(container_id, command, timeout).await
+    }
+
+    fn checks_alone(&self, container_id: &str) -> bool {
+        self.runsc.as_ref().is_some_and(|runsc| runsc.known(container_id).is_some())
     }
 
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
         self.stop(container_id, timeout).await?;
         self.exit_codes.remove(container_id);
+        if let Some(runsc) = &self.runsc {
+            runsc.forget(container_id);
+        }
         match with_timeout(
             CALL_TIMEOUT,
             self.containers().delete(containers::DeleteContainerRequest { id: container_id.to_owned() }),
@@ -1819,7 +1801,7 @@ fn registry_resolver(
 mod tests {
     use std::collections::BTreeMap;
     use std::convert::Infallible;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use bytes::Bytes;
     use http_body_util::{BodyExt, StreamBody};
@@ -1866,14 +1848,6 @@ mod tests {
         }
         // One that is not there was not lost on the way, whatever its address says.
         assert!(!broke_off(&tonic::Status::not_found("docker.io/a/b: 503 Service Unavailable: not found")));
-    }
-
-    #[test]
-    fn a_program_that_cannot_start_is_not_a_containerd_that_is_away() {
-        let error = |m: &str| status(tonic::Status::unknown(m));
-        let missing = "failed to start exec \"x\": OCI runtime exec failed: exec: \"pg-connect\": not found";
-        assert_eq!(not_started(&error(missing)), Some("exec: \"pg-connect\": not found"));
-        assert_eq!(not_started(&error("transport error")), None);
     }
 
     #[test]

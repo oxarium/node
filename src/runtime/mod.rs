@@ -394,6 +394,12 @@ pub trait RuntimeDriver: Send + Sync + 'static {
         timeout: Duration,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
+    /// Whether the driver needs no runtime beside it for the next [`RuntimeDriver::health_check`] of this
+    /// container, which then may sleep on.
+    fn checks_alone(&self, _container_id: &str) -> bool {
+        false
+    }
+
     /// Starts (or restarts) the container's task; returns its pid.
     fn start(&self, container_id: &str) -> impl Future<Output = Result<u32, RuntimeError>> + Send;
 

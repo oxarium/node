@@ -50,8 +50,12 @@ struct Answer {
     result: Option<u16>,
 }
 
+pub(super) fn sandboxes(namespace: &str) -> PathBuf {
+    Path::new(SANDBOXES).join(namespace)
+}
+
 pub(super) fn socket(namespace: &str, container_id: &str) -> PathBuf {
-    Path::new(SANDBOXES).join(namespace).join(format!("runsc-{container_id}.sock"))
+    sandboxes(namespace).join(format!("runsc-{container_id}.sock"))
 }
 
 /// A connection to the sandbox of one container.
@@ -81,7 +85,9 @@ impl Sentry {
                 Err(e) if e.is_eof() => {}
                 Ok(Answer { success: false, err, result: None }) if !err.is_empty() => return Ok(None),
                 Ok(Answer { success: true, err, result: Some(status) }) if err.is_empty() => {
-                    return exit_code(status).map(Some).ok_or(io::ErrorKind::InvalidData.into());
+                    return exit_code(ExitStatus::from_raw(status.into()))
+                        .map(Some)
+                        .ok_or(io::ErrorKind::InvalidData.into());
                 }
                 _ => break,
             }
@@ -91,8 +97,7 @@ impl Sentry {
 }
 
 /// As runsc tells a wait status: 128 and the signal, if one has ended the process.
-fn exit_code(status: u16) -> Option<u32> {
-    let status = ExitStatus::from_raw(status.into());
+pub(super) fn exit_code(status: ExitStatus) -> Option<u32> {
     let code = status.code().or_else(|| status.signal().map(|signal| 128 + signal))?;
     u32::try_from(code).ok()
 }

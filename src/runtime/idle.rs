@@ -13,6 +13,8 @@
 //! * an inotify watch on each task's `cgroup.events` notices at once when a
 //!   container's cgroup empties, which is how a task ends. That starts
 //!   containerd, which reads the exit status from the shim;
+//! * a health command in a gVisor sandbox needs no containerd
+//!   ([`RuntimeDriver::checks_alone`]);
 //! * every call that changes something starts containerd first, and so does
 //!   [`RuntimeDriver::prewarm`] (the first sign of a wake);
 //! * image GC waits for the next start.
@@ -489,8 +491,12 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
         command: &[String],
         timeout: Duration,
     ) -> Result<(), RuntimeError> {
-        let _busy = self.change().await?;
+        let _busy = if self.inner.checks_alone(container_id) { None } else { Some(self.change().await?) };
         self.inner.health_check(container_id, command, timeout).await
+    }
+
+    fn checks_alone(&self, container_id: &str) -> bool {
+        self.inner.checks_alone(container_id)
     }
 
     async fn start(&self, container_id: &str) -> Result<u32, RuntimeError> {
@@ -657,6 +663,8 @@ mod tests {
     use crate::runtime::{TaskState, WorkloadKey, WorkloadKind};
 
     const ID: &str = "i-0193aaaa-bbbb-7ccc-8ddd-000000000001-g1";
+    /// One whose health is checked without containerd.
+    const ALONE: &str = "i-0193aaaa-bbbb-7ccc-8ddd-000000000002-g1";
 
     /// containerd as the wrapper sees it: answers only while `up`.
     struct Fake {
@@ -765,8 +773,11 @@ mod tests {
             self.check()?;
             Ok(ExecOutput { exit_code: 0, stdout: String::new(), stderr: String::new() })
         }
-        async fn health_check(&self, _id: &str, _command: &[String], _timeout: Duration) -> Result<(), RuntimeError> {
-            self.check()
+        async fn health_check(&self, id: &str, _command: &[String], _timeout: Duration) -> Result<(), RuntimeError> {
+            if self.checks_alone(id) { Ok(()) } else { self.check() }
+        }
+        fn checks_alone(&self, id: &str) -> bool {
+            id == ALONE
         }
         async fn start(&self, _id: &str) -> Result<u32, RuntimeError> {
             self.check().map(|()| self.pid)
@@ -946,6 +957,22 @@ mod tests {
         // The same for a command that somebody waits for.
         let id = ProcessId { container_id: ID.into(), exec_id: "1".into() };
         assert_eq!(s.idle.wait_process(&id).await, Ok(0));
+        assert_eq!(s.idle.counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_health_check_without_it_neither_keeps_it_awake_nor_starts_it() {
+        let s = setup(Duration::ZERO);
+        let began = Instant::now();
+        while s.idle.counts().1 == 0 {
+            assert!(began.elapsed() < Duration::from_secs(5), "it does not stop");
+            assert_eq!(s.idle.health_check(ALONE, &[], AFTER).await, Ok(()));
+            tokio::time::sleep(AFTER / 10).await;
+        }
+        assert_eq!(s.idle.health_check(ALONE, &[], AFTER).await, Ok(()));
+        assert_eq!(s.idle.counts(), (0, 1));
+        // The others do need it.
+        assert_eq!(s.idle.health_check(ID, &[], AFTER).await, Ok(()));
         assert_eq!(s.idle.counts(), (1, 1));
     }
 

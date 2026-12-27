@@ -9,7 +9,9 @@
 //!   (or killed by the kernel as a whole) and ended at once;
 //! - one that the kernel ended is deleted as soon as it is seen gone;
 //! - what ends at once says its own exit code, and a command that is not there
-//!   is told at once.
+//!   is told at once;
+//! - a health command that runsc starts for the agent sees and says the same as
+//!   one that containerd starts, and nothing stays of it.
 //!
 //! And what the agent asks of this containerd: all containers are listed,
 //! however long their specs are together.
@@ -103,7 +105,27 @@ struct Sandbox {
     id: String,
     request: CreateRequest,
     _netns: Netns,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+
+/// The runtime as an agent has it. It finds runsc and the shims in `programs`.
+fn runtime(dir: &Path, programs: Vec<PathBuf>) -> Containerd {
+    let socket =
+        std::env::var("OXA_TEST_CONTAINERD_SOCKET").unwrap_or_else(|_| "/run/containerd/containerd.sock".into());
+    let config = ContainerdConfig {
+        socket: socket.into(),
+        namespace: "oxarium-gvisor-test".into(),
+        snapshotter: "overlayfs".into(),
+        log_dir: dir.join("logs"),
+        run_dir: dir.join("run"),
+        shim_search_path: programs,
+        cgroup_root: "/sys/fs/cgroup".into(),
+        insecure_registries: Vec::new(),
+        registry_hosts_dir: None,
+        direct_runc: None,
+        program: "/nowhere".into(),
+    };
+    ok(Containerd::new(config), "containerd")
 }
 
 impl Sandbox {
@@ -119,8 +141,6 @@ impl Sandbox {
     /// One that will run `command`.
     async fn created(name: &str, command: &[&str], memory: u64, mounts: Vec<BindMount>) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let socket =
-            std::env::var("OXA_TEST_CONTAINERD_SOCKET").unwrap_or_else(|_| "/run/containerd/containerd.sock".into());
         let shims = std::env::var("OXA_TEST_SHIM_DIR").unwrap_or_else(|_| "/usr/local/bin".into());
         let dir = ok(tempfile::tempdir(), "tempdir");
         for sub in ["logs", "run", "etc"] {
@@ -130,22 +150,7 @@ impl Sandbox {
         ok(std::fs::write(etc.join("resolv.conf"), "nameserver 127.0.0.1\n"), "resolv.conf");
         ok(std::fs::write(etc.join("hosts"), "127.0.0.1 localhost\n"), "hosts");
         ok(std::fs::write(etc.join("hostname"), format!("{name}\n")), "hostname");
-        let runtime = ok(
-            Containerd::new(ContainerdConfig {
-                socket: socket.into(),
-                namespace: "oxarium-gvisor-test".into(),
-                snapshotter: "overlayfs".into(),
-                log_dir: dir.path().join("logs"),
-                run_dir: dir.path().join("run"),
-                shim_search_path: vec![shims.into()],
-                cgroup_root: "/sys/fs/cgroup".into(),
-                insecure_registries: Vec::new(),
-                registry_hosts_dir: None,
-                direct_runc: None,
-                program: "/nowhere".into(),
-            }),
-            "containerd",
-        );
+        let runtime = runtime(dir.path(), vec![shims.into()]);
         assert!(runtime.sandbox_available(oxarium_node::validate::Sandbox::Gvisor), "no runsc shim");
         let image: ImageRef = ok(IMAGE.parse(), "image reference");
         if !ok(runtime.image_ready(&image).await, "image") {
@@ -189,7 +194,7 @@ impl Sandbox {
         // A container of an earlier run that did not end.
         let _ = runtime.remove(&id, Duration::from_secs(1)).await;
         ok(runtime.create(&request).await, "create");
-        Self { runtime, id, request, _netns: netns, _dir: dir }
+        Self { runtime, id, request, _netns: netns, dir }
     }
 
     fn cgroup(&self) -> PathBuf {
@@ -222,6 +227,23 @@ fn cmdline(pid: u32) -> String {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
         .unwrap_or_default()
+}
+
+/// The command lines of all processes of the server.
+fn cmdlines() -> String {
+    let pids = ok(std::fs::read_dir("/proc"), "/proc").flatten();
+    let pids = pids.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    pids.map(cmdline).collect::<Vec<_>>().join("\n")
+}
+
+/// Where each runsc is that waits for a health command.
+const WAITING: &str = "/sys/fs/cgroup/oxarium/health";
+/// More than any health command here needs.
+const LIMIT: Duration = Duration::from_secs(20);
+
+async fn check(runtime: &Containerd, id: &str, command: &[&str], limit: Duration) -> Result<(), String> {
+    let command: Vec<String> = command.iter().map(|&word| word.into()).collect();
+    runtime.health_check(id, &command, limit).await.map_err(|e| e.to_string())
 }
 
 fn field(dir: &Path, file: &str, name: &str) -> u64 {
@@ -342,6 +364,80 @@ async fn a_command_that_is_not_there_is_told_at_once() {
     assert!(left.is_none(), "{left:?}");
 }
 
+/// What a command sees: its user and directory, its variables, limits and rights, and an input that is at its end.
+const SEES: &str = "{ id; pwd; env | sort; ulimit -a; grep -E '^(Groups|Cap|NoNewPrivs|Seccomp)' /proc/self/status; \
+                    cat; echo over; } > /told/$0";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_health_command_is_the_same_with_and_without_containerd() {
+    let told = ok(tempfile::tempdir(), "tempdir");
+    ok(std::fs::set_permissions(told.path(), std::fs::Permissions::from_mode(0o777)), "mode");
+    let mount = BindMount { source: told.path().into(), destination: "/told".into(), read_only: false };
+    let sandbox = Sandbox::created("health", &["python3", "-c", SLEEP], 128 * MIB, vec![mount]).await;
+    ok(sandbox.runtime.start(&sandbox.id).await, "start");
+    let (id, by_runsc) = (sandbox.id.as_str(), &sandbox.runtime);
+    let by_containerd = &runtime(sandbox.dir.path(), Vec::new());
+    let ways = [("containerd", by_containerd), ("runsc", by_runsc)];
+
+    let mut seen = Vec::new();
+    for (way, runtime) in ways {
+        assert_eq!(check(runtime, id, &["sh", "-c", SEES, way], LIMIT).await, Ok(()));
+        seen.push(ok(std::fs::read_to_string(told.path().join(way)), way));
+    }
+    println!("health: a command sees\n{}", seen[0]);
+    assert!(seen[0].starts_with("uid=65534") && seen[0].ends_with("\nover\n"));
+    assert_eq!(seen[0], seen[1]);
+    assert!(by_runsc.checks_alone(id) && !by_containerd.checks_alone(id));
+
+    let commands: [&[&str]; 8] = [
+        &["true"],
+        &["sh", "-c", "exit 3"],
+        &["sh", "-c", "kill -9 $$"],
+        &["sh", "-c", "echo up; echo up >&2"],
+        &["yes"],
+        &["sleep", "100"],
+        &["/no/such/program"],
+        &["no-such-program"],
+    ];
+    for command in commands {
+        let mut said = Vec::new();
+        for (way, runtime) in ways {
+            let began = Instant::now();
+            said.push(check(runtime, id, command, Duration::from_secs(1)).await);
+            println!("health: {command:?} by {way}, {} ms: {:?}", began.elapsed().as_millis(), said.last());
+        }
+        assert_eq!(said[0], said[1], "{command:?}");
+    }
+    for (way, runtime) in ways {
+        let began = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(check(runtime, id, &["true"], LIMIT).await, Ok(()));
+        }
+        println!("health: ten checks by {way} took {} ms", began.elapsed().as_millis());
+    }
+
+    // One that does not end is over with what it has started.
+    let hangs = check(by_runsc, id, &["sh", "-c", "sleep 100 & wait"], Duration::from_secs(1)).await;
+    assert_eq!(hangs, Err("its command did not end within 1 s".into()));
+    assert_eq!(check(by_runsc, id, &["sh", "-c", "! ps -o args | grep '[s]leep 100'"], LIMIT).await, Ok(()));
+    // A command can have a password in it, which nobody finds in the list of processes.
+    let runs = check(by_runsc, id, &["sh", "-c", "sleep 1", "its-password"], LIMIT);
+    let lines = async {
+        while processes(Path::new(WAITING)).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cmdlines()
+    };
+    let (ended, lines) = tokio::join!(runs, tokio::time::timeout(LIMIT, lines));
+    assert_eq!(ended, Ok(()));
+    let lines = ok(lines, "it was not seen");
+    assert!(lines.contains("exec --process") && !lines.contains("its-password"), "{lines}");
+    let files = ok(std::fs::read_dir(sandbox.dir.path().join("run/health")), "its files").count();
+    assert_eq!((files, processes(Path::new(WAITING)).len()), (0, 0));
+    sandbox.remove().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
 async fn a_sandbox_that_does_not_answer_still_stops() {
@@ -356,8 +452,14 @@ async fn a_sandbox_that_does_not_answer_still_stops() {
     }
     let grace = Duration::from_secs(3);
     let began = Instant::now();
-    ok(sandbox.runtime.stop(&sandbox.id, grace).await, "stop");
-    let took = began.elapsed();
+    let stop = async {
+        ok(sandbox.runtime.stop(&sandbox.id, grace).await, "stop");
+        began.elapsed()
+    };
+    // A health check that hangs in it ends with it.
+    let (took, checked) = tokio::join!(stop, check(&sandbox.runtime, &sandbox.id, &["true"], LIMIT));
+    println!("stopped: its health check: {checked:?}");
+    assert!(checked.is_err() && processes(Path::new(WAITING)).is_empty());
     println!(
         "stopped: a stop of a sandbox that does not answer took {} ms (grace {} s)",
         took.as_millis(),
