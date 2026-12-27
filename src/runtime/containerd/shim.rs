@@ -3,6 +3,7 @@
 //! up after it, and forgets the task.
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
@@ -12,20 +13,31 @@ use super::start_time;
 
 const PROGRAMS: [&str; 2] = ["containerd-shim-runsc-v1", "containerd-shim-runc-v2"];
 
-/// Ends the shim of a container. `false`: it has none.
+/// More than a process needs to be gone that is not held by the kernel.
+const GONE_WITHIN: Duration = Duration::from_secs(2);
+
+/// Ends the shim of a container and waits until it is gone. `false`: it has none.
 pub(super) fn end(namespace: &str, container_id: &str) -> io::Result<bool> {
     let mut found = false;
     for entry in std::fs::read_dir("/proc")?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+        let words = || std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        // Every start asks for this, and hardly ever is one there.
+        if !is_shim(&words(), namespace, container_id) {
+            continue;
+        }
         let Some(started) = start_time(pid) else { continue };
-        let words = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
         // The pid alone could be another process's by now.
-        if !is_shim(&words, namespace, container_id) || start_time(pid) != Some(started) {
+        if !is_shim(&words(), namespace, container_id) || start_time(pid) != Some(started) {
             continue;
         }
         match kill(Pid::from_raw(pid.cast_signed()), Signal::SIGKILL) {
             Ok(()) | Err(Errno::ESRCH) => found = true,
             Err(e) => return Err(e.into()),
+        }
+        let killed = Instant::now();
+        while start_time(pid) == Some(started) && killed.elapsed() < GONE_WITHIN {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     Ok(found)
@@ -88,6 +100,7 @@ mod tests {
         let (mut one, mut other) = (shim(&id), shim(&format!("{id}0")));
         let end = || end("a-test", &id).unwrap_or_else(|e| panic!("{e}"));
         assert!(end());
+        assert_eq!(start_time(one.id()), None, "it is gone by then");
         let status = one.wait().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(status.signal(), Some(9));
         assert!(!end(), "it is gone");

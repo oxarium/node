@@ -31,11 +31,12 @@
 //! the installer pins.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -318,6 +319,12 @@ fn all_processes() -> impl Iterator<Item = u32> {
 /// And their command lines.
 fn cmdlines() -> String {
     all_processes().map(cmdline).collect::<Vec<_>>().join("\n")
+}
+
+/// The shims of a container: containerd has one for each task.
+fn shims_of(id: &str) -> Vec<u32> {
+    let is_shim = |line: String| line.contains("/containerd-shim-") && line.contains(id);
+    all_processes().filter(|pid| is_shim(cmdline(*pid))).collect()
 }
 
 /// It answers nothing from now on.
@@ -1009,6 +1016,73 @@ async fn what_a_start_leaves_that_was_cut_off_is_not_in_the_way() {
     sandbox.remove().await;
 }
 
+/// Starts a shim for a container as containerd does, and goes away as it does when nobody waits for the task any more: the
+/// folder that the shim works in is gone, and so is who read its log. With `silent` that was before the shim had opened the
+/// log. Then it waits for ever for somebody who reads it.
+async fn leave_a_shim(program: &str, id: &str, silent: bool) {
+    let ContainerdConfig { socket, namespace, .. } = config(Path::new("/nowhere"), Vec::new());
+    let dir = ok(tempfile::tempdir(), "tempdir");
+    let log = dir.path().join("log");
+    assert!(ok(Command::new("mkfifo").arg(&log).status(), "mkfifo").success());
+    ok(std::fs::write(dir.path().join("config.json"), "{}"), "config.json");
+    let reader = (!silent).then(|| ok(File::options().read(true).write(true).open(&log), "its log"));
+    let mut start = Command::new(shims().join(program));
+    start.args(["-namespace", &namespace, "-address"]).arg(&socket).args([
+        "-publish-binary",
+        "true",
+        "-id",
+        id,
+        "start",
+    ]);
+    start.env("TTRPC_ADDRESS", format!("{}.ttrpc", socket.display())).env("GRPC_ADDRESS", &socket);
+    start.env("PATH", format!("{}:{}", shims().display(), std::env::var("PATH").unwrap_or_default()));
+    let started = ok(start.current_dir(dir.path()).stdin(Stdio::null()).output(), program);
+    assert!(started.status.success(), "{program}: {}", String::from_utf8_lossy(&started.stderr));
+    let opens_its_log = |pid: &u32| {
+        let files = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
+        files.into_iter().any(|file| std::fs::read_link(file.path()).is_ok_and(|to| to == log))
+    };
+    let began = Instant::now();
+    while !shims_of(id).iter().any(opens_its_log) {
+        assert!(began.elapsed() < Duration::from_secs(20), "{program} does not open its log: {:?}", shims_of(id));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop((reader, dir));
+    assert_eq!(shims_of(id).len(), 1, "{program} is still there");
+}
+
+/// It needs runc beside the shims.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd, runc and runsc: CI runs it as root"]
+async fn the_shim_of_a_start_that_was_cut_off_is_not_in_the_way() {
+    let app = Sandbox::created("shims", &["python3", "-c", SLEEP], 128 * MIB, Vec::new()).await;
+    // A database has another shim.
+    let mut request = app.request.clone();
+    request.key = WorkloadKey::new(format!("0193dddd-0000-7000-8004-{:012x}", std::process::id()), 1);
+    (request.spec.sandbox, request.kind, request.locked_down) = (validate::Sandbox::Runc, WorkloadKind::Postgres, true);
+    let database = request.key.container_id();
+    let _ = app.runtime.remove(&database, Duration::from_secs(1)).await;
+    ok(app.runtime.create(&request).await, "create");
+    for (program, id) in [("containerd-shim-runsc-v1", &app.id), ("containerd-shim-runc-v2", &database)] {
+        for silent in [true, false] {
+            leave_a_shim(program, id, silent).await;
+            let began = Instant::now();
+            ok(app.runtime.start(id).await, "start");
+            println!("shims: {program}, silent {silent}: the next start took {} ms", began.elapsed().as_millis());
+            assert!(began.elapsed() < Duration::from_secs(10), "{program}, silent {silent}: {:?}", began.elapsed());
+            assert_eq!(shims_of(id).len(), 1, "{program}, silent {silent}");
+            ok(app.runtime.stop(id, Duration::ZERO).await, "stop");
+        }
+        // Who stops it ends that shim as well.
+        leave_a_shim(program, id, true).await;
+        ok(app.runtime.stop(id, Duration::ZERO).await, "stop");
+        assert!(shims_of(id).is_empty(), "{program} is still there");
+    }
+    ok(app.runtime.remove(&database, Duration::from_secs(1)).await, "remove");
+    app.remove().await;
+}
+
 /// containerd waits for a shim for as long as it is there. It needs runc beside the shims.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, cgroup v2, containerd, runc and runsc: CI runs it as root"]
@@ -1022,8 +1096,7 @@ async fn what_has_a_shim_that_does_not_answer_ends_and_starts_again() {
     ok(app.runtime.create(&request).await, "create");
     ok(app.runtime.start(&ids[1]).await, "start");
     for id in &ids {
-        let is_shim = |line: String| line.contains("/containerd-shim-") && line.contains(id.as_str());
-        let shims: Vec<u32> = all_processes().filter(|pid| is_shim(cmdline(*pid))).collect();
+        let shims = shims_of(id);
         assert_eq!(shims.len(), 1, "the shims of {id}: {shims:?}");
         shims.into_iter().for_each(hold);
     }

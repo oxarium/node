@@ -595,12 +595,18 @@ impl Containerd {
         holds_for(is_empty, patience).await;
     }
 
-    /// Takes away the cgroup that a start has left that was cut off, because an agent ended in the middle of it or an answer
-    /// did not come in time, with the processes that may be in it. For a container of which containerd knows no task.
+    /// Takes away what a start has left that was cut off, because an agent ended in the middle of it or an answer did not
+    /// come in time. For a container of which containerd knows no task.
     ///
-    /// The next start must not go into it. runsc puts no limits on a cgroup that it has not made, and does not remove it at
-    /// the end. And once it has seen a `cgroup.kill`, the kernel ends at once whatever runsc starts in it.
+    /// Its shim: containerd ends the program that starts one when nobody waits for it any more, and the shim may be there by
+    /// then. containerd would give it the next task, and it may never answer.
+    ///
+    /// Its cgroup, with the processes that may be in it: runsc puts no limits on one that it has not made, and does not
+    /// remove it at the end. And once it has seen a `cgroup.kill`, the kernel ends at once whatever runsc starts in it.
     async fn clear_cut_off(&self, container_id: &str) -> Result<(), RuntimeError> {
+        if self.kill_shim(container_id).await? {
+            tracing::warn!(container = container_id, "ended the shim of a start that was cut off");
+        }
         let Some(dir) = self.own_cgroup(container_id) else { return Ok(()) };
         if !crate::cgroup::is_empty(&dir) {
             self.kill_by_kernel(container_id);
@@ -611,7 +617,7 @@ impl Containerd {
         }
         match crate::cgroup::remove(&dir) {
             Ok(()) => {
-                tracing::warn!(container = container_id, "took away what a start had left that was cut off");
+                tracing::warn!(container = container_id, "removed the cgroup of a start that was cut off");
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -974,15 +980,19 @@ impl Containerd {
         is_over && (is_silent || is_wrong && !told)
     }
 
+    /// Ends the shim of a container. `false`: it has none.
+    async fn kill_shim(&self, container_id: &str) -> Result<bool, RuntimeError> {
+        let (namespace, id) = (self.config.namespace.clone(), container_id.to_owned());
+        tokio::task::spawn_blocking(move || shim::end(&namespace, &id))
+            .await
+            .map_err(|e| RuntimeError::Other(e.to_string()))?
+            .map_err(|e| RuntimeError::Other(format!("cannot end the shim of {container_id}: {e}")))
+    }
+
     /// Ends the shim of a task that has no process any more. containerd notices that, has the runtime delete what is left
     /// of the container, and forgets the task. The next start gets an empty layer, as after a crash of the server.
     async fn end_shim(&self, container_id: &str) -> Result<(), RuntimeError> {
-        let (namespace, id) = (self.config.namespace.clone(), container_id.to_owned());
-        let ended = tokio::task::spawn_blocking(move || shim::end(&namespace, &id))
-            .await
-            .map_err(|e| RuntimeError::Other(e.to_string()))?
-            .map_err(|e| RuntimeError::Other(format!("cannot end the shim of {container_id}: {e}")))?;
-        if !ended {
+        if !self.kill_shim(container_id).await? {
             return Err(RuntimeError::Other(format!(
                 "{container_id} has ended, and containerd waits for a shim that is gone"
             )));
