@@ -14,7 +14,7 @@ pub const MAX_BYTES: u64 = 64 * 1024;
 const MANAGED_VARIABLES: [&str; 2] = ["DATABASE_URL", "DATABASE_MIGRATION_URL"];
 
 /// Those that the control plane takes: what is none of the builder's business is left to it.
-const SERVICE_KEYS: [&str; 17] = [
+const SERVICE_KEYS: [&str; 18] = [
     "kind",
     "root",
     "builder",
@@ -32,6 +32,7 @@ const SERVICE_KEYS: [&str; 17] = [
     // `deploy = { strategy = "recreate" }` is `deploy_strategy`.
     "deploy",
     "deploy_strategy",
+    "disks",
     "mount",
 ];
 const HEALTH_KEYS: [&str; 4] = ["path", "interval_s", "timeout_s", "start_timeout_s"];
@@ -55,6 +56,8 @@ pub struct Service {
     pub output: Option<String>,
     pub port: Option<u32>,
     pub build_env: Option<Vec<String>>,
+    /// Name and folder of each. The control plane says which of them can be.
+    pub disks: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -158,6 +161,14 @@ fn service(name: &str, value: &toml::Value) -> Result<Service, String> {
         }
         Some(_) => return Err(format!("{section}build_env must be a list of variable names")),
     };
+    let disks = match t.get("disks") {
+        None => None,
+        Some(disks) => {
+            let disks = table(disks, &format!("{section}disks"))?.iter();
+            let folders = disks.map(|(name, folder)| Some((name.clone(), folder.as_str()?.to_owned())));
+            Some(folders.collect::<Option<_>>().ok_or_else(|| format!("{section}disks: each is a name and a folder"))?)
+        }
+    };
     Ok(Service {
         root: contained(string(t, "root", &section)?, "root", &section)?,
         builder,
@@ -167,6 +178,7 @@ fn service(name: &str, value: &toml::Value) -> Result<Service, String> {
         output: contained(string(t, "output", &section)?, "output", &section)?,
         port,
         build_env,
+        disks,
     })
 }
 
@@ -278,6 +290,7 @@ service = "api"
                 output: Some("dist".into()),
                 port: Some(8080),
                 build_env: Some(vec!["NEXT_PUBLIC_API_URL".into()]),
+                disks: None,
             }
         );
         assert_eq!(config.services["api"].build_env, None);

@@ -100,6 +100,8 @@ pub struct SpecService {
     pub start: Option<String>,
     pub output: Option<String>,
     pub port: Option<u32>,
+    /// Name and folder of each disk that it has.
+    pub disks: Option<BTreeMap<String, String>>,
     pub repository: Option<String>,
 }
 
