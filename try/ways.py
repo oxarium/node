@@ -45,10 +45,11 @@ def way(name, *what):
 def content(prefix, name):
     """Everything that the image holds: names, kinds, modes, owners, sizes, sums, capabilities."""
     image = f"127.0.0.1:55190/{prefix}/web:d-{name}"
-    look = """cd /; find d e f g app -exec stat -c '%n %F %a %u:%g %s %h' {} + 2>/dev/null | grep -v ' directory .* [0-9]* [0-9]*$' | sort
-find d e f g app -type d -exec stat -c '%n %F %a %u:%g' {} + 2>/dev/null | sort
-find d e f g app -type l -exec readlink -n {} \\; 2>/dev/null; echo
-find d e f g app -type f -exec sha256sum {} + 2>/dev/null | sort -k2; getcap -r e 2>/dev/null"""
+    look = """cd /; find d e f g h i app -exec stat -c '%n %F %a %u:%g %s %h' {} + 2>/dev/null | grep -v ' directory .* [0-9]* [0-9]*$' | sort
+find d e f g h i app -type d -exec stat -c '%n %F %a %u:%g' {} + 2>/dev/null | sort
+find d e f g h i app -type l -exec readlink -n {} \\; 2>/dev/null; echo
+find d e f g h i app -type f -exec sha256sum {} + 2>/dev/null | sort -k2; getcap -r e 2>/dev/null
+find d e f g h i app -exec stat -c '%n %y' {} + 2>/dev/null | grep 2001"""
     return builds.said("docker", "run", "--rm", "--user", "0:0", "--entrypoint", "sh", image, "-c", look, check=False)
 
 

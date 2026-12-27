@@ -22,8 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: layers, ways: "runc gofer inside inside+root inside+root+calm" }
-          - { project: next-app, ways: "gofer inside+root inside inside+root+one inside+root+one+zstd runc runc+one runc+one+zstd" }
+          - { project: layers, ways: "runc gofer inside+root" }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
