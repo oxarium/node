@@ -9,7 +9,7 @@
 //!   (or killed by the kernel as a whole) and ended at once;
 //! - one that the kernel ended is deleted as soon as it is seen gone;
 //! - what ends at once says its own exit code, and a command that is not there
-//!   is told.
+//!   is told at once.
 //!
 //! And what the agent asks of this containerd: all containers are listed,
 //! however long their specs are together.
@@ -329,13 +329,17 @@ async fn what_ends_at_once_says_its_own_exit_code() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
-async fn a_command_that_is_not_there_is_told() {
+async fn a_command_that_is_not_there_is_told_at_once() {
     let sandbox = Sandbox::created("missing", &["/no/such/program"], 128 * MIB, Vec::new()).await;
     let began = Instant::now();
     let why = sandbox.runtime.start(&sandbox.id).await.map_or_else(|e| e.to_string(), |_| "it has started".into());
-    println!("missing: told after {} ms: {why}", began.elapsed().as_millis());
+    let took = began.elapsed();
+    println!("missing: told after {} ms: {why}", took.as_millis());
+    let left = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect").and_then(|w| w.task);
     sandbox.remove().await;
     assert!(why.contains("no such file or directory"), "{why}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(left.is_none(), "{left:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

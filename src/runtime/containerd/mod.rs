@@ -1224,7 +1224,12 @@ impl RuntimeDriver for Containerd {
         .await
         {
             drop(sentry);
-            let _ = self.kill_now(container_id).await;
+            // Without a wait for its end: a shim tells nobody of the end of what has not started.
+            let by_kernel =
+                self.own_cgroup(container_id).is_some_and(|dir| crate::cgroup::kill_all(&dir).unwrap_or(false));
+            if !by_kernel {
+                let _ = self.kill(container_id, 9).await;
+            }
             let _ = self.remove_task(container_id).await;
             return Err(e);
         }
