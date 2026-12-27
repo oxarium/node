@@ -1,0 +1,120 @@
+# Every project of builder/try/projects, built by the agent in gVisor with the least memory that is enough, built
+# again after a small change, and run.
+name: try
+
+on:
+  push:
+    branches: ["try/every-project"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
+          rustup default "$RUST_VERSION"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The agent, its test and the images
+        run: |
+          set -euo pipefail
+          mkdir made
+          cargo build --locked --target x86_64-unknown-linux-musl --bin oxarium-node
+          test=$(cargo test --locked --test builds --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "builds") | .executable')
+          images/builder/build.sh
+          images/static/build.sh
+          docker save oxarium-builder:1 oxarium-static:1 | zstd -T0 -q -o made/images.tar.zst
+          cp target/x86_64-unknown-linux-musl/debug/oxarium-node "$test" made/
+          mv "made/$(basename "$test")" made/builds
+          cp target/x86_64-unknown-linux-musl/release/oxarium-build target/x86_64-unknown-linux-musl/release/oxarium-static made/
+          ls -la made
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: made, path: made, retention-days: 2 }
+
+  projects:
+    name: Projects, part ${{ matrix.part }}
+    needs: programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: made, path: made }
+      - name: containerd, gVisor and Docker
+        run: |
+          set -euo pipefail
+          chmod +x made/*
+          RUNTIME="$RUNNER_TEMP/gvisor-runtime"
+          echo "RUNTIME=$RUNTIME" >> "$GITHUB_ENV"
+          sudo dev/ci-gvisor-runtime.sh "$RUNTIME"
+          [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json
+          sudo jq --arg runsc "$RUNTIME/bin/runsc" \
+            '. + { runtimes: { runsc: { path: $runsc } }, "insecure-registries": ["198.51.100.7:5000"] }' /etc/docker/daemon.json > daemon.json
+          sudo install -m 0644 daemon.json /etc/docker/daemon.json
+          sudo systemctl restart docker
+          zstd -dc made/images.tar.zst | docker load
+          command -v nft >/dev/null || sudo apt-get install -y -qq --no-install-recommends nftables
+          uname -r; lscpu | grep 'Model name'; free -m; df -h /
+      - name: The projects, as their create commands make them
+        run: |
+          mkdir -p source
+          for name in $(awk -v part=${{ matrix.part }} 'NR % 12 == part' builder/try/projects); do
+            echo "== $name"
+            STAGE=make timeout 900 builder/try/app.sh "$name" > "make-$name.log" 2>&1 || { tail -n 40 "make-$name.log"; echo "RESULT $name: FAILS to be made"; rm -f "source/$name.json"; }
+          done
+          ls source
+          docker system df
+      - name: Builds
+        env:
+          OXA_TEST_PROGRAM: ${{ github.workspace }}/made/oxarium-node
+          PROJECTS: ${{ github.workspace }}/source
+          SIZES: "512 768 1536 3072"
+        run: |
+          # The runner's Docker lets nothing through but its own.
+          sudo iptables -P FORWARD ACCEPT
+          export OXA_TEST_CONTAINERD_SOCKET="$RUNTIME/containerd.sock" OXA_TEST_SHIM_DIR="$RUNTIME/bin" OXA_TEST_CNI_DIR="$RUNTIME/cni"
+          sudo -E made/builds --ignored --test-threads=1 --nocapture --exact measure_what_projects_need 2>&1 | tee builds.log | grep -v '^{'
+      - name: Do they run?
+        if: ${{ !cancelled() }}
+        run: |
+          for file in source/*.json; do
+            name=$(basename "$file" .json)
+            [ "$(jq -r .fails "$file")" = "" ] || continue
+            docker image inspect "tried-$name" >/dev/null 2>&1 || { echo "RESULT $name: was not built"; continue; }
+            docker tag "tried-$name" tried
+            docker rm -f db web-runc web-runsc >/dev/null 2>&1 || true
+            echo "== $name"
+            STAGE=run timeout 900 builder/try/app.sh "$name" > "run-$name.log" 2>&1 || tail -n 60 "run-$name.log"
+            grep '^RESULT\|^BAD\|^== run' "run-$name.log" || true
+          done
+      - name: In short
+        if: ${{ !cancelled() }}
+        run: |
+          grep -h '^project: ' builds.log | cut -c1-600
+      - name: The kernel's log
+        if: ${{ !cancelled() }}
+        run: sudo dmesg | grep -i 'oom-kill\|killed process\|segfault' | tail -n 40
