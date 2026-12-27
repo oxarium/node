@@ -162,22 +162,40 @@ const BUILDING: [&str; 18] = [
 
 /// What brings the tables of a database up to date. A build has no database,
 /// and a start would do it each time that the app wakes up: it is done once, before the release.
-const TABLES: [&str; 15] = [
-    "prisma migrate deploy",
-    "prisma db push",
-    "drizzle-kit migrate",
-    "drizzle-kit push",
-    "typeorm migration:run",
-    "typeorm-ts-node-commonjs migration:run",
-    "typeorm-ts-node-esm migration:run",
-    "knex migrate:latest",
-    "kysely migrate:latest",
-    "sequelize db:migrate",
-    "sequelize-cli db:migrate",
-    "node-pg-migrate up",
-    "mikro-orm migration:up",
-    "payload migrate",
-    "node ace migration:run",
+/// By the program, or the beginning of its name, and what it is told.
+const TABLES: [(&str, &[&str]); 12] = [
+    ("prisma", &["migrate", "deploy"]),
+    ("prisma", &["db", "push"]),
+    ("drizzle-kit", &["migrate"]),
+    ("drizzle-kit", &["push"]),
+    ("typeorm", &["migration:run"]),
+    ("knex", &["migrate:latest"]),
+    ("kysely", &["migrate:latest"]),
+    ("sequelize", &["db:migrate"]),
+    ("node-pg-migrate", &["up"]),
+    ("mikro-orm", &["migration:up"]),
+    ("payload", &["migrate"]),
+    ("ace", &["migration:run"]),
+];
+/// The names of a program that a project has for it: `tsx lib/db/migrate`.
+const MIGRATES: [&str; 8] =
+    ["migrate", "migration", "migrations", "migrator", "run-migrations", "runMigrations", "db-migrate", "migrate-db"];
+/// Scripts that nothing calls but the one who brings a new version, those for a server first.
+const FOR_A_RELEASE: [&str; 14] = [
+    "db:migrate:deploy",
+    "db:migrate:prod",
+    "db:deploy",
+    "migrate:deploy",
+    "migrate:prod",
+    "migration:run:prod",
+    "db:migrate",
+    "migrate",
+    "migrate:latest",
+    "migrate:up",
+    "migration:run",
+    "migrations:run",
+    "db:migration:run",
+    "db:migrations:run",
 ];
 
 /// `npx prisma` is `prisma` here: the programs of the packages are on the path. And `dotenv -- next start` is
@@ -196,8 +214,21 @@ fn without_runner(mut part: &str) -> &str {
 }
 
 fn is_for_tables(part: &str) -> bool {
-    let program = program(without_runner(part));
-    TABLES.iter().any(|words| begins(program, words))
+    let words: Vec<&str> = program(without_runner(part)).split_whitespace().collect();
+    // `typeorm-ts-node-commonjs`, `./node_modules/typeorm/cli.js`
+    let is = |word: &str, tool: &str| {
+        word.split('/').any(|name| name.strip_prefix(tool).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
+    };
+    let told = |(tool, told): &(&str, &[&str])| {
+        let at = words.iter().position(|word| is(word, tool));
+        at.is_some_and(|at| told.iter().all(|word| words[at + 1..].contains(word)))
+    };
+    let runs = ["node", "tsx", "ts-node", "bun", "vite-node", "jiti", "esno"];
+    let own = |word: &&str| {
+        let file = word.rsplit('/').next().unwrap_or(word);
+        !word.starts_with('-') && MIGRATES.contains(&file.split('.').next().unwrap_or(file))
+    };
+    TABLES.iter().any(told) || (words.first().is_some_and(|first| runs.contains(first)) && words.iter().any(own))
 }
 
 /// Servers that a start script often fetches with `npx`: these are there before it starts.
@@ -359,6 +390,16 @@ impl Package {
         let tables: Vec<&str> = tables.into_iter().map(without_runner).collect();
         let rest = if rest.is_empty() { "true".to_owned() } else { rest.join(" && ") };
         (!tables.is_empty()).then(|| (rest, tables.join(" && ")))
+    }
+
+    /// What brings its tables up to date, by a script that neither its build nor its start names.
+    pub fn updates_tables(&self) -> Option<String> {
+        FOR_A_RELEASE.iter().filter_map(|name| self.script(name)).find_map(|script| {
+            let mut all = Vec::new();
+            flat(self, script, "", 0, &mut all);
+            let parts: Vec<&str> = all.iter().map(|part| without_runner(part)).collect();
+            (!parts.is_empty() && parts.iter().all(|part| is_for_tables(part))).then(|| parts.join(" && "))
+        })
     }
 
     /// Whether the command needs what is installed for development only.
@@ -698,7 +739,7 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// What a configuration file sets `key` to, when it is written there: `outDir: 'build'`, `ssr: false`.
-fn setting(text: &str, key: &str) -> Option<String> {
+pub fn setting(text: &str, key: &str) -> Option<String> {
     lines(text).find_map(|line| {
         line.match_indices(key).find_map(|(at, _)| {
             let before = line[..at].chars().next_back();

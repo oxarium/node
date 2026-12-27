@@ -706,19 +706,28 @@ fn of_a_package(
             let kind = if package.has("@libsql/client") { "file:" } else { "" };
             known.disk = Some(disk::named_by(&[&config], kind));
         }
-        // Many a project does it at its start, with the function that Drizzle has for it.
-        let at_start = [".ts", ".js", ".mjs"].iter().any(|end| {
+        // Many a project does it itself, with the function that Drizzle has for it: at its start, or by a script.
+        let itself = [".ts", ".js", ".mjs"].iter().any(|end| {
             let files = checkout.files(dir, end, MAX_FILES);
             files.iter().any(|file| text(checkout, dir, &[file]).is_some_and(|code| code.contains("/migrator")))
         });
-        let has_migrations = !checkout.files(dir, "meta/_journal.json", 1).is_empty();
-        let one = postgres || in_a_file;
-        if one && has_migrations && !at_start && package.has("drizzle-kit") && !own("drizzle-kit") {
+        let folder = javascript::setting(&config, "out").unwrap_or_else(|| "drizzle".to_owned());
+        let folder = folder.trim_start_matches("./").trim_end_matches('/');
+        let has_migrations = checkout.has_file(dir, &format!("{folder}/meta/_journal.json"))
+            || !checkout.files(dir, "meta/_journal.json", 1).is_empty()
+            // From its version 1 on each has a folder of its own.
+            || !checkout.files(&dir.join(folder), "/migration.sql", 1).is_empty();
+        let one = postgres || in_a_file || ["\"mysql\"", "'mysql'"].iter().any(|name| config.contains(name));
+        if one && has_migrations && !itself && package.has("drizzle-kit") && !own("drizzle-kit") {
             known.release = Some("drizzle-kit migrate".to_owned());
         }
     } else if package.has("@adonisjs/lucid") && !checkout.files(&dir.join("database/migrations"), ".ts", 1).is_empty() {
         known.release = Some("cd build && node ace migration:run --force".to_owned());
     }
+    if known.release.is_none() && !package.has("prisma") {
+        known.release = package.updates_tables();
+    }
+    known.database &= !known.at_neon;
     known
 }
 
@@ -1039,6 +1048,14 @@ mod tests {
         let journal = ("drizzle/meta/_journal.json", "{}");
         assert_eq!(of(drizzle, None, &[config, journal]), (true, some("drizzle-kit migrate"), false));
         assert_eq!(of(drizzle, None, &[config]), (true, None, false));
+        // Where the configuration says, however deep that is; from its version 1 on each has a folder of its own.
+        let config_of = |out: &str| format!("defineConfig({{\n  dialect: 'postgresql',\n  out: '{out}',\n}})");
+        let (deep, new) = (config_of("./src/lib/db/migrations"), config_of("./src/db/drizzle"));
+        let journal_of = ("src/lib/db/migrations/meta/_journal.json", "{}");
+        let migrated = (true, some("drizzle-kit migrate"), false);
+        assert_eq!(of(drizzle, None, &[("drizzle.config.ts", &deep), journal_of]), migrated);
+        let one = ("src/db/drizzle/20261201_first/migration.sql", "");
+        assert_eq!(of(drizzle, None, &[("drizzle.config.ts", &new), one]), migrated);
         let itself = ("src/db.ts", "import { migrate } from 'drizzle-orm/node-postgres/migrator';");
         assert_eq!(of(drizzle, None, &[config, journal, itself]), (true, None, false));
         assert_eq!(of(r#"{"dependencies": {"better-sqlite3": "12"}}"#, None, &[]), (false, None, true));
