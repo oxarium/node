@@ -69,8 +69,15 @@ pub fn needs(checkout: &Checkout, dir: &Path, framework: Option<&str>) -> Known 
     };
     let key = Some(("APP_KEY", "base64:32"));
     match framework {
-        // Its sessions and its queue are tables too.
-        Some("Laravel") => known(key, true, holds("database/migrations").then_some("php artisan migrate --force")),
+        // Its sessions and its queue are tables too. Which databases it speaks with stands in a file of its own;
+        // without that file it is Laravel's, with all of them.
+        Some("Laravel") => {
+            let connections = text(checkout, dir, &["config/database.php", "app/Config/database.php"]);
+            let only_mysql = connections.is_some_and(|text| text.contains("mysql") && !text.contains("pgsql"));
+            let tables = holds("database/migrations").then_some("php artisan migrate --force");
+            let known = known(key, !only_mysql, tables);
+            if only_mysql { Known { speaks: vec!["mysql"], ..known } } else { known }
+        }
         Some("Statamic") => known(key, false, None),
         Some("Symfony") => known(
             None,

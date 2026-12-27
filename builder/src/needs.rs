@@ -528,7 +528,7 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         needs.disk = project.disk(&listed, known.disk.or_else(|| in_a_file.then(Disk::default)));
     }
     // A Dockerfile brings what it needs, and says itself when it runs it.
-    let keeps = needs.database.is_some() || needs.disk.is_some();
+    let keeps = needs.database.is_some() || needs.disk.is_some() || needs.addons.contains_key("mysql");
     needs.release = known.release.filter(|_| keeps && builder != Builder::Dockerfile);
 
     let taken = |name: &String| {
@@ -996,6 +996,16 @@ mod tests {
         assert_eq!((keys(&laravel), asked(&laravel)), (vec!["APP_KEY"], vec![("MIDTRANS_KEY", "")]));
         assert!(laravel.addons.is_empty());
         assert_eq!(release(laravel), (true, some("php artisan migrate --force")));
+        // One that knows no other database than MySQL.
+        let files = [
+            ("artisan", ""),
+            ("app/Config/database.php", "'connections' => ['mysql' => ['driver' => 'mysql']]"),
+            ("database/migrations/a.php", ""),
+            (".env.example", "DB_HOST=localhost\nDB_DATABASE=wiki"),
+        ];
+        let wiki = of(Builder::Php, Some("Laravel"), Some("serve"), &files);
+        assert_eq!(names(&wiki.addons["mysql"]), [("DB_DATABASE", "name"), ("DB_HOST", "host")]);
+        assert_eq!(release(wiki), (false, some("php artisan migrate --force")));
         // It runs with PostgreSQL as well; whoever needs the other one adds it.
         let example =
             "DB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PASSWORD=\nREDIS_HOST=127.0.0.1\nQUEUE_CONNECTION=redis";
