@@ -121,6 +121,15 @@ const MANIFEST_TYPES: &str = "application/vnd.oci.image.manifest.v1+json, applic
      application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
+/// What the registry holds under the digest of a pushed image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pushed {
+    /// Compressed: its layers and its configuration.
+    pub bytes: u64,
+    /// The one port that it says it listens on.
+    pub port: Option<u16>,
+}
+
 fn percent(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
@@ -203,9 +212,10 @@ impl Registry<'_> {
         }
     }
 
-    fn manifest(&self, name: &str, digest: &str) -> Result<serde_json::Value, String> {
+    /// What the registry holds under `digest`, of `manifests` or `blobs`.
+    fn read(&self, name: &str, kind: &str, digest: &str) -> Result<serde_json::Value, String> {
         let scheme = if self.plain_http { "http" } else { "https" };
-        let url = format!("{scheme}://{}/v2/{name}/manifests/{digest}", self.host);
+        let url = format!("{scheme}://{}/v2/{name}/{kind}/{digest}", self.host);
         let get = |authorization: Option<&str>| {
             let mut request = self.agent.get(&url).header("Accept", MANIFEST_TYPES);
             if let Some(value) = authorization {
@@ -223,36 +233,53 @@ impl Registry<'_> {
                 .to_owned();
             response = get(Some(&self.authorization(name, &header)?))?;
         }
+        if response.status().is_redirection() {
+            // Blobs may lie elsewhere, under an address that lets in whoever has it: no password goes there.
+            let to = response.headers().get("location").and_then(|to| to.to_str().ok()).unwrap_or_default();
+            let to = if to.starts_with('/') { format!("{scheme}://{}{to}", self.host) } else { to.to_owned() };
+            if !(to.starts_with("https://") || (self.plain_http && to.starts_with("http://"))) {
+                return Err("the registry sends on to no https URL".into());
+            }
+            response = self.agent.get(&to).call().map_err(|e| format!("the registry's storage: {e}"))?;
+        }
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(format!("the registry answered {status} for the pushed manifest"));
+            return Err(format!("the registry answered {status} for the pushed image"));
         }
         let body = response
             .body_mut()
             .with_config()
             .limit(MAX_MANIFEST_BYTES)
             .read_to_vec()
-            .map_err(|e| format!("the manifest cannot be read: {e}"))?;
+            .map_err(|e| format!("the pushed image cannot be read: {e}"))?;
         // What the registry holds under the digest is what was pushed.
         let actual = format!("sha256:{}", HEXLOWER.encode(&Sha256::digest(&body)));
         if actual != digest {
-            return Err("the registry's manifest does not match the pushed digest".into());
+            return Err("what the registry holds does not match the pushed digest".into());
         }
         serde_json::from_slice(&body).map_err(|_| "the pushed manifest is not JSON".into())
     }
 
-    /// Compressed size of the image `repository@digest`: its layers and its
-    /// configuration. Also proves the registry holds the manifest.
-    pub fn image_bytes(&self, repository: &str, digest: &str) -> Result<u64, String> {
+    /// The port in the configuration of the image that `manifest` describes. An image without one is as good.
+    fn port(&self, name: &str, manifest: &serde_json::Value) -> Option<u16> {
+        let digest = manifest.pointer("/config/digest")?.as_str()?;
+        if !crate::paths::is_image_reference(&format!("{}/{name}@{digest}", self.host)) {
+            return None;
+        }
+        exposed(&self.read(name, "blobs", digest).ok()?)
+    }
+
+    /// The image `repository@digest`. Also proves the registry holds the manifest.
+    pub fn pushed(&self, repository: &str, digest: &str) -> Result<Pushed, String> {
         let name = repository
             .strip_prefix(self.host)
             .and_then(|r| r.strip_prefix('/'))
             .ok_or("repository outside the registry")?;
-        let manifest = self.manifest(name, digest)?;
+        let manifest = self.read(name, "manifests", digest)?;
         match manifest.get("manifests").and_then(|m| m.as_array()) {
             // An index: the images in it (attestations are not images).
             Some(children) => {
-                let mut total = 0u64;
+                let mut all = Pushed { bytes: 0, port: None };
                 for child in children.iter().take(16) {
                     let kind = child.pointer("/annotations/vnd.docker.reference.type").and_then(|v| v.as_str());
                     if kind == Some("attestation-manifest") {
@@ -265,13 +292,22 @@ impl Registry<'_> {
                     if !crate::paths::is_image_reference(&format!("{repository}@{digest}")) {
                         return Err("the pushed index has an invalid digest".into());
                     }
-                    total = total.saturating_add(manifest_bytes(&self.manifest(name, digest)?)?);
+                    let manifest = self.read(name, "manifests", digest)?;
+                    all.bytes = all.bytes.saturating_add(manifest_bytes(&manifest)?);
+                    all.port = all.port.or_else(|| self.port(name, &manifest));
                 }
-                Ok(total)
+                Ok(all)
             }
-            None => manifest_bytes(&manifest),
+            None => Ok(Pushed { bytes: manifest_bytes(&manifest)?, port: self.port(name, &manifest) }),
         }
     }
+}
+
+/// The one TCP port of an image's configuration (`EXPOSE`). Of several nobody can say which one answers visitors.
+fn exposed(configuration: &serde_json::Value) -> Option<u16> {
+    let ports = configuration.pointer("/config/ExposedPorts")?.as_object()?;
+    let mut tcp = ports.keys().filter_map(|port| port.strip_suffix("/tcp").unwrap_or(port).parse().ok());
+    tcp.next().filter(|port| *port > 0 && tcp.next().is_none())
 }
 
 /// Sum of the sizes an image manifest lists.
@@ -290,6 +326,17 @@ pub fn manifest_bytes(manifest: &serde_json::Value) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_port_of_an_image() {
+        let of = |ports: serde_json::Value| exposed(&serde_json::json!({ "config": { "ExposedPorts": ports } }));
+        assert_eq!(of(serde_json::json!({ "3000/tcp": {} })), Some(3000));
+        assert_eq!(of(serde_json::json!({ "3000": {}, "514/udp": {} })), Some(3000));
+        assert_eq!(of(serde_json::json!({ "80/tcp": {}, "443/tcp": {} })), None);
+        assert_eq!(of(serde_json::json!({ "0/tcp": {} })), None);
+        assert_eq!(of(serde_json::json!({ "70000/tcp": {} })), None);
+        assert_eq!(exposed(&serde_json::json!({ "config": {} })), None);
+    }
 
     #[test]
     fn challenges() {
