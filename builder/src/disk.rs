@@ -404,12 +404,25 @@ impl Project<'_> {
             "\"sqlite:",
         ];
         // In small letters, as the two below.
-        const WRITES: [&str; 7] =
-            ["insert", "create table", ".create(", ".save(", ".upsert(", "session.add", "replace into"];
+        const WRITES: [&str; 13] = [
+            "insert",
+            "create table",
+            "delete from",
+            "replace into",
+            ".create(",
+            ".createmany(",
+            ".save(",
+            ".update({",
+            ".updatemany(",
+            ".upsert(",
+            ".deletemany(",
+            ".commit()",
+            "session.add",
+        ];
         const ONLY_READS: [&str; 4] = ["readonly", "read_only", "mode=ro", "immutable=1"];
         written.opens |= OPENS.iter().any(|word| code.contains(word));
         let small = code.to_ascii_lowercase();
-        written.writes |= WRITES.iter().any(|word| small.contains(word));
+        written.writes |= WRITES.iter().any(|word| small.contains(word)) || updates(&small);
         let builder = self.builder;
         // Pydantic reads each field of such a class from the variable of that name.
         let fields = builder == Builder::Python && code.contains("BaseSettings") && !code.contains("env_prefix");
@@ -523,6 +536,21 @@ impl Project<'_> {
         let is_it = settings.contains("sqlite3") && settings.contains("storage/");
         is_it.then(|| format!("{}/storage", at.trim_end_matches('/')))
     }
+}
+
+/// SQL that changes rows, in small letters and however it is broken into lines: `update words as w set seen = 1`.
+/// In a sentence about the set of something no column follows.
+fn updates(small: &str) -> bool {
+    let quotes = ['"', '\'', '`'];
+    small.split("update ").skip(1).any(|rest| {
+        let mut words = rest.split_whitespace();
+        words.by_ref().take(4).any(|word| word.trim_end_matches(quotes) == "set")
+            && words.next().is_some_and(|column| {
+                column.contains('=')
+                    || column.starts_with(['"', '\'', '`', '$', '{', '%', '[', '+', '.'])
+                    || words.next().is_some_and(|next| next.starts_with('='))
+            })
+    })
 }
 
 /// Whether a variable is all of the path, and what stands behind it is there for when it is not set:
@@ -762,8 +790,20 @@ mod tests {
         let opens = "const db = new Database('data/words.db');";
         is(of(opens, true), "/data @data/, only read");
         is(of(opens, false), "/data @data/");
-        for writes in ["db.exec('INSERT INTO words VALUES (1)')", "db.exec(`create table if not exists t (a)`)"] {
+        for writes in [
+            "db.exec('INSERT INTO words VALUES (1)')",
+            "db.exec(`create table if not exists t (a)`)",
+            "db.exec('UPDATE words SET seen = seen + 1')",
+            "db.prepare(`update \"words\" as w\n   set seen=?`)",
+            "db.exec('DELETE FROM words')",
+            "await prisma.word.createMany({ data })",
+        ] {
             is(of(&format!("{opens}\n{writes}"), true), "/data @data/");
+        }
+        for reads in
+            ["// To update the set of words, build again.", "createHash('sha1').update(name)", "update", "update set"]
+        {
+            is(of(&format!("{opens}\n{reads}"), true), "/data @data/, only read");
         }
         // The code says so itself.
         let reads = "const words = new Database('data/words.db', { readonly: true });";
