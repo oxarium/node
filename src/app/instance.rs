@@ -283,6 +283,8 @@ struct Actor<R, N> {
     next_sample: Instant,
     next_health: Option<Instant>,
     health_failures: u32,
+    /// When the first of them began (a health command: when it was over).
+    failing_since: Instant,
     /// The health command, while it runs, and for how long it could not ([`VolumeLocks::ask`]).
     checks: JoinSet<(Duration, Result<(), String>)>,
     /// What the last one said, until the step that it brings.
@@ -443,6 +445,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         next_sample: now,
         next_health: None,
         health_failures: 0,
+        failing_since: now,
         checks: JoinSet::new(),
         answer: None,
         unwell: None,
@@ -1511,12 +1514,22 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                             return;
                         }
                         Some(Err(e)) => {
+                            if self.health_failures == 0 {
+                                self.failing_since = now;
+                            }
                             self.health_failures += 1;
                             tracing::info!(instance = %self.id, failures = self.health_failures, error = %e, "health check failed");
                             if self.health_failures >= health.failure_threshold.max(1) {
                                 tracing::warn!(instance = %self.id, reason = %e, "restarting app instance after failed health checks");
-                                let ended = self.stop_task(app).await;
-                                self.failure(and_ended(format!("unhealthy: {e}"), ended)).await;
+                                match self.stop_unwell(app).await {
+                                    Ok(false) => {
+                                        tracing::info!(instance = %self.id, "not restarted: the server stood still for want of memory, so these health checks do not count");
+                                        self.health_failures = 0;
+                                    }
+                                    ended => {
+                                        self.failure(and_ended(format!("unhealthy: {e}"), ended.map(|_| ()))).await
+                                    }
+                                }
                                 return;
                             }
                         }
@@ -1642,10 +1655,26 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.about_to_end(app).await;
         let Some(c) = &self.container else { return Ok(()) };
         let _moving = self.moving().await;
-        self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await.map_err(|e| {
-            tracing::warn!(instance = %self.id, error = %e, "cannot stop the task");
-            format!("the task could not be ended: {e}")
-        })
+        self.ctx.runtime.stop(&c.id, secs(app.stop_grace_s)).await.map_err(|e| self.not_ended(&e))
+    }
+
+    /// [`Self::stop_task`] for an app whose health checks have failed. `false`: it was left alone and goes on
+    /// ([`RuntimeDriver::stop_unwell`]).
+    async fn stop_unwell(&mut self, app: &AppSpec) -> Result<bool, String> {
+        self.about_to_end(app).await;
+        let Some(c) = &self.container else { return Ok(true) };
+        let moving = self.moving().await;
+        let ended = self.ctx.runtime.stop_unwell(&c.id, secs(app.stop_grace_s), self.failing_since).await;
+        drop(moving);
+        if ended == Ok(false) && std::mem::take(&mut self.persisted.told) {
+            self.save().await;
+        }
+        ended.map_err(|e| self.not_ended(&e))
+    }
+
+    fn not_ended(&self, e: &RuntimeError) -> String {
+        tracing::warn!(instance = %self.id, error = %e, "cannot stop the task");
+        format!("the task could not be ended: {e}")
     }
 
     /// Before the agent ends a task of a service that may come to an end. It is written down: whoever finds the task
