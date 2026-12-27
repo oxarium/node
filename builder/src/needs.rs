@@ -404,12 +404,18 @@ pub fn named_in(checkout: &Checkout, dir: &Path, builder: Builder, names: &[Stri
 fn read_by_the_code(checkout: &Checkout, dir: &Path, builder: Builder) -> BTreeSet<String> {
     let ends: &[&str] = match builder {
         Builder::Nextjs | Builder::Node | Builder::Bun | Builder::Vite => {
-            &[".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx"]
+            &[".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx", ".jsx", ".svelte", ".vue", ".astro"]
         }
         Builder::Go => &[".go"],
         Builder::Rust => &[".rs"],
         Builder::Python => &[".py"],
-        Builder::Php | Builder::Dockerfile | Builder::Static => &[],
+        // It says how it is built, and not in which language.
+        Builder::Dockerfile => &[
+            ".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx", ".jsx", ".svelte", ".vue", ".astro", ".go", ".rs", ".py",
+            ".rb", ".ex", ".exs", ".java", ".kt", ".cs",
+        ],
+        // Laravel's own files name every variable that there is.
+        Builder::Php | Builder::Static => &[],
     };
     let mut names = BTreeSet::new();
     for file in ends.iter().flat_map(|end| checkout.files(dir, end, MAX_FILES)) {
@@ -446,19 +452,16 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         _ if !runs => Known::default(),
         Builder::Php => php::needs(checkout, dir, framework),
         Builder::Python => python::needs(checkout, dir, framework, start),
-        Builder::Go | Builder::Rust => {
-            let list = text(checkout, dir, &["go.mod", "Cargo.toml"]).unwrap_or_default();
-            let drivers: [(&str, &[&str]); 4] = [
-                ("postgres", &["jackc/pgx", "lib/pq", "driver/postgres", "pgdriver", "postgres"]),
-                ("mysql", &["mysql"]),
-                ("mongodb", &["mongo-driver", "mongodb"]),
-                ("redis", &["redis", "redigo"]),
-            ];
-            Known { speaks: speaks(&drivers, |name| list.contains(name)), ..Known::default() }
-        }
         _ => match javascript::package(checkout, dir) {
-            Some(package) => of_a_package(checkout, whole, dir, &package, start),
-            None => Known::default(),
+            Some(package) if !matches!(builder, Builder::Go | Builder::Rust) => {
+                let mut known = of_a_package(checkout, whole, dir, &package, start);
+                if builder == Builder::Dockerfile {
+                    // Its package.json may be there for its pages alone.
+                    known.speaks.extend(by_its_lists(checkout, dir));
+                }
+                known
+            }
+            _ => Known { speaks: by_its_lists(checkout, dir), ..Known::default() },
         },
     };
     needs.secrets.append(&mut known.secrets);
@@ -549,6 +552,43 @@ pub struct Known {
 /// The kinds of database that it has a driver for.
 pub fn speaks(drivers: &[(&'static str, &[&str])], has: impl Fn(&str) -> bool) -> Vec<&'static str> {
     drivers.iter().filter(|(_, names)| names.iter().any(|name| has(name))).map(|(kind, _)| *kind).collect()
+}
+
+/// The same by the lists of packages that lie there, whatever the language.
+fn by_its_lists(checkout: &Checkout, dir: &Path) -> Vec<&'static str> {
+    const LISTS: [&str; 10] = [
+        "go.mod",
+        "Cargo.toml",
+        "requirements.txt",
+        "pyproject.toml",
+        "Pipfile",
+        "Gemfile",
+        "mix.exs",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+    ];
+    const DRIVERS: [(&str, &[&str]); 4] = [
+        (
+            "postgres",
+            &[
+                "jackc/pgx",
+                "lib/pq",
+                "pgdriver",
+                "postgres",
+                "psycopg",
+                "asyncpg",
+                "gem \"pg\"",
+                "gem 'pg'",
+                "postgrex",
+            ],
+        ),
+        ("mysql", &["mysql", "mariadb"]),
+        ("mongodb", &["mongo"]),
+        ("redis", &["redis", "redigo", "redix"]),
+    ];
+    let lists: String = LISTS.iter().filter_map(|file| text(checkout, dir, &[file])).collect();
+    speaks(&DRIVERS, |name| lists.contains(name))
 }
 
 /// The schema of Prisma, in one file or in a folder of them.
@@ -843,6 +883,38 @@ mod tests {
             ("main.go", "pgx.Connect(ctx, os.Getenv(\"DATABASE_URL\"))"),
         ];
         assert!(of(Builder::Go, None, None, &go).database.is_some());
+    }
+
+    #[test]
+    fn a_dockerfile_of_its_own() {
+        let files = [
+            ("package.json", r#"{"dependencies": {"next": "16", "pg": "8"}}"#),
+            ("src/lib/keys.ts", "export const secret = process.env.APP_SECRET || process.env.DATABASE_URL;"),
+        ];
+        let found = of(Builder::Dockerfile, None, None, &files);
+        assert_eq!((keys(&found), found.database.as_ref()), (vec!["APP_SECRET"], Some(&Names::new())));
+        // What it leaves empty in the `.env` that belongs to its code.
+        let defaults = "OPENAI_KEY=#yours\nMONGODB_URL=# or none\nMONGODB_NAME=chat\nTITLE=Chat\nCOLOR=a #b";
+        let found = of(Builder::Dockerfile, None, None, &[("package.json", "{}"), (".env", defaults)]);
+        assert_eq!(names(&found.addons["mongodb"]), [("MONGODB_URL", "url")]);
+        assert_eq!(asked(&found), [("OPENAI_KEY", "")]);
+        let ruby = [("Gemfile", "gem 'rails'\ngem 'mysql2'"), ("config/shop.rb", "url = ENV['DATABASE_URL'] # env")];
+        let found = of(Builder::Dockerfile, None, None, &ruby);
+        assert_eq!(names(&found.addons["mysql"]), [("DATABASE_URL", "url")]);
+    }
+
+    #[test]
+    fn a_driver_for_neon_only() {
+        let code = ("db.ts", "const sql = neon(process.env.POSTGRES_URL!);\nconst other = process.env.DATABASE_URL;");
+        let found = |package: &str| of(Builder::Nextjs, Some("Next.js"), None, &[("package.json", package), code]);
+        let only = found(r#"{"dependencies": {"@neondatabase/serverless": "1", "drizzle-orm": "0.45"}}"#);
+        assert!(only.database.is_none() && only.addons.is_empty());
+        assert_eq!(asked(&only), [("DATABASE_URL", ""), ("POSTGRES_URL", "")]);
+        assert!(only.sentences().iter().any(|line| line.contains("at Neon only")));
+        // With another one beside it that one is taken.
+        let both = found(r#"{"dependencies": {"@neondatabase/serverless": "1", "pg": "8"}}"#);
+        assert_eq!(both.database.as_ref().map(BTreeMap::len), Some(1));
+        assert!(!both.at_neon && both.variables.is_empty());
     }
 
     #[test]
