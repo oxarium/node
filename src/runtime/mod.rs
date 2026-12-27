@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 pub use self::process::{ExecProcess, NotStarted, ProcessId, Processes, StartError, Window};
 use crate::secret::Secret;
@@ -417,6 +418,13 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     /// the task).
     fn end_now(&self, container_id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         self.signal(container_id, 9)
+    }
+
+    /// Asked before an app is ended because its health checks have failed since `since`: `true` when the server stood
+    /// still in that time because another app had taken its memory. No app answers then, and the checks say nothing
+    /// about this one. The default knows of no such time.
+    fn stood_still(&self, _container_id: &str, _since: Instant) -> impl Future<Output = bool> + Send {
+        async { false }
     }
 
     /// Stops and deletes the container and its writable layer. Idempotent.

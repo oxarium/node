@@ -124,6 +124,8 @@ struct Snapshot {
     workloads: Vec<ObservedWorkload>,
     /// Pid and kernel start time of the init of every running task.
     inits: Vec<(u32, u64)>,
+    /// When containerd did not start for want of memory.
+    failed: Option<Instant>,
     /// Dropping it ends the cgroup watch.
     _watch: oneshot::Sender<()>,
 }
@@ -137,6 +139,22 @@ impl Snapshot {
 enum Phase {
     Up,
     Down(Snapshot),
+}
+
+impl Phase {
+    /// containerd did not start for want of memory a moment ago: the next call does not wait for that again.
+    fn just_failed(&self) -> bool {
+        matches!(self, Self::Down(s) if s.failed.is_some_and(|at| at.elapsed() < UNIT_TIMEOUT))
+    }
+}
+
+/// The app that has taken the server's memory.
+struct Hungry {
+    container_id: String,
+    cgroup: PathBuf,
+    /// What it holds, and what the server has left.
+    held: u64,
+    left: u64,
 }
 
 enum Read<'a, T> {
@@ -177,6 +195,8 @@ pub struct Idle<R, U> {
     /// Images `image_ready` found (nothing removes one while containerd is
     /// stopped: GC waits for it).
     ready_images: StdMutex<HashSet<ImageRef>>,
+    /// When an app kept containerd from starting, the last time, and which one.
+    kept_down: StdMutex<Option<(Instant, String)>>,
     exits: StdMutex<Option<mpsc::Sender<()>>>,
     starts: AtomicU64,
     stops: AtomicU64,
@@ -195,6 +215,7 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
             busy: AtomicUsize::new(0),
             last_change: StdMutex::new(Instant::now()),
             ready_images: StdMutex::new(HashSet::new()),
+            kept_down: StdMutex::new(None),
             exits: StdMutex::new(None),
             starts: AtomicU64::new(0),
             stops: AtomicU64::new(0),
@@ -297,7 +318,7 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
                 _ = cancelled => {}
             }
         });
-        Ok(Snapshot { workloads, inits, _watch: cancel })
+        Ok(Snapshot { workloads, inits, failed: None, _watch: cancel })
     }
 
     async fn task_ended(&self) {
@@ -354,40 +375,45 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
     /// away what is left of the container.
     async fn change_to_end(&self, container_id: &str) -> Result<Busy<'_>, RuntimeError> {
         let mut phase = self.phase.lock().await;
-        if let Err(e) = self.start_locked(&mut phase).await {
-            if !self.end_hungry(&phase, container_id, &e) {
-                return Err(e);
-            }
-            self.start_locked(&mut phase).await?;
+        if !(phase.just_failed() && self.end_hungry(&phase, container_id))
+            && let Err(e) = self.start_locked(&mut phase).await
+            && !self.end_hungry(&phase, container_id)
+        {
+            return Err(e);
         }
+        self.start_locked(&mut phase).await?;
         Ok(self.enter_locked(true))
     }
 
-    /// Ends the app's processes through its cgroup, if it holds more memory than any other app and more than the
-    /// server has left. `false`: it was left alone. The others do not answer their health checks either while the
-    /// server stands still; they and every database get their time to stop, once containerd runs.
-    fn end_hungry(&self, phase: &Phase, container_id: &str, why: &RuntimeError) -> bool {
-        let Phase::Down(snapshot) = phase else { return false };
-        let (mut own, mut most) = (None, 0);
-        for app in snapshot.workloads.iter().filter(|w| w.kind == WorkloadKind::App) {
-            let Some(dir) = self.inner.cgroup_dir(&app.container_id) else { continue };
-            let held = crate::cgroup::memory_held(&dir).unwrap_or(0);
-            if app.container_id == container_id {
-                own = Some((dir, held));
-            } else {
-                most = most.max(held);
-            }
-        }
-        let (Some((dir, held)), Some(left)) = (own, crate::metrics::mem_available()) else { return false };
-        if held < most || held <= left {
-            return false;
-        }
-        let ended = crate::cgroup::kill_all(&dir).unwrap_or_else(|e| {
+    /// While containerd is stopped: the app that holds more than any other app and more than the server has left.
+    fn hungry(&self, phase: &Phase) -> Option<Hungry> {
+        let Phase::Down(snapshot) = phase else { return None };
+        let apps = snapshot.workloads.iter().filter(|w| w.kind == WorkloadKind::App);
+        let (held, container_id, cgroup) = apps
+            .filter_map(|app| {
+                let cgroup = self.inner.cgroup_dir(&app.container_id)?;
+                Some((crate::cgroup::memory_held(&cgroup)?, &app.container_id, cgroup))
+            })
+            .max_by_key(|(held, ..)| *held)?;
+        let left = crate::metrics::mem_available()?;
+        (held > left).then(|| Hungry { container_id: container_id.clone(), cgroup, held, left })
+    }
+
+    /// Ends the app's processes through its cgroup, if it is the [`Idle::hungry`] one. `false`: it was left alone.
+    fn end_hungry(&self, phase: &Phase, container_id: &str) -> bool {
+        let Some(app) = self.hungry(phase).filter(|app| app.container_id == container_id) else { return false };
+        let ended = crate::cgroup::kill_all(&app.cgroup).unwrap_or_else(|e| {
             tracing::warn!(container = container_id, error = %e, "cannot kill the task's cgroup");
             false
         });
         if ended {
-            tracing::warn!(container = container_id, held, left, error = %why, "ended an app that had taken the server's memory, without containerd");
+            tracing::warn!(
+                container = container_id,
+                held = app.held,
+                left = app.left,
+                "ended an app that had taken the server's memory, without containerd"
+            );
+            *lock(&self.kept_down) = Some((Instant::now(), app.container_id));
         }
         ended
     }
@@ -557,6 +583,24 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
         let _busy = self.change_to_end(container_id).await?;
         self.inner.end_now(container_id).await
+    }
+
+    async fn stood_still(&self, container_id: &str, since: Instant) -> bool {
+        // Whoever ends the app that has the memory holds this, and the others wait for it.
+        let mut phase = self.phase.lock().await;
+        if let Some(app) = self.hungry(&phase) {
+            if !phase.just_failed()
+                && let Err(e) = self.start_locked(&mut phase).await
+                && let Phase::Down(snapshot) = &mut *phase
+            {
+                tracing::warn!(container = %app.container_id, held = app.held, left = app.left, error = %e, "an app has taken the server's memory: containerd does not start");
+                snapshot.failed = Some(Instant::now());
+            }
+            if phase.just_failed() {
+                *lock(&self.kept_down) = Some((Instant::now(), app.container_id));
+            }
+        }
+        lock(&self.kept_down).as_ref().is_some_and(|(at, app)| *at > since && app != container_id)
     }
 
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
@@ -858,11 +902,14 @@ mod tests {
         up: Arc<AtomicBool>,
         /// It does not start before the processes of this cgroup are killed.
         waits_for: Arc<StdMutex<Option<PathBuf>>>,
+        /// How often it was to start.
+        tries: Arc<AtomicUsize>,
     }
 
     impl Unit for FakeUnit {
         async fn start(&self) -> Result<(), String> {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            self.tries.fetch_add(1, Ordering::SeqCst);
             if lock(&self.waits_for).as_ref().is_some_and(|cgroup| !cgroup.join("cgroup.kill").exists()) {
                 return Err("timed out".into());
             }
@@ -882,6 +929,7 @@ mod tests {
         child: Child,
         events: PathBuf,
         waits_for: Arc<StdMutex<Option<PathBuf>>>,
+        tries: Arc<AtomicUsize>,
         _dir: tempfile::TempDir,
     }
 
@@ -900,6 +948,10 @@ mod tests {
             {
                 std::fs::write(dir.join(file), text).unwrap_or_else(|e| panic!("{e}"));
             }
+        }
+
+        fn tries(&self) -> usize {
+            self.tries.load(Ordering::SeqCst)
         }
 
         fn killed(&self, id: &str) -> bool {
@@ -935,10 +987,10 @@ mod tests {
             exec_for,
             beside: StdMutex::default(),
         });
-        let waits_for = Arc::default();
-        let unit = FakeUnit { up: up.clone(), waits_for: Arc::clone(&waits_for) };
+        let (waits_for, tries) = (Arc::default(), Arc::default());
+        let unit = FakeUnit { up: up.clone(), waits_for: Arc::clone(&waits_for), tries: Arc::clone(&tries) };
         let idle = Idle::new(fake.clone(), unit, Some(AFTER));
-        Setup { idle, fake, up, child, events, waits_for, _dir: dir }
+        Setup { idle, fake, up, child, events, waits_for, tries, _dir: dir }
     }
 
     async fn until(what: &str, f: impl Fn() -> bool) {
@@ -1042,12 +1094,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checks_that_failed_while_the_server_stood_still_do_not_count() {
+        let s = setup(Duration::ZERO);
+        *lock(&s.fake.beside) = vec![(OTHER, WorkloadKind::App)];
+        until("stopped", || s.idle.counts().1 == 1).await;
+        s.holds(ID, 2 << 58);
+        s.holds(OTHER, 1 << 58);
+        s.keep_down();
+        let failing_since = Instant::now();
+        // Only the first in the queue waits for a start that fails.
+        assert!(s.idle.stood_still(OTHER, failing_since).await);
+        assert!(!s.idle.stood_still(ID, failing_since).await);
+        assert_eq!(s.tries(), 1);
+        assert_eq!(s.idle.stop(ID, Duration::ZERO).await, Ok(()));
+        assert_eq!(s.tries(), 2);
+        assert_eq!([ID, OTHER].map(|id| s.killed(id)), [true, false]);
+        // What had failed before that end does not count, what fails after it does.
+        assert!(s.idle.stood_still(OTHER, failing_since).await);
+        assert!(!s.idle.stood_still(ID, failing_since).await);
+        assert!(!s.idle.stood_still(OTHER, Instant::now()).await);
+    }
+
+    #[tokio::test]
     async fn an_app_is_not_killed_while_there_is_memory_or_containerd_runs() {
         let s = setup(Duration::ZERO);
         until("stopped", || s.idle.counts().1 == 1).await;
         // It does not start, and this app is not the reason.
         s.holds(ID, 1 << 20);
         s.keep_down();
+        assert!(!s.idle.stood_still(OTHER, Instant::now()).await);
+        assert_eq!(s.tries(), 0);
         assert!(s.idle.stop(ID, Duration::ZERO).await.is_err());
         assert!(!s.killed(ID));
         // It starts: a large app gets its time to stop as well.
@@ -1126,7 +1202,11 @@ mod tests {
             exec_for: Duration::ZERO,
             beside: StdMutex::default(),
         });
-        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone(), waits_for: Arc::default() }, None);
+        let idle = Idle::new(
+            fake.clone(),
+            FakeUnit { up: up.clone(), waits_for: Arc::default(), tries: Arc::default() },
+            None,
+        );
         idle.prewarm();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(idle.list().await.map(|l| l.len()), Ok(1));

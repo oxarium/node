@@ -963,6 +963,21 @@ async fn a_health_command_says_when_an_app_is_ready_and_is_not_asked_all_the_tim
 }
 
 #[tokio::test(start_paused = true)]
+async fn checks_that_failed_while_the_server_stood_still_do_not_restart_an_app() {
+    let w = World::plain();
+    w.runtime.answer(Some(Ok(())));
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 43), 1, &asked(json!({})));
+    let cid = container_id(&running(&s).await);
+    w.runtime.stand_still(1);
+    w.runtime.answer(Some(Err("timed out")));
+    let before = w.runtime.checks().len();
+    let v = within(&s, "unhealthy", Duration::from_secs(150), |v| v.phase == Phase::Restarting).await;
+    assert_eq!(v.message.as_deref(), Some("unhealthy: timed out; restarting in 1s"));
+    assert_eq!(w.runtime.checks().len() - before, 4, "two do not count, two more end it");
+    assert_eq!(w.runtime.stops(), vec![cid]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_health_command_that_does_not_end_holds_nothing_up() {
     let w = World::plain();
     let slow = asked(json!({ "timeout_s": 3600, "start_timeout_s": 20 }));

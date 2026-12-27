@@ -270,6 +270,8 @@ struct Actor<R, N> {
     next_sample: Instant,
     next_health: Option<Instant>,
     health_failures: u32,
+    /// When the first of them was.
+    failing_since: Instant,
     /// The health command, while it runs, and for how long it could not ([`VolumeLocks::ask`]).
     checks: JoinSet<(Duration, Result<(), String>)>,
     /// What the last one said, until the step that it brings.
@@ -428,6 +430,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         next_sample: now,
         next_health: None,
         health_failures: 0,
+        failing_since: now,
         checks: JoinSet::new(),
         answer: None,
         unwell: None,
@@ -1475,9 +1478,17 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                             return;
                         }
                         Some(Err(e)) => {
+                            if self.health_failures == 0 {
+                                self.failing_since = Instant::now();
+                            }
                             self.health_failures += 1;
                             tracing::info!(instance = %self.id, failures = self.health_failures, error = %e, "health check failed");
                             if self.health_failures >= health.failure_threshold.max(1) {
+                                if self.stood_still().await {
+                                    tracing::info!(instance = %self.id, "the server stood still for want of memory: the failed health checks do not count");
+                                    self.health_failures = 0;
+                                    return;
+                                }
                                 tracing::warn!(instance = %self.id, reason = %e, "restarting app instance after failed health checks");
                                 let ended = self.stop_task(app).await;
                                 self.failure(and_ended(format!("unhealthy: {e}"), ended)).await;
@@ -1594,6 +1605,14 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.check_task = true;
                 self.idle.touch(Instant::now());
             }
+        }
+    }
+
+    /// Whether the failed health checks are the server's, and not this app's ([`RuntimeDriver::stood_still`]).
+    async fn stood_still(&self) -> bool {
+        match &self.container {
+            Some(c) => self.ctx.runtime.stood_still(&c.id, self.failing_since).await,
+            None => false,
         }
     }
 
