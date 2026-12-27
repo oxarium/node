@@ -13,6 +13,7 @@ pub const MAX_BYTES: u64 = 64 * 1024;
 /// Managed variables are never visible to a build.
 const MANAGED_VARIABLES: [&str; 2] = ["DATABASE_URL", "DATABASE_MIGRATION_URL"];
 
+/// Those that the control plane takes: what is none of the builder's business is left to it.
 const SERVICE_KEYS: [&str; 17] = [
     "kind",
     "root",
@@ -28,9 +29,10 @@ const SERVICE_KEYS: [&str; 17] = [
     "schedule",
     "timeout_s",
     "stop_grace_s",
+    // `deploy = { strategy = "recreate" }` is `deploy_strategy`.
     "deploy",
     "deploy_strategy",
-    "runtime",
+    "mount",
 ];
 const HEALTH_KEYS: [&str; 4] = ["path", "interval_s", "timeout_s", "start_timeout_s"];
 const DATABASE_KEYS: [&str; 2] = ["migrations", "seed"];
@@ -238,6 +240,7 @@ health = { path = "/healthz", interval_s = 10, timeout_s = 2, start_timeout_s = 
 kind = "api"
 root = "apps/api"
 public = true
+mount = { service = "web", path = "/api" }   # also served under the web service's hosts
 
 [services.jobs]
 kind = "worker"
@@ -283,6 +286,11 @@ service = "api"
         let release = Release { command: "npx prisma migrate deploy".into(), service: Some("api".into()) };
         assert_eq!(config.release, Some(release));
         assert_eq!(parse("").unwrap(), Config::default());
+        // How it is replaced and stopped is the control plane's.
+        for how in ["deploy_strategy = \"recreate\"", "deploy = { strategy = \"recreate\" }"] {
+            let config = parse(&format!("[services.web]\n{how}\nstop_grace_s = 30\n")).unwrap();
+            assert_eq!(config.services["web"], Service::default());
+        }
     }
 
     #[test]
@@ -290,6 +298,7 @@ service = "api"
         for (text, want) in [
             ("[service.web]", "unknown key service"),
             ("[services.web]\nmemory = 5", "unknown key services.web.memory"),
+            ("[services.web]\nruntime = \"static\"", "unknown key services.web.runtime"),
             ("[services.web]\nhealth = { port = 1 }", "unknown key services.web.health.port"),
             ("[database]\nurl = \"x\"", "unknown key database.url"),
             ("[release]\nimage = \"x\"", "unknown key release.image"),
