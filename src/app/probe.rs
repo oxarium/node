@@ -3,7 +3,7 @@
 //! agent's probe mark ([`crate::network::probe_socket`]), so the idle rule
 //! does not count them as clients.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::reconciler::support;
@@ -12,6 +12,9 @@ use crate::validate::{ContainerSpec, Protocol};
 /// Where apps listen when nobody tells them where.
 const USUAL: [u16; 17] =
     [80, 1337, 3000, 3001, 3333, 4000, 4173, 4321, 5000, 5173, 7860, 8000, 8080, 8081, 8501, 8888, 9000];
+
+/// Where a container says which ports are open in it.
+pub const TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
 
 /// What "ready" means for an instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,9 +82,36 @@ pub async fn check(
     }
 }
 
-/// What the last [`check`] of an instance that never got ready has met, for whoever has deployed it. Where nothing
-/// listens on its port, it is looked for on those that apps take by themselves.
-pub async fn met(target: &Target, address: Ipv4Addr, error: &str) -> String {
+/// Where something listens, as the [`TABLES`] of its container say.
+fn listeners(tables: &str) -> Vec<SocketAddr> {
+    let listener = |line: &str| {
+        let mut fields = line.split_whitespace().skip(1);
+        let (address, port) = fields.next()?.split_once(':')?;
+        // Behind the other end of the connection stands its state.
+        if fields.nth(1)? != "0A" {
+            return None;
+        }
+        // The address stands there as one number of 32 bits or as four of them.
+        let numbers = (0..address.len()).step_by(8).map(|at| u32::from_str_radix(address.get(at..at + 8)?, 16).ok());
+        let numbers: Vec<[u8; 4]> = numbers.map(|number| number.map(u32::to_ne_bytes)).collect::<Option<_>>()?;
+        let ip = match numbers[..] {
+            [v4] => IpAddr::from(v4),
+            _ => IpAddr::from(<[u8; 16]>::try_from(numbers.concat()).ok()?),
+        };
+        Some(SocketAddr::new(ip.to_canonical(), u16::from_str_radix(port, 16).ok()?))
+    };
+    tables.lines().filter_map(listener).collect()
+}
+
+/// What the last [`check`] of an instance that never got ready has met, for whoever has deployed it. Where its port is
+/// closed, the instance is asked whether it is open `inside`, where only the app itself gets to it: what its [`TABLES`]
+/// say, if it can be asked. And it is looked for on the ports that apps take by themselves.
+pub async fn met(
+    target: &Target,
+    address: Ipv4Addr,
+    error: &str,
+    inside: impl Future<Output = Option<String>>,
+) -> String {
     let Some(port) = target.port() else { return error.to_owned() };
     if let Target::Http { path, .. } = target
         && !error.starts_with("connect: ")
@@ -91,6 +121,11 @@ pub async fn met(target: &Target, address: Ipv4Addr, error: &str) -> String {
     if !error.contains("refused") {
         return format!("port {port}: {error}");
     }
+    let mut inside = listeners(&inside.await.unwrap_or_default());
+    inside.retain(|at| at.ip().is_loopback());
+    if let Some(at) = inside.iter().find(|at| at.port() == port) {
+        return format!("port {port} is open only inside the app ({}): it has to listen on 0.0.0.0", at.ip());
+    }
     let mut open = Vec::new();
     for other in USUAL.into_iter().filter(|other| *other != port) {
         if connect(address, other, Duration::from_millis(200)).await.is_ok() {
@@ -98,7 +133,13 @@ pub async fn met(target: &Target, address: Ipv4Addr, error: &str) -> String {
         }
     }
     let nothing = format!("nothing listens on port {port}");
-    if open.is_empty() { nothing } else { format!("{nothing}, but on {}", open.join(" and ")) }
+    if !open.is_empty() {
+        return format!("{nothing}, but on {}", open.join(" and "));
+    }
+    match inside.iter().find(|at| USUAL.contains(&at.port())) {
+        Some(at) => format!("{nothing}, only on {at} inside the app: it has to listen on 0.0.0.0:{port}"),
+        None => nothing,
+    }
 }
 
 #[cfg(test)]
@@ -174,10 +215,14 @@ mod tests {
         let target = Target::Tcp { port: closed_port };
         let Err(refused) = check(&target, ip, short, long).await else { panic!("something listens there") };
         assert!(refused.starts_with("connect"), "{refused}");
-        let said = met(&target, ip, &refused).await;
+        let said = met(&target, ip, &refused, async { None }).await;
         assert!(said.starts_with(&format!("nothing listens on port {closed_port}")), "{said}");
-        assert_eq!(met(&http, ip, "HTTP 500").await, format!("GET /healthz on port {port}: HTTP 500"));
-        assert_eq!(met(&target, ip, "connect: timed out").await, format!("port {closed_port}: connect: timed out"));
+        async fn nobody() -> Option<String> {
+            panic!("the app is not asked")
+        }
+        assert_eq!(met(&http, ip, "HTTP 500", nobody()).await, format!("GET /healthz on port {port}: HTTP 500"));
+        let late = met(&target, ip, "connect: timed out", nobody()).await;
+        assert_eq!(late, format!("port {closed_port}: connect: timed out"));
     }
 
     #[tokio::test]
@@ -189,7 +234,50 @@ mod tests {
             elsewhere.push(tokio::net::TcpListener::bind((ip, port)).await.unwrap_or_else(|e| panic!("{e}")));
         }
         let target = Target::Http { port: 8080, path: "/".to_owned() };
-        let said = met(&target, ip, "connect: Connection refused (os error 111)").await;
+        let said = met(&target, ip, "connect: Connection refused (os error 111)", async { None }).await;
         assert_eq!(said, "nothing listens on port 8080, but on 3000 and 8000");
+    }
+
+    #[tokio::test]
+    async fn an_app_that_listens_only_inside_itself_is_told_so() {
+        // 127.0.0.1:8080, a connection to it, one of its own to elsewhere, and then [::1]:4173 and [::]:9229.
+        let v4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 20418 1 0000000000000000
+   1: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1000        0 20421 1 0000000000000000
+   2: 0900600A:0BB8 0100600A:1538 01 00000000:00000000 00:00000000 00000000  1000        0 20424 1 0000000000000000
+";
+        let v6 =
+            "  sl  local_address                         remote_address                        st tx_queue rx_queue
+   0: 00000000000000000000000001000000:104D 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000
+   1: 00000000000000000000000000000000:240D 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000
+";
+        let at = |at: &str| at.parse::<SocketAddr>().unwrap_or_else(|e| panic!("{at}: {e}"));
+        assert_eq!(listeners(v4), [at("127.0.0.1:8080")]);
+        assert_eq!(listeners(v6), [at("[::1]:4173"), at("[::]:9229")]);
+        let mapped = "3: 0000000000000000FFFF00000100007F:1F90 00000000000000000000000000000000:0000 0A";
+        assert_eq!(listeners(mapped), [at("127.0.0.1:8080")]);
+        for other in [
+            "",
+            "3:",
+            "3: 1F90 0 0A",
+            "3: 0100007F:1F90",
+            "3: 01007F:1F90 0 0A",
+            "3: :1F90 0 0A",
+            "3: é100007F:1F90 0 0A",
+        ] {
+            assert!(listeners(other).is_empty(), "{other:?}");
+        }
+
+        let ip = Ipv4Addr::new(127, 77, 3, 10);
+        let both = format!("{v4}{v6}");
+        let said = async |port: u16| {
+            let refused = "connect: Connection refused (os error 111)";
+            met(&Target::Tcp { port }, ip, refused, async { Some(both.clone()) }).await
+        };
+        assert_eq!(said(8080).await, "port 8080 is open only inside the app (127.0.0.1): it has to listen on 0.0.0.0");
+        assert_eq!(said(4173).await, "port 4173 is open only inside the app (::1): it has to listen on 0.0.0.0");
+        let elsewhere =
+            "nothing listens on port 81, only on 127.0.0.1:8080 inside the app: it has to listen on 0.0.0.0:81";
+        assert_eq!(said(81).await, elsewhere);
     }
 }

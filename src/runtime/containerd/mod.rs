@@ -1585,6 +1585,10 @@ impl RuntimeDriver for Containerd {
         Ok(ExecOutput { exit_code: exit_code?.ok_or_else(late)?, stdout, stderr })
     }
 
+    async fn read_inside(&self, container_id: &str, files: &[&str], timeout: Duration) -> Result<String, RuntimeError> {
+        self.read_in_sandbox(container_id, files, timeout).await
+    }
+
     async fn health_check(
         &self,
         container_id: &str,

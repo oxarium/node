@@ -411,6 +411,18 @@ pub trait RuntimeDriver: Send + Sync + 'static {
         timeout: Duration,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
+    /// What `files` say inside of the running task, one after the other and 64 KiB at most: its image's own `cat` reads
+    /// them. An error also where the image has none. The default cannot ask.
+    fn read_inside(
+        &self,
+        container_id: &str,
+        _files: &[&str],
+        _timeout: Duration,
+    ) -> impl Future<Output = Result<String, RuntimeError>> + Send {
+        let e = RuntimeError::Other(format!("nothing can be read in {container_id}"));
+        async { Err(e) }
+    }
+
     /// Whether the driver needs no runtime beside it for the next [`RuntimeDriver::health_check`] of this
     /// container, which then may sleep on.
     fn checks_alone(&self, _container_id: &str) -> bool {

@@ -73,6 +73,8 @@ const START_BOOST: Duration = Duration::from_secs(15);
 const START_SETTLE: Duration = Duration::from_secs(2);
 /// One readiness attempt's TCP handshake.
 const READY_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+/// To ask one that never got ready which ports are open in it.
+const ASKED_INSIDE: Duration = Duration::from_secs(2);
 /// A health command starts a process every time. The first one comes this long after the start.
 const COMMAND_FIRST: Duration = Duration::from_secs(1);
 /// Once it was well a command is not asked again before this has passed, however often a file
@@ -1385,7 +1387,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             let timeout = self.start_deadline.saturating_duration_since(self.task_started).as_secs();
             let why = match self.unwell.take() {
                 Some(e) if self.health_command().is_some() => format!(": {e}"),
-                Some(e) => format!(": {}", probe::met(&Target::of(&d.spec), self.address, &e).await),
+                Some(e) => {
+                    let inside = async {
+                        let id = &self.container.as_ref()?.id;
+                        self.ctx.runtime.read_inside(id, &probe::TABLES, ASKED_INSIDE).await.ok()
+                    };
+                    format!(": {}", probe::met(&Target::of(&d.spec), self.address, &e, inside).await)
+                }
                 None => String::new(),
             };
             let ended = self.stop_task(app).await;

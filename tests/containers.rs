@@ -11,6 +11,7 @@
 //! - files that come with the spec are the container's user's to read and nobody's to change;
 //! - a health command runs as the container does, and one that does not end, or prints without
 //!   end, costs the node nothing;
+//! - an app that never gets ready is told where it listens, also when that is only inside of it;
 //! - an app that is asked now and then stays awake however short its answers are, and sleeps when
 //!   only its health is asked for;
 //! - a service that may come to an end is started again until it has, and then by no agent;
@@ -450,6 +451,39 @@ async fn a_health_command_tells_when_an_app_is_ready() {
     assert_eq!(asked, "asked\nasked\n");
     assert!(pids.0.is_some() && pids.1.is_some());
     assert_eq!((node.pid(1).await, node.pid(5).await), pids);
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn an_app_that_never_gets_ready_is_told_where_it_listens() {
+    let node = Node::start().await;
+    let apps = [
+        (Some("127.0.0.1:8080"), "port 8080 is open only inside the app (127.0.0.1): it has to listen on 0.0.0.0"),
+        (
+            Some("127.0.0.1:3000"),
+            "nothing listens on port 8080, only on 127.0.0.1:3000 inside the app: it has to listen on 0.0.0.0:8080",
+        ),
+        (Some("3000"), "nothing listens on port 8080, but on 3000"),
+        (None, "nothing listens on port 8080"),
+    ];
+    let apps = || (1..).zip(apps);
+    let instance = |(n, (at, _)): (u8, (Option<&str>, &str))| {
+        let command = at.map_or_else(|| json!(["sleep", "3600"]), |at| json!(["httpd", "-f", "-p", at]));
+        let health = json!({ "port": 8080, "interval_s": 1, "timeout_s": 1, "start_timeout_s": 4 });
+        let fields = json!({ "command": command, "ports": tcp(8080), "health": health, "stop_grace_s": 1 });
+        app(n, 1, BUSYBOX, &fields)
+    };
+    node.set(apps().map(instance).collect());
+    for (n, (_, why)) in apps() {
+        let expected = format!("start_timeout: not ready within 4s: {why}");
+        let told = || {
+            let instance = node.reported("instances", &id("aaaa", n))?;
+            // Behind it stands when it starts again.
+            (instance["message"].as_str()?.split(';').next() == Some(expected.as_str())).then_some(())
+        };
+        node.until(why, 120, told).await;
+    }
     node.end().await;
 }
 

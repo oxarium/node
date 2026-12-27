@@ -604,6 +604,11 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
         self.inner.health_check(container_id, command, timeout).await
     }
 
+    async fn read_inside(&self, container_id: &str, files: &[&str], timeout: Duration) -> Result<String, RuntimeError> {
+        let _busy = if self.inner.checks_alone(container_id) { None } else { Some(self.change().await?) };
+        self.inner.read_inside(container_id, files, timeout).await
+    }
+
     fn checks_alone(&self, container_id: &str) -> bool {
         self.inner.checks_alone(container_id)
     }

@@ -16,6 +16,8 @@
 //!
 //! With runc a command still goes through containerd: the agent's own unit may not enter the namespaces of a
 //! container.
+//!
+//! In the same way the agent reads what a file says inside of a sandbox, with the `cat` of the image.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -45,6 +47,8 @@ const EXEC_ID: &str = "oxarium-health";
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// Of what runsc says when it cannot start a command. A command may print without end.
 const MAX_SAID: usize = 500;
+/// Of what files in a container say.
+const MAX_READ: usize = 64 << 10;
 
 /// How a health command went.
 #[derive(Debug, PartialEq, Eq)]
@@ -58,7 +62,8 @@ enum Checked {
     NoAnswer,
 }
 
-type Answer = oneshot::Sender<Result<Checked, RuntimeError>>;
+/// How it went, and the beginning of what it has printed, if somebody wants that.
+type Answer = oneshot::Sender<Result<(Checked, String), RuntimeError>>;
 
 /// Runs commands in gVisor sandboxes.
 pub(super) struct Runsc {
@@ -120,11 +125,22 @@ impl Runsc {
         process: Vec<u8>,
         limit: Duration,
     ) -> Result<Checked, RuntimeError> {
+        self.hear(container_id, process, limit, 0).await.map(|(checked, _)| checked)
+    }
+
+    /// [`Self::run`], with the first `wanted` bytes of what the process has printed.
+    async fn hear(
+        self: &Arc<Self>,
+        container_id: &str,
+        process: Vec<u8>,
+        limit: Duration,
+        wanted: usize,
+    ) -> Result<(Checked, String), RuntimeError> {
         let when = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
         let file = self.dir.join(format!("{container_id}.{when}"));
         let (answer, mut answered) = oneshot::channel();
         // A task of its own: this call may be dropped, and the command has to be ended all the same.
-        tokio::spawn(Arc::clone(self).attend(container_id.to_owned(), file.clone(), process, limit, answer));
+        tokio::spawn(Arc::clone(self).attend(container_id.to_owned(), file.clone(), process, limit, wanted, answer));
         loop {
             match timeout(CALL_TIMEOUT, &mut answered).await {
                 Ok(answer) => {
@@ -132,20 +148,28 @@ impl Runsc {
                 }
                 // It has started, and may take its time.
                 Err(_) if file.exists() => {}
-                Err(_) => return Ok(Checked::NoAnswer),
+                Err(_) => return Ok((Checked::NoAnswer, String::new())),
             }
         }
     }
 
     /// Runs a process as soon as nothing of an earlier one is left in the container.
-    async fn attend(self: Arc<Self>, id: String, file: PathBuf, process: Vec<u8>, limit: Duration, mut answer: Answer) {
+    async fn attend(
+        self: Arc<Self>,
+        id: String,
+        file: PathBuf,
+        process: Vec<u8>,
+        limit: Duration,
+        wanted: usize,
+        mut answer: Answer,
+    ) {
         let _turn = self.turns.get(&id).lock_owned().await;
         let checked = if !self.end_left(&id).await {
-            Ok(Checked::NoAnswer)
+            Ok((Checked::NoAnswer, String::new()))
         } else if answer.is_closed() {
             return;
         } else {
-            let ended = self.execute(&id, &file, &process, limit, &mut answer).await;
+            let ended = self.execute(&id, &file, &process, limit, wanted, &mut answer).await;
             // That says nothing about the app.
             ended.map_err(|e| RuntimeError::Unavailable(format!("cannot run runsc: {e}")))
         };
@@ -158,8 +182,9 @@ impl Runsc {
         file: &Path,
         process: &[u8],
         limit: Duration,
+        wanted: usize,
         answer: &mut Answer,
-    ) -> io::Result<Checked> {
+    ) -> io::Result<(Checked, String)> {
         let (output, printed) = io::pipe()?;
         let output = pipe::Receiver::from_owned_fd(output.into())?;
         let mut command = self.command();
@@ -170,7 +195,7 @@ impl Runsc {
         // It holds the other end of the pipe.
         drop(command);
         self.set_apart(&runsc);
-        let mut said = tokio::spawn(beginning(output));
+        let mut said = tokio::spawn(beginning(output, wanted.max(MAX_SAID)));
         if let Some(mut input) = runsc.stdin.take() {
             // The command finds its input at the end. A runsc that does not read it says why.
             let _ = input.write_all(process).await;
@@ -195,20 +220,24 @@ impl Runsc {
         };
         let ended_itself = status.is_some_and(|status| status.code().is_some());
         let is_over = ended_itself || self.end(id, file, &mut runsc).await;
+        let has_run = file.exists();
+        // What the command has started may still have the pipe, so nobody waits for its end in vain.
+        let mut printed = String::new();
+        if status.is_some() && (wanted > 0 || !has_run) {
+            printed = timeout(EXEC_END, &mut said).await.ok().and_then(Result::ok).unwrap_or_default();
+        }
+        said.abort();
         let checked = match status {
             None => Checked::TooLong,
-            Some(status) if file.exists() => Checked::Ended(sentry::exit_code(status).unwrap_or(sentry::NOT_KNOWN)),
-            Some(status) => {
-                let said = timeout(EXEC_END, &mut said).await.ok().and_then(Result::ok).unwrap_or_default();
-                Checked::NotStarted(if said.is_empty() { status.to_string() } else { said })
-            }
+            Some(status) if has_run => Checked::Ended(sentry::exit_code(status).unwrap_or(sentry::NOT_KNOWN)),
+            Some(status) if printed.is_empty() => Checked::NotStarted(status.to_string()),
+            Some(_) => Checked::NotStarted(std::mem::take(&mut printed)),
         };
-        said.abort();
         // Otherwise the next check ends it.
         if is_over {
             let _ = fs::remove_file(file);
         }
-        Ok(checked)
+        Ok((checked, printed))
     }
 
     /// Ends a command, also one that is only about to start. Whether its runsc has ended with it.
@@ -274,12 +303,12 @@ impl Runsc {
     }
 }
 
-/// Reads whatever comes, because a command stops at a pipe that is full, and returns the beginning of it.
-async fn beginning(mut output: pipe::Receiver) -> String {
+/// Reads whatever comes, because a command stops at a pipe that is full, and returns the first `wanted` bytes of it.
+async fn beginning(mut output: pipe::Receiver, wanted: usize) -> String {
     let mut kept = Vec::new();
     let mut buffer = vec![0; 16 << 10];
     while let Ok(n @ 1..) = output.read(&mut buffer).await {
-        kept.extend_from_slice(&buffer[..n.min(MAX_SAID - kept.len())]);
+        kept.extend_from_slice(&buffer[..n.min(wanted - kept.len())]);
         // One that prints without end does not get all of the agent's time.
         sleep(Duration::from_millis(1)).await;
     }
@@ -305,12 +334,7 @@ impl Containerd {
         command: &[String],
         limit: Duration,
     ) -> Result<(), RuntimeError> {
-        let known = self.runsc.as_ref().and_then(|runsc| Some((runsc.known(container_id)?, Some(runsc))));
-        let (spec, runsc) = match known {
-            Some(known) => known,
-            None => self.learn(container_id).await?,
-        };
-        let process = spec::own_process(&spec, command).map_err(|e| RuntimeError::Other(e.to_string()))?;
+        let (process, runsc) = self.own_process(container_id, command).await?;
         let checked = match runsc {
             Some(runsc) => runsc.run(container_id, process.to_string().into_bytes(), limit).await?,
             None => self.check_by_containerd(container_id, &process, limit).await?,
@@ -323,6 +347,39 @@ impl Containerd {
             Checked::NoAnswer => "the container does not answer".to_owned(),
         };
         Err(RuntimeError::Other(unwell))
+    }
+
+    /// [`crate::runtime::RuntimeDriver::read_inside`].
+    pub(super) async fn read_in_sandbox(
+        &self,
+        container_id: &str,
+        files: &[&str],
+        limit: Duration,
+    ) -> Result<String, RuntimeError> {
+        let command: Vec<String> = ["cat"].iter().chain(files).map(|&word| word.to_owned()).collect();
+        let (process, Some(runsc)) = self.own_process(container_id, &command).await? else {
+            return Err(RuntimeError::Other(format!("{container_id} is in no sandbox")));
+        };
+        match runsc.hear(container_id, process.to_string().into_bytes(), limit, MAX_READ).await? {
+            // It says so when one of them is not there, and has read the others.
+            (Checked::Ended(_), said) => Ok(said),
+            _ => Err(RuntimeError::Other(format!("nothing can be read in {container_id}"))),
+        }
+    }
+
+    /// How a command runs in a container as its first process does, and runsc if that can do it.
+    async fn own_process(
+        &self,
+        container_id: &str,
+        command: &[String],
+    ) -> Result<(Value, Option<&Arc<Runsc>>), RuntimeError> {
+        let known = self.runsc.as_ref().and_then(|runsc| Some((runsc.known(container_id)?, Some(runsc))));
+        let (spec, runsc) = match known {
+            Some(known) => known,
+            None => self.learn(container_id).await?,
+        };
+        let process = spec::own_process(&spec, command).map_err(|e| RuntimeError::Other(e.to_string()))?;
+        Ok((process, runsc))
     }
 
     /// The spec of a container, and runsc if that can run a process in it.
@@ -480,6 +537,17 @@ wait $!
         sandbox.write("before", "exit 128");
         assert_eq!(sandbox.run("true", LONG).await, Checked::NotStarted("exit status: 128".to_owned()));
         assert_eq!(sandbox.files(), 0);
+    }
+
+    #[tokio::test]
+    async fn what_one_has_printed_is_there_for_whoever_wants_it() {
+        let sandbox = Sandbox::new();
+        sandbox.write("command", "echo up; yes | head -c 100000; exit 1");
+        for (wanted, expected) in [(0, 0), (4000, 4000)] {
+            let heard = sandbox.runsc.hear("c", Vec::new(), LONG, wanted).await;
+            let Ok((Checked::Ended(1), said)) = heard else { panic!("{heard:?}") };
+            assert_eq!((said.len(), said.starts_with("up\ny\ny\n")), (expected, wanted > 0));
+        }
     }
 
     #[tokio::test]
