@@ -57,8 +57,9 @@ built=$(date +%s.%N)
 if [ ${#seen_then[@]} = 0 ]; then echo a small change >> "$src/README.md"; else sees "${seen_then[@]}"; fi
 build > out/again.log 2>&1; again=$(date +%s.%N)
 size=$(docker image inspect -f '{{.Size}}' tried | awk '{print int($1/1048576)}')
-# As the platform does it: the one port that the image names, else 8080, and $PORT says it.
-port=$(docker image inspect -f '{{range $p, $_ := .Config.ExposedPorts}}{{println $p}}{{end}}' tried | sed -n 's|/tcp$||p'); [[ $port =~ ^[0-9]+$ ]] || port=8080
+# As the platform does it: the one port that the image names, of several 80, else 8080, and $PORT says it.
+port=$(docker image inspect -f '{{range $p, $_ := .Config.ExposedPorts}}{{println $p}}{{end}}' tried | sed -n 's|/tcp$||p')
+[[ $port =~ ^[0-9]+$ ]] || { grep -qx 80 <<< "$port" && port=80 || port=8080; }
 echo "== port $port"; env+=(-e PORT="$port")
 
 # On Docker's usual network: gVisor asks for names there as it does on a server.
@@ -79,7 +80,9 @@ while read -r key part; do
   env+=(-e "$key=$value"); echo "== for the database: $key = $part"
 done < <(at '.needs.database // {} | to_entries[] | "\(.key) \(.value)"')
 until docker exec db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 0.5; done
-sandbox=(--memory "$memory" --memory-swap "$memory" --cpus 1 --cap-drop ALL --security-opt no-new-privileges)
+sandbox=(--memory "$memory" --memory-swap "$memory" --cpus 1 --security-opt no-new-privileges)
+# Ours need none of the rights that a container has by default. An image of the project's own may.
+[ "$(at .builder)" = dockerfile ] || sandbox+=(--cap-drop ALL)
 if [ -n "$release" ]; then docker run --rm --runtime runsc "${sandbox[@]}" "${env[@]}" tried /bin/sh -c "$release" || { echo "RESULT $name: FAILS in its release command"; exit 1; }; fi
 # A new disk takes over what the image has in its folder, as a volume of Docker does. Else it belongs to the app.
 folder=$(at '.needs.disk.path // ""')

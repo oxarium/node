@@ -11,7 +11,9 @@ django-environ
 django-late
 django-poetry
 django
+dockerfile-caddy
 dockerfile-expose
+dockerfile-nginx
 docusaurus
 eleventy
 elysia

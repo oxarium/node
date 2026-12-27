@@ -317,8 +317,13 @@ impl Registry<'_> {
 /// The one TCP port of an image's configuration (`EXPOSE`). Of several nobody can say which one answers visitors.
 fn exposed(configuration: &serde_json::Value) -> Option<u16> {
     let ports = configuration.pointer("/config/ExposedPorts")?.as_object()?;
-    let mut tcp = ports.keys().filter_map(|port| port.strip_suffix("/tcp").unwrap_or(port).parse().ok());
-    tcp.next().filter(|port| *port > 0 && tcp.next().is_none())
+    let tcp: Vec<u16> =
+        ports.keys().filter_map(|port| port.strip_suffix("/tcp").unwrap_or(port).parse().ok()).collect();
+    match tcp[..] {
+        [port] if port > 0 => Some(port),
+        // Caddy names 80, 443 and the port of its settings. Here nobody but the router comes, and without TLS.
+        _ => tcp.contains(&80).then_some(80),
+    }
 }
 
 /// Sum of the sizes an image manifest lists.
@@ -343,7 +348,9 @@ mod tests {
         let of = |ports: serde_json::Value| exposed(&serde_json::json!({ "config": { "ExposedPorts": ports } }));
         assert_eq!(of(serde_json::json!({ "3000/tcp": {} })), Some(3000));
         assert_eq!(of(serde_json::json!({ "3000": {}, "514/udp": {} })), Some(3000));
-        assert_eq!(of(serde_json::json!({ "80/tcp": {}, "443/tcp": {} })), None);
+        assert_eq!(of(serde_json::json!({ "80/tcp": {} })), Some(80));
+        assert_eq!(of(serde_json::json!({ "2019/tcp": {}, "443/tcp": {}, "443/udp": {}, "80/tcp": {} })), Some(80));
+        assert_eq!(of(serde_json::json!({ "3000/tcp": {}, "9000/tcp": {} })), None);
         assert_eq!(of(serde_json::json!({ "0/tcp": {} })), None);
         assert_eq!(of(serde_json::json!({ "70000/tcp": {} })), None);
         assert_eq!(exposed(&serde_json::json!({ "config": {} })), None);
