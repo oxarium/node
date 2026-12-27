@@ -1,0 +1,70 @@
+# What an app at its memory limit has with the agent's rule, and had before: its speed, its end, and what it writes. On the
+# kernels that servers have.
+name: try
+
+on:
+  push:
+    branches: ["try/at-the-limit"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  program:
+    name: The program
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET" && rustup default "$RUST_VERSION"
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools >/dev/null
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          cargo test --locked --target "$TARGET" --test gvisor --no-run --message-format=json > built.json
+          mkdir lab && cp "$(jq -r 'select(.executable != null and .target.name == "gvisor").executable' built.json | tail -n 1)" lab/gvisor
+          ls -l lab
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: lab, path: lab/, retention-days: 3 }
+
+  servers:
+    name: ${{ matrix.system }}
+    needs: program
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        system: [ubuntu2404-hwe, debian13, ubuntu2404, debian12, ubuntu2204]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { repository: oxarium/oxarium, path: front }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: lab, path: lab }
+      - run: chmod +x lab/gvisor
+      - run: dev/try/lab.sh ${{ matrix.system }} lab/gvisor 3 measure_an_app_that_lives_at_its_limit measure_who_writes_and_who_leaks
+
+  runner:
+    name: The runner itself
+    needs: program
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: lab, path: lab }
+      - run: chmod +x lab/gvisor && sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/lab"
+      - run: uname -r; lscpu | grep 'Model name'; free -m; cat /proc/pressure/memory
+      - run: |
+          for what in measure_an_app_that_lives_at_its_limit measure_who_writes_and_who_leaks; do
+            sudo env OXA_TEST_CONTAINERD_SOCKET="$RUNNER_TEMP/lab/containerd.sock" OXA_TEST_SHIM_DIR="$RUNNER_TEMP/lab/bin" ROUNDS=4 \
+              lab/gvisor --ignored --test-threads=1 --nocapture --exact "$what"
+          done

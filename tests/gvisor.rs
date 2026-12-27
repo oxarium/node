@@ -26,6 +26,8 @@
 //! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), with the versions
 //! the installer pins.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -33,8 +35,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use oxarium_node::app::crawl::{Crawl, Finds, more_room};
-use oxarium_node::cgroup::{hold_at, memory_look, oom_group, processes, room, set_room};
+use oxarium_node::app::crawl::{self, Crawl, Finds, more_room};
+use oxarium_node::cgroup::{MemoryLook, ROOM_FOR_FILES, hold_at, memory_look, oom_group, processes, room, set_room};
 use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig, Tmp};
 use oxarium_node::runtime::{
     BindMount, BuilderProfile, CreateRequest, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
@@ -897,4 +899,634 @@ async fn a_sandbox_that_keeps_more_than_its_limit_is_ended_at_once() {
     assert!(task.as_ref().is_some_and(|t| t.status == TaskStatus::Running), "{task:?}");
     println!("leak: started again in {} ms", began.elapsed().as_millis());
     sandbox.remove().await;
+}
+
+/// An app under load with `HOARD` MiB of its own, as fast as it can or `RATE` times a second: every request takes half a
+/// mebibyte for a moment, looks into what the app keeps, reads a piece of a file (nine of ten times one of the same 8 MiB)
+/// and says something in its log.
+const LIVES: &str = r##"
+import os, random, time
+how, hoard, seconds, many = os.environ["HOW"], int(os.environ["HOARD"]), float(os.environ["SECONDS"]), int(os.environ["MANY"])
+rate = float(os.environ["RATE"]) / many
+kept = [bytearray(b"k" * (1 << 20)) for _ in range(hoard)]
+for n in range(1, many):
+    if os.fork() == 0:
+        break
+else:
+    n = 0
+big = os.open("/reads/large", os.O_RDONLY)
+places = os.fstat(big).st_size >> 17
+log = os.open(f"/volume/log-{n}", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+rng = random.Random(n)
+def request(number):
+    if how == "reads":
+        os.pread(big, 128 << 10, (number + n * places // many) % places << 17)
+        return
+    body = bytearray(b"b" * (512 << 10))
+    for _ in range(64):
+        kept[rng.randrange(hoard)][rng.randrange(256) << 12]
+    os.pread(big, 128 << 10, rng.randrange(64 if rng.random() < 0.9 else places) << 17)
+    if number % 8 == 0:
+        os.write(log, body[:16 << 10])
+def requests(seconds):
+    """One after the other, or each at its time: then who is late has waited since that time."""
+    global number
+    took, first, count = [], time.monotonic(), 0
+    while True:
+        began = time.monotonic()
+        if rate:
+            due = first + count / rate
+            if due >= first + seconds or began > first + 2 * seconds:
+                return took
+            if due > began:
+                time.sleep(due - began)
+            began = due
+        elif began >= first + seconds:
+            return took
+        request(number)
+        number, count = number + 1, count + 1
+        took.append(time.monotonic() - began)
+number = 0
+requests(3)
+took = requests(seconds)
+with open(f"/said/{n}", "w") as f:
+    f.write("\n".join(str(int(t * 1e6)) for t in took))
+if n:
+    os._exit(0)
+while True:
+    try:
+        os.wait()
+    except ChildProcessError:
+        break
+"##;
+
+/// Takes more and more memory, `RATE` MiB a second with every process of it or as fast as it can (0).
+const LEAKS: &str = r##"
+import os, time
+many, rate = int(os.environ["MANY"]), float(os.environ["RATE"])
+part = os.urandom(1 << 20)
+for n in range(1, many):
+    if os.fork() == 0:
+        break
+kept, began = [], time.monotonic()
+while True:
+    kept.append(bytearray(part))
+    if rate:
+        time.sleep(max(0, began + len(kept) / rate - time.monotonic()))
+"##;
+
+/// `MANY` processes write `MIB` mebibytes together, each into a file of its own.
+const WRITES: &str = r##"
+import os, sys, time
+at, mib, many = os.environ["AT"], int(os.environ["MIB"]), int(os.environ["MANY"])
+part = os.urandom(1 << 20)
+began, children = time.monotonic(), []
+for n in range(1, many):
+    child = os.fork()
+    if child == 0:
+        break
+    children.append(child)
+else:
+    n = 0
+with open(f"{at}/large-{n}", "wb", buffering=0) as f:
+    for _ in range(mib // many):
+        f.write(part)
+if n:
+    os._exit(0)
+bad = [child for child in children if os.waitpid(child, 0)[1]]
+with open("/said/0", "w") as f:
+    f.write(str(int((time.monotonic() - began) * 1e6)))
+sys.exit(1 if bad else 0)
+"##;
+
+fn values(cgroup: &Path, file: &str) -> BTreeMap<String, u64> {
+    let text = std::fs::read_to_string(cgroup.join(file)).unwrap_or_default();
+    let line = |line: &str| {
+        let (name, value) = line.split_once(' ').unwrap_or((file, line));
+        (name.to_owned(), value.trim().parse().unwrap_or_default())
+    };
+    text.lines().map(line).collect()
+}
+
+fn value(cgroup: &Path, file: &str) -> u64 {
+    values(cgroup, file).get(file).copied().unwrap_or_default()
+}
+
+/// How the kernel holds an app, and who ends it.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    /// It ends at its limit, or when it has waited for memory half of ten seconds there: the agent before.
+    Today,
+    /// As the agent does it now.
+    Next,
+}
+
+impl Way {
+    fn set(self, cgroup: &Path, limit: u64) {
+        if self == Self::Next {
+            hold_at(Some(cgroup), limit * MIB);
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Next => "next",
+        }
+    }
+}
+
+const WAYS: [Way; 2] = [Way::Today, Way::Next];
+
+/// Looks at one as the agent does, and ends it when it is out of memory.
+struct Looks {
+    way: Way,
+    limit: u64,
+    crawl: Crawl,
+    next: Instant,
+    held: u64,
+    /// Beside each look: pages taken from it, faults that read from the disk, and ms that it waited for the disk.
+    seen: Vec<(Instant, MemoryLook, [u64; 3])>,
+    /// The most room that it had above its limit, MiB.
+    room: u64,
+    took: Vec<Duration>,
+    ended: &'static str,
+}
+
+impl Looks {
+    fn new(way: Way, limit: u64) -> Self {
+        // An agent looks at any part of a second.
+        let part = u64::from(std::process::id()).wrapping_add(began_ms()) % 1000;
+        let next = Instant::now() + Duration::from_millis(part);
+        Self {
+            way,
+            limit: limit * MIB,
+            crawl: Crawl::default(),
+            next,
+            held: 0,
+            seen: Vec::new(),
+            room: 0,
+            took: Vec::new(),
+            ended: "-",
+        }
+    }
+
+    fn look(&mut self, cgroup: &Path) {
+        // The kernel tells the agent when it holds an app back that was not near its limit.
+        let held = field(cgroup, "memory.events", "high");
+        let far = self.seen.last().is_none_or(|(_, look, _)| !crawl::near(look.current, self.limit));
+        if held > self.held && far {
+            self.next = Instant::now();
+        }
+        self.held = held;
+        if Instant::now() < self.next || self.ended != "-" {
+            return;
+        }
+        self.next = Instant::now() + Duration::from_secs(1);
+        let began = Instant::now();
+        let Some(look) = memory_look(cgroup) else { return };
+        self.took.push(began.elapsed());
+        let of = |name: &str| field(cgroup, "memory.stat", name);
+        self.seen.push((began, look, [of("pgsteal"), of("pgmajfault"), waited_for_the_disk(cgroup)]));
+        if self.way == Way::Next {
+            self.room = self.room.max(room(cgroup, self.limit) / MIB);
+            if !crawl::near(look.current, self.limit) {
+                set_room(cgroup, self.limit, ROOM_FOR_FILES);
+            }
+        }
+        let finds = self.crawl.observe(began.into(), Some(look), self.limit);
+        let waited = || {
+            let (_, base, _) = self.seen.iter().rev().find(|(at, ..)| at.elapsed() >= Duration::from_secs(10))?;
+            Some(look.memory_us? - base.memory_us? >= 5_000_000)
+        };
+        let ended = match (self.way, finds) {
+            (Way::Today, _) if look.current * 100 >= self.limit * 95 && waited() == Some(true) => "crawl",
+            (Way::Next, Some(Finds::Above)) => "own",
+            (Way::Next, Some(Finds::Crawls)) => "crawl",
+            (Way::Next, Some(Finds::NeedsRoom)) => {
+                let has = room(cgroup, self.limit);
+                if let Some(more) = more_room(has, oxarium_node::metrics::mem_available()) {
+                    set_room(cgroup, self.limit, more);
+                    self.crawl.has_more_room(more - has);
+                }
+                "-"
+            }
+            _ => "-",
+        };
+        if ended != "-" {
+            self.ended = ended;
+            let _ = std::fs::write(cgroup.join("cgroup.kill"), "1");
+        }
+    }
+
+    /// The most that it kept itself and had of files and of room, in MiB, and ms that it waited for memory and for the
+    /// disk.
+    fn most(&self) -> [u64; 5] {
+        let of = |f: fn(&MemoryLook) -> u64| self.seen.iter().map(|(_, look, _)| f(look)).max().unwrap_or_default();
+        [
+            of(|look| look.own) / MIB,
+            of(|look| look.files) / MIB,
+            self.room,
+            of(|look| look.memory_us.unwrap_or_default()) / 1000,
+            self.seen.last().map_or(0, |(.., [_, _, disk])| *disk),
+        ]
+    }
+
+    /// Second by second: what it keeps itself + files, pages taken / read again, faults that read from the disk, ms that
+    /// it waited (memory + disk).
+    fn seconds(&self) -> String {
+        let mut said = String::new();
+        let us = |us: Option<u64>| us.unwrap_or(0);
+        for pair in self.seen.windows(2) {
+            let [(_, a, before), (_, b, after)] = pair else { continue };
+            let _ = write!(
+                said,
+                "{}+{} {}/{} {} {}+{} | ",
+                b.own / MIB,
+                b.files / MIB,
+                after[0].saturating_sub(before[0]),
+                b.back.saturating_sub(a.back),
+                after[1].saturating_sub(before[1]),
+                us(b.memory_us).saturating_sub(us(a.memory_us)) / 1000,
+                after[2].saturating_sub(before[2])
+            );
+        }
+        said
+    }
+
+    /// Microseconds of a look: half of them were this fast, and the slowest.
+    fn cost(&self) -> (u128, u128) {
+        let mut took: Vec<_> = self.took.iter().map(Duration::as_micros).collect();
+        took.sort_unstable();
+        (took.get(took.len() / 2).copied().unwrap_or_default(), took.last().copied().unwrap_or_default())
+    }
+}
+
+/// Milliseconds in which every process of it waited for the disk.
+fn waited_for_the_disk(cgroup: &Path) -> u64 {
+    let text = std::fs::read_to_string(cgroup.join("io.pressure")).unwrap_or_default();
+    let full = text.lines().find(|line| line.starts_with("full ")).unwrap_or_default();
+    full.rsplit_once("total=").and_then(|(_, us)| us.trim().parse::<u64>().ok()).unwrap_or_default() / 1000
+}
+
+fn began_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::from(d.subsec_millis()))
+}
+
+/// What a test starts again and again, with these folders of its own: `/said`, `/volume`, and `/reads` with a large file.
+struct Lab {
+    plain: Sandbox,
+    dir: PathBuf,
+}
+
+/// How one of them has ended.
+struct Ended {
+    how: String,
+    /// What it has written into `/said`, each file's numbers.
+    said: Vec<u64>,
+    seconds: f64,
+}
+
+impl Lab {
+    async fn new(name: &str) -> Self {
+        let mut plain = Sandbox::created(name, &["true"], 192 * MIB, Vec::new()).await;
+        ok(plain.runtime.remove(&plain.id, Duration::from_secs(1)).await, "remove");
+        let dir = plain.dir.path().to_path_buf();
+        let mut own = config(&dir, vec![shims()]);
+        own.tmp = Some(Tmp { dir: dir.join("tmp"), bytes: 4096 * MIB });
+        plain.runtime = ok(Containerd::new(own), "containerd");
+        plain.request.user = Some((0, 0));
+        for name in ["said", "volume", "reads"] {
+            ok(std::fs::create_dir(dir.join(name)), "a folder");
+            let mount = BindMount { source: dir.join(name), destination: format!("/{name}").into(), read_only: false };
+            plain.request.mounts.push(mount);
+        }
+        let made = Command::new("sh")
+            .args(["-c", "head -c 500M /dev/urandom > $0 && sync $0"])
+            .arg(dir.join("reads/large"))
+            .status();
+        assert!(ok(made, "a file to read").success());
+        Self { plain, dir }
+    }
+
+    /// Nobody has read the large file yet: what an app reads of it counts as memory of that app.
+    fn forget(&self) {
+        let large = format!("if={}", self.dir.join("reads/large").display());
+        let forgot = Command::new("dd").args([&large, "iflag=nocache", "count=0", "status=none"]).status();
+        assert!(ok(forgot, "dd").success());
+    }
+
+    /// Makes and starts one, and gives it its limit: in this way.
+    async fn start(&self, sandbox: &str, script: &str, limit: u64, way: Way, env: &[(&str, String)]) -> PathBuf {
+        for name in ["said", "volume"] {
+            for file in std::fs::read_dir(self.dir.join(name)).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+        let mut request = self.plain.request.clone();
+        if sandbox == "runc" {
+            request.spec.sandbox = validate::Sandbox::Runc;
+        }
+        request.spec.command = Some(["python3", "-c", script].map(str::to_owned).to_vec());
+        request.spec.env.extend(env.iter().map(|(name, value)| ((*name).to_owned(), value.clone())));
+        request.spec.resources.memory_bytes = limit * MIB;
+        request.spec.resources.cpu_millis = 4000;
+        ok(self.plain.runtime.create(&request).await, "create");
+        ok(self.plain.runtime.start(&self.plain.id).await, "start");
+        let cgroup = self.plain.cgroup();
+        way.set(&cgroup, limit);
+        cgroup
+    }
+
+    async fn over(&self, began: Instant) -> Ended {
+        let seconds = began.elapsed().as_secs_f64();
+        let task = ok(self.plain.runtime.inspect(&self.plain.id).await, "inspect").and_then(|w| w.task);
+        let how = match task.map(|task| task.status) {
+            Some(TaskStatus::Stopped { exit_code: 0 }) => "well".to_owned(),
+            Some(TaskStatus::Stopped { exit_code }) => format!("KILLED {exit_code}"),
+            other => format!("{other:?}"),
+        };
+        let mut said = Vec::new();
+        for file in std::fs::read_dir(self.dir.join("said")).into_iter().flatten().flatten() {
+            let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+            said.extend(text.lines().filter_map(|line| line.parse::<u64>().ok()));
+        }
+        said.sort_unstable();
+        ok(self.plain.runtime.remove(&self.plain.id, Duration::from_secs(1)).await, "remove");
+        Ended { how, said, seconds }
+    }
+}
+
+fn env(name: &str) -> usize {
+    std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or_default()
+}
+
+/// Lets a cgroup write this many MiB a second to the disk that `path` lies on.
+fn slow_disk(cgroup: &Path, path: &Path, mib: u64) {
+    let said = Command::new("stat").args(["-c", "%Hd:%Ld"]).arg(path).output();
+    let number = String::from_utf8_lossy(&ok(said, "stat").stdout).trim().to_owned();
+    let block = ok(std::fs::canonicalize(format!("/sys/dev/block/{number}")), "its disk");
+    let disk = if block.join("partition").exists() { block.join("..") } else { block };
+    let number = ok(std::fs::read_to_string(disk.join("dev")), "the disk's number");
+    ok(std::fs::write(cgroup.join("io.max"), format!("{} wbps={}", number.trim(), mib * MIB)), "io.max");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_an_app_that_lives_at_its_limit() {
+    const LIMIT_MIB: u64 = 256;
+    let lab = Lab::new("lives").await;
+    let set = |how: &str, hoard: u64, seconds: u64, rate: u64| {
+        let numbers = [("HOARD", hoard), ("SECONDS", seconds), ("MANY", 4), ("RATE", rate)];
+        let mut set = numbers.map(|(name, n)| (name, n.to_string())).to_vec();
+        set.push(("HOW", how.to_owned()));
+        set
+    };
+    // What it needs without anything that it keeps.
+    let mut needs = BTreeMap::new();
+    for sandbox in ["gvisor", "runc"] {
+        let began = Instant::now();
+        let cgroup = lab.start(sandbox, LIVES, 1024, Way::Today, &set("lives", 1, 4, 0)).await;
+        let mut own = 0;
+        while lab.plain.running().await {
+            own = own.max(memory_look(&cgroup).map_or(0, |look| look.own / MIB));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ended = lab.over(began).await;
+        println!("needs: {sandbox} {own} MiB, {} requests, {}", ended.said.len(), ended.how);
+        needs.insert(sandbox, own);
+    }
+    println!(
+        "lives: what | sandbox | percent | pace | way | ended | by | requests/s | p50 us | p99 us | max us | own, files, room MiB, ms for memory, for the disk | us of a look: p50, max"
+    );
+    let mut today: BTreeMap<(&str, u64, &str), Vec<u64>> = BTreeMap::new();
+    for round in 0..env("ROUNDS") {
+        for (what, percent) in [("reads", 20), ("lives", 80), ("lives", 95), ("lives", 98), ("lives", 99)] {
+            for sandbox in ["gvisor", "runc"] {
+                for half in [false, true] {
+                    for turn in 0..WAYS.len() {
+                        let way = WAYS[(round + turn) % WAYS.len()];
+                        let hoard = (LIMIT_MIB * percent / 100).saturating_sub(needs[sandbox]).max(1);
+                        let fast = today.entry((what, percent, sandbox)).or_default();
+                        fast.sort_unstable();
+                        let rate = if half { fast.get(fast.len() / 2).map_or(200, |n| (n / 2).max(200)) } else { 0 };
+                        lab.forget();
+                        let began = Instant::now();
+                        let cgroup = lab.start(sandbox, LIVES, LIMIT_MIB, way, &set(what, hoard, 8, rate)).await;
+                        let mut looks = Looks::new(way, LIMIT_MIB);
+                        while lab.plain.running().await && began.elapsed() < Duration::from_secs(120) {
+                            looks.look(&cgroup);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        let Ended { how, said, .. } = lab.over(began).await;
+                        if way == Way::Today && !half && how == "well" {
+                            fast.push(said.len() as u64 / 8);
+                        }
+                        let at = |part: usize| said.get(said.len() * part / 1000).copied().unwrap_or_default();
+                        println!(
+                            "lives: {what} | {sandbox} | {percent} | {} | {} | {how} | {} | {} | {} | {} | {} | {:?} | {:?}",
+                            if half { rate.to_string() } else { "as it can".into() },
+                            way.name(),
+                            looks.ended,
+                            said.len() / 8,
+                            at(500),
+                            at(990),
+                            said.last().unwrap_or(&0),
+                            looks.most(),
+                            looks.cost()
+                        );
+                        if round == 0 {
+                            println!("seconds: {what} {sandbox} {percent} {}: {}", way.name(), looks.seconds());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_who_writes_and_who_leaks() {
+    /// Those that write at the same time: where, its limit, MiB, how many, and MiB/s of the disk (0: as it is).
+    const WRITERS: [(&str, &str, u64, u64, u32, u64); 7] = [
+        ("runc", "/volume", 192, 512, 16, 0),
+        ("gvisor", "/volume", 512, 1200, 16, 0),
+        ("gvisor", "/tmp", 192, 512, 16, 0),
+        ("gvisor", "/volume", 64, 600, 4, 30),
+        ("runc", "/volume", 64, 600, 4, 30),
+        ("gvisor", "/tmp", 64, 304, 1, 0),
+        ("runc", "/volume", 64, 512, 16, 0),
+    ];
+    /// Those that take more and more: its limit, how many, and MiB/s of each (0: as fast as it can).
+    const LEAKERS: [(&str, u64, u32, u32); 8] = [
+        ("gvisor", 64, 1, 0),
+        ("gvisor", 192, 1, 0),
+        ("gvisor", 192, 1, 20),
+        ("gvisor", 192, 4, 0),
+        ("gvisor", 1024, 1, 0),
+        ("gvisor", 8192, 1, 0),
+        ("runc", 192, 1, 0),
+        ("runc", 192, 1, 20),
+    ];
+    let lab = Lab::new("room").await;
+    println!("writes: sandbox | at | limit | MiB | many | MiB/s of the disk | way | ended | by | s | peak above MiB");
+    println!("leaks: sandbox | limit | many | MiB/s | way | ended | by | s from its limit to its end | peak above MiB");
+    for round in 0..env("ROUNDS") {
+        for (sandbox, at, limit, mib, many, disk) in WRITERS {
+            for turn in 0..WAYS.len() {
+                let way = WAYS[(round + turn) % WAYS.len()];
+                let set = [("AT", at.to_owned()), ("MIB", mib.to_string()), ("MANY", many.to_string())];
+                let began = Instant::now();
+                let cgroup = lab.start(sandbox, WRITES, limit, way, &set).await;
+                if disk > 0 {
+                    slow_disk(&cgroup, &lab.dir, disk);
+                }
+                let (mut looks, mut peak) = (Looks::new(way, limit), 0);
+                while lab.plain.running().await && began.elapsed() < Duration::from_secs(120) {
+                    peak = peak.max(value(&cgroup, "memory.peak"));
+                    looks.look(&cgroup);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let ended = lab.over(began).await;
+                println!(
+                    "writes: {sandbox} | {at} | {limit} | {mib} | {many} | {disk} | {} | {} | {} | {:.1} | {}",
+                    way.name(),
+                    ended.how,
+                    looks.ended,
+                    ended.seconds,
+                    (peak / MIB).saturating_sub(limit)
+                );
+                if round == 0 {
+                    println!("seconds: {sandbox} {at} {limit} {many} {}: {}", way.name(), looks.seconds());
+                }
+            }
+        }
+        for (sandbox, limit, many, rate) in LEAKERS {
+            for turn in 0..WAYS.len() {
+                let way = WAYS[(round + turn) % WAYS.len()];
+                let set = [("MANY", many.to_string()), ("RATE", rate.to_string())];
+                let began = Instant::now();
+                let cgroup = lab.start(sandbox, LEAKS, limit, way, &set).await;
+                let (mut looks, mut peak, mut full, mut end) = (Looks::new(way, limit), 0, None, None);
+                while end.is_none() && began.elapsed() < Duration::from_secs(120) {
+                    if full.is_none() && memory_look(&cgroup).is_some_and(|look| look.own * 100 >= limit * MIB * 98) {
+                        full = Some(Instant::now());
+                    }
+                    peak = peak.max(value(&cgroup, "memory.peak"));
+                    looks.look(&cgroup);
+                    if field(&cgroup, "memory.events", "oom_kill") > 0 || processes(&cgroup).is_empty() {
+                        end = Some(Instant::now());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                while lab.plain.running().await && began.elapsed() < Duration::from_secs(130) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let ended = lab.over(began).await;
+                let end = end.unwrap_or_else(Instant::now);
+                println!(
+                    "leaks: {sandbox} | {limit} | {many} | {rate} | {} | {} | {} | {:.2} | {}",
+                    way.name(),
+                    ended.how,
+                    looks.ended,
+                    full.map_or(0.0, |full| end.duration_since(full).as_secs_f64()),
+                    (peak / MIB).saturating_sub(limit)
+                );
+            }
+        }
+    }
+}
+
+/// It keeps `HOARD` MiB, and does one thing for `SECONDS`: `streams` reads a file of 500 MiB again and again, `once` reads
+/// it with a pause of two seconds after each time, `crawls` uses all of a program of `CODE` MiB here and there, and `works`
+/// uses the same part of it again and again and reads the file beside it. It writes how often it has done so in each second.
+const DOES: &str = r##"
+import mmap, os, random, time
+does, hoard, code, seconds = os.environ["DOES"], int(os.environ["HOARD"]), int(os.environ["CODE"]), float(os.environ["SECONDS"])
+kept = [bytearray(b"k" * (1 << 20)) for _ in range(hoard)]
+large = os.open("/reads/large", os.O_RDONLY)
+places = os.fstat(large).st_size >> 17
+program = mmap.mmap(os.open("/reads/program", os.O_RDONLY), code << 20, mmap.MAP_PRIVATE, mmap.PROT_READ)
+rng = random.Random(1)
+used = [rng.randrange(code << 8) << 12 for _ in range(4096)]
+def step(n):
+    if does in ("streams", "once"):
+        os.pread(large, 128 << 10, n % places << 17)
+        if does == "once" and n % places == places - 1:
+            time.sleep(2)
+    elif does == "crawls":
+        for _ in range(64):
+            program[rng.randrange(code << 8) << 12]
+    else:
+        for _ in range(64):
+            program[used[rng.randrange(len(used))]]
+        os.pread(large, 128 << 10, n % places << 17)
+n, last, done, began = 0, 0, [], time.monotonic()
+while time.monotonic() < began + seconds:
+    step(n)
+    n += 1
+    if time.monotonic() >= began + len(done) + 1:
+        done.append(n - last)
+        last = n
+with open("/said/0", "w") as f:
+    f.write("\n".join(map(str, done)))
+"##;
+
+/// What the kernel says of those that crawl, and of those that only look so.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_the_signs_of_a_crawl() {
+    const LIMIT_MIB: u64 = 256;
+    let lab = Lab::new("signs").await;
+    let made = Command::new("sh")
+        .args(["-c", "head -c 200M /dev/urandom > $0 && sync $0"])
+        .arg(lab.dir.join("reads/program"))
+        .status();
+    assert!(ok(made, "a program").success());
+    println!(
+        "signs: does | sandbox | keeps MiB | program MiB | way | ended | by | done in a second: p50, least | own, files, room MiB, ms for memory, for the disk"
+    );
+    for round in 0..env("ROUNDS") {
+        for (does, keeps, code) in [
+            ("streams", 200, 1),
+            ("streams", 212, 1),
+            ("once", 212, 1),
+            ("crawls", 205, 100),
+            ("crawls", 215, 200),
+            ("works", 212, 100),
+        ] {
+            for sandbox in ["gvisor", "runc"] {
+                // A sandbox needs about so much itself.
+                let hoard = if sandbox == "runc" { keeps + 28 } else { keeps };
+                for turn in 0..WAYS.len() {
+                    let way = WAYS[(round + turn) % WAYS.len()];
+                    let set =
+                        [("HOARD", hoard), ("CODE", code), ("SECONDS", 25)].map(|(name, n)| (name, n.to_string()));
+                    let mut set = set.to_vec();
+                    set.push(("DOES", does.to_owned()));
+                    lab.forget();
+                    let program = format!("if={}", lab.dir.join("reads/program").display());
+                    let _ = Command::new("dd").args([&program, "iflag=nocache", "count=0", "status=none"]).status();
+                    let began = Instant::now();
+                    let cgroup = lab.start(sandbox, DOES, LIMIT_MIB, way, &set).await;
+                    let mut looks = Looks::new(way, LIMIT_MIB);
+                    while lab.plain.running().await && began.elapsed() < Duration::from_secs(90) {
+                        looks.look(&cgroup);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    let Ended { how, said, .. } = lab.over(began).await;
+                    println!(
+                        "signs: {does} | {sandbox} | {hoard} | {code} | {} | {how} | {} | {}, {} | {:?}",
+                        way.name(),
+                        looks.ended,
+                        said.get(said.len() / 2).unwrap_or(&0),
+                        said.first().unwrap_or(&0),
+                        looks.most()
+                    );
+                    println!("seconds: {does} {sandbox} {hoard} {code} {}: {}", way.name(), looks.seconds());
+                }
+            }
+        }
+    }
 }
