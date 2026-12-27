@@ -201,12 +201,44 @@ enum From {
     Runs,
     /// The one of the file with the line.
     Here,
+    /// The project's.
+    Top,
     /// Only the code knows it.
     Nobody,
 }
 
 /// What puts paths together.
 const JOINS: [&str; 5] = ["join(", "Join(", "joinpath(", "resolve(", "URL("];
+/// `AdonisJS` has a folder for such files, in the one that it runs in: `app.tmpPath('db.sqlite3')`.
+const OF_ADONIS: (&str, &str) = ("app.tmpPath(", "build/tmp");
+
+/// A line with the value of the variable in the place where it reads it, if that is only a part of a path there:
+/// `app.tmpPath(env.get('DB_DATABASE'))` with `DB_DATABASE=db.sqlite3`. `listed`: what the example of a `.env` says.
+/// Else the line says it itself, for when the variable is not set.
+fn put_in(line: &str, variable: &str, listed: Option<&str>) -> Option<String> {
+    let (before, behind) = line.split_once(variable)?;
+    // What reads it: `process.env.`, `env.get('`, `$_ENV['`.
+    let quoted_by = ['"', '\''].into_iter().find(|quote| before.ends_with(*quote));
+    let before = before.trim_end_matches(['"', '\'']).trim_end_matches(['(', '[']);
+    let before = before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'));
+    let behind = quoted_by.map_or(behind, |quote| {
+        let behind = behind.trim_start_matches(quote);
+        behind.strip_prefix([')', ']']).unwrap_or(behind)
+    });
+    let of_the_line = || quoted(behind).into_iter().next().filter(|_| behind.trim_start().starts_with(['|', '?', ',']));
+    let value = listed.or_else(of_the_line)?;
+    address(value).filter(|address| address.kind.is_none() && address.slashes == 0)?;
+    // `./data/${process.env.DB_FILE}`
+    if let (Some(before), Some(behind)) = (before.strip_suffix("${"), behind.strip_prefix('}')) {
+        return before.ends_with('/').then(|| format!("{before}{value}{behind}"));
+    }
+    let joined = before.trim_end();
+    let folder = joined.trim_end_matches(['+', '.']).trim_end();
+    let is_a_part = joined.ends_with(OF_ADONIS.0)
+        || joined.ends_with(',') && ["join(", "Join("].iter().any(|join| joined.contains(join))
+        || folder.len() < joined.len() && ["/'", "/\""].iter().any(|end| folder.ends_with(end));
+    is_a_part.then(|| format!("{before}'{value}'{behind}"))
+}
 
 /// The file that a line names, and where its path begins.
 fn file_in(line: &str) -> Option<(String, From)> {
@@ -214,6 +246,10 @@ fn file_in(line: &str) -> Option<(String, From)> {
     const HERE: [&str; 4] = ["import.meta.dirname", "__dirname", "__DIR__", "__file__"];
     // What may stand between these and the path.
     const STEPS: [&str; 5] = ["absolute", "join", "parent", "path", "resolve"];
+    if let Some((_, rest)) = line.split_once(OF_ADONIS.0) {
+        let file = quoted(rest).into_iter().find(|part| address(part).is_some())?;
+        return Some((format!("{}/{file}", OF_ADONIS.1), From::Top));
+    }
     for (marks, from) in [(&RUNS[..], From::Runs), (&HERE[..], From::Here)] {
         let Some((_, rest)) = marks.iter().find_map(|mark| line.split_once(mark)) else { continue };
         // `${process.cwd()}/data/app.db`
@@ -258,6 +294,8 @@ pub struct Project<'a> {
 struct Written {
     /// It uses SQLite at all.
     opens: bool,
+    /// What the example of a `.env` says of them.
+    listed: BTreeMap<String, String>,
     variables: BTreeMap<String, String>,
     /// Where they lie as long as no variable says otherwise.
     places: BTreeSet<String>,
@@ -281,6 +319,7 @@ impl Project<'_> {
         for (name, value) in listed.iter().filter(|(name, _)| !is_of_the_tests(name)) {
             if let Some(address) = address(value) {
                 written.opens = true;
+                written.listed.insert(name.clone(), value.clone());
                 written.variables.insert(name.clone(), address.moved_to(FOLDER, self.builder));
                 // Prisma's begin at the folder of its schema.
                 let places = ["", "prisma"].iter().filter_map(|from| address.place(from, self.inside, self.builder));
@@ -451,6 +490,14 @@ impl Project<'_> {
             if let (Some(name), Some(variable)) = (assigned(line), read) {
                 holds.insert(name, variable);
             }
+            // Only a part of the path. Python takes the last one that begins at the top, wherever it stands.
+            let part = read.filter(|_| builder != Builder::Python).and_then(|name| {
+                put_in(line, name, written.listed.get(name).map(String::as_str)).inspect(|_| {
+                    written.variables.remove(name);
+                })
+            });
+            let is_a_part = part.is_some();
+            let line = part.as_deref().unwrap_or(line);
             let Some((value, from)) = file_in(line) else { continue };
             let Some(address) = address(&value) else { continue };
             if address.kind == Some("file") && !is_a_database(address.base()) {
@@ -483,7 +530,8 @@ impl Project<'_> {
                 let folder = self.begins(file, line, from, address, beside)?;
                 address.place(&folder, self.inside, builder)
             };
-            match read.or_else(of_the_line).or_else(held) {
+            let variable = if is_a_part { None } else { read.or_else(of_the_line).or_else(held) };
+            match variable {
                 Some(name) if is_a_folder(name) => {
                     written.variables.entry(name.to_owned()).or_insert_with(|| FOLDER.to_owned());
                 }
@@ -508,6 +556,7 @@ impl Project<'_> {
         let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
         match from {
             From::Nobody => None,
+            From::Top => Some(String::new()),
             _ if address.is_whole(self.builder) => Some(String::new()),
             From::Runs => match self.builder {
                 // A page runs in the folder of the one that was asked for, which mostly lies at the top.
@@ -746,6 +795,29 @@ mod tests {
             found(Builder::Rust, None, &[("Cargo.toml", "rusqlite = \"0.40\""), ("src/main.rs", rust)]),
             "/data DATABASE_URL=sqlite:/data/shop.db @shop.db",
         );
+    }
+
+    #[test]
+    fn a_variable_that_is_only_a_part_of_the_path() {
+        let listed = (".env.example", "DB_FILE=shop.db");
+        let node = |code: &str| found(Builder::Node, None, &[("package.json", DRIVER), listed, ("config/db.ts", code)]);
+        // AdonisJS, which runs in the folder that it was built into.
+        is(node("filename: app.tmpPath(env.get('DB_FILE')),"), "/data @build/tmp/");
+        is(node("filename: app.tmpPath(env.get('DB_FILE', 'a.db')),"), "/data @build/tmp/");
+        let without = [("package.json", DRIVER), ("config/db.ts", "filename: app.tmpPath('shop.db'),")];
+        is(found(Builder::Node, None, &without), "/data @build/tmp/");
+        is(node("new Database(join(process.cwd(), 'data', process.env.DB_FILE))"), "/data @data/");
+        is(node("new Database(`./data/${process.env.DB_FILE}`)"), "/data @data/");
+        is(node("new Database(__dirname + '/../' + process.env['DB_FILE'])"), "/data @shop.db");
+        is(node("new Database(join(folder, process.env.DB_FILE))"), "-");
+        // All of it, or the last part of an address that says where it begins.
+        is(node("new Database(resolve(process.env.DB_FILE))"), "/data DB_FILE=/data/shop.db");
+        is(node("connect('file:' + process.env.DB_FILE)"), "/data DB_FILE=/data/shop.db");
+        let php = "$db = new PDO('sqlite:' . __DIR__ . '/data/' . getenv('DB_FILE'));";
+        is(found(Builder::Php, None, &[("index.php", ""), listed, ("db.php", php)]), "/data @data/");
+        // There the last one that begins at the top counts.
+        let python = "import sqlite3\nsqlite3.connect(os.path.join(HERE, os.environ['DB_FILE']))";
+        is(found(Builder::Python, None, &[listed, ("app.py", python)]), "/data DB_FILE=/data/shop.db");
     }
 
     #[test]

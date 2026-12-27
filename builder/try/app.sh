@@ -125,6 +125,8 @@ for line in "${also[@]}"; do
   got=$(ask -o out/more -w '%{http_code}' "http://$ip:$port$where")
   if [ "$got" = "$want" ] && { [ -z "$words" ] || grep -qF -- "$words" out/more; }; then echo "ok   $where $got"; else echo "BAD  $where $got, expected $line"; head -c 400 out/more; echo; bad=1; fi
 done
+# What it keeps lies on its disk, and nothing of that beside its code.
+if [ -n "$folder" ] && docker diff web-runc | grep -E '^A .*\.(db3?|sqlite3?)$'; then echo "BAD  that lies beside its disk, and is gone with the next version"; bad=1; fi
 if [ -n "$adds" ]; then
   ask -o /dev/null "http://$ip:$port$adds"; docker stop -t 10 "web-$runtime" >/dev/null
   start next runsc "data-$runtime"
