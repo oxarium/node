@@ -227,7 +227,8 @@ fn port() -> i32 {
 }
 
 /// `oxarium-build plan <directory>`: prints what would be built from a
-/// directory, one JSON object for each service, and builds nothing.
+/// directory, one JSON object for each service, or what there is to choose
+/// from, and builds nothing.
 fn show(places: &Places, directory: &Path) -> i32 {
     let plans = || -> Result<Vec<plan::ServicePlan>, String> {
         let checkout = paths::Checkout::open(directory)?;
@@ -241,7 +242,12 @@ fn show(places: &Places, directory: &Path) -> i32 {
                 "push": { "registry": "registry.invalid", "repository_prefix": "registry.invalid/plan",
                           "username": "plan", "token": "plan" } }"#,
         )?;
-        plan::plan(&spec, config.as_ref(), &checkout, &places.templates).map_err(|fail| fail.detail)
+        plan::plan(&spec, config.as_ref(), &checkout, &places.templates).map_err(|fail| {
+            if let Some(choice) = &fail.choice {
+                println!("{}", serde_json::json!({ "choice": choice }));
+            }
+            fail.detail
+        })
     };
     match plans() {
         Ok(plans) => {
