@@ -1,6 +1,6 @@
 # Go service: a static binary of the project's program on Alpine, with the files that lie beside its code.
 # Base images are pinned by digest.
-ARG GO_IMAGE=golang:1.26-alpine3.25@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd
+ARG GO_IMAGE=golang:1.27-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
 ARG RUNTIME_IMAGE=alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 FROM ${GO_IMAGE} AS build
@@ -33,7 +33,11 @@ RUN apk add --no-cache tzdata && addgroup -S -g 10001 app && adduser -S -D -H -u
 WORKDIR /app
 COPY --from=build --chown=10001:10001 --exclude=**/*.go --exclude=vendor /src ./
 COPY --from=build /out/ /usr/local/bin/
-RUN chown 10001:10001 /app
+# What the code keeps in files beside itself (`KEPT`) lies in /data instead, where a disk can be: `ROOM` is the command
+# that puts a link in the place of each.
+ARG KEPT=""
+ARG ROOM=""
+RUN chown 10001:10001 /app && { [ -z "$ROOM" ] || sh -ec "$ROOM" room .; }
 # The port the service listens on and its start command (`start` of
 # oxarium.toml, else what detection found). It must listen on $PORT. The
 # command is read by the shell at start, so quotes and $PORT in it work.

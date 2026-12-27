@@ -214,7 +214,11 @@ COPY --from=build /python /python
 # The packages are a layer of their own: they stay when only the code changes.
 COPY --from=build /app/.venv /app/.venv
 COPY --from=build --chown=10001:10001 --exclude=.venv /app ./
-RUN chown 10001:10001 /app
+# What the code keeps in files beside itself (`KEPT`) lies in /data instead, where a disk can be: `ROOM` is the command
+# that puts a link in the place of each.
+ARG KEPT=""
+ARG ROOM=""
+RUN chown 10001:10001 /app && { [ -z "$ROOM" ] || sh -ec "$ROOM" room .; }
 # The port the service listens on and its start command (`start` of
 # oxarium.toml, else what detection found). It must listen on $PORT. The
 # command is read by the shell at start, so quotes and $PORT in it work.

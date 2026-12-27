@@ -82,15 +82,21 @@ WORKDIR /app/${DIR}
 # The build command (`build` of oxarium.toml, else what detection found). Empty:
 # the package's own build script, if there is one.
 ARG BUILD=""
-# Variables that some code looks for as soon as it is read, and that no build has: something stands in for them.
+# Variables that some code looks for as soon as it is read, and that no build has: something stands in for them,
+# what is written here behind the name, if anything is.
 ARG STAND_INS=""
 COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/build-project
 #!/bin/sh
 if [ -f /run/oxarium/build.env ]; then set -a; . /run/oxarium/build.env; set +a; fi
 export PATH="$PWD/node_modules/.bin:/app/node_modules/.bin:$PATH" SKIP_ENV_VALIDATION=1
-for name in $STAND_INS; do
+for stand_in in $STAND_INS; do
+    name=${stand_in%%=*}
     printenv "$name" >/dev/null && continue
-    case $name in DATABASE_URL) value=postgresql://build:build@127.0.0.1:5432/build ;; *) value=stands-in-while-it-is-built-only-0123456789 ;; esac
+    case $stand_in in
+        *=*) value=${stand_in#*=} ;;
+        DATABASE_URL) value=postgresql://build:build@127.0.0.1:5432/build ;;
+        *) value=stands-in-while-it-is-built-only-0123456789 ;;
+    esac
     export "$name=$value"
 done
 build() { if [ -n "$BUILD" ]; then sh -c "$BUILD"; else npm run build --if-present; fi; }
@@ -134,9 +140,15 @@ WORKDIR /app/${DIR}
 # that it is told, and nothing comes here but requests for this app's own addresses.
 ENV NODE_ENV=production HOST=0.0.0.0 FASTIFY_ADDRESS=0.0.0.0 NG_ALLOWED_HOSTS=* AUTH_TRUST_HOST=true \
     CHECKPOINT_DISABLE=1 PRISMA_HIDE_UPDATE_MESSAGE=1 PATH=/app/${DIR}/node_modules/.bin:/app/node_modules/.bin:$PATH
+# What the code keeps in files beside itself (`KEPT`) lies in /data instead, where a disk can be: `ROOM` is the command
+# that puts a link in the place of each.
+ARG KEPT=""
+ARG ROOM=""
 
 FROM build AS standalone
-RUN mkdir -p public
+ARG KEPT=""
+# Next takes along what its code reads. What the code keeps it does not know.
+RUN mkdir -p public; for kept in $KEPT; do [ ! -e "$kept" ] || cp -R --parents "$kept" ".next/standalone/$DIR/"; done
 FROM runtime AS next
 ARG PORT=8080
 ENV HOSTNAME=0.0.0.0 PORT=${PORT}
@@ -144,7 +156,7 @@ COPY --from=standalone /app/${DIR}/.next/standalone /app/
 COPY --from=standalone /app/${DIR}/.next/static ./.next/static
 COPY --from=standalone /app/${DIR}/public ./public
 # The code stays read-only; only Next's cache is writable.
-RUN mkdir -p .next/cache && chown 10001:10001 .next/cache
+RUN mkdir -p .next/cache && chown 10001:10001 .next/cache && { [ -z "$ROOM" ] || sh -ec "$ROOM" room .; }
 USER 10001:10001
 EXPOSE ${PORT}
 CMD ["node", "server.js"]
@@ -154,18 +166,20 @@ RUN cp -R .next/static ".next/standalone/$DIR/.next/" && cp -R public ".next/sta
 FROM runtime AS next-release
 COPY --from=standalone-inside /app/node_modules* /app/node_modules/
 COPY --from=standalone-inside --chown=10001:10001 --exclude=node_modules --exclude=**/.next/cache /app /app/
-RUN chown 10001:10001 /app
+RUN chown 10001:10001 /app && { [ -z "$ROOM" ] || sh -ec "$ROOM" room . ".next/standalone/$DIR"; }
 ARG PORT=8080
-ENV HOSTNAME=0.0.0.0 PORT=${PORT} OXARIUM_START=".next/standalone/${DIR}/server.js"
+# What has to be done each time before it starts: the tables of a database that is a file.
+ARG BEFORE=""
+ENV HOSTNAME=0.0.0.0 PORT=${PORT} OXARIUM_START=".next/standalone/${DIR}/server.js" OXARIUM_BEFORE=${BEFORE}
 USER 10001:10001
 EXPOSE ${PORT}
-CMD ["sh", "-c", "exec node \"$OXARIUM_START\""]
+CMD ["sh", "-c", "eval \"${OXARIUM_BEFORE:-:}\" && exec node \"$OXARIUM_START\""]
 
 FROM runtime AS server
 # The packages are a layer of their own: they stay when only the code changes.
 COPY --from=pruned /app/node_modules* /app/node_modules/
 COPY --from=pruned --chown=10001:10001 --exclude=node_modules --exclude=**/.next/cache /app /app/
-RUN chown 10001:10001 /app
+RUN chown 10001:10001 /app && { [ -z "$ROOM" ] || sh -ec "$ROOM" room .; }
 # The port the service listens on and its start command (`start` of
 # oxarium.toml, else what detection found). It must listen on $PORT. The
 # command is read by the shell at start, so quotes and $PORT in it work.
@@ -180,7 +194,7 @@ FROM runtime AS bun-server
 COPY --from=bun-image /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=pruned /app/node_modules* /app/node_modules/
 COPY --from=pruned --chown=10001:10001 --exclude=node_modules --exclude=**/.next/cache /app /app/
-RUN chown 10001:10001 /app && ln -s bun /usr/local/bin/bunx
+RUN chown 10001:10001 /app && ln -s bun /usr/local/bin/bunx && { [ -z "$ROOM" ] || sh -ec "$ROOM" room .; }
 ARG PORT=8080
 ARG START
 ENV PORT=${PORT} OXARIUM_START=${START}

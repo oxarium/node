@@ -342,6 +342,11 @@ RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
 FROM php AS runtime
 WORKDIR /app
 COPY --from=build /app ./
+# What the code keeps in files beside itself (`KEPT`) lies in /data instead, where a disk can be: `ROOM` is the command
+# that puts a link in the place of each.
+ARG KEPT=""
+ARG ROOM=""
+RUN [ -z "$ROOM" ] || sh -ec "$ROOM" room .
 # The directory that is served, the port the service listens on and its start command (`start` of
 # oxarium.toml, else what detection found). It must listen on $PORT. The
 # command is read by the shell at start, so quotes and $PORT in it work.
