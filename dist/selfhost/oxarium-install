@@ -2024,7 +2024,7 @@ cmd_upgrade() {
 
 cmd_rollback() {
   need_root
-  local cur prev
+  local cur prev apps
   cur=$(version_of current) || die "not installed"
   prev=$(version_of previous) || die "no previous release to go back to"
   log "rollback $cur -> $prev"
@@ -2032,6 +2032,11 @@ cmd_rollback() {
     systemctl disable -q --now oxarium-storage.socket
     systemctl stop oxarium-storage.service
     log "release $prev does not know the storage on this server: databases run without backups until the next upgrade; what is stored stays"
+  fi
+  # A release from before the app store starts none of the store's containers, and gives them no visitors.
+  if ! grep -qs project_apps "$PREFIX/releases/$prev/oxarium-backend" &&
+    apps=$(platform_db "SELECT count(*) FROM project_apps" 2>/dev/null) && [ "${apps:-0}" -gt 0 ]; then
+    log "release $prev has no app store: apps from it ($apps here) cannot be opened until the next upgrade; their data stay"
   fi
   switch_to "$prev" || die "release $prev is not healthy (journalctl -u oxarium-backend)"
   point previous "$cur"

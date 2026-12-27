@@ -13,7 +13,7 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 PREFIX=$T/opt ETC=$T/etc UNITS=$T/units PLATFORM_KEY=$T/etc/recovery.key RELEASE_DIR="" BASE_URL_DEFAULT="" YES=false
 eval "$(grep -E '^(DATA_ADDR|HTTP_ROUTER_WHOLE_FROM|HTTP_ROUTER_GREW)=' oxarium-install)"
 for f in env_value version_of point release_env write_release_env unfinished switch_to small_server upgrade_data_addr \
-  http_router_held_back memory_left http_router_fits upgrade_http_router cmd_upgrade; do
+  http_router_held_back memory_left http_router_fits upgrade_http_router cmd_upgrade cmd_rollback; do
   code=$(sed -n "/^$f() {.*}/p" oxarium-install)
   [ -n "$code" ] || code=$(sed -n "/^$f() {/,/^}/p" oxarium-install)
   [ -n "$code" ] || fail "$f is not in oxarium-install"
@@ -161,6 +161,24 @@ fresh; WITH=false
 is "back to the one before" "$(runs) $(did)" "2 after 1 of 1 2 3 backup before;restart oxarium-backend;$both"
 is "without what it brings" "$(grep -c '^DATA_IMAGE=' "$ETC/release.env" || true)" 0
 echo "ok: what does not come up leaves the release that ran"
+
+# --- the way back, with apps on the server ---
+# What a control plane asks its database for stands in its program.
+fresh; echo "FROM project_apps a" > "$PREFIX/releases/3/oxarium-backend"; echo "FROM projects p" > "$PREFIX/releases/2/oxarium-backend"
+point current 3; point previous 2; LEFT=5
+run cmd_rollback || fail "a way back"
+is "a way back" "$(runs) $(did)" "2 after 3 of 1 2 3 ${both}own storage;"
+grep -q "release 2 has no app store: apps from it (5 here) cannot be opened until the next upgrade" "$T/said" ||
+  fail "it does not say what becomes of the apps"
+: > "$T/said"
+run cmd_rollback || fail "forward again"
+is "forward again" "$(runs) $(grep -c 'app store' "$T/said" || true)" "3 after 2 of 1 2 3 0"
+for left in 0 ""; do
+  : > "$T/said"; point current 3; point previous 2; LEFT=$left
+  run cmd_rollback || fail "a way back without apps"
+  is "a way back without apps" "$(runs) $(grep -c 'app store' "$T/said" || true)" "2 after 3 of 1 2 3 0"
+done
+echo "ok: a release without the app store says before it runs what becomes of the apps"
 
 # --- containerd ---
 code=$(sed -n "/^apply_containerd() {/,/^}/p" oxarium-install)
