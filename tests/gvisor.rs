@@ -477,7 +477,8 @@ async fn a_build_has_a_workspace_of_its_own_that_keeps_what_layers_need() {
         read_only: false,
     });
     ok(build.runtime.create(&build.request).await, "create");
-    ok(build.runtime.start(&build.id).await, "start");
+    // It writes more than its memory holds, and waits for the disk at its limit.
+    build.start_held().await;
     let deadline = Instant::now() + Duration::from_secs(60);
     let said = loop {
         let said = std::fs::read(spec_dir.join("said.json")).ok();

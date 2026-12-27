@@ -942,15 +942,20 @@ fn the_same_content_alone_is_no_sign_that_nobody_writes() {
     assert!(ok(w.backup_with(None, &mut app), "a backup").whole);
     assert_eq!(app.stops, 0, "nobody wrote during the backup");
 
-    let enough = AtomicBool::new(false);
+    let (begun, enough) = (AtomicBool::new(false), AtomicBool::new(false));
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let file = ok(File::options().write(true).open(&path), "a file");
             while !enough.load(SeqCst) {
                 ok(file.write_all_at(&content, 0), "a file");
+                begun.store(true, SeqCst);
             }
         });
         let _enough = Enough(&enough);
+        // From here on it is written to.
+        while !begun.load(SeqCst) {
+            std::thread::yield_now();
+        }
         for stops in 1..=5 {
             w.now += DAY;
             assert!(ok(w.backup_with(None, &mut app), "a backup").whole);
