@@ -1,0 +1,32 @@
+# Only on branches for trying things out: the lints, and the tests that look at something on its way, again and
+# again beside programs that take all processors.
+name: try
+on:
+  push:
+    branches: ["try/**"]
+permissions:
+  contents: read
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  part:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clippy
+            run: cargo fmt --all --check; cargo clippy --locked -p oxarium-node --all-targets -- -D warnings
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy && rustup default 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.name }}
+      - run: ${{ matrix.run }}
+        shell: bash
