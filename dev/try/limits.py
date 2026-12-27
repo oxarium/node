@@ -38,17 +38,28 @@ def used(path="/"):
     return (s.f_blocks - s.f_bfree) * s.f_frsize
 
 
-def layers(name):
+def layers(name, disk):
     """A root of its own, as an image's: the files of the image below, and what it writes above them."""
     folder = f"{LAB}/{name}"
+    if disk:
+        os.makedirs(folder)
+        subprocess.run(f"truncate -s {disk}M {folder}.img && mkfs.ext4 -q {folder}.img && mount {folder}.img {folder}", shell=True, check=True)
     for part in ("upper", "work", "rootfs", "tmp"):
         os.makedirs(f"{folder}/{part}", exist_ok=True)
     subprocess.run(["mount", "-t", "overlay", "overlay", "-o", f"lowerdir={ROOTFS},upperdir={folder}/upper,workdir={folder}/work", f"{folder}/rootfs"], check=True)
     return folder
 
 
-def bundle(name, program, *, user=0, pids=4096, nproc=None, memory=512, high=None, root=None, tmp=None):
-    folder = layers(name)
+def bundle(name, program, *, user=0, pids=4096, nproc=None, memory=512, high=None, root=None, tmp=None, disk=None, tmp_in_root=False):
+    folder = layers(name, disk)
+    if tmp_in_root:
+        # gVisor puts no /tmp of its own over one that has something in it.
+        os.makedirs(f"{folder}/upper/tmp")
+        os.chmod(f"{folder}/upper/tmp", 0o1777)
+        with open(f"{folder}/upper/tmp/.first", "w"):
+            pass
+        # Whoever begins in it can take that away.
+        os.chown(f"{folder}/upper/tmp/.first", user, user)
     quiet, notes = ["nosuid", "noexec", "nodev"], {}
     mounts = [
         {"destination": "/proc", "type": "proc", "source": "proc", "options": quiet},
@@ -71,7 +82,7 @@ def bundle(name, program, *, user=0, pids=4096, nproc=None, memory=512, high=Non
     spec = {
         "ociVersion": "1.1.0", "hostname": "box", "annotations": notes, "root": {"path": f"{folder}/rootfs"}, "mounts": mounts,
         "process": {
-            "args": ["python3", "-c", program], "cwd": "/", "user": {"uid": user, "gid": user}, "noNewPrivileges": True, "rlimits": rlimits,
+            "args": program if isinstance(program, list) else ["python3", "-c", program], "cwd": "/", "user": {"uid": user, "gid": user}, "noNewPrivileges": True, "rlimits": rlimits,
             "env": ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp"],
             "capabilities": {"bounding": rights, "effective": [] if user else rights, "permitted": [] if user else rights, "inheritable": [], "ambient": []},
         },
@@ -127,6 +138,9 @@ def run(what, program, seconds=120, during=None, **given):
     subprocess.run(["umount", f"{folder}/rootfs"], check=False)
     os.sync()
     held = used() - before
+    if given.get("disk"):
+        subprocess.run(["umount", folder], check=False)
+        os.unlink(f"{folder}.img")
     shutil.rmtree(folder, ignore_errors=True)
     os.sync()
     row = {"what": what, **given, "said": [line for line in out.splitlines() if line][-12:], "errors": err[-700:], "code": box.returncode, "late": late,
@@ -269,29 +283,136 @@ with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
 with open(f"{CGROUP}/cgroup.subtree_control", "w") as f:
     f.write("+memory +pids +cpu")
 
-# Processes. First what the kernel's number does alone, as for apps today, then a number of the sandbox's own.
-for memory in (512, 2048):
-    for pids in (256, 512, 1024, 4096):
-        run("forks", FORKS, pids=pids, memory=memory)
-run("threads", THREADS, pids=512, memory=1024)
-run("threads", THREADS, pids=4096, memory=1024)
-for user in (0, 1000):
-    for nproc in (64, 512):
-        run("forks", FORKS, pids=4096, nproc=nproc, user=user, memory=1024)
-    run("threads", THREADS, pids=4096, nproc=512, user=user, memory=1024)
-for memory in (128, 256):
-    run("forks", FORKS, pids=4096, nproc=512, user=1000, memory=memory)
-for pids, nproc in ((512, None), (4096, None), (4096, 512), (4096, 256)):
-    run("a fork bomb", BOMB, pids=pids, nproc=nproc, user=1000, memory=512, seconds=60)
-# The disk.
-run("fills", FILLS % (["/work"],), root=256)
-run("fills", FILLS % (["/work", "/tmp"],), root=256, tmp=128)
-run("fills", FILLS % (["/work"],), root=1024, memory=128, high=96)
-run("a file with nothing in it", SPARSE, root=256)
-run("small files", SMALL, root=1024, memory=512)
-run("small files", SMALL, root=1024, memory=128)
-run("ended in the middle", FILLS % (["/work", "/tmp"],), root=2048, tmp=1024, during=ends_it(2))
-# Sockets.
-for memory in (128, 512):
-    for kind in ("SOCK_STREAM", "SOCK_DGRAM"):
-        run(f"every port ({kind})", PORTS % kind, memory=memory)
+USERS = """
+import os, time
+began, there, end = time.time(), 0, ''
+for uid in range(2000, 2000 + %d):
+    out, into = os.pipe()
+    if os.fork() == 0:
+        os.setuid(uid)
+        made = 0
+        try:
+            for _ in range(505):
+                if os.fork() == 0:
+                    os.execv('/usr/bin/sleep', ['sleep', '600'])
+                made += 1
+        except OSError as e:
+            os.write(into, (e.strerror + ' after ').encode())
+        os.write(into, str(made).encode())
+        time.sleep(600)
+    os.close(into)
+    said = b''
+    while more := os.read(out, 200):
+        said += more
+        if said[-1:].isdigit():
+            break
+    print('user', uid, 'has', said.decode(), 'processes,', round(time.time() - began, 1), 's', flush=True)
+time.sleep(3)
+print('all are there', flush=True)
+"""
+TOGETHER = """
+import os
+os.unlink('/tmp/.first')
+def fill(path):
+    n, block = 0, os.urandom(1 << 20)
+    try:
+        with open(path, 'wb', buffering=0) as f:
+            while True:
+                n += f.write(block)
+    except OSError as e:
+        return n >> 20, e.strerror
+print('/tmp has at first', os.listdir('/tmp'), oct(os.stat('/tmp').st_mode))
+with open('/half', 'wb') as f:
+    for _ in range(100):
+        f.write(os.urandom(1 << 20))
+print('100 MiB into the root, then into /tmp:', *fill('/tmp/a'))
+print('and into the root:', *fill('/b'))
+s, u = os.statvfs('/'), os.statvfs('/tmp')
+print('df of /:', s.f_blocks * s.f_frsize >> 20, 'MiB, of /tmp:', u.f_blocks * u.f_frsize >> 20, 'MiB', flush=True)
+"""
+KILLED_LATE = """
+import os, time
+kids = 0
+while kids < %d:
+    if os.fork() == 0:
+        os.execv('/usr/bin/sleep', ['sleep', '600'])
+    kids += 1
+print(kids, 'are there', flush=True)
+time.sleep(600)
+"""
+
+
+def look_at(name):
+    """What a command that comes from outside takes: the programs of the runtime that serve it, and what the server has less."""
+    pids, size = [], 0
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        words = read(f"/proc/{pid}/cmdline").split("\0")
+        if "exec" in words and name in words:
+            pids.append(pid)
+            size += next((int(l.split()[1]) for l in read(f"/proc/{pid}/smaps_rollup").splitlines() if l.startswith("Pss:")), 0)
+    free = next(int(l.split()[1]) for l in read("/proc/meminfo").splitlines() if l.startswith("MemAvailable"))
+    return len(pids), size >> 10, free >> 10
+
+
+def commands(name, folder, group):
+    """Many at once: from outside as `runsc exec`, then by the first process of the container."""
+    time.sleep(2)
+    said = []
+    for many in (1, 10, 32, 64, 128):
+        time.sleep(2)
+        _, _, before = look_at(name)
+        inside = int(read(f"{group}/memory.current") or 0) >> 20
+        began = time.time()
+        there = [subprocess.Popen([RUNSC, "--root", "/run/limits", "exec", name, "sh", "-c", "echo there; exec sleep 8"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for _ in range(many)]
+        lines, first = [], None
+        for one in there:
+            lines.append(one.stdout.readline().strip())
+            first = first or time.time() - began
+        last = time.time() - began
+        time.sleep(0.5)
+        programs, size, after = look_at(name)
+        said.append({"many": many, "answered": lines.count("there"), "first_s": round(first, 2), "last_s": round(last, 2), "programs": programs, "pss_mib": size,
+                     "server_has_less_mib": before - after, "container_mib": (int(read(f"{group}/memory.current") or 0) >> 20) - inside,
+                     "errors": {e for one in there for e in [one.communicate()[1].strip()[-160:]] if e} and "some"})
+    print(json.dumps({"commands at once, from outside": said}), flush=True)
+    with open(f"{group}/cgroup.kill", "w") as f:
+        f.write("1")
+
+
+BY_THE_FIRST = """
+import subprocess, time
+for many in (1, 10, 32, 64, 128):
+    time.sleep(1)
+    began = time.time()
+    there = [subprocess.Popen(['sh', '-c', 'echo there; exec sleep 3'], stdout=subprocess.PIPE, text=True) for _ in range(many)]
+    first, lines = None, []
+    for one in there:
+        lines.append(one.stdout.readline().strip())
+        first = first or time.time() - began
+    print(many, 'at once by the first process:', lines.count('there'), 'answered, the first after', round(first, 3), 's, the last after', round(time.time() - began, 3), flush=True)
+    for one in there:
+        one.wait()
+"""
+
+
+def goes(name, folder, group):
+    """How long it takes until nothing of it is left, once it is to go."""
+    time.sleep(12)
+    n, began = int(read(f"{group}/pids.current") or 0), time.time()
+    with open(f"{group}/cgroup.kill", "w") as f:
+        f.write("1")
+    while os.path.exists(group) and "populated 1" in read(f"{group}/cgroup.events"):
+        time.sleep(0.002)
+    print(json.dumps({"went": n, "tasks of the server, in ms": round((time.time() - began) * 1000)}), flush=True)
+
+
+run("one limit for the root and its /tmp", TOGETHER, root=256, tmp_in_root=True)
+run("the same as a normal user", TOGETHER.replace("open('/half'", "open('/dev/null'").replace("fill('/b')", "fill('/tmp/b')"), root=256, tmp_in_root=True, user=1000)
+run("the server's disk is full first", FILLS % (["/work"],), root=1024, disk=300)
+for pids in (1100, 2048, 4096):
+    run("users", USERS % 6, pids=pids, nproc=512, memory=2048)
+run("goes with 500 processes", KILLED_LATE % 500, pids=2048, nproc=512, memory=1024, during=goes)
+run("goes with 1500 processes", KILLED_LATE % 1500, pids=4096, memory=2048, during=goes)
+run("commands", ["sleep", "600"], memory=1024, during=commands)
+run("commands by the first process", BY_THE_FIRST, memory=1024)
