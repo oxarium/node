@@ -18,6 +18,17 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// Where the image has the certificates that everybody trusts.
+const USUAL: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+/// Writes them and those of the spec into one file: `git`, BuildKit and [`agent`] read it instead of the usual one.
+pub fn trust(own: &str, file: &Path) -> Result<(), String> {
+    let mut all = std::fs::read_to_string(USUAL).map_err(|e| format!("{USUAL}: {e}"))?;
+    all.push('\n');
+    all.push_str(own);
+    std::fs::write(file, all).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 /// `ca`: a file with the certificates that are trusted instead of the usual ones.
 pub fn agent(timeout: Duration, ca: Option<&Path>) -> Result<ureq::Agent, String> {
     let roots = match ca {

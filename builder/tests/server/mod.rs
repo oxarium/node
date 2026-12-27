@@ -10,10 +10,13 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use data_encoding::BASE64;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use tempfile::TempDir;
 
 pub const AUTHOR: &str = "Ayu Lestari";
 pub const PASSWORD: &str = "a password of two-5512 words";
+/// What a server is called beside its address. No DNS knows it.
+pub const NAME: &str = "server.example.test";
 
 /// What `program` answers. It has to succeed.
 pub fn answer_of(program: &mut Command) -> String {
@@ -78,7 +81,7 @@ impl Repository {
 /// not its own any more.
 pub struct Https {
     at: SocketAddr,
-    /// Holds its certificate.
+    /// Holds its certificate, `cert.pem` with `key.pem`, and that of the CA of its own that has signed it.
     dir: TempDir,
     /// What was asked for, and with which `Authorization`.
     seen: Arc<Mutex<Vec<String>>>,
@@ -97,16 +100,25 @@ impl Https {
 
     pub fn on(listener: TcpListener, repository: &Repository) -> Self {
         let at = listener.local_addr().unwrap();
-        let own = rcgen::generate_simple_self_signed([at.ip().to_string()]).unwrap();
-        let key = rustls::pki_types::PrivateKeyDer::try_from(own.signing_key.serialize_der()).unwrap();
+        let (mut ca, signs) = (CertificateParams::default(), KeyPair::generate().unwrap());
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        ca.distinguished_name.push(DnType::CommonName, "The CA of a test");
+        let (mut own, key) =
+            (CertificateParams::new([at.ip().to_string(), NAME.to_owned()]).unwrap(), KeyPair::generate().unwrap());
+        own.use_authority_key_identifier_extension = true;
+        let server = Self { at, dir: tempfile::tempdir().unwrap(), seen: Arc::default() };
+        std::fs::write(server.ca(), ca.self_signed(&signs).unwrap().pem()).unwrap();
+        let own = own.signed_by(&key, &Issuer::new(ca, signs)).unwrap();
+        std::fs::write(server.ca().with_file_name("cert.pem"), own.pem()).unwrap();
+        std::fs::write(server.ca().with_file_name("key.pem"), key.serialize_pem()).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![own.cert.der().clone()], key)
+            .with_single_cert(vec![own.der().clone()], key)
             .unwrap();
-        let server = Self { at, dir: tempfile::tempdir().unwrap(), seen: Arc::default() };
-        std::fs::write(server.ca(), own.cert.pem()).unwrap();
         let (tls, seen, root) = (Arc::new(tls), server.seen.clone(), repository.served());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {

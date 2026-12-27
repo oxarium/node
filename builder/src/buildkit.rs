@@ -36,6 +36,8 @@ pub struct Dirs {
     /// `<workspace>/.oxarium`.
     pub state: PathBuf,
     pub secrets: PathBuf,
+    /// A file with the certificates that are trusted instead of the image's own. No step of a build sees it.
+    pub ca: Option<PathBuf>,
 }
 
 impl Dirs {
@@ -52,6 +54,9 @@ impl Dirs {
             .env("XDG_RUNTIME_DIR", self.state.join("run"))
             .env("TMPDIR", self.state.join("tmp"))
             .env("DOCKER_CONFIG", self.secrets.join("docker"));
+        if let Some(ca) = &self.ca {
+            command.env("SSL_CERT_FILE", ca);
+        }
     }
 }
 
@@ -395,7 +400,7 @@ mod tests {
     use crate::detect::Builder;
 
     fn dirs() -> Dirs {
-        Dirs { state: "/workspace/.oxarium".into(), secrets: "/run/oxarium/build/.secrets".into() }
+        Dirs { state: "/workspace/.oxarium".into(), secrets: "/run/oxarium/build/.secrets".into(), ca: None }
     }
 
     fn plan() -> ServicePlan {

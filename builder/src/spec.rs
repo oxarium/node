@@ -140,6 +140,8 @@ pub struct Spec {
     pub cache: bool,
     pub static_base: Option<String>,
     pub artifacts_url: Option<Secret>,
+    /// Certificates that this build trusts beside the usual ones: of a server that has made its own.
+    pub ca: Option<String>,
     pub max_image_bytes: Option<u64>,
     #[serde(default)]
     pub resources: Resources,
@@ -288,6 +290,9 @@ fn check(spec: &Spec) -> Result<(), String> {
     }
     if spec.artifacts_url.as_ref().is_some_and(|u| !http_url(u.expose())) {
         return Err("spec: artifacts_url must be an http(s) URL".into());
+    }
+    if spec.ca.as_ref().is_some_and(|ca| !ca.contains("-----BEGIN CERTIFICATE-----")) {
+        return Err("spec: ca has no certificate".into());
     }
     let push = &spec.push;
     if !paths::is_registry_host(&push.registry) {

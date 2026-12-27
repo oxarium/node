@@ -54,8 +54,9 @@ fn build(mut source: Value, ca: Option<&Path>) -> Built {
     secrets.extend(key.lines().filter(|line| line.len() >= 16 && !line.starts_with('-')).map(str::to_owned));
 
     source["type"] = "git".into();
+    let ca = ca.map(|file| std::fs::read_to_string(file).unwrap());
     let spec = json!({
-        "deployment_id": "0193", "source": source, "timeout_s": 60,
+        "deployment_id": "0193", "source": source, "timeout_s": 60, "ca": ca,
         "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p",
                   "username": "oxa-build", "token": "push-token" },
     });
@@ -65,9 +66,6 @@ fn build(mut source: Value, ca: Option<&Path>) -> Built {
         .env("OXARIUM_BUILD_DIR", dir.path().join("run"))
         .env("OXARIUM_BUILD_WORKSPACE", dir.path().join("workspace"))
         .env("OXARIUM_BUILD_TEMPLATES", concat!(env!("CARGO_MANIFEST_DIR"), "/../images/builder/templates"));
-    if let Some(ca) = ca {
-        builder.env("OXARIUM_BUILD_CA", ca);
-    }
     let output = builder.output().unwrap();
     let said = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
     println!("{said}");

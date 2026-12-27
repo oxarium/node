@@ -65,7 +65,7 @@ pub struct Places<'a> {
     pub home: &'a Path,
     /// An empty directory for the files of the commit.
     pub into: &'a Path,
-    /// The certificates that are trusted instead of the image's.
+    /// A file with the certificates that are trusted instead of the image's own.
     pub ca: Option<&'a Path>,
 }
 

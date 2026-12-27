@@ -9,6 +9,7 @@
 //! - what a project says in `oxarium.toml` is in its images and in what the control plane gets, and no secret is;
 //! - a service of a project keeps its disk: what its image has there is in it at first, the versions write to it one
 //!   after the other, and nobody else stands still for its backup;
+//! - a build finds a server that has made its certificates itself, and to which no DNS leads;
 //! - a build that needs more memory or more time than it has says so.
 //!
 //! Needs what `containers.rs` needs, and Docker with `oxarium-builder:1` and `oxarium-static:1` (`images/*/build.sh`),
@@ -41,7 +42,7 @@ use node::{MIB, Node, app, id, ok, setting, tcp};
 use oxarium_node::runtime::RuntimeDriver;
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use serde_json::{Value, json};
-use server::{AUTHOR, Https, Key, PASSWORD, Repository, Ssh, answer_of};
+use server::{AUTHOR, Https, Key, NAME, PASSWORD, Repository, Ssh, answer_of};
 use tempfile::TempDir;
 
 const NAMESPACE: &str = "oxa-internet";
@@ -59,7 +60,8 @@ fn docker(args: &[&str]) -> String {
 
 /// A registry at a public address, and room for other servers beside it.
 struct Internet {
-    registry: Child,
+    /// The registry, at each address that it has.
+    registry: Vec<Child>,
     dir: TempDir,
 }
 
@@ -84,23 +86,42 @@ impl Internet {
         let image = docker(&["create", "registry:3.1.4"]);
         docker(&["cp", &format!("{image}:/bin/registry"), &at("registry")]);
         docker(&["rm", &image]);
+        let mut internet = Self { registry: Vec::new(), dir };
+        internet.serve(&format!("{{ addr: \"{REGISTRY}\" }}"), &[&format!("http://{REGISTRY}/v2/")]);
+        internet
+    }
+
+    /// Starts the registry at one more address, and waits until `curl` finds it there.
+    fn serve(&mut self, http: &str, curl: &[&str]) {
+        let at = |name: &str| self.dir.path().join(name).display().to_string();
         let settings = format!(
-            "version: 0.1\nlog: {{ level: error }}\nhttp: {{ addr: \"{REGISTRY}\" }}\n\
+            "version: 0.1\nlog: {{ level: error }}\nhttp: {http}\n\
              storage: {{ filesystem: {{ rootdirectory: \"{}\" }} }}\n",
             at("images")
         );
-        ok(std::fs::write(at("registry.yml"), settings), "the registry's settings");
+        let file = at(&format!("registry-{}.yml", self.registry.len()));
+        ok(std::fs::write(&file, settings), "the registry's settings");
         let mut registry = Command::new("ip");
-        registry.args(["netns", "exec", NAMESPACE, &at("registry"), "serve", &at("registry.yml")]);
+        registry.args(["netns", "exec", NAMESPACE, &at("registry"), "serve", &file]);
         registry.env("OTEL_TRACES_EXPORTER", "none").stdin(Stdio::null()).stdout(Stdio::null());
-        let registry = ok(registry.spawn(), "the registry");
-        let internet = Self { registry, dir };
+        self.registry.push(ok(registry.spawn(), "the registry"));
         let began = Instant::now();
-        while !ok(Command::new("curl").args(["-fsS", &format!("http://{REGISTRY}/v2/")]).status(), "curl").success() {
+        while !ok(Command::new("curl").arg("-fsS").args(curl).status(), "curl").success() {
             assert!(began.elapsed() < Duration::from_secs(20), "the registry does not answer");
             std::thread::sleep(Duration::from_millis(200));
         }
-        internet
+    }
+
+    /// The same registry over HTTPS, with the certificate of `server`. Says what it is called there.
+    fn serve_as(&mut self, server: &Https) -> String {
+        let file = |name: &str| server.ca().with_file_name(name).display().to_string();
+        let http = format!(
+            "{{ addr: \"{ADDRESS}:5443\", tls: {{ certificate: \"{}\", key: \"{}\" }} }}",
+            file("cert.pem"),
+            file("key.pem")
+        );
+        self.serve(&http, &["--cacert", &file("ca.pem"), &format!("https://{ADDRESS}:5443/v2/")]);
+        format!("{NAME}:5443")
     }
 
     fn remove() {
@@ -146,12 +167,13 @@ impl Internet {
         self.publish(BUSYBOX, "busybox")
     }
 
-    /// The builder of a release, except that it knows the certificate of `server` and that the registry has none.
+    /// The builder of a release, except that everybody trusts the certificate of `server` there, and that the registry
+    /// has none.
     fn builder(&self, server: &Https) -> String {
         let context = self.dir.path().join("builder");
         let recipe = format!(
-            "FROM oxarium-builder:1\nCOPY ca.pem /etc/server.pem\n\
-             ENV OXARIUM_BUILD_CA=/etc/server.pem OXARIUM_BUILD_HTTP_REGISTRIES={REGISTRY}\n"
+            "FROM oxarium-builder:1\nENV OXARIUM_BUILD_HTTP_REGISTRIES={REGISTRY}\nCOPY ca.pem /ca.pem\n\
+             RUN cat /ca.pem >> /etc/ssl/certs/ca-certificates.crt\n"
         );
         ok(std::fs::create_dir_all(&context), "a folder");
         ok(std::fs::copy(server.ca(), context.join("ca.pem")), "the certificate");
@@ -163,8 +185,10 @@ impl Internet {
 
 impl Drop for Internet {
     fn drop(&mut self) {
-        let _ = self.registry.kill();
-        let _ = self.registry.wait();
+        for registry in &mut self.registry {
+            let _ = registry.kill();
+            let _ = registry.wait();
+        }
         Self::remove();
     }
 }
@@ -567,6 +591,43 @@ async fn a_service_of_a_project_keeps_its_disk_from_one_version_to_the_next() {
     assert_eq!(log, "one begins\none ends\none ends\none ends\nfour begins\n", "one after the other");
     // What the image has there does not come once more.
     assert!(disk.join("parts/kept").exists() && !disk.join("parts/gone").exists(), "as the first one has left it");
+    node.end().await;
+}
+
+/// As on a server at home: it has made its certificates itself, and nobody but it knows where its names lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs what containers.rs needs, Docker with the images of builds, git and sshd: CI runs it as root"]
+async fn a_server_with_certificates_of_its_own_is_found() {
+    let mut internet = Internet::start();
+    let repository = Repository::new();
+    repository.write("Dockerfile", "FROM scratch\nCOPY README.md /\nCMD [\"/README.md\"]\n");
+    repository.commit("A page");
+    repository.push("main");
+    let https = Https::on(Internet::listen(443), &repository);
+    let registry = internet.serve_as(&https);
+    // This builder is as it was released: nothing in it knows of the server.
+    let builder = internet.publish("oxarium-builder:1", "oxarium/builder");
+    let node = Node::with_registry().await;
+    let source = json!({ "type": "git", "clone_url": format!("https://{NAME}/open/app.git") });
+    let mut more = json!({
+        "ca": ok(std::fs::read_to_string(https.ca()), "the certificate"),
+        "hosts": { (NAME): ADDRESS.to_string() },
+        "push": { "registry": registry, "repository_prefix": format!("{registry}/p4k9x2m7qa"),
+                  "username": "oxa-build", "token": PUSH_TOKEN }
+    });
+    node.set(vec![build(1, &builder, &source, &more)]);
+    let report = node.built(1).await;
+    assert_eq!((&report["phase"], &report["failure"]), (&json!("done"), &Value::Null));
+    assert!(report["services"][0]["image_bytes"].as_u64().is_some_and(|bytes| bytes > 0), "{report}");
+    let said = node.said(1).await;
+    assert!(said.contains("service web: layer cache exported"), "the cache goes the same way");
+
+    // Without its certificate the same server is a stranger.
+    more["ca"] = Value::Null;
+    node.set(vec![build(2, &builder, &source, &more)]);
+    let report = node.built(2).await;
+    let why = report["failure_detail"].as_str().unwrap_or_default();
+    assert!(why.starts_with(&format!("the certificate of {NAME} is none that can be trusted")), "{report}");
     node.end().await;
 }
 
