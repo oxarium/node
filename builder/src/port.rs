@@ -23,6 +23,30 @@ const OTHER_NAMES: [&str; 9] = [
     "WEB_PORT",
 ];
 
+/// The port that a command names itself: `uvicorn main:app --port 8000`, `gunicorn -b 0.0.0.0:8000`,
+/// `PORT=3000 node index.js`. `None` as well when there are two of them.
+pub fn in_command(command: &str) -> Option<u16> {
+    let mut port = None;
+    let mut before = "";
+    for word in command.split_whitespace().map(|word| word.trim_matches(['"', '\'', ';', ')'])) {
+        let (name, value) = word.split_once('=').unwrap_or((before, word));
+        before = word;
+        let address = value.trim_matches(['"', '\'']).rsplit_once(':');
+        let number = match name {
+            "--port" | "-p" | "--listen" | "-l" | "--server.port" | "-Dserver.port" | "PORT" | "http.server"
+            | "runserver" => address.map_or(value, |(_, number)| number),
+            // A bare number is something else to some programs.
+            "--bind" | "-b" | "--http" | "-S" => address.map_or("", |(_, number)| number),
+            _ => continue,
+        };
+        let Some(found) = number.parse::<u16>().ok().filter(|port| *port >= 80) else { continue };
+        if port.replace(found).is_some_and(|other| other != found) {
+            return None;
+        }
+    }
+    port
+}
+
 /// The code of the app, file by file.
 fn code(checkout: &Checkout, dir: &Path, builder: Builder) -> Vec<String> {
     let ends: &[&str] = match builder {
@@ -30,6 +54,7 @@ fn code(checkout: &Checkout, dir: &Path, builder: Builder) -> Vec<String> {
         Builder::Go => &[".go"],
         Builder::Rust => &[".rs"],
         Builder::Python => &[".py"],
+        Builder::Dockerfile => &[".js", ".mjs", ".cjs", ".ts", ".mts", ".go", ".rs", ".py"],
         _ => &[],
     };
     let files = ends.iter().flat_map(|end| checkout.files(dir, end, MAX_FILES)).filter(|file| is_of_the_app(file));
@@ -162,6 +187,34 @@ fn names_a_port(before: &str, after: &str) -> bool {
 mod tests {
     use super::*;
     use crate::detect::tests::dir;
+
+    #[test]
+    fn what_a_command_names() {
+        for (command, port) in [
+            ("fastapi run app/main.py --port 80", Some(80)),
+            ("uvicorn main:app --host 0.0.0.0 --port=8000 --workers 4", Some(8000)),
+            ("gunicorn app:app -w 4 -b 0.0.0.0:5000", Some(5000)),
+            ("gunicorn app:app --bind=:5000", Some(5000)),
+            ("/bin/sh -c python manage.py migrate && python manage.py runserver 0.0.0.0:8000", Some(8000)),
+            ("python -m http.server 3000", Some(3000)),
+            ("PORT=3000 node index.js", Some(3000)),
+            ("sh -c \"PORT='3000' node index.js\"", Some(3000)),
+            ("serve -s dist -l tcp://0.0.0.0:3000", Some(3000)),
+            ("java -jar app.jar --server.port=8081", Some(8081)),
+            ("php -S 0.0.0.0:8080 -t public", Some(8080)),
+            ("node a.js --port 3000 & node b.js --port 3000", Some(3000)),
+            ("node a.js --port 3000 & node b.js --port 4000", None),
+            ("uvicorn main:app --port $PORT", None),
+            ("uvicorn main:app --port ${PORT:-8000}", None),
+            ("PORT=${PORT:-3000} node index.js", None),
+            ("uwsgi -b 32768", None),
+            ("ssh -p 22", None),
+            ("node --inspect=9229 index.js 3000", None),
+            ("", None),
+        ] {
+            assert_eq!(in_command(command), port, "{command}");
+        }
+    }
 
     #[test]
     fn what_a_line_listens_on() {

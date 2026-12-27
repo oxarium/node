@@ -44,6 +44,8 @@ pub struct ServicePlan {
     pub unseen: Vec<String>,
     /// Variables that the project's own Dockerfile mounts as secrets, each by its name.
     pub secrets: Vec<String>,
+    /// The port that the code beside its own Dockerfile names, for an image that says nothing of one.
+    pub port: Option<u16>,
 }
 
 impl ServicePlan {
@@ -51,7 +53,7 @@ impl ServicePlan {
     pub fn to_json(&self) -> String {
         serde_json::json!({
             "name": self.name, "builder": self.builder.as_str(), "framework": self.framework, "needs": self.needs,
-            "runtime": self.builder.runtime(), "start": self.start, "context": self.context,
+            "runtime": self.builder.runtime(), "start": self.start, "port": self.port, "context": self.context,
             "dockerfile": self.dockerfile_dir.join(&self.dockerfile_name), "target": self.target,
             "args": self.args.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
         })
@@ -456,10 +458,13 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         if let (Some(before), Some(command)) = (&at_start, &start) {
             start = Some(format!("{before} && {command}"));
         }
-        // Where nobody named one: the one that the code names, else 8080.
-        let told = start.as_ref().is_some_and(|start| start.contains("PORT"));
-        let written = || port::written(checkout, &root, builder).filter(|_| !told).map(u32::from);
-        args.push(("PORT".to_owned(), m.port.or_else(written).unwrap_or(8080).to_string()));
+        // Where nobody named one: the one that its command or the code names, else 8080.
+        let runs = start.as_deref().filter(|_| builder != Builder::Nextjs || m.start.is_some());
+        let told = runs.is_some_and(|start| start.contains("PORT"));
+        let named = || runs.and_then(port::in_command);
+        let written = || port::written(checkout, &root, builder).filter(|_| !told);
+        let port = m.port.or_else(|| named().or_else(written).map(u32::from));
+        args.push(("PORT".to_owned(), port.unwrap_or(8080).to_string()));
         if let (Some(start), false) = (&start, builder == Builder::Nextjs) {
             args.push(("START".to_owned(), command::in_place(start)));
         }
@@ -492,6 +497,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         }
         needs::named_in(checkout, &top, builder, &spec.build_env_unseen)
     };
+    let port = if builder == Builder::Dockerfile { port::written(checkout, &root, builder) } else { None };
     let listed = m.build_env.unwrap_or_default();
     let missed = spec.build_env_unseen.iter().filter(|name| listed.contains(name)).cloned().collect();
     Ok(ServicePlan {
@@ -509,6 +515,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         missed,
         unseen,
         secrets,
+        port,
     })
 }
 
@@ -655,8 +662,23 @@ mod tests {
         assert_eq!(port(None, "node index.js", "app.listen(process.env.PORT ?? 3000)"), "8080");
         assert_eq!(port(None, "x --port $PORT", "metrics.listen(9000)"), "8080");
         assert_eq!(port(None, "node index.js", "app.listen(process.env.APP_PORT || 3000)"), "8080");
+        assert_eq!(port(None, "x --port 5000", "metrics.listen(9000)"), "5000");
+        assert_eq!(port(None, "PORT=5000 node index.js", "app.listen(process.env.PORT)"), "5000");
         let file = "[services.web]\nkind = \"web\"\nport = 4000\n";
         assert_eq!(port(Some(file), "node index.js", "app.listen(3000)"), "4000");
+    }
+
+    #[test]
+    fn the_port_of_the_code_beside_a_dockerfile() {
+        let port = |code: &str| {
+            let mut spec = document();
+            spec["services"] = serde_json::json!([]);
+            let (_tmp, plans) = plan_of(&spec, None, &[("Dockerfile", "FROM node:24"), ("src/main.ts", code)]);
+            plans.unwrap()[0].port
+        };
+        assert_eq!(port("app.listen(3000)"), Some(3000));
+        assert_eq!(port("app.listen(process.env.PORT || 3000)"), None);
+        assert_eq!(port("console.log(1)"), None);
     }
 
     #[test]

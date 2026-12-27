@@ -57,9 +57,8 @@ built=$(date +%s.%N)
 if [ ${#seen_then[@]} = 0 ]; then echo a small change >> "$src/README.md"; else sees "${seen_then[@]}"; fi
 build > out/again.log 2>&1; again=$(date +%s.%N)
 size=$(docker image inspect -f '{{.Size}}' tried | awk '{print int($1/1048576)}')
-# As the platform does it: the one port that the image names, of several 80, else 8080, and $PORT says it.
-port=$(docker image inspect -f '{{range $p, $_ := .Config.ExposedPorts}}{{println $p}}{{end}}' tried | sed -n 's|/tcp$||p')
-[[ $port =~ ^[0-9]+$ ]] || { grep -qx 80 <<< "$port" && port=80 || port=8080; }
+# As the platform does it: the port that the image tells, else the one that the code names, else 8080, and $PORT says it.
+port=$(docker image inspect tried | jq '{config: .[0].Config}' | made/oxarium-build port); port=${port:-$(at '.port // 8080')}
 echo "== port $port"; env+=(-e PORT="$port")
 
 # On Docker's usual network: gVisor asks for names there as it does on a server.

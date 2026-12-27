@@ -12,6 +12,8 @@ django-late
 django-poetry
 django
 dockerfile-caddy
+dockerfile-code
+dockerfile-command
 dockerfile-expose
 dockerfile-nginx
 docusaurus
@@ -50,6 +52,7 @@ php-pages
 pipenv
 plain-python
 python-port
+python-procfile
 react-router
 rust-axum
 rust
