@@ -419,6 +419,7 @@ mod tests {
             needs: crate::needs::Needs::default(),
             start: Some("node -e \"a,b\" --x=y".into()),
             context: "/workspace/src/apps/web, x=y".into(),
+            from: None,
             dockerfile_dir: "/usr/share/oxarium-builder/templates/javascript".into(),
             dockerfile_name: "Dockerfile".into(),
             target: Some("server"),
