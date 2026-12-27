@@ -298,6 +298,16 @@ fn held(cgroup: &Path) -> u64 {
     (of("anon") + of("shmem") + of("kernel") - of("slab_reclaimable").min(of("kernel"))) >> 20
 }
 
+/// Of what kind it is.
+fn parts(cgroup: &Path) -> String {
+    let stat = std::fs::read_to_string(cgroup.join("memory.stat")).unwrap_or_default();
+    let of = |name: &str| {
+        let line = stat.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+        line.and_then(|n| n.parse::<u64>().ok()).unwrap_or_default() >> 20
+    };
+    format!("anon {} shmem {} file {} dirty {}", of("anon"), of("shmem"), of("file"), of("file_dirty"))
+}
+
 /// Builds the projects of `$PROJECTS`: repositories with a file `NAME.json` beside each, `{ fails, seen }`. Each gets
 /// the first of `$SIZES` (MiB) that is enough, and is built once more after a small change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -342,10 +352,19 @@ async fn measure_what_projects_need() {
             node.set(vec![build(n, &builder, &source, &more)]);
             let began = Instant::now();
             let (mut memory, mut disk, mut phases) = (0, 0, Vec::<(String, u64)>::new());
+            let mut steps = Vec::<String>::new();
             let report = loop {
                 assert!(began.elapsed() < Duration::from_secs(1200), "{name} does not end");
                 let cgroup = node.runtime.cgroup_dir(&format!("i-{}-g1", id("aaaa", n))).unwrap_or_default();
-                memory = memory.max(held(&cgroup));
+                let now = held(&cgroup);
+                if now >= memory + 48 {
+                    let lines = node.cp.log_lines(&id("aaaa", n)).unwrap_or_default();
+                    let last = lines.last().and_then(|line| line["line"].as_str()).unwrap_or_default().to_owned();
+                    let last: String = last.chars().take(110).collect();
+                    steps.push(format!("  {:>4} s {now:>5} MiB {}: {last}", began.elapsed().as_secs(), parts(&cgroup)));
+                    memory = now;
+                }
+                memory = memory.max(now);
                 disk = disk.max(on_disk(&node.config.build_dir));
                 if let Some(instance) = node.reported("instances", &id("aaaa", n)) {
                     let phase = instance["build"]["phase"].as_str().unwrap_or_default();
@@ -380,6 +399,7 @@ async fn measure_what_projects_need() {
                  {phases:?} | {}",
                 images.join(", ")
             );
+            println!("steps of {name}, {what}, {size} MiB\n{}", steps.join("\n"));
             let good = report["failure"].is_null();
             if !good && !refused {
                 tokio::time::sleep(Duration::from_secs(3)).await;

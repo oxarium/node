@@ -25,6 +25,16 @@ if [ "${STAGE:-}" = run ]; then
 else
 # shellcheck source=/dev/null
 . "builder/try/projects.d/${name%%--*}.sh"
+# What is tried with a project: how its compiler is started.
+at=.; [ "${name%%--*}" != go-cmd ] || at=./cmd/server
+case $name in
+  *--p1) how="go build -p 1" ;;
+  *--gc) how="GOGC=30 go build" ;;
+  *--p1gc) how="GOGC=30 go build -p 1" ;;
+  *) how="" ;;
+esac
+[ -z "$how" ] || printf '[services.web]\nbuild = "%s -trimpath -ldflags=\x27-s -w\x27 -o server %s"\n' "$how" "$at" | put oxarium.toml
+case $name in *--w1) seen+=(NG_BUILD_MAX_WORKERS=1 NODE_OPTIONS=--max-old-space-size=384) ;; esac
 declare -p path text needs fails says env memory also seen seen_then adds kept > "source/$name.vars"
 printf '%s\n' "${seen[@]}" | jq -Rn --arg fails "$fails" \
   '{ fails: $fails, seen: ([inputs | select(. != "") | capture("^(?<key>[^=]+)=(?<value>.*)$")] | from_entries) }' > "source/$name.json"
