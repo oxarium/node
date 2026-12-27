@@ -11,12 +11,13 @@ printf 'root:x:0:0::/root:/bin/sh\nme:x:%s::/tmp:/bin/sh\n' "$me" > passwd
 # In the folder above the project, which its create command makes; `in=NAME` goes into it.
 node() { [ -n "${in:-}" ] || rmdir "$made/$name" 2>/dev/null || true; docker run --rm -u "$me" -v "$PWD/passwd:/etc/passwd:ro" -e HOME=/tmp -e npm_config_yes=true -e npm_config_fund=false -e npm_config_audit=false -e CI=true -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v "$made:/w" -w "/w/${in:-.}" "$NODE" sh -c "$1"; }
 bun() { docker run --rm -u "$me" -e HOME=/tmp -v "$made:/w" -w "/w/${in:-.}" "$BUN" sh -c "$1"; }
-go() { docker run --rm -u "$me" -e HOME=/tmp -v "$made/$name:/w" -w /w golang:1.26-alpine go "$@"; }
+go() { docker run --rm -u "$me" -e HOME=/tmp -v "$made/$name:/w" -w /w golang:1.27-alpine go "$@"; }
 composer() { docker run --rm -u "$me" -e COMPOSER_HOME=/tmp/composer -e COMPOSER_NO_SECURITY_BLOCKING=1 -v "$made:/app" -w "/app/${in:-.}" composer:2 "$@"; }
 put() { mkdir -p "$(dirname "$made/$name/$1")"; cat > "$made/$name/$1"; }
 lock() { in=$name node "npm install --package-lock-only --ignore-scripts"; }
 # seen: what its builds see of its variables, NAME=value. seen_then: the same for a second build, of which nothing else is new.
-path=/ text="" needs="" fails="" says="" env=() memory=512m also=() seen=() seen_then=()
+# adds: an address that adds to its data. kept: what its page says after that, from the next container too.
+path=/ text="" needs="" fails="" says="" env=() memory=512m also=() seen=() seen_then=() adds="" kept=""
 # shellcheck source=/dev/null
 . "builder/try/projects.d/${name%%--*}.sh"
 
@@ -38,7 +39,7 @@ if ! OXARIUM_BUILD_TEMPLATES="$PWD/images/builder/templates" made/oxarium-build 
 fi
 head -n 1 plans > plan; jq . plan
 at() { jq -r "$1" plan; }
-mapfile -t args < <(at '.args | to_entries[] | "--build-arg", "\(.key)=\(.value)"' | sed 's|registry.invalid/|localhost:5000/|')
+mapfile -d '' -t args < <(jq --raw-output0 '.args | to_entries[] | "--build-arg", "\(.key)=\(.value | sub("registry.invalid/"; "localhost:5000/"))"' plan)
 [ "$(at '.target // ""')" = "" ] || args+=(--target "$(at .target)")
 sees() {
   printf "%s\n" "$@" | sed "s/'/'\\\\''/g; s/=\(.*\)/='\1'/" > build.env
@@ -72,7 +73,7 @@ got=$(at '[(.needs.secrets // {} | keys[]), (if .needs.database then "database" 
 [ "$got" = "$needs" ] || { echo "RESULT $name: FAILS: it needs \"$got\", expected \"$needs\""; exit 1; }
 # By its address: gVisor does not reach the names that Docker gives.
 host=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' db)
-env+=(-e DATABASE_URL="postgres://postgres:pw@$host:5432/app" -e GREETING=hi)
+env+=(-e GREETING=hi); [ "$(at '.needs.disk != null and .needs.database == null')" = true ] || env+=(-e DATABASE_URL="postgres://postgres:pw@$host:5432/app")
 while read -r key part; do
   case $part in host) value=$host ;; port) value=5432 ;; user) value=postgres ;; password) value=pw ;; name) value=app ;; type:*) value=${part#type:} ;; *) value="postgres://postgres:pw@$host:5432/app" ;; esac
   env+=(-e "$key=$value"); echo "== for the database: $key = $part"
@@ -80,15 +81,28 @@ done < <(at '.needs.database // {} | to_entries[] | "\(.key) \(.value)"')
 until docker exec db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 0.5; done
 sandbox=(--memory "$memory" --memory-swap "$memory" --cpus 1 --cap-drop ALL --security-opt no-new-privileges)
 if [ -n "$release" ]; then docker run --rm --runtime runsc "${sandbox[@]}" "${env[@]}" tried /bin/sh -c "$release" || { echo "RESULT $name: FAILS in its release command"; exit 1; }; fi
+# A new disk takes over what the image has in its folder, as a volume of Docker does. Else it belongs to the app.
+folder=$(at '.needs.disk.path // ""')
+if [ -n "$folder" ]; then
+  mapfile -t names < <(at '.needs.disk.variables // {} | to_entries[] | "\(.key)=\(.value)"')
+  echo "== a disk at $folder, ${names[*]:-no variables}, links: $(at '.args.KEPT // "none"')"
+  for name_and_value in "${names[@]}"; do env+=(-e "$name_and_value"); done
+fi
+disk_of() { [ -z "$folder" ] || { docker volume inspect "$1" >/dev/null 2>&1 || { docker volume create "$1" && docker run --rm -u 0 -v "$1:/new" "$NODE" chown 10001:10001 /new; } >/dev/null; echo "-v $1:$folder"; }; }
 ask() { curl -sS -m 20 -H 'Host: app.example.com' -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-Host: app.example.com' -H 'X-Forwarded-For: 203.0.113.9' "$@"; }
-for runtime in runc runsc; do
+# start <name> <runtime> [<volume>]: a new container, until it has answered
+start() {
   : > out/first; from=$(date +%s.%N)
-  docker run -d --name "web-$runtime" --runtime "$runtime" "${sandbox[@]}" "${env[@]}" tried >/dev/null
-  ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "web-$runtime")
+  # shellcheck disable=SC2046
+  docker run -d --name "$1" --runtime "$2" "${sandbox[@]}" "${env[@]}" $([ -z "${3:-}" ] || disk_of "$3") tried >/dev/null
+  ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1")
   until ask -m 10 -L -o out/first -w '%{http_code}' "http://$ip:$port$path" > out/code 2>/dev/null; do
     [ "$(($(date +%s) - ${from%.*}))" -lt 90 ] || { echo "no answer"; break; }; sleep 0.1
   done
   to=$(date +%s.%N)
+}
+for runtime in runc runsc; do
+  start "web-$runtime" "$runtime" "data-$runtime"
   echo "== $runtime: first answer $(cat out/code) after $(echo "($to - $from) * 1000 / 1" | bc) ms"
   if ! grep -qF "$text" out/first; then
     head -c 3000 out/first 2>/dev/null; echo; docker logs "web-$runtime" 2>&1 | tail -n 60; docker exec "web-$runtime" sh -c 'ls -la /app | head -40; cat /proc/net/tcp /proc/net/tcp6' || true
@@ -109,6 +123,17 @@ for line in "${also[@]}"; do
   got=$(ask -o out/more -w '%{http_code}' "http://$ip:$port$where")
   if [ "$got" = "$want" ] && { [ -z "$words" ] || grep -qF -- "$words" out/more; }; then echo "ok   $where $got"; else echo "BAD  $where $got, expected $line"; head -c 400 out/more; echo; bad=1; fi
 done
+if [ -n "$adds" ]; then
+  ask -o /dev/null "http://$ip:$port$adds"; docker stop -t 10 "web-$runtime" >/dev/null
+  start next runsc "data-$runtime"
+  if grep -qF -- "$kept" out/first; then echo "ok   the next container has its data: $(head -c 200 out/first)"; else echo "BAD  the next container says: $(head -c 400 out/first)"; docker logs next 2>&1 | tail -n 30; bad=1; fi
+  # As it is until somebody gives it a disk.
+  if [ "$(at '.args.KEPT // ""')" != "" ]; then
+    start bare runsc
+    if grep -qF -- "$text" out/first; then echo "ok   without a disk it runs too"; else echo "BAD  without a disk: $(head -c 400 out/first)"; docker logs bare 2>&1 | tail -n 30; bad=1; fi
+  fi
+  docker exec next sh -c "ls -la $folder; ls -la" || true
+fi
 echo "--- its log"; docker logs "web-$runtime" 2>&1 | tail -n 25
 if [ -n "$says" ] && ! docker logs "web-$runtime" 2>&1 | grep -F "$says" >/dev/null; then echo "BAD  its log does not say: $says"; bad=1; fi
 docker exec "web-$runtime" sh -c 'id; ps -ef 2>/dev/null | head; du -xsh /app /app/node_modules /app/.venv /python 2>/dev/null; find /app -maxdepth 2 ! -user app 2>/dev/null | head -5' || true

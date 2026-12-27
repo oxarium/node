@@ -73,3 +73,14 @@ worker
 yii
 next-public
 t3
+pocketbase
+sqlite-bun
+sqlite-drizzle
+sqlite-fastapi
+sqlite-flask
+sqlite-go
+sqlite-next
+sqlite-next-file
+sqlite-php
+sqlite-prisma
+sqlite-rust
