@@ -322,7 +322,8 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<Place, Fail> {
                 "this repository holds more than one app: {}. Name the directory of one as root in oxarium.toml",
                 list.join(", ")
             );
-            Err(failed(Unclear { detail, apps: choice::in_folders(&apps) }))
+            let programs = several.into_iter().flat_map(|why| why.apps);
+            Err(failed(Unclear { detail, apps: choice::together(choice::in_folders(&apps), programs) }))
         }
     }
 }
@@ -787,6 +788,12 @@ mod tests {
             (name.to_owned(), kind, "server".to_owned(), Some(format!("go build -o server ./cmd/{name}")))
         };
         assert_eq!(said(&why), [program("mail-worker", "worker"), program("shop", "web")]);
+        // Beside apps in folders of their own, all of them are there to choose from.
+        let page = r#"{"dependencies": {"next": "16"}}"#;
+        let beside = [&server[..], &[("docs/package.json", page), ("site/package.json", page)]].concat();
+        let why = plan_of(&spec, None, &beside).1.unwrap_err();
+        let names: Vec<String> = said(&why).into_iter().map(|(name, ..)| name).collect();
+        assert_eq!(names, ["docs", "site", "mail-worker", "shop"], "{why:?}");
         // Chosen, it is built as it says.
         let chosen = |name: &str| serde_json::json!({ "name": name, "root": "server", "build": format!("go build -o server ./cmd/{name}") });
         spec["services"] = serde_json::json!([chosen("mail-worker"), chosen("shop")]);
