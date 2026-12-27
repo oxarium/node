@@ -172,8 +172,17 @@ impl MountedVolume {
 }
 
 impl ObservedWorkload {
+    /// Whether it runs. `None`: nobody knows. containerd gives a shim two seconds to say it, and on a server that is short
+    /// of everything that is not enough.
+    pub fn runs(&self) -> Option<bool> {
+        match self.task.as_ref().map(|task| task.status) {
+            Some(TaskStatus::Unknown) => None,
+            status => Some(matches!(status, Some(TaskStatus::Running | TaskStatus::Paused))),
+        }
+    }
+
     pub fn is_running(&self) -> bool {
-        matches!(self.task, Some(TaskState { status: TaskStatus::Running | TaskStatus::Paused, .. }))
+        self.runs() == Some(true)
     }
 
     /// Whether a process of it may still be at work: also when its shim did not say.

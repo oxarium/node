@@ -92,6 +92,8 @@ struct RuntimeState {
     crash_at_start: u32,
     /// What a health command answers. `None`: it does not end by itself.
     answer: Option<Result<(), String>>,
+    /// Nobody says in time whether a task runs ([`FakeRuntime::nobody_knows`]).
+    nobody_knows: bool,
     /// Every health command that was run, and when.
     checks: Vec<(tokio::time::Instant, String, Vec<String>)>,
     exit_tx: Option<mpsc::Sender<()>>,
@@ -316,7 +318,13 @@ impl FakeRuntime {
         })
     }
 
-    fn observed(id: &str, c: &FakeContainer) -> ObservedWorkload {
+    /// From now on nobody says in time whether a task runs, as on a server that is short of everything.
+    pub fn nobody_knows(&self, unknown: bool) {
+        self.with(|s| s.nobody_knows = unknown);
+    }
+
+    fn observed(s: &RuntimeState, id: &str, c: &FakeContainer) -> ObservedWorkload {
+        let unknown = TaskState { pid: 0, status: TaskStatus::Unknown, exited_at: None };
         ObservedWorkload {
             key: c.key.clone(),
             container_id: id.to_owned(),
@@ -324,7 +332,7 @@ impl FakeRuntime {
             sandbox: c.sandbox,
             address: c.address,
             spec_hash: c.spec_hash.clone(),
-            task: c.task.clone(),
+            task: c.task.clone().map(|task| if s.nobody_knows { unknown } else { task }),
             kind: c.kind,
             // What `create` answered, as the real driver keeps it in a label.
             user: Some(process_user()),
@@ -434,7 +442,7 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
-        Ok(self.with(|s| s.containers.iter().map(|(id, c)| Self::observed(id, c)).collect()))
+        Ok(self.with(|s| s.containers.iter().map(|(id, c)| Self::observed(s, id, c)).collect()))
     }
 
     async fn image_ready(&self, image: &ImageRef) -> Result<bool, RuntimeError> {
@@ -504,7 +512,7 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn inspect(&self, container_id: &str) -> Result<Option<ObservedWorkload>, RuntimeError> {
-        Ok(self.with(|s| s.containers.get(container_id).map(|c| Self::observed(container_id, c))))
+        Ok(self.with(|s| s.containers.get(container_id).map(|c| Self::observed(s, container_id, c))))
     }
 
     async fn signal(&self, container_id: &str, _signal: u32) -> Result<(), RuntimeError> {
@@ -558,7 +566,10 @@ impl RuntimeDriver for FakeRuntime {
             s.next_pid += 1;
             let pid = 100_000 + s.next_pid;
             let c = s.containers.get_mut(container_id).ok_or_else(|| RuntimeError::NotFound(container_id.into()))?;
-            if let Some(TaskState { status: TaskStatus::Running, pid, .. }) = c.task {
+            // As the real one: a task that does not say that it runs is ended first.
+            if let Some(TaskState { status: TaskStatus::Running, pid, .. }) = c.task
+                && !s.nobody_knows
+            {
                 return Ok((pid, false));
             }
             c.task = Some(TaskState { pid, status: TaskStatus::Running, exited_at: None });

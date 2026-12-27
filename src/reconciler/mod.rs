@@ -94,6 +94,8 @@ const LOG_CAP_INTERVAL: Duration = Duration::from_secs(60);
 /// serve: the new one has to listen first, and the control plane hears of it while its
 /// connections through the old one still last.
 const HANDOVER: Duration = Duration::from_secs(1);
+/// So long nobody may know whether a workload runs that ran at the last look; then it starts again.
+const UNKNOWN_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -322,6 +324,8 @@ struct Tracker {
     healthy: Option<bool>,
     address: Option<Ipv4Addr>,
     running_since: Option<Instant>,
+    /// Since then nobody knows whether it still runs ([`UNKNOWN_FOR`]).
+    unknown_since: Option<Instant>,
     /// When the older generation that still runs is told to stop.
     retire_at: Option<Instant>,
     /// Failed in a way that cannot change until the generation does.
@@ -345,6 +349,7 @@ impl Tracker {
             healthy: None,
             address: None,
             running_since: None,
+            unknown_since: None,
             retire_at: None,
             permanent: false,
             backoff: Backoff::new(CRASH_BACKOFF_MIN, CRASH_BACKOFF_MAX),
@@ -374,6 +379,11 @@ impl Tracker {
 
     fn waiting(&self) -> bool {
         self.retry_at.is_some_and(|at| at > Instant::now())
+    }
+
+    /// Nobody knows whether it runs: whether it counts as running for now.
+    fn may_still_run(&mut self) -> bool {
+        self.running_since.is_some() && self.unknown_since.get_or_insert_with(Instant::now).elapsed() < UNKNOWN_FOR
     }
 
     fn report(&self, id: &str) -> InstanceReport {
@@ -989,6 +999,8 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         }
         match current {
             Some(c) if c.is_running() => self.converge_running(d, &c),
+            // As it was at the last look, until there is another.
+            Some(c) if c.runs().is_none() && self.trackers.get_mut(&d.id).is_some_and(Tracker::may_still_run) => {}
             Some(c) => self.converge_not_running(d, &c).await,
             None => self.converge_absent(d).await,
         }
@@ -1056,6 +1068,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
 
     fn converge_running(&mut self, d: &DesiredInstance, c: &ObservedWorkload) {
         let Some(t) = self.trackers.get_mut(&d.id) else { return };
+        t.unknown_since = None;
         let pid = c.task.as_ref().map(|task| task.pid);
         if t.last_pid != pid || t.started_at.is_none() {
             // Adopted after an agent restart, or started by this agent.
