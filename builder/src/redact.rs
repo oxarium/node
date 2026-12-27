@@ -30,9 +30,6 @@ impl Redactor {
         // Credentials also travel as HTTP Basic.
         let token = spec.push.token.expose();
         secrets.push(BASE64.encode(format!("{}:{token}", spec.push.username).as_bytes()));
-        if let crate::spec::Source::Git { token: Some(token), .. } = &spec.source {
-            secrets.push(BASE64.encode(format!("x-access-token:{}", token.expose()).as_bytes()));
-        }
         // A presigned URL is secret in its query; error texts may quote parts of it.
         for url in spec.secrets() {
             if let Some((_, query)) = url.split_once('?') {
@@ -59,6 +56,11 @@ impl Redactor {
             }
         }
         text.chars().filter(|c| !c.is_control() || *c == '\t').collect()
+    }
+
+    /// The same for a text of several lines.
+    pub fn text(&self, text: &str) -> String {
+        text.lines().map(|line| self.line(line)).collect::<Vec<_>>().join("\n")
     }
 
     /// For `failure_detail`: one line, at most 500 characters.
@@ -115,6 +117,7 @@ mod tests {
         let detail = redactor.detail(&format!("  first\nsecond hunter2-secret\r\n{}", "x".repeat(600)));
         assert!(detail.starts_with("first second [redacted]  xxx"), "{detail}");
         assert_eq!(detail.chars().count(), 500);
+        assert_eq!(redactor.text("Fix\r\n\nhunter2-secret\x1b[2J\n"), "Fix\n\n[redacted][2J");
         // The longer secret wins over one it contains.
         let nested = Redactor::new(vec!["abcd".into(), "abcdefgh".into()]);
         assert_eq!(nested.line("abcdefgh abcd"), "[redacted] [redacted]");
