@@ -27,6 +27,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use time::OffsetDateTime;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -35,6 +36,7 @@ use tokio::time::Instant;
 use super::AgentError;
 use super::kept::Kept;
 use super::status::{self, LocalStatus};
+use crate::app::build::ArtifactSink;
 use crate::app::still::let_go_on;
 use crate::backoff::Backoff;
 use crate::config::Config;
@@ -170,6 +172,24 @@ impl CertificateIssuer for ControlPlaneIssuer {
                 self.0.api_error("instance certificate", &e);
                 e.to_string()
             })
+        })
+    }
+}
+
+/// Brings what builds leave behind to the control plane.
+struct ControlPlaneArtifacts(Arc<Shared>);
+
+impl ArtifactSink for ControlPlaneArtifacts {
+    fn put<'a>(&'a self, deployment_id: &'a str, archive: Vec<u8>) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            let sent = self.0.client().build_artifacts(deployment_id, archive.into()).await;
+            // A plain no is about this build, and nothing is wrong with the connection.
+            if let Err(e) = &sent
+                && (e.may_change() || e.needs_renewal() || e.is_revoked())
+            {
+                self.0.api_error("a build's artifacts", e);
+            }
+            sent
         })
     }
 }
@@ -419,6 +439,7 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
         usage: UsageMonitor::spawn(storage, VOLUME_USAGE_INTERVAL),
         registry: registry.clone(),
         issuer: Some(Arc::new(ControlPlaneIssuer(shared.clone()))),
+        artifacts: Arc::new(ControlPlaneArtifacts(shared.clone())),
         logs: log_sink,
     };
     let reconciler = Reconciler::new(

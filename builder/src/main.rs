@@ -2,7 +2,7 @@
 //! a node agent as an instance of kind `build` (`fleet-protocol.md`, "Build
 //! instances"). It reads `/run/oxarium/build/spec.json`, fetches the
 //! source into `/workspace`, plans every service (spec, `oxarium.toml`,
-//! detection), builds and pushes each with BuildKit (rootless), keeps
+//! detection), builds and pushes each with BuildKit, keeps
 //! `status.json` current, uploads the artefact archive and exits 0 when
 //! every service succeeded.
 //!

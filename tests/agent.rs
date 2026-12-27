@@ -298,7 +298,7 @@ async fn invalid_instances_are_isolated_and_gvisor_is_never_downgraded() {
     let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
     let config = node_config(&tmp.path().join("n"));
     let node = join_node(&cp, &config).await;
-    let runtime = Arc::new(FakeRuntime::default());
+    let runtime = Arc::new(FakeRuntime { without_gvisor: true, ..Default::default() });
     let network = Arc::new(FakeNetwork::default());
     let agent = start_agent(&config, &runtime, &network);
 
@@ -1337,7 +1337,7 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
         json!({ "phase": null, "current_service": null, "services": [], "failure": null, "failure_detail": null })
     );
     let (build_cid, build_container) = runtime.container(building).unwrap_or_else(|| panic!("no build container"));
-    assert_eq!((build_container.user, build_container.pids_limit), (Some((1000, 1000)), 512));
+    assert_eq!((build_container.user, build_container.pids_limit), (Some((0, 0)), 512));
     assert!(build_container.builder.is_some());
     std::fs::write(
         build_container.mounts[0].source.join("status.json"),

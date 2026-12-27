@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Builds the oxarium-builder image: a static (musl) build of the entry point
-# in builder/ and the templates of images/builder/templates on BuildKit
-# rootless.
+# in builder/ and the templates of images/builder/templates, on BuildKit.
 #   images/builder/build.sh [registry]
 # Without a registry the image is only built (oxarium-builder:<tag>); with
 # one it is pushed as <registry>/oxarium-builder:<tag> and the pushed

@@ -236,13 +236,17 @@ pub struct CreateRequest {
     pub repeatable: bool,
 }
 
-/// How the builder image (BuildKit rootless) runs: as an unprivileged user
-/// that may create user namespaces (no seccomp filter, setuid helpers
-/// allowed), with executable bind mounts, a cgroup that is killed as a
-/// whole on OOM, and the CPU weight of its spec.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How the builder image runs: as the root of its gVisor sandbox, with what
+/// BuildKit needs there to run each step in a container of its own (mounts,
+/// namespaces, no seccomp filter), and with a file system for its layers that
+/// is the sandbox's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuilderProfile {
     pub cpu_weight: u32,
+    /// The folder on the node that holds that file system, as one file.
+    pub workspace: PathBuf,
+    /// How much fits into it.
+    pub workspace_bytes: u64,
 }
 
 impl CreateRequest {

@@ -43,7 +43,7 @@ use super::types::{
     ReportResponse, ServiceCertificateResponse,
 };
 
-/// Contract: max body 1 MiB.
+/// Contract: max body 1 MiB. Only what a build leaves behind may have 2 MiB.
 pub const MAX_BODY: usize = 1024 * 1024;
 /// But for the server's state. It is one document, with every app's variables for each of its instances: some hundred
 /// small projects are more than 1 MiB, and so is one app with 100 KiB of variables on ten instances.
@@ -352,6 +352,14 @@ impl ControlPlane {
         csr_pem: String,
     ) -> Result<ServiceCertificateResponse, ApiError> {
         self.post_json(&format!("/agent/v1/instances/{instance_id}/certificate"), &RenewRequest { csr_pem }).await
+    }
+
+    /// `PUT /agent/v1/builds/{deployment_id}/artifacts` (mTLS): what a build of this node leaves behind, as one
+    /// `tar.zst`. It may come again. The deployment id is a validated UUID.
+    pub async fn build_artifacts(&self, deployment_id: &str, archive: Bytes) -> Result<(), ApiError> {
+        let path = format!("/agent/v1/builds/{deployment_id}/artifacts");
+        let body = Full::new(archive).boxed();
+        self.exchange(Method::PUT, &path, Some("application/zstd"), body, REQUEST_TIMEOUT, MAX_BODY).await.map(drop)
     }
 
     /// `GET /agent/v1/desired?since=&wait=`: `Some(body)` on 200, `None` on

@@ -88,6 +88,8 @@ struct RuntimeState {
     drain: Duration,
     /// When the container of an instance was removed ([`step`]), and the time it was given to end.
     removed: HashMap<String, (u64, Duration)>,
+    /// Starts still to come that fail.
+    refuse_starts: u32,
     /// Starts still to come whose task ends at once.
     crash_at_start: u32,
     /// What a health command answers. `None`: it does not end by itself.
@@ -100,7 +102,8 @@ struct RuntimeState {
 #[derive(Default)]
 pub struct FakeRuntime {
     state: Mutex<RuntimeState>,
-    pub gvisor: bool,
+    /// A server that has runc alone.
+    pub without_gvisor: bool,
     /// Parent of the fake cgroup directories (`<root>/<container id>`).
     pub cgroup_root: Mutex<Option<PathBuf>>,
     /// The agent's own programs that run beside it.
@@ -383,6 +386,11 @@ impl FakeRuntime {
         });
     }
 
+    /// The next `n` starts fail.
+    pub fn refuse_starts(&self, n: u32) {
+        self.with(|s| s.refuse_starts = n);
+    }
+
     /// The tasks of the next `n` starts end at once.
     pub fn crash_at_start(&self, n: u32) {
         self.with(|s| s.crash_at_start = n);
@@ -430,7 +438,7 @@ impl FakeRuntime {
 
 impl RuntimeDriver for FakeRuntime {
     fn sandbox_available(&self, sandbox: Sandbox) -> bool {
-        sandbox == Sandbox::Runc || self.gvisor
+        sandbox == Sandbox::Runc || !self.without_gvisor
     }
 
     async fn list(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
@@ -492,7 +500,7 @@ impl RuntimeDriver for FakeRuntime {
                 user: r.user,
                 locked_down: r.locked_down,
                 pids_limit: r.pids_limit,
-                builder: r.builder,
+                builder: r.builder.clone(),
                 repeatable: r.repeatable,
                 first_start: None,
             });
@@ -560,6 +568,10 @@ impl RuntimeDriver for FakeRuntime {
             let c = s.containers.get_mut(container_id).ok_or_else(|| RuntimeError::NotFound(container_id.into()))?;
             if let Some(TaskState { status: TaskStatus::Running, pid, .. }) = c.task {
                 return Ok((pid, false));
+            }
+            if s.refuse_starts > 0 {
+                s.refuse_starts -= 1;
+                return Err(RuntimeError::Other(format!("{container_id} did not start")));
             }
             c.task = Some(TaskState { pid, status: TaskStatus::Running, exited_at: None });
             c.starts += 1;

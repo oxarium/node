@@ -3,7 +3,8 @@
 //! internet, no DNS, no other instance, no `control`, none of the agent's own ports), only the
 //! nodes reach it, and only it reaches the DB router's `data` listener (contract "Data API
 //! service"). And the instances of a stack reach each other on every port, and no other
-//! instance reaches them (contract "Containers of a compose file").
+//! instance reaches them (contract "Containers of a compose file"). And a build reaches the sites
+//! of its own server at their public address, like anybody, and nothing else of the fleet.
 //!
 //! The node, its instances, another node and the internet are network namespaces wired as the
 //! agent wires them (bridge `oxarium-br0`, overlay interface `oxarium0`); the ruleset is the
@@ -429,4 +430,51 @@ fn a_stack_reaches_its_own_on_every_port_and_nothing_else_does() {
     let mut rest = expect(&lab, DATA, &[(web, "tcp:203.0.113.2:443", true, "the internet, as before")]);
     rest.extend(expect(&lab, PEER, &[("10.90.0.3", "tcp:10.96.7.21:6379", false, "a stack from another node")]));
     assert!(rest.is_empty(), "{}", rest.join("\n"));
+}
+
+#[test]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+fn a_build_reaches_the_sites_of_its_own_server_and_nothing_else_of_the_fleet() {
+    let mut lab = Lab::build();
+    // The HTTP router, which has every site of the server: a repository may lie in one of them.
+    lab.listen(NODE, &["tcp:203.0.113.1:443", "tcp:203.0.113.1:80"]);
+    let mut policy = policy();
+    policy.rules.restricted.clear();
+    for port in [80, 443] {
+        let public = HostPort { port, interface: HostInterface::Advertise, allow_from: vec![] };
+        policy.rules.host_ports.push(public);
+    }
+    let build = "10.96.7.21";
+    let app = |address: &str, group: &str| AppRules {
+        address: ok(address.parse(), address),
+        tcp_ports: vec![8080],
+        udp_ports: vec![],
+        group: group.to_owned(),
+        stack: None,
+        ingress_from: vec![],
+        egress_routers: vec![],
+    };
+    policy.rules.apps = vec![app(build, "build"), app("10.96.7.20", "a project")];
+    load(&policy);
+    let mut wrong = expect(
+        &lab,
+        OTHER,
+        &[
+            (build, "tcp:203.0.113.1:443", true, "an app of its own server"),
+            (build, "tcp:203.0.113.1:80", true, "the same without TLS"),
+            (build, "tcp:203.0.113.2:443", true, "the internet"),
+            (build, "udp:10.96.7.1:53", true, "DNS"),
+            (build, "tcp:10.96.7.20:8080", false, "an app past the router"),
+            (build, "tcp:10.96.8.5:8080", false, "an app of another node"),
+            (build, "tcp:10.90.0.7:5432", false, "the databases"),
+            (build, "tcp:10.90.0.7:7433", false, "the Data API's way to them"),
+            (build, "tcp:10.90.0.7:8491", false, "the agent"),
+            (build, "tcp:10.90.0.1:8443", false, "the control plane"),
+            (build, "tcp:10.90.0.3:22", false, "another node"),
+            (build, "tcp:10.96.7.1:9480", false, "the router's own state"),
+        ],
+    );
+    wrong.extend(expect(&lab, DATA, &[("10.96.7.20", "tcp:10.96.7.21:8080", false, "a build from an app")]));
+    wrong.extend(expect(&lab, PEER, &[("10.90.0.3", "tcp:10.96.7.21:8080", false, "a build from another node")]));
+    assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy));
 }

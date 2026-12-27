@@ -40,7 +40,7 @@ use tokio::sync::{
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::build::{self, BuildFailure, BuildReport, BuildSpec};
+use super::build::{self, ArtifactSink, BuildFailure, BuildPhase, BuildReport, BuildSpec};
 use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
 use super::crawl::{self, Crawl};
 use super::cron::minute_of;
@@ -54,13 +54,14 @@ use super::{AppDesired, AppOp, AppView, OpResult, Phase, Uses, files};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::{Flows, NetworkDriver, conntrack};
+use crate::protocol::ApiError;
 use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunState as RunOutcome};
 use crate::reconciler::support;
 use crate::runtime::{
     BindMount, BuilderProfile, CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError,
     TaskStatus, VolumeMount, WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
-use crate::secret::redact;
+use crate::secret::{Secret, redact};
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver};
 use crate::validate::{DEFAULT_START_TIMEOUT_S, HealthCheck, RunState, Sandbox};
@@ -84,6 +85,8 @@ const INSPECT_RUN: Duration = Duration::from_secs(5);
 const BUILD_POLL: Duration = Duration::from_secs(2);
 const BUILD_DISK_CHECK: Duration = Duration::from_secs(5);
 const BUILD_QUEUE_RETRY: Duration = Duration::from_secs(2);
+/// How long the agent waits before it brings a build's archive again to a control plane that could not take it.
+const ARTIFACTS_BACKOFF: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
 const INSPECT_RUNNING: Duration = Duration::from_secs(60);
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
 /// How often a container looks again whether the one that writes to its volume has ended.
@@ -145,6 +148,8 @@ pub struct AppContext<R, N> {
     pub build_dir: PathBuf,
     /// One permit per `build` instance that runs.
     pub build_slots: Arc<Semaphore>,
+    /// Takes what a build leaves behind, when the build has no address for it.
+    pub artifacts: Arc<dyn ArtifactSink>,
     /// The node's background-work budget: a running build marks it busy
     /// so base backups wait (#38).
     pub budget: crate::budget::Budget,
@@ -211,6 +216,8 @@ struct Persisted {
     runs: Vec<RunReport>,
     /// How the build of this generation ended.
     build: Option<BuildReport>,
+    /// Generation of the build whose archive the control plane has.
+    artifacts_sent: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -304,7 +311,13 @@ struct Actor<R, N> {
     build_verdict: Option<(BuildFailure, String)>,
     /// The builder's last `status.json`.
     build_status: Option<BuildReport>,
+    /// The secret values in the spec that the build was given. The spec changes while it runs: what opened the
+    /// repository is left out, and the password for the registry is a new one each time.
+    build_secrets: Vec<Secret>,
     next_build_poll: Instant,
+    /// When what the build leaves behind is brought to the control plane, if that has not worked yet.
+    next_artifacts: Instant,
+    artifacts_backoff: Backoff,
     next_disk_check: Instant,
     /// The network namespace was set up for the start that follows (see
     /// [`Self::start`]).
@@ -454,7 +467,10 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         build_busy: None,
         build_verdict: None,
         build_status: None,
+        build_secrets: Vec::new(),
         next_build_poll: now,
+        next_artifacts: now,
+        artifacts_backoff: ARTIFACTS_BACKOFF,
         next_disk_check: now,
         netns_fresh: false,
         crawl: Crawl::default(),
@@ -612,8 +628,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.desired.as_ref()?.spec.health.as_ref().filter(|h| h.command.is_some())
     }
 
+    fn build_spec(&self) -> Option<&Arc<BuildSpec>> {
+        self.desired.as_ref()?.spec.app.as_ref()?.build.as_ref()
+    }
+
     fn is_build(&self) -> bool {
-        self.desired.as_ref().is_some_and(|d| d.spec.app.as_ref().is_some_and(|a| a.build.is_some()))
+        self.build_spec().is_some()
     }
 
     fn waiting(&self) -> bool {
@@ -748,6 +768,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             _ if self.persisted.sleeping => self.set(Phase::Sleeping, None),
             _ => self.set(Phase::Pending, None),
         }
+        // What a build has said is reported from the start: to the control plane, one that says nothing has not got
+        // its source yet.
+        self.build_status = self.build_spec().and_then(|b| self.read_build(b)).map(|status| self.reportable(status));
     }
 
     async fn step(&mut self) {
@@ -988,12 +1011,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.fail_setup(format!("cannot prepare the build directories: {e}"));
                 return false;
             }
-            mounts = vec![
-                BindMount { source: spec_dir, destination: build::SPEC_MOUNT.to_owned(), read_only: false },
-                BindMount { source: workspace, destination: build::WORKSPACE_MOUNT.to_owned(), read_only: false },
-            ];
-            user = Some((build::BUILD_UID, build::BUILD_GID));
-            builder = Some(BuilderProfile { cpu_weight: b.cpu_weight });
+            self.build_secrets.clone_from(&b.secrets);
+            mounts.push(BindMount { source: spec_dir, destination: build::SPEC_MOUNT.to_owned(), read_only: false });
+            // The root of its sandbox.
+            user = Some((0, 0));
+            builder = Some(BuilderProfile { cpu_weight: b.cpu_weight, workspace, workspace_bytes: b.disk_bytes });
             pids_limit = b.pids;
         }
         let written = app.container.volumes.iter().filter(|v| !v.read_only).map(|v| v.id.clone()).collect();
@@ -1720,11 +1742,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         if self.phase == Phase::Running {
             if let Some(b) = &app.build {
-                self.watch_build(d, b).await;
+                self.watch_build(b).await;
             }
             if self.inspect_due(INSPECT_RUN)
                 && let Some(code) = self.task_exit().await
             {
+                if let Some(b) = &app.build
+                    && (code == Some(0) || self.read_build(b).is_some_and(|status| status.is_done()))
+                    && !self.artifacts_are_there(b).await
+                {
+                    // It has gone well, but the control plane does not have all of it: looked at again in a moment.
+                    return;
+                }
                 let last = self.record_exit(code).await;
                 tracing::info!(instance = %self.id, exit_code = ?code, "one-off instance ended");
                 self.persisted.oneoff_done = Some(d.generation);
@@ -1783,6 +1812,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.set(Phase::Running, None);
         } else {
             self.persisted.oneoff_started = None;
+            // A build begins with a workspace that nobody has used.
+            if app.build.is_some()
+                && let Err(e) = self.remove_current(Duration::ZERO).await
+            {
+                tracing::warn!(instance = %self.id, error = %e, "cannot remove the container of a build that did not start");
+            }
             self.save().await;
         }
     }
@@ -1795,6 +1830,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.run_deadline = Some(began + secs(b.timeout_s));
         self.next_build_poll = began + BUILD_POLL;
         self.next_disk_check = began + BUILD_DISK_CHECK;
+        self.next_artifacts = began;
+        self.artifacts_backoff.reset();
         self.build_status = None;
         self.build_verdict = None;
         // The I/O controller is not delegated everywhere; memory, processes
@@ -1807,7 +1844,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     /// While a build runs: its wall time, its workspace size, its status.
-    async fn watch_build(&mut self, d: &AppDesired, b: &Arc<BuildSpec>) {
+    async fn watch_build(&mut self, b: &BuildSpec) {
         let Some(c) = self.container.clone() else { return };
         let now = Instant::now();
         if self.build_permit.is_none() {
@@ -1840,7 +1877,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     .ok()
                     .and_then(Result::ok)
                     .unwrap_or(0);
-                if used > b.disk_bytes {
+                // The sandbox itself refuses what does not fit. What it has given up may be on the disk for a moment.
+                if used > b.disk_bytes + b.disk_bytes / 8 {
                     let detail = format!("no space left: the workspace holds more than {} bytes", b.disk_bytes);
                     self.end_build(&c.id, BuildFailure::BuildFailed, detail).await;
                 }
@@ -1848,11 +1886,70 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         if now >= self.next_build_poll {
             self.next_build_poll = now + BUILD_POLL;
-            if let Some(status) = build::read_status(&build::spec_dir(&self.ctx.run_dir, &c.id), b) {
-                self.build_status = Some(status);
+            if let Some(status) = self.read_build(b) {
+                if status.is_done() {
+                    self.artifacts_are_there(b).await;
+                }
+                self.build_status = Some(self.reportable(status));
             }
         }
-        let _ = d;
+    }
+
+    /// What the builder says now.
+    fn read_build(&self, b: &BuildSpec) -> Option<BuildReport> {
+        let container = self.container.as_ref()?;
+        // Under an agent that has not started the build they are those of the spec as it is now. If what opened the
+        // repository is not among them any more, then nobody in the build knows it either.
+        let secrets = if self.build_secrets.is_empty() { &b.secrets } else { &self.build_secrets };
+        build::read_status(&build::spec_dir(&self.ctx.run_dir, &container.id), secrets)
+    }
+
+    /// Whether this agent still has to bring what the build leaves behind.
+    fn owes_artifacts(&self) -> bool {
+        let sent = self.persisted.artifacts_sent == Some(self.persisted.generation);
+        self.build_spec().is_some_and(|b| b.brings_artifacts) && !sent
+    }
+
+    /// A build is `done` once the control plane has all of it: it takes the images then.
+    fn reportable(&self, mut status: BuildReport) -> BuildReport {
+        if status.is_done() && self.owes_artifacts() {
+            status.phase = Some(BuildPhase::Pushing);
+        }
+        status
+    }
+
+    /// Brings what a build that went well has left behind to the control plane. `false`: that has not worked yet. A
+    /// refusal ends the build.
+    async fn artifacts_are_there(&mut self, b: &BuildSpec) -> bool {
+        let Some(c) = self.container.clone().filter(|_| self.owes_artifacts() && self.build_verdict.is_none()) else {
+            return true;
+        };
+        if self.next_artifacts > Instant::now() {
+            return false;
+        }
+        let refused = match build::read_artifacts(&build::spec_dir(&self.ctx.run_dir, &c.id)) {
+            Ok(archive) => match self.ctx.artifacts.put(&b.deployment_id, archive).await {
+                Ok(()) => {
+                    self.persisted.artifacts_sent = Some(self.persisted.generation);
+                    self.save().await;
+                    // It may have ended while it waited for this.
+                    self.check_task = true;
+                    return true;
+                }
+                Err(e @ ApiError::Http { .. }) if !e.may_change() && !e.needs_renewal() => {
+                    format!("the control plane did not take what the build left behind: {e}")
+                }
+                Err(e) => {
+                    let wait = self.artifacts_backoff.next_delay().max(e.retry_after().unwrap_or_default());
+                    tracing::warn!(instance = %self.id, error = %e, retry_s = wait.as_secs(), "cannot bring what the build left behind");
+                    self.next_artifacts = Instant::now() + wait;
+                    return false;
+                }
+            },
+            Err(e) => format!("what the build left behind cannot be read: {e}"),
+        };
+        self.end_build(&c.id, BuildFailure::BuildFailed, refused).await;
+        true
     }
 
     /// Ends a build that broke a limit: every process of it is killed.
@@ -1878,18 +1975,21 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         last: Option<LastExit>,
         code: Option<u32>,
     ) -> Option<String> {
-        let status = self
-            .container
-            .as_ref()
-            .and_then(|c| build::read_status(&build::spec_dir(&self.ctx.run_dir, &c.id), b))
-            .or_else(|| self.build_status.take());
-        let verdict = if last == Some(LastExit::Oom) {
-            let limit = d.spec.resources.memory_bytes;
-            Some((BuildFailure::BuildOutOfMemory, format!("the build needed more than its {limit} bytes of memory")))
-        } else {
-            self.build_verdict.take()
+        let status = self.read_build(b).or_else(|| self.build_status.take());
+        let report = match status {
+            // The control plane has all of it. What came after that is the export of the layer cache, which may fail.
+            Some(status) if status.is_done() && !self.owes_artifacts() => status,
+            status => {
+                let verdict = if last == Some(LastExit::Oom) {
+                    let limit = d.spec.resources.memory_bytes;
+                    let detail = format!("the build needed more than its {limit} bytes of memory");
+                    Some((BuildFailure::BuildOutOfMemory, detail))
+                } else {
+                    self.build_verdict.take()
+                };
+                build::conclude(status, verdict, code, &describe_exit(last, code))
+            }
         };
-        let report = build::conclude(status, verdict, code, &describe_exit(last, code));
         let message = report.failure.map(|f| {
             let name = serde_json::to_value(f).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
             match &report.failure_detail {

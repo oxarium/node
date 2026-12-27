@@ -32,20 +32,23 @@
 //! `GET /agent/v1/router/routes` serves to it, each time as a new generation;
 //! its reports are accepted and dropped.
 //!
+//! Builds: `PUT /agent/v1/builds/{deployment_id}/artifacts` takes what a build of the node leaves
+//! behind ([`Handle::artifacts`]), or answers first what a test wants ([`Handle::refuse_artifacts`]).
+//!
 //! Streams of commands: `GET /agent/v1/streams/{id}` is joined to the test that
 //! waits for it ([`Handle::expect_stream`]), which plays the client.
 
 mod logs;
 pub mod pki;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
@@ -196,6 +199,16 @@ struct Inner {
     routes: watch::Sender<Value>,
     /// By the ids of the operations.
     streams: Mutex<HashMap<String, Waiting>>,
+    builds: Mutex<Builds>,
+}
+
+/// What builds have left behind.
+#[derive(Default)]
+struct Builds {
+    /// By the ids of the deployments.
+    artifacts: HashMap<String, Vec<u8>>,
+    /// How the next ones are answered.
+    refusals: VecDeque<StatusCode>,
 }
 
 impl Inner {
@@ -662,6 +675,32 @@ async fn stream(
     (StatusCode::SWITCHING_PROTOCOLS, headers).into_response()
 }
 
+async fn artifacts(
+    State(inner): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Path(deployment_id): Path<String>,
+    headers: HeaderMap,
+    archive: axum::body::Bytes,
+) -> Response {
+    let node = match authenticate(&inner, &peer) {
+        Ok(node) => node,
+        Err(refused) => return refused,
+    };
+    let mut builds = inner.builds.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(refusal) = builds.refusals.pop_front() {
+        return problem(refusal, "refused");
+    }
+    if headers.get(header::CONTENT_TYPE).is_none_or(|kind| kind != "application/zstd") {
+        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+    }
+    let runs = |i: &Value| i["kind"] == "build" && i["spec"]["deployment_id"] == deployment_id.as_str();
+    if !node.instances.iter().any(runs) {
+        return problem(StatusCode::NOT_FOUND, "not_found");
+    }
+    builds.artifacts.insert(deployment_id, archive.into());
+    StatusCode::NO_CONTENT.into_response()
+}
+
 // ---------------------------------------------------------------------------
 // Admin API (plain HTTP; for tests and the dev cluster only)
 
@@ -884,6 +923,16 @@ impl Handle {
         stream
     }
 
+    /// What the build of this deployment has left behind, once its agent has brought it.
+    pub fn artifacts(&self, deployment_id: &str) -> Option<Vec<u8>> {
+        self.inner.builds.lock().unwrap_or_else(|p| p.into_inner()).artifacts.get(deployment_id).cloned()
+    }
+
+    /// The next agents that bring something of a build get these answers, one after the other.
+    pub fn refuse_artifacts(&self, answers: &[StatusCode]) {
+        self.inner.builds.lock().unwrap_or_else(|p| p.into_inner()).refusals.extend(answers);
+    }
+
     pub fn revoke(&self, node_id: &str) -> bool {
         revoke(&self.inner, node_id)
     }
@@ -955,6 +1004,10 @@ fn agent_router(inner: Arc<Inner>) -> Router {
         // Streamed: its own handler bounds what it buffers.
         .route("/agent/v1/logs/tail", post(logs::tail))
         .route("/agent/v1/streams/{id}", get(stream))
+        .route(
+            "/agent/v1/builds/{id}/artifacts",
+            put(artifacts).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .with_state(inner)
 }
 
@@ -1015,6 +1068,7 @@ pub async fn start(options: Options) -> Result<Handle, String> {
         logs: logs::LogState::default(),
         admin_addr: Mutex::new(None),
         routes: watch::channel(Value::Null).0,
+        builds: Mutex::default(),
         streams: Mutex::default(),
     });
     inner.save();
