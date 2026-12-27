@@ -1100,7 +1100,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                         // checkpoints, fsyncs) every retry.
                         let needed = self.backup_needed_while_sleeping();
                         let turn = if needed {
-                            let short = backup_memory_short(crate::metrics::mem_available());
+                            let short = backup_memory_short(self.ctx.pressure.available());
                             self.ctx.budget.try_background(short).map(drop)
                         } else {
                             Ok(())
@@ -1168,7 +1168,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return true;
         }
         let reserve = d.spec.resources.memory_bytes + crate::app::pressure::DEFAULT_RESERVE_BYTES;
-        let short = crate::metrics::mem_available().is_some_and(|a| a < reserve);
+        let short = self.ctx.pressure.available().is_some_and(|a| a < reserve);
         match self.ctx.budget.try_background(short) {
             Ok(permit) => {
                 self.verify_permit = Some(permit);
@@ -2671,7 +2671,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return;
         };
         let runtime = self.ctx.runtime.clone();
-        let budget = self.ctx.budget.clone();
+        let (budget, pressure) = (self.ctx.budget.clone(), self.ctx.pressure.clone());
         let limits = self.ctx.backup_limits;
         let container_id = c.id.clone();
         let secrets = owned_secrets(&d.spec);
@@ -2688,7 +2688,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         let task = tokio::spawn(async move {
             // One background job per node; a scheduled one yields (#38).
-            let short = backup_memory_short(crate::metrics::mem_available());
+            let short = backup_memory_short(pressure.available());
             let _permit = match budget.background(deferrable, short).await {
                 Ok(permit) => permit,
                 Err(why) => {

@@ -145,7 +145,7 @@ fn waited_for_memory(before: &MemoryLook, after: &MemoryLook, span: Duration) ->
 }
 
 /// Whether so many pages, read again soon after the kernel had taken them, are much for this time.
-fn again_and_again(back: u64, span: Duration) -> bool {
+pub(super) fn again_and_again(back: u64, span: Duration) -> bool {
     back > 0 && u128::from(back) * 1000 >= u128::from(MIN_BACK_PER_S) * span.as_millis()
 }
 

@@ -454,7 +454,7 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
         services,
     )
     .map_err(state_err("operation log"))?;
-    let acks = reconciler.acks();
+    let (acks, pressure, alarms) = (reconciler.acks(), reconciler.pressure(), reconciler.alarms());
 
     // Wake API: TLS 1.3 with the node certificate, router client certs only.
     let resolver = Arc::new(NodeCertResolver::new(&cert_pem, key.pem()).map_err(|e| AgentError::State(e.to_string()))?);
@@ -485,13 +485,14 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
 
     let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
+        tokio::spawn(pressure.watch(config.server_reserve_bytes, alarms)),
         tokio::spawn(exec),
         tokio::spawn(poll_loop(shared.clone(), kept, desired_tx, commands.clone(), wg_public)),
         tokio::spawn(report_loop(
             shared.clone(),
             status_rx.clone(),
             network.clone(),
-            config.disk_path.clone(),
+            (config.disk_path.clone(), config.server_reserve_bytes),
             Accepts { runs: acks, commands },
             log_store,
         )),
@@ -662,11 +663,11 @@ async fn report_loop<N: NetworkDriver>(
     shared: Arc<Shared>,
     mut status_rx: watch::Receiver<NodeStatus>,
     network: Arc<N>,
-    disk_path: std::path::PathBuf,
+    (disk_path, server_reserve): (std::path::PathBuf, Option<u64>),
     accepts: Accepts,
     log_chunks: ChunkStore,
 ) {
-    let mut sampler = UsageSampler::new(disk_path);
+    let mut sampler = UsageSampler::new(disk_path.clone());
     let mut interval = DEFAULT_REPORT_INTERVAL;
     let mut backoff = Backoff::control_plane();
     let mut next = Instant::now();
@@ -696,6 +697,7 @@ async fn report_loop<N: NetworkDriver>(
         let report = Report {
             observed_generation: status.observed_generation,
             agent_version: crate::AGENT_VERSION.to_owned(),
+            capacity: crate::metrics::capacity(&disk_path, server_reserve),
             usage: sampler.sample(),
             instances: status.instances,
             operations: status.operations.into_iter().chain(accepts.commands.reports()).collect(),

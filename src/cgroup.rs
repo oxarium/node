@@ -1,8 +1,9 @@
 //! Small cgroup v2 helpers shared by the instance supervisors: the CPU
 //! weight and the start boost of a starting task (and of a restore's
-//! replay), a task's memory guarantee and limit, the OOM-kill counter, the
-//! end of every process of a cgroup, what the kernel does at an OOM, and how
-//! much a task waits for memory, and whether it is for the disk.
+//! replay), a task's memory guarantee and limit, the limit of all of them
+//! together, the OOM-kill counter, the end of every process of a cgroup,
+//! what the kernel does at an OOM, and how much a task waits for memory, and
+//! whether it is for the disk.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -219,6 +220,74 @@ pub fn protect_children(parent: &Path) {
     }
 }
 
+/// The memory that all containers together leave to the server itself: the console and its Postgres, the agent,
+/// containerd, the system and its kernel (fleet-protocol.md "All containers of a server have one limit together").
+pub fn server_reserve(total: u64) -> u64 {
+    ((256 << 20) + total / 8).min(1 << 30)
+}
+
+/// What all containers together may hold on a server with `total` bytes of memory: that less `reserve`. `None` is
+/// [`server_reserve`]; with 0 they have no limit together.
+pub fn all_may_hold(total: u64, reserve: Option<u64>) -> Option<u64> {
+    match reserve.unwrap_or_else(|| server_reserve(total)) {
+        0 => None,
+        // Whatever the settings say, half of the server is for its containers.
+        reserve => Some(total.saturating_sub(reserve).max(total / 2)),
+    }
+}
+
+/// So much is left to all containers together while they hold more than they may.
+const UNTIL_THEY_FIT: u64 = 64 << 20;
+
+/// Gives all containers together a limit. It holds at once, for those too that run already. When it is new on a
+/// server and they hold more than that, nobody ends for it: it is then a little above what they hold, and comes down
+/// with it, with every call. Returns the limit that they have.
+pub fn limit_all(all: &Path, may_hold: Option<u64>) -> std::io::Result<Option<u64>> {
+    std::fs::create_dir_all(all)?;
+    let limit = may_hold.map(|most| {
+        let now: u64 = parse_limit(all).unwrap_or(u64::MAX);
+        let own = memory_look(all).map_or(0, |look| look.own);
+        if now <= most || own < most { most } else { now.min(own + UNTIL_THEY_FIT) }
+    });
+    std::fs::write(all.join("memory.max"), limit.map_or_else(|| "max".to_owned(), |limit| limit.to_string()))?;
+    Ok(limit)
+}
+
+/// `memory.max`. `None` without a limit.
+fn parse_limit(cgroup_dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(cgroup_dir.join("memory.max")).ok()?.trim().parse().ok()
+}
+
+/// All containers together at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommonLook {
+    pub memory: MemoryLook,
+    /// The limit that they have together, when they have one.
+    pub limit: Option<u64>,
+    /// How often one of them had to wait for that limit: at its own it does not count here.
+    pub held_back: u64,
+    /// Microseconds in which at least one of them waited for memory. `None` when the kernel does not count them.
+    pub waited_us: Option<u64>,
+}
+
+impl CommonLook {
+    /// `None` when the cgroup is gone.
+    pub fn at(all: &Path) -> Option<Self> {
+        let read = |name: &str| std::fs::read_to_string(all.join(name)).unwrap_or_default();
+        Some(Self {
+            memory: memory_look(all)?,
+            limit: parse_limit(all),
+            held_back: field(&read("memory.events.local"), "max").unwrap_or(0),
+            waited_us: parse_stall(&read("memory.pressure"), "some "),
+        })
+    }
+
+    /// What the containers can still take for themselves before the kernel ends one. `None`: they have no limit.
+    pub fn left(&self) -> Option<u64> {
+        self.limit.map(|limit| limit.saturating_sub(self.memory.own))
+    }
+}
+
 /// The page cache of a cgroup: `file` less `shmem` of its `memory.stat`
 /// (shared memory is counted in `file` but is no cache the kernel can take
 /// back). `None` when the cgroup is gone.
@@ -237,6 +306,12 @@ fn parse_page_cache(stat: &str) -> u64 {
 pub fn oom_kills(cgroup_dir: &Path) -> Option<u64> {
     let text = std::fs::read_to_string(cgroup_dir.join("memory.events")).ok()?;
     parse_oom_kills(&text)
+}
+
+/// `oom` of the cgroup's `memory.events`: how often its own limit left it no memory. The kernel also ends processes
+/// of a cgroup that is far below its limit, when all containers together are at theirs.
+pub fn own_ooms(cgroup_dir: &Path) -> Option<u64> {
+    field(&std::fs::read_to_string(cgroup_dir.join("memory.events")).ok()?, "oom")
 }
 
 fn parse_oom_kills(events: &str) -> Option<u64> {
@@ -341,13 +416,13 @@ pub fn memory_look(cgroup_dir: &Path) -> Option<MemoryLook> {
         files: parse_page_cache(&stat),
         unwritten: of("file_dirty").saturating_add(of("file_writeback")),
         back: of("workingset_refault_file"),
-        memory_us: read("memory.pressure").as_deref().and_then(parse_full_stall),
+        memory_us: read("memory.pressure").and_then(|pressure| parse_stall(&pressure, "full ")),
     })
 }
 
-/// `total=` of the `full` line of a PSI file.
-fn parse_full_stall(pressure: &str) -> Option<u64> {
-    let line = pressure.lines().find(|l| l.starts_with("full "))?;
+/// `total=` of a line of a PSI file: `some ` or `full `.
+fn parse_stall(pressure: &str, line: &str) -> Option<u64> {
+    let line = pressure.lines().find(|l| l.starts_with(line))?;
     line.split_whitespace().find_map(|w| w.strip_prefix("total=")).and_then(|v| v.parse().ok())
 }
 
@@ -360,6 +435,38 @@ fn field(text: &str, name: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_server_keeps_for_itself_grows_with_it_up_to_a_gibibyte() {
+        let reserve = |mib: u64| server_reserve(mib << 20) >> 20;
+        assert_eq!([968, 1_974, 3_914, 7_940, 64_000].map(reserve), [377, 502, 745, 1_024, 1_024]);
+        let may_hold = |reserve: Option<u64>| all_may_hold(968 << 20, reserve).map(|most| most >> 20);
+        assert_eq!(
+            [None, Some(0), Some(256 << 20), Some(900 << 20)].map(may_hold),
+            [Some(591), None, Some(712), Some(484)]
+        );
+    }
+
+    #[test]
+    fn a_new_limit_comes_down_with_what_the_containers_hold() {
+        const MIB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let write = |file: &str, text: String| {
+            std::fs::write(dir.path().join(file), text).unwrap_or_else(|e| panic!("{e}"));
+        };
+        let limit = |held: u64| {
+            write("memory.current", ((held + 100) * MIB).to_string());
+            write("memory.stat", format!("anon {}\nfile {}\nshmem 0\n", held * MIB, 100 * MIB));
+            limit_all(dir.path(), Some(500 * MIB)).ok().flatten().map(|limit| limit / MIB)
+        };
+        write("memory.max", "max\n".to_owned());
+        // It never goes up again, and stays where it belongs once it is there.
+        assert_eq!([700, 690, 720, 500, 499, 900].map(limit), [764, 754, 754, 564, 500, 500].map(Some));
+        write("memory.max", format!("{}\n", 400 * MIB));
+        assert_eq!(limit(400), Some(500), "the settings give them more now");
+        assert_eq!(limit_all(dir.path(), None).ok(), Some(None));
+        assert_eq!(std::fs::read_to_string(dir.path().join("memory.max")).ok().as_deref(), Some("max"));
+    }
 
     #[test]
     fn the_weight_follows_cpu_millis() {
@@ -523,7 +630,10 @@ mod tests {
             "some avg10=61.50 avg60=15.00 avg300=3.00 total=9000000\nfull avg10=60.00 avg60=14.00 avg300=2.00 total=7000000\n",
         );
         assert_eq!(memory_look(root), Some(MemoryLook { memory_us: Some(7_000_000), ..look }));
-        assert_eq!(parse_full_stall("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n"), None);
+        assert_eq!(
+            ["some ", "full "].map(|line| parse_stall("some avg10=0.00 avg60=0.00 total=5\n", line)),
+            [Some(5), None]
+        );
     }
 
     #[test]
