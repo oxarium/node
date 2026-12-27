@@ -401,7 +401,7 @@ async fn measure_what_projects_need() {
             );
             println!("steps of {name}, {what}, {size} MiB\n{}", steps.join("\n"));
             let lines = node.cp.log_lines(&id("aaaa", n)).unwrap_or_default();
-            let said = lines.iter().filter_map(|line| line["line"].as_str()).find(|line| line.contains(" processors, "));
+            let said = lines.iter().filter_map(|line| line["line"].as_str()).find(|line| line.contains(" MiB of memory for this build"));
             println!("  {}", said.unwrap_or_default());
             let good = report["failure"].is_null();
             if !good && !refused {

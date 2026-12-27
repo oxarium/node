@@ -42,6 +42,7 @@ if [ "$name" != "$base" ] && [ -f "$made/$base/package.json" ]; then
 fi
 case $name in
   *--w1) seen+=(NG_BUILD_MAX_WORKERS=1 NODE_OPTIONS=--max-old-space-size=384) ;;
+  *--h[0-9]*) seen+=(NODE_OPTIONS=--max-old-space-size=${name##*--h}) ;;
   *--nc4) printf '\nnetworkConcurrency: 4\n' >> "$made/$name/pnpm-workspace.yaml" ;;
   *--age0) printf '\nminimumReleaseAge: 0\n' >> "$made/$name/pnpm-workspace.yaml" ;;
   *--both) printf '\nnetworkConcurrency: 4\nminimumReleaseAge: 0\n' >> "$made/$name/pnpm-workspace.yaml" ;;
