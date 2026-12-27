@@ -124,12 +124,13 @@ for runtime in runc runsc; do
   for _ in $(seq 200); do ask -o /dev/null "http://$ip:$port$path" 2>/dev/null && break; sleep 0.1; done
 done
 head -c 500 out/first | tr -d '\0'; echo
-# More of its addresses: "<path> <status>[ <words in it>]"
+# More of its addresses: "<path> <status>[ <words in it, or in its headers>]". With POST: before the path, a form of its own.
 bad=0
 for line in "${also[@]}"; do
   read -r where want words <<< "$line"
-  got=$(ask -o out/more -w '%{http_code}' "http://$ip:$port$where")
-  if [ "$got" = "$want" ] && { [ -z "$words" ] || grep -qF -- "$words" out/more; }; then echo "ok   $where $got"; else echo "BAD  $where $got, expected $line"; head -c 400 out/more; echo; bad=1; fi
+  form=(); [ "${where#POST:}" = "$where" ] || form=(-H 'Origin: https://app.example.com' --data name=Ada)
+  got=$(ask "${form[@]}" -D out/heads -o out/more -w '%{http_code}' "http://$ip:$port${where#POST:}")
+  if [ "$got" = "$want" ] && { [ -z "$words" ] || grep -qiF -- "$words" out/heads out/more; }; then echo "ok   $where $got"; else echo "BAD  $where $got, expected $line"; head -c 400 out/more; echo; cat out/heads; bad=1; fi
 done
 # What it keeps lies on its disk, and nothing of that beside its code.
 if [ -n "$folder" ] && docker diff web-runc | grep -E '^A .*\.(db3?|sqlite3?)$'; then echo "BAD  that lies beside its disk, and is gone with the next version"; bad=1; fi

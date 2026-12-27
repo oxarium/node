@@ -2,6 +2,7 @@ adonis
 angular
 angular-ssr
 astro-node
+astro-old
 astro
 astro-vercel
 astro-vercel-files
@@ -45,6 +46,9 @@ next-drizzle
 next-pnpm
 next-prisma
 next
+next-addresses
+next-own-address
+next-old
 npx-server
 nuxt-drizzle
 nuxt

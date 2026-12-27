@@ -192,6 +192,44 @@ SCRIPT
 # Another value with every change of them: the cache does not look into a secret.
 ARG BUILD_ENV_MARK=""
 RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env build-project
+# Under which address somebody came, the router says, and nothing else gets here. Next.js takes it from where it listens
+# instead: a redirect of the code, `new URL("/", request.url)`, would lead to https://0.0.0.0:8080. Astro believes no
+# header while the project names no hosts of its own, and refuses each form then.
+COPY <<'SCRIPT' /usr/local/lib/hear-the-router.cjs
+"use strict";
+const { execFileSync } = require("node:child_process");
+const { existsSync, readFileSync, writeFileSync } = require("node:fs");
+const lines = (command, ...asked) => {
+  let said;
+  try { said = execFileSync(command, asked, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch (error) { said = error.stdout ?? ""; }
+  return said.split("\n").filter(Boolean);
+};
+
+const NEXT = [
+  ["next-server.js", /\$\{this\.fetchHostname\}:\$\{this\.port\}(?=\$\{req\.url\})/, "req"],
+  ["next-server.js", /\$\{this\.fetchHostname \|\| (['"])localhost\1\}:\$\{this\.port\}(?=\$\{locale)/, "params.request"],
+  ["lib/router-utils/resolve-routes.js", /\$\{\(0, _formathostname\.formatHostname\)\(opts\.hostname \|\| (['"])localhost\1\)\}:\$\{opts\.port\}(?=\$\{req\.url\})/, "req"],
+];
+const servers = ["node_modules", "/app/node_modules"].map((folder) => `${folder}/next/dist/server`);
+for (const file of lines("find", ".next/standalone", "-path", "*/next/dist/server/next-server.js")) servers.push(file.slice(0, -"/next-server.js".length));
+for (const server of new Set(servers)) {
+  const texts = {};
+  // All three or none: Next compares what they make.
+  const all = existsSync(server) && NEXT.every(([file, listens, request]) => {
+    if (!existsSync(`${server}/${file}`)) return false;
+    const text = texts[file] ?? readFileSync(`${server}/${file}`, "utf8");
+    texts[file] = text.replace(listens, (where) => `\${${request}.headers.host || \`${where}\`}`);
+    return texts[file] !== text;
+  });
+  if (all) for (const [file, text] of Object.entries(texts)) writeFileSync(`${server}/${file}`, text);
+}
+
+if (["node_modules", "/app/node_modules"].some((folder) => existsSync(`${folder}/astro`))) {
+  const none = '"allowedDomains":[]';
+  for (const file of lines("grep", "-rlF", none, "dist")) writeFileSync(file, readFileSync(file, "utf8").replaceAll(none, '"allowedDomains":[{}]'));
+}
+SCRIPT
+RUN node /usr/local/lib/hear-the-router.cjs
 
 # Without what is only for development.
 FROM build AS pruned

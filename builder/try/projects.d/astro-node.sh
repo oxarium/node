@@ -5,4 +5,8 @@ export const prerender = false;
 ---
 <p>greeting {process.env.GREETING} {Astro.url.protocol}</p>
 P
-text="Astro" also=("/now 200 greeting hi" "/nothing 404")
+put src/pages/say.ts <<'P'
+export const prerender = false;
+export async function POST({ request, url }) { return new Response(`${(await request.formData()).get("name")} at ${url.origin}`); }
+P
+text="Astro" also=("/now 200 greeting hi https:" "POST:/say 200 Ada at https://app.example.com" "/nothing 404")
