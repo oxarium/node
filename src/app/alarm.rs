@@ -54,12 +54,13 @@ impl Alarms {
         Self(Some(shared))
     }
 
-    /// Notifies `wake` once, the next time that the kernel holds the memory of this cgroup back.
-    pub fn set(&self, cgroup_dir: &Path, wake: &Arc<Notify>) -> Option<Alarm> {
+    /// Notifies `wake` once, the next time that the kernel holds the memory of a cgroup back: `events` is its
+    /// `memory.events`, or `memory.events.local` for its own limit alone.
+    pub fn set(&self, events: &Path, wake: &Arc<Notify>) -> Option<Alarm> {
         let shared = self.0.clone()?;
         let mut waiting = shared.waiting();
         let once = AddWatchFlags::IN_MODIFY | AddWatchFlags::IN_ONESHOT;
-        let watch = shared.changes.add(&cgroup_dir.join("memory.events"), once).ok()?;
+        let watch = shared.changes.add(events, once).ok()?;
         waiting.insert(watch, wake.clone());
         drop(waiting);
         Some(Alarm { shared, watch })
@@ -90,17 +91,17 @@ mod tests {
     #[tokio::test]
     async fn an_alarm_tells_once_and_only_while_it_is_set() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let events = dir.path().join("memory.events");
         let held = |times: u32| {
-            std::fs::write(dir.path().join("memory.events"), format!("low 0\nhigh {times}\nmax 0\n"))
-                .unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(&events, format!("low 0\nhigh {times}\nmax 0\n")).unwrap_or_else(|e| panic!("{e}"));
         };
         let alarms = Alarms::start();
         let wake = Arc::new(Notify::new());
         let told = async || tokio::time::timeout(Duration::from_millis(300), wake.notified()).await.is_ok();
-        assert!(alarms.set(dir.path(), &wake).is_none(), "a cgroup that is gone");
+        assert!(alarms.set(&events, &wake).is_none(), "a cgroup that is gone");
 
         held(0);
-        let alarm = alarms.set(dir.path(), &wake);
+        let alarm = alarms.set(&events, &wake);
         assert!(alarm.is_some() && !told().await);
         held(1);
         assert!(told().await);
@@ -108,11 +109,11 @@ mod tests {
         assert!(!told().await, "once");
         drop(alarm);
 
-        let alarm = alarms.set(dir.path(), &wake);
+        let alarm = alarms.set(&events, &wake);
         held(3);
         assert!(told().await, "and again when it is set again");
         drop(alarm);
-        drop(alarms.set(dir.path(), &wake));
+        drop(alarms.set(&events, &wake));
         held(4);
         assert!(!told().await, "nobody waits for it any more");
         assert!(alarms.0.is_some_and(|shared| shared.waiting().is_empty()));

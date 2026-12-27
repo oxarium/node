@@ -14,6 +14,9 @@ pub struct Capacity {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     pub disk_bytes: u64,
+    /// What all containers together may hold. `None`: they have no limit together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_memory_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -533,6 +536,8 @@ pub enum PrefetchState {
 pub struct Report {
     pub observed_generation: u64,
     pub agent_version: String,
+    /// In every report: a server gets more memory, and an agent another rule for what it keeps for itself.
+    pub capacity: Capacity,
     pub usage: Usage,
     pub instances: Vec<InstanceReport>,
     pub operations: Vec<OperationReport>,

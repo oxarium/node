@@ -3,14 +3,21 @@
 //! limit is above its guarantee fills its page cache; another workload that then asks for
 //! memory gets it, and nobody is OOM-killed.
 //!
+//! And all containers have one limit together ("All containers of a server have one limit
+//! together"): the kernel ends an app for it, not a database, and it holds for those that run.
+//!
 //! Needs root and a writable cgroup v2 hierarchy, so it is ignored by default; CI runs it
 //! as root (`.github/workflows/ci.yml`, "Memory on a real cgroup").
 
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
-use oxarium_node::cgroup::{oom_kills, page_cache_bytes, protect_children, set_memory};
+use oxarium_node::cgroup::{
+    CommonLook, kill_all, limit_all, memory_look, oom_kills, own_ooms, page_cache_bytes, processes, protect_children,
+    set_memory,
+};
 
 const MIB: u64 = 1 << 20;
 
@@ -108,4 +115,90 @@ fn a_full_page_cache_gives_way_and_nobody_is_killed() {
     }
     protect_children(&root);
     assert_eq!(read_u64(&root.join("memory.low")), 0);
+}
+
+/// Runs a script inside the cgroup `dir` with this `oom_score_adj`.
+fn start_in(dir: &Path, score: i32, script: &str) -> Child {
+    let begin = format!("echo $$ > \"$1/cgroup.procs\" && echo {score} > /proc/$$/oom_score_adj && {script}");
+    ok(Command::new("/bin/sh").arg("-c").arg(begin).arg("sh").arg(dir).spawn(), script)
+}
+
+/// What a container keeps itself.
+fn own(dir: &Path) -> Option<u64> {
+    memory_look(dir).map(|look| look.own)
+}
+
+/// What is left to all of them below their limit.
+fn left(all: &Path) -> Option<u64> {
+    CommonLook::at(all).and_then(|look| look.left())
+}
+
+/// A program that takes this much memory and keeps it: `tail` waits for the last line of what has none.
+fn holds(mib: u32) -> String {
+    format!("{{ head -c {mib}M /dev/zero; sleep 100; }} | tail > /dev/null")
+}
+
+fn until(what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "needs root and cgroup v2: CI runs it as root"]
+fn an_app_ends_for_the_limit_of_all_containers_together_and_a_database_stays() {
+    let root = PathBuf::from(format!("/sys/fs/cgroup/oxarium-ceiling-test-{}", std::process::id()));
+    let (db, app) = (root.join("db"), root.join("app"));
+    // The first start of the agent on a server: there is nothing yet.
+    assert_eq!(limit_all(&root, None).ok(), Some(None));
+    let _tree = Tree { root: root.clone(), children: vec![db.clone(), app.clone()] };
+    ok(std::fs::write(root.join("cgroup.subtree_control"), "+memory"), "enable the memory controller");
+    for child in [&db, &app] {
+        ok(std::fs::create_dir(child), "a container's cgroup");
+        let _ = std::fs::write(child.join("memory.swap.max"), "0");
+        // Its own limit is above that of all together.
+        ok(std::fs::write(child.join("memory.max"), (1024 * MIB).to_string()), "its limit");
+    }
+    let mut running = vec![start_in(&db, 200, &holds(100))];
+    until("the database holds its memory", || own(&db) >= Some(100 * MIB));
+    assert_eq!(left(&root), None);
+
+    // An agent that knows the limit starts while the database runs: that goes on.
+    assert_eq!(limit_all(&root, Some(512 * MIB)).ok(), Some(Some(512 * MIB)));
+    let left = left(&root).unwrap_or_default() / MIB;
+    assert!((380..=412).contains(&left), "{left} MiB are left of 512");
+
+    // An app that takes all it can get.
+    let mut greedy = start_in(&app, 500, "exec tail /dev/zero");
+    let ended = ok(greedy.wait(), "the app");
+    assert!(!ended.success(), "{ended}");
+    assert_eq!((oom_kills(&app), own_ooms(&app)), (Some(1), Some(0)), "not for its own limit");
+    assert_eq!(oom_kills(&db), Some(0));
+
+    // A server that is upgraded, whose containers hold more than the new limit: nobody ends for it.
+    assert_eq!(limit_all(&root, None).ok(), Some(None));
+    running.push(start_in(&app, 500, &holds(300)));
+    until("the app holds its memory", || own(&app) >= Some(300 * MIB) || oom_kills(&app) != Some(1));
+    let limit = || ok(limit_all(&root, Some(300 * MIB)), "the limit").unwrap_or_default() / MIB;
+    let began = Instant::now();
+    let above = limit();
+    println!("they hold {:?}, and their limit is {above} MiB after {} ms", own(&root), began.elapsed().as_millis());
+    assert!((460..500).contains(&above), "{above} MiB");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((oom_kills(&app), oom_kills(&db)), (Some(1), Some(0)), "both go on");
+    assert!(own(&app) >= Some(300 * MIB) && own(&db) >= Some(100 * MIB));
+    // The app ends, and the limit is where it belongs.
+    ok(kill_all(&app), "the end of the app");
+    until("the app is gone", || processes(&app).is_empty() && limit() == 300);
+    assert_eq!(oom_kills(&db), Some(0));
+
+    for child in [&db, &app] {
+        ok(kill_all(child), "the end of the test");
+    }
+    for mut one in running {
+        let _ = one.wait();
+    }
+    until("they are gone", || [&db, &app].iter().all(|child| processes(child).is_empty()));
 }
