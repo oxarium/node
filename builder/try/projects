@@ -95,3 +95,4 @@ sqlite-next-file
 sqlite-php
 sqlite-prisma
 sqlite-rust
+sqlite-typed

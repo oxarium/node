@@ -623,13 +623,28 @@ fn prisma_schema(checkout: &Checkout, dir: &Path) -> Option<String> {
     })
 }
 
+/// What brings the tables of a schema of Prisma up to date. Without migrations they follow the schema, and what would
+/// lose data is refused.
+fn updates_tables(checkout: &Checkout, dir: &Path) -> &'static str {
+    let has_migrations = checkout.has_file(dir, "prisma/migrations/migration_lock.toml")
+        || !checkout.files(dir, "migration.sql", 1).is_empty();
+    if has_migrations { "prisma migrate deploy" } else { "prisma db push" }
+}
+
 /// Prisma writes the code of its client, often to a folder that is not in the repository. Its older versions do
 /// it when they are installed, the others only when they are told: `None`, when a script does.
-pub fn writes_a_client(checkout: &Checkout, dir: &Path, package: &Package) -> Option<&'static str> {
+pub fn writes_a_client(checkout: &Checkout, dir: &Path, package: &Package) -> Option<String> {
     let schema = prisma_schema(checkout, dir).filter(|_| package.has("prisma"))?;
     let late = package.major("prisma").is_some_and(|major| major >= 7) || schema.contains("output");
-    let told = package.says(&["install", "postinstall", "prepare", "prebuild", "build"], "prisma generate");
-    (late && !told).then_some("prisma generate")
+    let told = |command| package.says(&["install", "postinstall", "prepare", "prebuild", "build"], command);
+    // Queries of its own in `prisma/sql` are compared with the tables. Those of a file can be made for that, in one
+    // that does not stay.
+    let compares = !checkout.files(&dir.join("prisma/sql"), ".sql", 1).is_empty() && !told("prisma generate --sql");
+    let elsewhere = schema.contains("env(") || package.major("prisma").is_some_and(|major| major >= 7);
+    if compares && elsewhere && prisma_provider(&schema) == Some("sqlite") {
+        return Some(format!("{} && prisma generate --sql", updates_tables(checkout, dir)));
+    }
+    (late && !told("prisma generate")).then(|| "prisma generate".to_owned())
 }
 
 /// `provider = "postgresql"` behind `datasource`.
@@ -685,13 +700,10 @@ fn of_a_package(
                 let folder = if checkout.has_file(dir, "schema.prisma") { "" } else { "prisma" };
                 known.disk = Some(disk::of_prisma(&schema, folder, &config.unwrap_or_default()));
             }
-            if in_a_file || matches!(prisma_provider(&schema), Some("postgresql" | "postgres")) {
-                known.database = !in_a_file;
-                let has_migrations = checkout.has_file(dir, "prisma/migrations/migration_lock.toml")
-                    || !checkout.files(dir, "migration.sql", 1).is_empty();
-                // Without migrations the tables follow the schema, and what would lose data is refused.
-                let command = if has_migrations { "prisma migrate deploy" } else { "prisma db push" };
-                known.release = (!own("prisma migrate") && !own("prisma db push")).then(|| command.to_owned());
+            if in_a_file || matches!(prisma_provider(&schema), Some("postgresql" | "postgres" | "mysql")) {
+                known.database = !in_a_file && prisma_provider(&schema) != Some("mysql");
+                known.release = (!own("prisma migrate") && !own("prisma db push"))
+                    .then(|| updates_tables(checkout, dir).to_owned());
             }
         } else if whole.is_some() && known.speaks.is_empty() {
             known.speaks.push("postgres");
