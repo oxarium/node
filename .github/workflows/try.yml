@@ -1,0 +1,53 @@
+# Only on branches for trying things out: the lints and the tests of the part that is being written, side by
+# side, and how long an app stands still with it and without it, on the same machine.
+name: try
+on:
+  push:
+    branches: ["try/**"]
+permissions:
+  contents: read
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  part:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clippy
+            run: cargo fmt --all --check; cargo clippy --locked -p oxarium-node --all-targets -- -D warnings
+          - name: tests
+            run: |
+              cargo test --locked --lib disks
+              cargo test --locked --test disks_program -- --nocapture
+              cargo test --locked --test disks -- --nocapture
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E'
+              cargo test --locked --test disks -- --include-ignored --test-threads=1 --nocapture whatever_is_on_a_disk stored_backups two_hundred
+          - name: speed
+            run: |
+              export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_TARGET_DIR="$PWD/target"
+              git worktree add -q ../before "$(git rev-parse HEAD^)"
+              build() { (cd "$1" && cargo test --locked --release --test disks --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null and .target.name == "disks") | .executable' | tail -1); }
+              before=$(build ../before); new=$(build .)
+              ls -l "$before" "$new"
+              lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Core'; df -hT /tmp | tail -1
+              for cpus in 0,1 0-3 0; do for round in 1 2 3; do for which in before new; do
+                echo "== cpus $cpus, round $round, $which"
+                taskset -c "$cpus" "${!which}" --ignored --exact two_hundred_thousand_files --nocapture | grep 'standing still'
+              done; done; done
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy && rustup default 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.name }}
+      - run: ${{ matrix.run }}
+        shell: bash
