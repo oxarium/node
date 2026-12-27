@@ -34,6 +34,9 @@ pub struct Needs {
     /// What its example of a `.env` lists besides.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<Asked>,
+    /// Its database can only be one at Neon: its driver speaks to no other.
+    #[serde(skip)]
+    pub at_neon: bool,
 }
 
 /// Variables, and which part of an address each takes: `host`, `port`, `user`, `password`, `name`, `url`,
@@ -58,6 +61,13 @@ impl Needs {
         }
         if self.database.is_some() {
             said.push("it works with PostgreSQL".to_owned());
+        }
+        if self.at_neon {
+            said.push(
+                "its driver speaks to databases at Neon only, so the address has to come from there; with the package pg \
+                 it works with a database of this server"
+                    .to_owned(),
+            );
         }
         for (addon, names) in &self.addons {
             let names: Vec<&str> = names.keys().map(String::as_str).collect();
@@ -496,6 +506,14 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
     // A name for the password alone leads nowhere.
     kinds.retain(|_, names| names.values().any(|part| matches!(part.as_str(), "host" | "url")));
     let in_a_file = kinds.remove("sqlite").is_some();
+    if known.at_neon {
+        // One of here would not answer it: whoever has one there says where it is.
+        let names = kinds.remove("postgres").unwrap_or_default();
+        let new = names.into_iter().filter(|(name, part)| part == "url" && named(name).is_none());
+        let new: Vec<(String, String)> = new.map(|(name, _)| (name, String::new())).collect();
+        listed.extend(new);
+        needs.at_neon = true;
+    }
     needs.database = kinds.remove("postgres").or_else(|| known.database.then(Names::new));
     if let Some(names) = &mut needs.database {
         // Every environment with a database has this one.
@@ -544,6 +562,8 @@ pub struct Known {
     pub database: bool,
     /// What it has drivers for: then the address that it reads is one of these.
     pub speaks: Vec<&'static str>,
+    /// The only one that it has for PostgreSQL speaks to Neon's servers, in a way of their own.
+    pub at_neon: bool,
     pub release: Option<String>,
     /// Where its data lies, when it lies in a file.
     pub disk: Option<Disk>,
@@ -647,8 +667,14 @@ fn of_a_package(
         ("mongodb", &["mongoose", "mongodb", "@payloadcms/db-mongodb", "@mikro-orm/mongodb"]),
         ("redis", &["ioredis", "redis", "bullmq", "bull", "connect-redis", "@keyv/redis"]),
     ];
+    // Over HTTPS, and to nobody else.
+    const OF_NEON: [&str; 3] = ["@neondatabase/serverless", "@vercel/postgres", "@prisma/adapter-neon"];
     let mut known = Known { speaks: speaks(&DRIVERS, |name| package.has(name)), ..Known::default() };
     let own = |command: &str| start.is_some_and(|start| start.contains(command));
+    known.at_neon = OF_NEON.iter().any(|name| package.has(name))
+        && !DRIVERS[0].1.iter().any(|name| !OF_NEON.contains(name) && package.has(name))
+        // Prisma speaks to every PostgreSQL, unless it is told to take that way.
+        && (!package.has("@prisma/client") || package.has("@prisma/adapter-neon"));
 
     if package.has("prisma") || package.has("@prisma/client") {
         // In a workspace the schema often lies in a package of its own: that one brings its tables up to date.
