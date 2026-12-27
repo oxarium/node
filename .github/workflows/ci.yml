@@ -51,7 +51,7 @@ jobs:
           shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh
           dist/selfhost/test-storage-root.sh dist/selfhost/test-own-storage.sh dist/selfhost/test-upgrade.sh
           dist/selfhost/test-platform-backup.sh dist/selfhost/test-memory.sh dist/selfhost/test-sign-in.sh
-          dev/ci-gvisor-runtime.sh
+          dev/ci-gvisor-runtime.sh dev/as-the-agent.sh
       - name: The storage's root secret follows backend.env
         run: sudo dist/selfhost/test-storage-root.sh
       - name: Which servers keep their backups themselves
@@ -183,6 +183,15 @@ jobs:
           OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
           OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
         run: cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture
+      # Its unit leaves the agent fewer rights than root has, and the runsc that it starts too.
+      - name: gVisor tests with the agent's rights
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/dev/as-the-agent.sh
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+        run: >-
+          cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture --exact
+          a_health_command_is_the_same_with_and_without_containerd what_ends_at_once_says_its_own_exit_code
       # The agent runs its own program in containers that have no library.
       - name: The agent as servers have it
         run: |
