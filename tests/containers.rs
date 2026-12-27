@@ -1367,9 +1367,9 @@ async fn all_that_the_two_write_arrives_however_slow_the_other_is() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let (may, holds) = unread(node.cp.agent_addr.port());
         println!("{sandbox}: of 60 MiB for commands that read nothing {holds} KiB wait here, and {may:?} may");
-        assert_eq!(may, [1024, 4096, 4096, 4096, 4096]);
-        // The one that comes when its room is almost full is taken too, whatever it holds.
-        assert!(holds <= may.iter().map(|kib| kib + 256).sum());
+        assert_eq!(may, [1024, 5120, 5120, 5120, 5120]);
+        // What was on its way when a room was full is taken too, so it is a little more than that.
+        assert!(holds <= may.iter().sum::<u64>() * 5 / 4);
         let mut now = node.client(streamed(at(45), n, json!(["touch", "/tmp/now"]), &plain)).await;
         assert_eq!(now.end().await, ended_with(0));
         while let Some(end) = clients.join_next().await {

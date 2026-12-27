@@ -64,9 +64,11 @@ const STREAM_UNSENT: u32 = 128 * 1024;
 /// So much may wait there to be read, by a command that reads nothing; the kernel makes it twice as
 /// much. By itself it goes up to 6 MiB for each stream, or 32 with Linux 7.0. With less than this a
 /// line of 30 ms is slower than it was.
-const STREAM_UNREAD: usize = 2 * 1024 * 1024;
-/// As many streams have that at a time, and the others a quarter.
+const STREAM_UNREAD: usize = 2560 * 1024;
+/// As many streams have that at a time.
 static WIDE: Semaphore = Semaphore::const_new(4);
+/// And this the others.
+const STREAM_UNREAD_LESS: usize = 512 * 1024;
 /// A host may have several addresses. The next one is tried so long after the one before.
 const NEXT_ADDRESS: Duration = Duration::from_millis(300);
 
@@ -422,7 +424,7 @@ async fn answer(response: Response<Incoming>, limit: usize) -> Result<(StatusCod
 /// How much a new stream may leave unread, and its place if it is a wide one.
 fn unread() -> (usize, Option<SemaphorePermit<'static>>) {
     let wide = WIDE.try_acquire().ok();
-    (if wide.is_some() { STREAM_UNREAD } else { STREAM_UNREAD / 4 }, wide)
+    (if wide.is_some() { STREAM_UNREAD } else { STREAM_UNREAD_LESS }, wide)
 }
 
 /// A connection for a stream, to the first address of the host that answers.
@@ -541,10 +543,10 @@ mod tests {
     async fn a_few_streams_may_leave_more_unread_than_the_others() {
         let mut streams: Vec<_> = std::iter::repeat_with(unread).take(6).collect();
         let may = |streams: &[(usize, _)]| streams.iter().map(|(bytes, _)| bytes >> 10).collect::<Vec<_>>();
-        assert_eq!(may(&streams), [2048, 2048, 2048, 2048, 512, 512]);
+        assert_eq!(may(&streams), [2560, 2560, 2560, 2560, 512, 512]);
         streams.remove(1);
         streams.push(unread());
-        assert_eq!(may(&streams), [2048, 2048, 2048, 512, 512, 2048]);
+        assert_eq!(may(&streams), [2560, 2560, 2560, 512, 512, 2560]);
 
         let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
         let port = ok(listener.local_addr()).port();
