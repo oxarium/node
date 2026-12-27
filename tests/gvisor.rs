@@ -26,6 +26,8 @@
 //! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), with the versions
 //! the installer pins.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -530,6 +532,330 @@ async fn a_command_that_is_not_there_is_told_at_once() {
     assert!(why.contains("no such file or directory"), "{why}");
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(left.is_none(), "{left:?}");
+}
+
+const DOES: &str = r##"
+import os, time
+mib, at, how = int(os.environ["MIB"]), os.environ["AT"], os.environ["HOW"]
+part = os.urandom(1 << 20)
+began = time.time()
+if how == "leak":
+    kept = []
+    while True:
+        kept.append(bytearray(part))
+if how == "reads":
+    for n in range(3):
+        with open(at + "/large", "rb", buffering=0) as f:
+            while f.read(1 << 20):
+                pass
+else:
+    with open(at + "/large", "wb", buffering=0) as f:
+        for n in range(mib):
+            f.write(part)
+with open("/said/said", "w") as f:
+    f.write(f"{mib * (3 if how == 'reads' else 1) / (time.time() - began):.0f}")
+"##;
+
+/// What it does and where, its limit, how much it writes (MiB), what lies between `memory.high` and `memory.max` (a
+/// part of the limit; below zero: above the limit), and whether somebody reads the statistics of its memory meanwhile.
+const CASES: [(&str, u64, u64, i64, bool); 20] = [
+    ("tmp", 192, 500, 0, false),
+    ("volume", 192, 500, 0, false),
+    ("tmp", 192, 500, -16, false),
+    ("runc-volume", 192, 500, 0, false),
+    ("tmp", 192, 500, 0, true),
+    ("root", 192, 500, 0, false),
+    ("volume", 192, 500, -16, false),
+    ("leak", 192, 500, 0, false),
+    ("tmp", 192, 500, -32, false),
+    ("runc-root", 192, 500, 0, false),
+    ("tmp", 192, 500, 16, false),
+    ("root", 192, 500, -16, false),
+    ("reads", 192, 500, 0, false),
+    ("runc-volume", 192, 500, -16, false),
+    ("tmp", 64, 300, 0, false),
+    ("tmp", 64, 300, -16, false),
+    ("tmp", 768, 1500, 0, false),
+    ("leak", 192, 500, -16, false),
+    ("reads", 192, 500, -16, false),
+    ("tmp", 768, 1500, -16, false),
+];
+
+fn values(cgroup: &Path, file: &str) -> BTreeMap<String, u64> {
+    let text = std::fs::read_to_string(cgroup.join(file)).unwrap_or_default();
+    let line = |line: &str| {
+        let (name, value) = line.split_once(' ').unwrap_or((file, line));
+        (name.to_owned(), value.trim().parse().unwrap_or_default())
+    };
+    text.lines().map(line).collect()
+}
+
+/// What the kernel does when somebody writes faster than the disk takes it.
+fn trace(on: bool) -> String {
+    let at = Path::new("/sys/kernel/tracing");
+    let said = if on { String::new() } else { std::fs::read_to_string(at.join("trace")).unwrap_or_default() };
+    if on {
+        let _ = std::fs::write(at.join("trace"), "");
+    }
+    for event in ["balance_dirty_pages", "global_dirty_state", "writeback_written"] {
+        let file = at.join("events/writeback").join(event).join("enable");
+        if let Err(e) = std::fs::write(&file, if on { "1" } else { "0" }) {
+            println!("trace: {}: {e}", file.display());
+        }
+    }
+    said
+}
+
+fn show_trace(said: &str) {
+    for event in ["balance_dirty_pages:", "global_dirty_state:", "writeback_written:"] {
+        let lines: Vec<&str> = said.lines().filter(|line| line.contains(event)).collect();
+        println!("trace: {} of {event}", lines.len());
+        let step = (lines.len() / 40).max(1);
+        for line in lines.iter().step_by(step) {
+            println!("trace: {line}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_when_the_kernel_ends_an_app_that_writes() {
+    let mut plain = Sandbox::created("fills", &["python3", "-c", DOES], 192 * MIB, Vec::new()).await;
+    ok(plain.runtime.remove(&plain.id, Duration::from_secs(1)).await, "remove");
+    let dir = plain.dir.path().to_path_buf();
+    let mut own = config(&dir, vec![shims()]);
+    own.tmp = Some(Tmp { dir: dir.join("tmp"), bytes: 4096 * MIB });
+    plain.runtime = ok(Containerd::new(own), "containerd");
+    plain.request.user = Some((0, 0));
+    for name in ["said", "volume", "reads", "kept"] {
+        ok(std::fs::create_dir(dir.join(name)), "a folder");
+        let mount = BindMount { source: dir.join(name), destination: format!("/{name}").into(), read_only: false };
+        plain.request.mounts.push(mount);
+    }
+    let read = dir.join("reads/large");
+    let made = Command::new("sh").args(["-c", "head -c 500M /dev/urandom > $0 && sync $0"]).arg(&read).status();
+    assert!(ok(made, "a file to read").success());
+    println!(
+        "does: what | limit | MiB | part | read | ended | MiB/s | s | peak | high, max, oom, oom_kill | waited ms | dirty"
+    );
+    let first: usize = std::env::var("FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    for n in 0..CASES.len() * 5 {
+        let (what, limit, mib, part, reader) = CASES[(first + n) % CASES.len()];
+        let _ = std::fs::remove_file(dir.join("said/said"));
+        let mut request = plain.request.clone();
+        let place = what.strip_prefix("runc-").unwrap_or(what);
+        if what != place {
+            request.spec.sandbox = validate::Sandbox::Runc;
+        }
+        let at = match place {
+            "volume" => "/volume",
+            "reads" => "/reads",
+            "root" => "/var/tmp",
+            _ => "/tmp",
+        };
+        for (name, value) in [("AT", at.to_owned()), ("HOW", place.to_owned()), ("MIB", mib.to_string())] {
+            request.spec.env.insert(name.into(), value);
+        }
+        request.spec.resources.memory_bytes = limit * MIB;
+        if place == "reads" {
+            let _ =
+                Command::new("dd").arg(format!("if={}", read.display())).args(["iflag=nocache", "count=0"]).output();
+        }
+        ok(plain.runtime.create(&request).await, "create");
+        if n < 2 {
+            trace(true);
+        }
+        let began = Instant::now();
+        ok(plain.runtime.start(&plain.id).await, "start");
+        let cgroup = plain.cgroup();
+        let bytes = limit * MIB;
+        let (high, max) = match part {
+            0 => (None, bytes),
+            above if above < 0 => (Some(bytes), bytes + bytes / above.unsigned_abs()),
+            below => (Some(bytes - bytes / below.unsigned_abs()), bytes),
+        };
+        if let Some(high) = high {
+            for (file, value) in [("memory.max", max), ("memory.high", high)] {
+                ok(std::fs::write(cgroup.join(file), value.to_string()), file);
+            }
+        }
+        let (mut events, mut peak, mut dirty, mut waited) = (BTreeMap::new(), 0, 0, 0);
+        let mut linked = false;
+        while plain.running().await && began.elapsed() < Duration::from_secs(120) {
+            if place == "tmp" && !linked && mib <= 500 {
+                // It keeps its place on the disk, so that the next one gets another.
+                let file = dir.join(format!("tmp/{0}/.gvisor.filestore.{0}", plain.id));
+                linked = std::fs::hard_link(file, dir.join(format!("kept/{n}"))).is_ok();
+            }
+            if reader {
+                dirty = dirty.max(*values(&cgroup, "memory.stat").get("file_dirty").unwrap_or(&0));
+            }
+            let now = values(&cgroup, "memory.events");
+            if !now.is_empty() {
+                events = now;
+            }
+            peak = peak.max(*values(&cgroup, "memory.peak").get("memory.peak").unwrap_or(&0));
+            waited = waited.max(memory_stall(&cgroup).and_then(|m| m.full_stall_us).unwrap_or(0));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seconds = began.elapsed().as_secs_f32();
+        if n < 2 {
+            let said = trace(false);
+            show_trace(&said);
+        }
+        let task = ok(plain.runtime.inspect(&plain.id).await, "inspect").and_then(|w| w.task);
+        let ended = match task.map(|task| task.status) {
+            Some(TaskStatus::Stopped { exit_code: 0 }) => "well".to_owned(),
+            Some(TaskStatus::Stopped { exit_code }) => format!("KILLED {exit_code}"),
+            other => format!("{other:?}"),
+        };
+        let said = std::fs::read_to_string(dir.join("said/said")).unwrap_or_else(|_| "-".into());
+        let events = ["high", "max", "oom", "oom_kill"].map(|name| *events.get(name).unwrap_or(&0));
+        println!(
+            "does: {what} | {limit} | {mib} | {part} | {reader} | {ended} | {said} | {seconds:.1} | {} | {events:?} | {} | {}",
+            peak / MIB,
+            waited / 1000,
+            dirty / MIB
+        );
+        ok(plain.runtime.remove(&plain.id, Duration::from_secs(1)).await, "remove");
+        if place == "volume" {
+            let _ = std::fs::rename(dir.join("volume/large"), dir.join(format!("kept/{n}")));
+        }
+    }
+}
+
+const FILES: &str = r##"
+import os, time
+out = []
+def took(name, began):
+    out.append(f"{name} {(time.perf_counter() - began) * 1000:.0f}")
+for size, many in ((1 << 12, 10000), (1 << 26, 1)):
+    kind = "small" if many > 1 else "large"
+    part = os.urandom(min(size, 1 << 20))
+    os.mkdir("/tmp/" + kind)
+    began = time.perf_counter()
+    for n in range(many):
+        with open(f"/tmp/{kind}/{n}", "wb", buffering=0) as f:
+            for _ in range(size // len(part)):
+                f.write(part)
+    took(kind + "-write", began)
+    began = time.perf_counter()
+    for n in range(many):
+        with open(f"/tmp/{kind}/{n}", "rb", buffering=0) as f:
+            while f.read(1 << 20):
+                pass
+    took(kind + "-read", began)
+    began = time.perf_counter()
+    for n in range(many):
+        os.remove(f"/tmp/{kind}/{n}")
+    took(kind + "-remove", began)
+print(" ".join(out))
+"##;
+
+const PAGE: &str = "<?php
+session_start();
+$_SESSION['visits'] = ($_SESSION['visits'] ?? 0) + 1;
+$_SESSION['cart'] = str_repeat('x', 2000);
+echo $_SESSION['visits'];
+";
+
+/// Two hundred visitors, one after the other, each with a session of its own.
+const VISITS: &str = r##"<?php
+function visit($n) {
+    $s = fsockopen('127.0.0.1', 8080);
+    fwrite($s, "GET / HTTP/1.0\r\nHost: app\r\nCookie: PHPSESSID=visitor" . ($n % 200) . "\r\n\r\n");
+    $said = stream_get_contents($s);
+    fclose($s);
+    return (int) substr($said, strpos($said, "\r\n\r\n") + 4);
+}
+for ($i = 0; $i < 100 && !($s = @fsockopen('127.0.0.1', 8080)); $i++) usleep(50000);
+fclose($s);
+for ($n = 0; $n < 600; $n++) visit($n);
+$took = [];
+for ($n = 0; $n < 4000; $n++) {
+    $began = hrtime(true);
+    $count = visit($n);
+    $took[] = (hrtime(true) - $began) / 1000;
+}
+sort($took);
+printf("visits-total %d visits-p50-us %d visits-p95-us %d\n", array_sum($took) / 1000, $took[2000], $took[3800]);
+if ($count != 23) printf("wrong count %d\n", $count);
+"##;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_how_fast_tmp_is() {
+    const PHP: &str = "docker.io/library/php:8.4-cli-alpine";
+    let mut plain = Sandbox::created("speed", &["python3", "-c", FILES], 512 * MIB, Vec::new()).await;
+    ok(plain.runtime.remove(&plain.id, Duration::from_secs(1)).await, "remove");
+    let dir = plain.dir.path().to_path_buf();
+    let app = dir.join("app");
+    ok(std::fs::create_dir(&app), "a folder");
+    for (name, content) in [("index.php", PAGE), ("visits.php", VISITS)] {
+        ok(std::fs::write(app.join(name), content), name);
+    }
+    let shared = Command::new("chmod").args(["-R", "a+rX"]).arg(&app).status();
+    assert!(ok(shared, "chmod").success());
+    plain.request.mounts.push(BindMount { source: app, destination: "/app".into(), read_only: true });
+    let mut php = plain.request.clone();
+    php.spec.image = ok(PHP.parse(), "image reference");
+    ok(plain.runtime.pull(&php.spec.image, None).await, "pull");
+    let serves = "php -S 127.0.0.1:8080 -t /app >/dev/null 2>&1 & php /app/visits.php";
+    php.spec.command = Some(["sh", "-c", serves].map(str::to_owned).to_vec());
+    let mut memory = config(&dir, vec![shims()]);
+    memory.tmp = None;
+    let mut disk = memory.clone();
+    disk.tmp = Some(Tmp { dir: dir.join("tmp"), bytes: 4096 * MIB });
+    let runtimes = [("memory", memory), ("disk", disk)].map(|(name, c)| (name, ok(Containerd::new(c), "containerd")));
+    let log = dir.join(format!("logs/{}.stdout.log", plain.id));
+    for round in 0..12 {
+        for turn in 0..2 {
+            let (name, runtime) = &runtimes[(round + turn) % 2];
+            for request in [&plain.request, &php] {
+                let _ = std::fs::remove_file(&log);
+                ok(runtime.create(request).await, "create");
+                ok(runtime.start(&plain.id).await, "start");
+                let over = ok(runtime.wait_stopped(&plain.id, Duration::from_secs(300)).await, "wait");
+                assert!(over, "it has not ended");
+                println!("speed: {round} {name} {}", std::fs::read_to_string(&log).unwrap_or_default().trim());
+                ok(runtime.remove(&plain.id, Duration::from_secs(1)).await, "remove");
+            }
+        }
+    }
+}
+
+const PLACES: &str = r##"
+import os
+mounts = {line.split()[1]: line.split()[:4] for line in open("/proc/mounts")}
+print("mounts:", {at: mounts.get(at) for at in ("/", "/tmp", "/dev/shm", "/run", "/var/run", "/var/tmp")})
+for at in ("/run", "/var/run", "/var/tmp", "/tmp", "/dev/shm"):
+    room = os.statvfs(at)
+    size, link = room.f_blocks * room.f_frsize >> 20, os.path.realpath(at)
+    try:
+        with open(at + "/large", "wb", buffering=0) as f:
+            for n in range(400):
+                f.write(b"x" * (1 << 20))
+        said = "400 MiB"
+    except OSError as e:
+        said = f"{n} MiB and then {e}"
+    print(at, "is", link, "of", size, "MiB and took", said, flush=True)
+    os.remove(at + "/large")
+"##;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn look_at_the_places_that_other_systems_keep_in_memory() {
+    let mut plain = Sandbox::created("places", &["python3", "-c", PLACES], 192 * MIB, Vec::new()).await;
+    plain.request.user = Some((0, 0));
+    let mut said = String::new();
+    for sandbox in [validate::Sandbox::Gvisor, validate::Sandbox::Runc] {
+        ok(plain.runtime.remove(&plain.id, Duration::from_secs(1)).await, "remove");
+        plain.request.spec.sandbox = sandbox;
+        ok(plain.runtime.create(&plain.request).await, "create");
+        let _ = writeln!(said, "{sandbox:?}: {:?}\n{}", plain.run().await, plain.said());
+    }
+    println!("places: {said}");
+    plain.remove().await;
 }
 
 /// What a command sees: its user and directory, its variables, limits and rights, and an input that is at its end.

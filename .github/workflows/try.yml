@@ -1,0 +1,59 @@
+# How apps get along with a /tmp on the disk.
+name: try
+
+on:
+  push:
+    branches: ["try/tmp-on-disk"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  try:
+    name: ${{ matrix.what }}, machine ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { machine: 1, first: 0, what: measure_when_the_kernel_ends_an_app_that_writes }
+          - { machine: 2, first: 0, what: measure_when_the_kernel_ends_an_app_that_writes }
+          - { machine: 3, first: 1, what: measure_when_the_kernel_ends_an_app_that_writes }
+          - { machine: 4, first: 2, what: measure_when_the_kernel_ends_an_app_that_writes }
+          - { machine: 5, first: 0, what: measure_how_fast_tmp_is }
+          - { machine: 6, first: 0, what: measure_how_fast_tmp_is }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: cargo test --locked --test gvisor --no-run
+      - name: containerd and gVisor
+        run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
+      - name: The server
+        run: uname -r; lscpu | grep 'Model name'; free -m; sysctl vm.dirty_ratio vm.dirty_background_ratio; df -hT / | cat; lsblk | cat
+      - name: Measures
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+          FIRST: ${{ matrix.first }}
+        run: cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture --exact ${{ matrix.what }}
+      - name: Other places
+        if: ${{ !cancelled() && matrix.machine >= 5 }}
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+        run: >-
+          cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture --exact
+          look_at_the_places_that_other_systems_keep_in_memory
+      - name: The kernel's log
+        if: ${{ !cancelled() }}
+        run: sudo dmesg | grep -i 'oom\|killed process\|out of memory' | tail -n 60
