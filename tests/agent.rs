@@ -1280,7 +1280,7 @@ async fn app_instances_report_run_prune_and_keep_their_secrets() {
             "source": { "type": "archive", "url": "https://bucket.example.com/src.tar.zst?sig=leaktest-source-url",
                         "sha256": "c".repeat(64) },
             "services": [ { "name": "web", "root": ".", "builder": "auto", "repository": "registry.example.com/p/web" } ],
-            "build_env": { "NEXT_PUBLIC_API_URL": "leaktest-build-env-value" },
+            "build_env": { "SENTRY_AUTH_TOKEN": "leaktest-build-env-value" },
             "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p",
                       "username": "oxa-build", "token": "leaktest-push-token" },
             "cache": true, "static_base": null,

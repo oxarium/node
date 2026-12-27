@@ -1337,7 +1337,8 @@ fn build_spec(extra: Value) -> ContainerSpec {
         "source": { "type": "archive", "url": "https://bucket.example.com/src.tar.zst?sig=5ce1a9d04b77",
                     "sha256": "c".repeat(64) },
         "services": [ { "name": "web", "root": ".", "builder": "auto", "repository": "registry.example.com/p/web" } ],
-        "build_env": { "NEXT_PUBLIC_API_URL": "build-env-value-8821" },
+        "build_env": { "NEXT_PUBLIC_API_URL": "https://api.example.com", "SENTRY_AUTH_TOKEN": "build-env-value-8821" },
+        "build_env_mark": "5f0c2a9b1e7d4c38", "build_env_unseen": ["STRIPE_SECRET_KEY"],
         "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p",
                   "username": "oxa-build", "token": PUSH_TOKEN },
         "cache": true,
@@ -1403,9 +1404,10 @@ async fn a_build_runs_once_with_its_profile_and_reports_the_builder_status() {
     std::fs::write(
         spec_dir.join("status.json"),
         json!({ "phase": "done", "current_service": null, "failure": null,
-                "services": [ { "name": "web", "state": "succeeded", "builder": "nextjs", "runtime": "container",
-                                "digest": format!("sha256:{}", "e".repeat(64)), "image_bytes": 81_234_567u64,
-                                "start": "next start -p $PORT", "duration_ms": 84_211 } ] })
+                "services": [ { "name": "web", "state": "succeeded", "builder": "nextjs", "framework": "Next.js",
+                                "runtime": "container", "digest": format!("sha256:{}", "e".repeat(64)),
+                                "image_bytes": 81_234_567u64, "port": 8080, "start": "next start -p $PORT",
+                                "needs": { "release": "prisma migrate deploy" }, "duration_ms": 84_211 } ] })
         .to_string(),
     )
     .unwrap_or_else(|e| panic!("{e}"));
@@ -1414,7 +1416,10 @@ async fn a_build_runs_once_with_its_profile_and_reports_the_builder_status() {
     assert_eq!((v.state, v.report.exit_code, v.message.clone()), (InstanceState::Stopped, Some(0), None));
     let report = build_of(&v);
     assert_eq!((report.phase, report.failure), (Some(BuildPhase::Done), None));
-    assert_eq!(report.services[0].digest.as_deref(), Some(format!("sha256:{}", "e".repeat(64)).as_str()));
+    let service = &report.services[0];
+    assert_eq!(service.digest.as_deref(), Some(format!("sha256:{}", "e".repeat(64)).as_str()));
+    assert_eq!((service.framework.as_deref(), service.port), (Some("Next.js"), Some(8080)));
+    assert_eq!(service.needs, Some(json!({ "release": "prisma migrate deploy" })));
     // Never started again, also by a new agent process; the report stays.
     let (_, c) = w.runtime.container(BUILD_ID).unwrap_or_else(|| panic!("no container"));
     assert_eq!(c.starts, 1);

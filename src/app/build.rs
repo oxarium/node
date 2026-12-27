@@ -11,11 +11,12 @@
 //! ([`read_artifacts`]).
 //!
 //! Secret in the spec are `source.url`, `source.token`,
-//! `source.ssh.private_key`, `push.token`, the values of `build_env` and
-//! `artifacts_url`. The spec is checked by hand so that no error message can
-//! quote a value, and it is held as a [`Secret`]. What the builder writes is
-//! untrusted (build steps run user code): it is bounded, reduced to the
-//! known fields and has the secret values removed before it is reported.
+//! `source.ssh.private_key`, `push.token`, `artifacts_url` and the values of
+//! `build_env`, except of the names that a framework writes into its pages.
+//! The spec is checked by hand so that no error message can quote a value,
+//! and it is held as a [`Secret`]. What the builder writes is untrusted
+//! (build steps run user code): it is bounded, reduced to the known fields
+//! and has the secret values removed before it is reported ([`Hidden`]).
 
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -41,11 +42,16 @@ pub const STATUS_FILE: &str = "status.json";
 /// What the build leaves behind for the control plane, when the agent brings it.
 pub const ARTIFACTS_FILE: &str = "artifacts.tar.zst";
 
-const MAX_SPEC_BYTES: usize = 256 * 1024;
-const MAX_STATUS_BYTES: u64 = 64 * 1024;
+const MAX_SPEC_BYTES: usize = 1024 * 1024;
+const MAX_STATUS_BYTES: u64 = 256 * 1024;
 const MAX_ARTIFACTS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SERVICES: usize = 64;
-const MAX_BUILD_ENV: usize = 256;
+/// As many variables as an environment has, seen by its builds or not.
+const MAX_BUILD_ENV: usize = 512;
+/// Of the names that a service says it misses.
+const MAX_MISSED: usize = 256;
+const MAX_NEEDS_BYTES: usize = 16 * 1024;
+const MAX_FRAMEWORK_CHARS: usize = 60;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
 const MAX_URL_BYTES: usize = 8 * 1024;
 /// Of a private key, and of a server's.
@@ -64,12 +70,28 @@ const MAX_DETAIL_CHARS: usize = 500;
 const MAX_AUTHOR_CHARS: usize = 100;
 const STOP_GRACE_S: u32 = 5;
 
+/// How the names begin whose values a framework writes into the pages of a site, where every visitor reads them (the
+/// builder has the same list).
+const PUBLIC_PREFIXES: [&str; 9] = [
+    "NEXT_PUBLIC_",
+    "VITE_",
+    "PUBLIC_",
+    "NUXT_PUBLIC_",
+    "REACT_APP_",
+    "GATSBY_",
+    "EXPO_PUBLIC_",
+    "NG_APP_",
+    "VUE_APP_",
+];
+
 const FIELDS: &[&str] = &[
     "image",
     "deployment_id",
     "source",
     "services",
     "build_env",
+    "build_env_mark",
+    "build_env_unseen",
     "push",
     "cache",
     "static_base",
@@ -84,13 +106,22 @@ fn invalid(msg: impl Into<String>) -> ValidationError {
     ValidationError(msg.into())
 }
 
+/// The values of a spec that are removed from what a build says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hidden {
+    /// What opens the source, the registry and the storage: removed from everything.
+    pub credentials: Vec<Secret>,
+    /// The project's variables, without the public ones: removed from what the steps of the build have printed. What
+    /// comes from the repository itself may well have the same words, `production` for example.
+    pub variables: Vec<Secret>,
+}
+
 /// What the agent acts on; the rest of the spec is for the builder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildSpec {
     /// The spec as JSON: the content of `spec.json`.
     pub document: Secret,
-    /// The values of the secret fields (removed from anything reported).
-    pub secrets: Vec<Secret>,
+    pub hidden: Hidden,
     pub deployment_id: String,
     /// The spec has no `artifacts_url`: what the build leaves behind goes to the control plane through the agent.
     pub brings_artifacts: bool,
@@ -117,6 +148,8 @@ pub enum BuildFailure {
     BuildFailed,
     BuildOutOfMemory,
     BuildTimeout,
+    /// The project's file lists variables that this build does not see. Nothing was built.
+    BuildEnvMissed,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,10 +167,22 @@ pub struct BuildServiceReport {
     pub name: String,
     pub state: Option<String>,
     pub builder: Option<String>,
+    /// What it is made with, as people call it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<String>,
     pub runtime: Option<String>,
     pub digest: Option<String>,
     pub image_bytes: Option<u64>,
+    /// The one port that its image says it listens on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     pub start: Option<String>,
+    /// What it needs beside its code. The control plane knows the parts, and looks at each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<serde_json::Value>,
+    /// Variables of the project that this build does not see and that it misses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_env: Vec<String>,
     pub duration_ms: Option<u64>,
 }
 
@@ -296,21 +341,59 @@ fn parse_repository(source: &Object, secrets: &mut Vec<Secret>) -> Result<(), Va
     Ok(())
 }
 
+fn is_public_key(key: &str) -> bool {
+    PUBLIC_PREFIXES.iter().any(|start| key.starts_with(start))
+}
+
+/// The variables that the build sees, their mark, and the names of the others. Returns the values that are not public.
+fn parse_variables(spec: &Object) -> Result<Vec<Secret>, ValidationError> {
+    let mut private = Vec::new();
+    if has(spec, "build_env") {
+        let env = spec["build_env"].as_object().ok_or_else(|| invalid("build_env must be an object"))?;
+        if env.len() > MAX_BUILD_ENV {
+            return Err(invalid(format!("build_env has more than {MAX_BUILD_ENV} entries")));
+        }
+        for (key, value) in env {
+            if !valid_env_key(key) {
+                return Err(invalid("build_env: a key does not match ^[A-Za-z_][A-Za-z0-9_]{0,255}$"));
+            }
+            let value = value
+                .as_str()
+                .filter(|v| v.len() <= MAX_VALUE_BYTES && !v.contains('\0'))
+                .ok_or_else(|| invalid(format!("build_env {key}: the value must be a string of at most 32 KiB")))?;
+            if !is_public_key(key) {
+                private.push(Secret::new(value.to_owned()));
+            }
+        }
+    }
+    if has(spec, "build_env_mark") && !hex(text(spec, "spec", "build_env_mark", 16)?, &[16]) {
+        return Err(invalid("build_env_mark must be 16 lowercase hex digits"));
+    }
+    if has(spec, "build_env_unseen") {
+        let is_key = |name: &serde_json::Value| name.as_str().is_some_and(valid_env_key);
+        let names = spec["build_env_unseen"].as_array();
+        if !names.is_some_and(|names| names.len() <= MAX_BUILD_ENV && names.iter().all(is_key)) {
+            return Err(invalid(format!("build_env_unseen must be a list of at most {MAX_BUILD_ENV} variable names")));
+        }
+    }
+    Ok(private)
+}
+
 /// Checks a `build` spec and turns it into the container the supervisor
 /// runs. No error quotes a value of a secret field.
 pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, ValidationError> {
     let spec = object(value, "spec", FIELDS)?;
     let document = serde_json::to_string(value).map_err(|_| invalid("spec cannot be encoded"))?;
     if document.len() > MAX_SPEC_BYTES {
-        return Err(invalid("spec is larger than 256 KiB"));
+        return Err(invalid("spec is larger than 1 MiB"));
     }
     let image: ImageRef =
         spec.get("image").and_then(|v| v.as_str()).ok_or_else(|| invalid("image must be a string"))?.parse()?;
     let deployment_id = text(spec, "spec", "deployment_id", 36)?;
     parse_uuid(deployment_id).map_err(|e| invalid(format!("deployment_id: {}", e.0)))?;
 
-    let mut secrets = Vec::new();
-    parse_source(spec.get("source").ok_or_else(|| invalid("source is missing"))?, &mut secrets)?;
+    let mut credentials = Vec::new();
+    parse_source(spec.get("source").ok_or_else(|| invalid("source is missing"))?, &mut credentials)?;
 
     let services = spec.get("services").and_then(|v| v.as_array()).ok_or_else(|| invalid("services must be a list"))?;
     if services.len() > MAX_SERVICES {
@@ -323,25 +406,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
         }
     }
 
-    match spec.get("build_env") {
-        None | Some(serde_json::Value::Null) => {}
-        Some(env) => {
-            let env = env.as_object().ok_or_else(|| invalid("build_env must be an object"))?;
-            if env.len() > MAX_BUILD_ENV {
-                return Err(invalid(format!("build_env has more than {MAX_BUILD_ENV} entries")));
-            }
-            for (key, value) in env {
-                if !valid_env_key(key) {
-                    return Err(invalid("build_env: a key does not match ^[A-Za-z_][A-Za-z0-9_]{0,255}$"));
-                }
-                let value = value
-                    .as_str()
-                    .filter(|v| v.len() <= MAX_VALUE_BYTES && !v.contains('\0'))
-                    .ok_or_else(|| invalid(format!("build_env {key}: the value must be a string of at most 32 KiB")))?;
-                secrets.push(Secret::new(value.to_owned()));
-            }
-        }
-    }
+    let variables = parse_variables(spec)?;
 
     let push = object(
         spec.get("push").ok_or_else(|| invalid("push is missing"))?,
@@ -351,7 +416,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
     for name in ["registry", "repository_prefix", "username"] {
         text(push, "push", name, 512)?;
     }
-    secrets.push(Secret::new(text(push, "push", "token", MAX_VALUE_BYTES)?.to_owned()));
+    credentials.push(Secret::new(text(push, "push", "token", MAX_VALUE_BYTES)?.to_owned()));
 
     if spec.get("cache").is_some_and(|v| !v.is_boolean()) {
         return Err(invalid("cache must be true or false"));
@@ -361,7 +426,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
     }
     let brings_artifacts = !has(spec, "artifacts_url");
     if !brings_artifacts {
-        secrets.push(http_url(spec, "spec", "artifacts_url")?);
+        credentials.push(http_url(spec, "spec", "artifacts_url")?);
     }
     number(spec, "spec", "max_image_bytes", 1, u64::MAX)?;
 
@@ -384,7 +449,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
     let narrow = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
     let build = BuildSpec {
         document: Secret::new(document),
-        secrets,
+        hidden: Hidden { credentials, variables },
         deployment_id: deployment_id.to_owned(),
         brings_artifacts,
         disk_bytes,
@@ -507,14 +572,28 @@ fn read_source(source: &Object, secrets: &[&str]) -> BuildSource {
     }
 }
 
+/// Whether one of these values stands in a text of it.
+fn has_one_of(secrets: &[&str], value: &serde_json::Value) -> bool {
+    let is_there = |text: &str| redact(text, secrets) != text;
+    match value {
+        serde_json::Value::String(text) => is_there(text),
+        serde_json::Value::Array(list) => list.iter().any(|value| has_one_of(secrets, value)),
+        serde_json::Value::Object(object) => {
+            object.iter().any(|(name, value)| is_there(name) || has_one_of(secrets, value))
+        }
+        _ => false,
+    }
+}
+
 /// Reads what the builder wrote to `status.json`. `None` when there is no
 /// usable file (not written yet, too large, not JSON). Unknown values are
-/// left out, texts are bounded and never contain one of `secrets`.
-pub fn read_status(spec_dir: &Path, secrets: &[Secret]) -> Option<BuildReport> {
+/// left out, texts are bounded and never contain what is to be `hidden`.
+pub fn read_status(spec_dir: &Path, hidden: &Hidden) -> Option<BuildReport> {
     let raw = read_untrusted(&spec_dir.join(STATUS_FILE), MAX_STATUS_BYTES).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     let status = value.as_object()?;
-    let secrets: Vec<&str> = secrets.iter().map(Secret::expose).collect();
+    let credentials: Vec<&str> = hidden.credentials.iter().map(Secret::expose).collect();
+    let all: Vec<&str> = hidden.credentials.iter().chain(&hidden.variables).map(Secret::expose).collect();
     let enumerated = |name: &str| status.get(name).filter(|v| v.is_string()).cloned();
     let services = status
         .get("services")
@@ -527,6 +606,11 @@ pub fn read_status(spec_dir: &Path, secrets: &[Secret]) -> Option<BuildReport> {
                         name: s.get("name").and_then(|v| v.as_str()).filter(|n| service_name(n))?.to_owned(),
                         state: word(s.get("state"), 32),
                         builder: word(s.get("builder"), 32),
+                        framework: s
+                            .get("framework")
+                            .and_then(|v| v.as_str())
+                            .map(|name| clean(name, MAX_FRAMEWORK_CHARS, &credentials))
+                            .filter(|name| !name.trim().is_empty()),
                         runtime: word(s.get("runtime"), 32),
                         digest: s
                             .get("digest")
@@ -534,7 +618,27 @@ pub fn read_status(spec_dir: &Path, secrets: &[Secret]) -> Option<BuildReport> {
                             .filter(|d| d.strip_prefix("sha256:").is_some_and(|h| hex(h, &[64])))
                             .map(str::to_owned),
                         image_bytes: s.get("image_bytes").and_then(|v| v.as_u64()),
-                        start: s.get("start").and_then(|v| v.as_str()).map(|t| clean(t, 1000, &secrets)),
+                        port: s
+                            .get("port")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|port| u16::try_from(port).ok())
+                            .filter(|port| *port > 0),
+                        start: s.get("start").and_then(|v| v.as_str()).map(|t| clean(t, 1000, &credentials)),
+                        needs: s
+                            .get("needs")
+                            .filter(|needs| needs.as_object().is_some_and(|needs| !needs.is_empty()))
+                            .filter(|needs| needs.to_string().len() <= MAX_NEEDS_BYTES)
+                            .filter(|needs| !has_one_of(&credentials, needs))
+                            .cloned(),
+                        build_env: s
+                            .get("build_env")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|name| name.as_str().filter(|name| valid_env_key(name)))
+                            .map(str::to_owned)
+                            .take(MAX_MISSED)
+                            .collect(),
                         duration_ms: s.get("duration_ms").and_then(|v| v.as_u64()),
                     })
                 })
@@ -544,7 +648,7 @@ pub fn read_status(spec_dir: &Path, secrets: &[Secret]) -> Option<BuildReport> {
         .unwrap_or_default();
     Some(BuildReport {
         phase: enumerated("phase").and_then(|v| serde_json::from_value(v).ok()),
-        source: status.get("source").and_then(|v| v.as_object()).map(|source| read_source(source, &secrets)),
+        source: status.get("source").and_then(|v| v.as_object()).map(|source| read_source(source, &credentials)),
         current_service: status
             .get("current_service")
             .and_then(|v| v.as_str())
@@ -559,7 +663,7 @@ pub fn read_status(spec_dir: &Path, secrets: &[Secret]) -> Option<BuildReport> {
         failure_detail: status
             .get("failure_detail")
             .and_then(|v| v.as_str())
-            .map(|t| clean(t, MAX_DETAIL_CHARS, &secrets))
+            .map(|t| clean(t, MAX_DETAIL_CHARS, &all))
             .filter(|t| !t.is_empty()),
     })
 }
@@ -609,7 +713,8 @@ pub mod tests {
                 { "name": "web", "root": "apps/web", "builder": "auto", "dockerfile": null, "build": null,
                   "start": null, "output": null, "port": 8080, "repository": "registry.example.com/p4k9x2m7qa/web" }
             ],
-            "build_env": { "NEXT_PUBLIC_API_URL": ENV_VALUE },
+            "build_env": { "NEXT_PUBLIC_API_URL": "https://api.example.com", "SENTRY_AUTH_TOKEN": ENV_VALUE },
+            "build_env_mark": "5f0c2a9b1e7d4c38", "build_env_unseen": ["STRIPE_SECRET_KEY"],
             "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p4k9x2m7qa",
                       "username": "oxa-build", "token": PUSH_TOKEN },
             "cache": true,
@@ -643,7 +748,8 @@ pub mod tests {
         );
         assert_eq!(build.deployment_id, "0193aaaa-bbbb-7ccc-8ddd-000000000003");
         assert!(!build.brings_artifacts, "it has an address of its own");
-        assert_eq!(build.secrets.len(), 4);
+        let Hidden { credentials, variables } = &build.hidden;
+        assert_eq!((credentials.len(), variables.as_slice()), (3, &[Secret::new(ENV_VALUE.to_owned())][..]));
         // The builder gets the spec as it came.
         let document: serde_json::Value =
             serde_json::from_str(build.document.expose()).unwrap_or_else(|e| panic!("{e}"));
@@ -664,8 +770,8 @@ pub mod tests {
     /// The secrets that come from the source: the others are the sample's.
     fn opens(source: serde_json::Value) -> Vec<String> {
         let build = from(source).unwrap_or_else(|e| panic!("{e}"));
-        let others = [PUSH_TOKEN, ARTIFACTS_URL, ENV_VALUE];
-        build.secrets.iter().map(|s| s.expose().to_owned()).filter(|s| !others.contains(&s.as_str())).collect()
+        let all = build.hidden.credentials.iter().map(|s| s.expose().to_owned());
+        all.filter(|s| ![PUSH_TOKEN, ARTIFACTS_URL].contains(&s.as_str())).collect()
     }
 
     #[test]
@@ -746,7 +852,7 @@ pub mod tests {
         for spec in [without, missing] {
             let build = build_of(&parse_build_spec(&spec).unwrap_or_else(|e| panic!("{e:?}")));
             assert!(build.brings_artifacts);
-            assert_eq!(build.secrets.len(), 3);
+            assert_eq!(build.hidden.credentials.len(), 2);
         }
     }
 
@@ -762,6 +868,11 @@ pub mod tests {
             ("/push/extra", json!(PUSH_TOKEN)),
             ("/build_env/NEXT_PUBLIC_API_URL", json!([ENV_VALUE])),
             ("/build_env/bad-key", json!(ENV_VALUE)),
+            ("/build_env_mark", json!("5F0C2A9B1E7D4C38")),
+            ("/build_env_mark", json!(ENV_VALUE)),
+            ("/build_env_unseen", json!({ "STRIPE_SECRET_KEY": ENV_VALUE })),
+            ("/build_env_unseen", json!([format!("STRIPE_SECRET_KEY={ENV_VALUE}")])),
+            ("/build_env_unseen", json!(vec!["A"; MAX_BUILD_ENV + 1])),
             ("/artifacts_url", json!(format!("{ARTIFACTS_URL}\n"))),
             ("/artifacts_url", json!("")),
             ("/resources/memory_bytes", json!(1024)),
@@ -807,6 +918,10 @@ pub mod tests {
         for i in 0..10 {
             large["build_env"][format!("BIG{i}")] = json!("x".repeat(MAX_VALUE_BYTES));
         }
+        assert!(parse_build_spec(&large).is_ok(), "more than an environment has");
+        for i in 10..40 {
+            large["build_env"][format!("BIG{i}")] = json!("x".repeat(MAX_VALUE_BYTES));
+        }
         assert!(parse_build_spec(&large).is_err());
     }
 
@@ -826,7 +941,7 @@ pub mod tests {
         prepare_dirs(&dir, &workspace, &build).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(std::fs::read_dir(&workspace).map(Iterator::count).unwrap_or(9), 0);
 
-        assert_eq!(read_status(&dir, &build.secrets), None);
+        assert_eq!(read_status(&dir, &build.hidden), None);
         let status = dir.join(STATUS_FILE);
         std::fs::write(
             &status,
@@ -846,7 +961,7 @@ pub mod tests {
             .to_string(),
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        let report = read_status(&dir, &build.secrets).unwrap_or_else(|| panic!("no status"));
+        let report = read_status(&dir, &build.hidden).unwrap_or_else(|| panic!("no status"));
         assert_eq!(report.phase, Some(BuildPhase::Building));
         assert_eq!(report.failure, Some(BuildFailure::BuildFailed));
         assert_eq!(report.services.len(), 2);
@@ -860,29 +975,30 @@ pub mod tests {
         // Values outside the contract and a verdict that is the agent's.
         std::fs::write(&status, r#"{"phase":"hacking","failure":"build_out_of_memory","services":7}"#)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read_status(&dir, &build.secrets), Some(BuildReport::default()));
+        assert_eq!(read_status(&dir, &build.hidden), Some(BuildReport::default()));
         std::fs::write(&status, r#"{"failure":"build_timeout"}"#).unwrap_or_else(|e| panic!("{e}"));
-        let late = read_status(&dir, &build.secrets).and_then(|report| report.failure);
+        let late = read_status(&dir, &build.hidden).and_then(|report| report.failure);
         assert_eq!(late, Some(BuildFailure::BuildTimeout));
         // Too large, not JSON, a symlink: no status.
-        std::fs::write(&status, vec![b' '; 70_000]).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read_status(&dir, &build.secrets), None);
+        std::fs::write(&status, vec![b' '; MAX_STATUS_BYTES as usize + 1]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_status(&dir, &build.hidden), None);
         std::fs::write(&status, "{").unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read_status(&dir, &build.secrets), None);
+        assert_eq!(read_status(&dir, &build.hidden), None);
         std::fs::remove_file(&status).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(tmp.path().join("elsewhere"), r#"{"phase":"done"}"#).unwrap_or_else(|e| panic!("{e}"));
         std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &status).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read_status(&dir, &build.secrets), None);
+        assert_eq!(read_status(&dir, &build.hidden), None);
     }
 
     #[test]
     fn what_was_taken_from_a_repository_is_told_and_cleaned() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let secrets = [Secret::new("the-token-that-opens-it".to_owned())];
+        let own = |text: &str| vec![Secret::new(text.to_owned())];
+        let hidden = Hidden { credentials: own("the-token-that-opens-it"), variables: own("door") };
         let told = |source: serde_json::Value| {
             let status = json!({ "phase": "building", "source": source }).to_string();
             std::fs::write(tmp.path().join(STATUS_FILE), status).unwrap_or_else(|e| panic!("{e}"));
-            read_status(tmp.path(), &secrets).unwrap_or_else(|| panic!("no status")).source
+            read_status(tmp.path(), &hidden).unwrap_or_else(|| panic!("no status")).source
         };
         let whole = told(json!({
             "sha": "a".repeat(40), "branch": "main", "author": "Ayu",
@@ -912,6 +1028,61 @@ pub mod tests {
         assert_eq!(told(json!({})), Some(BuildSource::default()));
         // An archive has none, and nothing is said of it.
         assert!(!serde_json::to_string(&BuildReport::default()).unwrap_or_default().contains("source"));
+    }
+
+    #[test]
+    fn what_a_service_is_and_needs_is_told_as_the_builder_says_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let own = |text: &str| vec![Secret::new(text.to_owned())];
+        let hidden = Hidden { credentials: own(PUSH_TOKEN), variables: own("production") };
+        let told = |fields: serde_json::Value| {
+            let mut service = json!({ "name": "web" });
+            for (name, value) in fields.as_object().into_iter().flatten() {
+                service[name] = value.clone();
+            }
+            let status = json!({ "failure": "build_env_missed", "services": [service] }).to_string();
+            std::fs::write(tmp.path().join(STATUS_FILE), status).unwrap_or_else(|e| panic!("{e}"));
+            let report = read_status(tmp.path(), &hidden).unwrap_or_else(|| panic!("no status"));
+            assert_eq!(report.failure, Some(BuildFailure::BuildEnvMissed));
+            report.services.into_iter().next().unwrap_or_else(|| panic!("no service"))
+        };
+        // The repository may say what a variable has as its value.
+        let needs = json!({
+            "secrets": { "APP_KEY": "base64:32" }, "database": { "DB_HOST": "host" },
+            "release": "npm run migrate:production", "variables": [{ "name": "MODE", "example": "production" }]
+        });
+        let whole = told(json!({
+            "framework": "Laravel", "port": 8080, "needs": needs, "start": "npm run production",
+            "build_env": ["STRIPE_SECRET_KEY", "not a name", 7]
+        }));
+        let expected = BuildServiceReport {
+            name: "web".to_owned(),
+            framework: Some("Laravel".to_owned()),
+            port: Some(8080),
+            start: Some("npm run production".to_owned()),
+            needs: Some(needs),
+            build_env: vec!["STRIPE_SECRET_KEY".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(whole, expected);
+
+        let nothing = BuildServiceReport { name: "web".to_owned(), ..Default::default() };
+        for fields in [
+            json!({ "framework": "", "port": 0, "needs": {}, "build_env": [] }),
+            json!({ "framework": 7, "port": 65_536, "needs": "a database", "build_env": "ALL" }),
+            json!({ "port": "8080", "needs": { "release": "x".repeat(MAX_NEEDS_BYTES) } }),
+            json!({ "needs": { "variables": [{ "name": "A", "example": format!("it is {PUSH_TOKEN}") }] } }),
+            json!({ "needs": { "secrets": { PUSH_TOKEN: "hex:32" } } }),
+        ] {
+            assert_eq!(told(fields.clone()), nothing, "{fields}");
+        }
+        let long =
+            told(json!({ "framework": format!("{}{PUSH_TOKEN}", "é".repeat(300)), "build_env": vec!["A"; 300] }));
+        assert_eq!(long.framework, Some("é".repeat(MAX_FRAMEWORK_CHARS)));
+        assert_eq!(long.build_env.len(), MAX_MISSED);
+        // Who does not say it has a report as before.
+        let text = serde_json::to_string(&nothing).unwrap_or_default();
+        assert!(["framework", "port", "needs", "build_env"].iter().all(|name| !text.contains(name)), "{text}");
     }
 
     #[test]

@@ -61,7 +61,7 @@ use crate::runtime::{
     BindMount, BuilderProfile, CreateRequest, ObservedWorkload, PullAuth, Puller, RuntimeDriver, RuntimeError,
     TaskStatus, VolumeMount, WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
-use crate::secret::{Secret, redact};
+use crate::secret::redact;
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver};
 use crate::validate::{DEFAULT_START_TIMEOUT_S, HealthCheck, RunState, Sandbox};
@@ -313,7 +313,7 @@ struct Actor<R, N> {
     build_status: Option<BuildReport>,
     /// The secret values in the spec that the build was given. The spec changes while it runs: what opened the
     /// repository is left out, and the password for the registry is a new one each time.
-    build_secrets: Vec<Secret>,
+    build_hidden: Option<build::Hidden>,
     next_build_poll: Instant,
     /// When what the build leaves behind is brought to the control plane, if that has not worked yet.
     next_artifacts: Instant,
@@ -467,7 +467,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         build_busy: None,
         build_verdict: None,
         build_status: None,
-        build_secrets: Vec::new(),
+        build_hidden: None,
         next_build_poll: now,
         next_artifacts: now,
         artifacts_backoff: ARTIFACTS_BACKOFF,
@@ -1011,7 +1011,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.fail_setup(format!("cannot prepare the build directories: {e}"));
                 return false;
             }
-            self.build_secrets.clone_from(&b.secrets);
+            self.build_hidden = Some(b.hidden.clone());
             mounts.push(BindMount { source: spec_dir, destination: build::SPEC_MOUNT.to_owned(), read_only: false });
             // The root of its sandbox.
             user = Some((0, 0));
@@ -1900,8 +1900,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let container = self.container.as_ref()?;
         // Under an agent that has not started the build they are those of the spec as it is now. If what opened the
         // repository is not among them any more, then nobody in the build knows it either.
-        let secrets = if self.build_secrets.is_empty() { &b.secrets } else { &self.build_secrets };
-        build::read_status(&build::spec_dir(&self.ctx.run_dir, &container.id), secrets)
+        let hidden = self.build_hidden.as_ref().unwrap_or(&b.hidden);
+        build::read_status(&build::spec_dir(&self.ctx.run_dir, &container.id), hidden)
     }
 
     /// Whether this agent still has to bring what the build leaves behind.

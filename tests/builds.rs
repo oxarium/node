@@ -365,14 +365,15 @@ async fn a_repository_becomes_an_app_and_no_step_sees_what_opens_it() {
 #[ignore = "needs what containers.rs needs, Docker with the images of builds, git and sshd: CI runs it as root"]
 async fn what_a_project_says_in_its_file_is_in_its_images_and_no_secret_is() {
     const MARKER: &str = "of-the-build-93ab";
-    const OTHER: &str = "of-another-service-1b2c";
+    const OTHER: &str = "nobody-listed-it-1b2c";
+    const PUBLIC: &str = "https://everybody-reads-it.test";
     let internet = Internet::start();
     let repository = Repository::new();
     // One service of files, and one that only the file knows. Quotes and a comma: its command arrives as one.
     repository.write(
         "oxarium.toml",
         "[services.web]\nroot = \"site\"\n\n[services.api]\nkind = \"api\"\nroot = \"services/api\"\n\
-         start = \"node src/index.js --greeting 'hello, builder'\"\nport = 9000\nbuild_env = [\"PUBLIC_MARKER\"]\n\n\
+         start = \"node src/index.js --greeting 'hello, builder'\"\nport = 9000\nbuild_env = [\"SITE_MARKER\"]\n\n\
          [database]\nmigrations = \"db/migrations\"\nseed = \"db/seed.sql\"\n",
     );
     repository.write("site/index.html", "a page of files");
@@ -382,9 +383,11 @@ async fn what_a_project_says_in_its_file_is_in_its_images_and_no_secret_is() {
     );
     repository.write(
         "services/api/build.js",
-        "const { PUBLIC_MARKER, OTHER_VARIABLE } = process.env;\n\
-         const built = JSON.stringify({ marker: (PUBLIC_MARKER || '').length, other: OTHER_VARIABLE || null });\n\
-         require('fs').writeFileSync('built.json', built);\n",
+        "const { SITE_MARKER, OTHER_VARIABLE, VITE_ADDRESS } = process.env;\n\
+         const long = (value) => (value || '').length;\n\
+         console.log('it builds for', VITE_ADDRESS, 'with', SITE_MARKER, 'and', OTHER_VARIABLE);\n\
+         const built = { marker: long(SITE_MARKER), other: long(OTHER_VARIABLE), address: VITE_ADDRESS };\n\
+         require('fs').writeFileSync('built.json', JSON.stringify(built));\n",
     );
     repository.write(
         "services/api/src/index.js",
@@ -404,12 +407,32 @@ async fn what_a_project_says_in_its_file_is_in_its_images_and_no_secret_is() {
     let node = Node::with_registry().await;
     let source = json!({ "type": "git", "clone_url": https.url("/closed/app.git"), "username": "ayu",
                          "token": PASSWORD });
-    let more = json!({ "static_base": static_base,
-                       "build_env": { "PUBLIC_MARKER": MARKER, "OTHER_VARIABLE": OTHER } });
+    // The file lists a variable that this build does not see: it ends before its first step, and says which.
+    let more = json!({ "static_base": static_base, "build_env": { "OTHER_VARIABLE": OTHER, "VITE_ADDRESS": PUBLIC },
+                       "build_env_mark": "0123456789abcdef", "build_env_unseen": ["SITE_MARKER", "STRIPE_SECRET_KEY"] });
+    node.set(vec![build(4, &builder, &source, &more)]);
+    let report = node.built(4).await;
+    assert_eq!((&report["phase"], &report["failure"]), (&json!("detecting"), &json!("build_env_missed")));
+    let of = |name: &str| {
+        let services = report["services"].as_array().cloned().unwrap_or_default();
+        services.into_iter().find(|service| service["name"] == name).unwrap_or_default()
+    };
+    assert_eq!((&of("api")["build_env"], &of("web")["build_env"]), (&json!(["SITE_MARKER"]), &Value::Null));
+    assert!(report["failure_detail"].as_str().is_some_and(|why| why.contains("SITE_MARKER")), "{report}");
+    let said = node.said(4).await;
+    assert!(!said.contains("it builds for") && !said.contains("buildkitd: "), "a step has run");
+
+    // The control plane shows it, and begins once more. Every service sees all that a build gets.
+    let more = json!({ "static_base": static_base, "build_env_mark": "fedcba9876543210",
+                       "build_env": { "SITE_MARKER": MARKER, "OTHER_VARIABLE": OTHER, "VITE_ADDRESS": PUBLIC },
+                       "build_env_unseen": ["STRIPE_SECRET_KEY"] });
     node.set(vec![build(1, &builder, &source, &more)]);
     let report = node.built(1).await;
     let said = node.said(1).await;
     assert_eq!((&report["phase"], &report["failure"]), (&json!("done"), &Value::Null));
+    let ports = report["services"].as_array().into_iter().flatten().map(|service| service["port"].clone());
+    assert_eq!(ports.collect::<Vec<_>>(), [json!(9000), json!(8080)]);
+    assert!(said.contains(&format!("it builds for {PUBLIC} with ")), "what every visitor can read is not hidden");
     let archive = internet.dir.path().join("artifacts.tar.zst");
     ok(std::fs::write(&archive, node.cp.artifacts(&id("dddd", 1)).unwrap_or_default()), "the archive");
     let list = answer_of(Command::new("tar").arg("-tf").arg(&archive));
@@ -421,7 +444,7 @@ async fn what_a_project_says_in_its_file_is_in_its_images_and_no_secret_is() {
     assert_eq!(node.page(2, &Node::image(&report, "web"), 8080).await, "a page of files");
     let answer = node.page(3, &Node::image(&report, "api"), 9000).await;
     let answer: Value = ok(serde_json::from_str(&answer), &answer);
-    let built = json!({ "marker": MARKER.len(), "other": null });
+    let built = json!({ "marker": MARKER.len(), "other": OTHER.len(), "address": PUBLIC });
     assert_eq!(answer, json!({ "said": ["--greeting", "hello, builder"], "built": built, "uid": 10001 }));
 
     // Neither the log nor the layers and the configuration of an image that the agent has fetched.
