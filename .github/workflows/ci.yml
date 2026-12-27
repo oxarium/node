@@ -200,6 +200,7 @@ jobs:
           each_kind_of_container_has_its_place_when_memory_runs_out what_an_app_puts_into_tmp_is_no_memory_of_it
           an_app_of_an_older_agent_has_its_tmp_on_the_disk_from_its_next_start_on
           what_has_a_shim_that_does_not_answer_ends_and_starts_again
+          a_start_makes_a_cgroup_of_its_own_whatever_another_one_has_left
       # The agent runs its own program in containers that have no library.
       - name: The agent as servers have it
         run: |

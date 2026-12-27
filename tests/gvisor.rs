@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -930,11 +931,49 @@ async fn a_sandbox_that_does_not_answer_still_stops() {
     sandbox.remove().await;
 }
 
-/// An agent that ends while it starts an app leaves what is there at that moment. That may be a sandbox that has been
-/// created and not started: nobody is told of its end.
+/// A start that was cut off can leave the cgroup of the sandbox, without its limits or with a part of it. runsc leaves a
+/// cgroup as it is that it finds there, and the kernel ends at once whatever is started in one after `cgroup.kill`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
-async fn what_a_start_leaves_that_was_cut_off_can_be_ended() {
+async fn a_start_makes_a_cgroup_of_its_own_whatever_another_one_has_left() {
+    let sandbox = Sandbox::created("left", &["python3", "-c", SLEEP], 128 * MIB, Vec::new()).await;
+    let dir = sandbox.cgroup();
+    let limits = || {
+        let read = |file: &str| ok(std::fs::read_to_string(dir.join(file)), file);
+        ["memory.max", "memory.high", "memory.swap.max", "pids.max"].map(read)
+    };
+    sandbox.start_held().await;
+    let expected = limits();
+    ok(sandbox.runtime.stop(&sandbox.id, Duration::ZERO).await, "stop");
+    for left in ["an empty one", "one after a kill", "one with a process"] {
+        assert!(!dir.exists(), "before {left}");
+        ok(std::fs::create_dir(&dir), left);
+        let mut process = (left == "one with a process").then(|| ok(Command::new("sleep").arg("600").spawn(), "sleep"));
+        match &process {
+            Some(process) => ok(std::fs::write(dir.join("cgroup.procs"), process.id().to_string()), "cgroup.procs"),
+            None if left == "one after a kill" => ok(std::fs::write(dir.join("cgroup.kill"), "1"), "cgroup.kill"),
+            None => {}
+        }
+        sandbox.start_held().await;
+        assert!(sandbox.running().await, "{left}");
+        assert_eq!(limits(), expected, "{left}");
+        if let Some(process) = &mut process {
+            assert_eq!(ok(process.wait(), "its end").signal(), Some(9));
+        }
+        ok(sandbox.runtime.stop(&sandbox.id, Duration::ZERO).await, "stop");
+    }
+    // Who stops it takes it away as well.
+    ok(std::fs::create_dir(&dir), "a cgroup");
+    ok(sandbox.runtime.stop(&sandbox.id, Duration::ZERO).await, "stop");
+    assert!(!dir.exists(), "it is still there");
+    sandbox.remove().await;
+}
+
+/// An agent that ends while it starts an app leaves what is there at that moment. That may be a sandbox that has been
+/// created and not started, of whose end nobody is told, or a part of one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn what_a_start_leaves_that_was_cut_off_is_not_in_the_way() {
     let sandbox = Sandbox::created("cut", &["python3", "-c", SLEEP], 128 * MIB, Vec::new()).await;
     let began = Instant::now();
     sandbox.start_held().await;
@@ -951,18 +990,22 @@ async fn what_a_start_leaves_that_was_cut_off_can_be_ended() {
         if ended.is_err() || began.elapsed() > Duration::from_secs(5) {
             in_the_way.push(format!("{left} after {cut:?}: {ended:?} in {:?}", began.elapsed()));
         }
-        *found.entry(left).or_default() += 1;
+        // containerd may still clean up, and the agent too starts an app again that has not started.
+        let mut refused = Vec::new();
+        while refused.len() < 5
+            && let Err(e) = sandbox.runtime.start(&sandbox.id).await
+        {
+            refused.push(e.to_string());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if !sandbox.running().await {
+            in_the_way.push(format!("{left} after {cut:?}: it does not start again: {refused:#?}"));
+        }
+        *found.entry(format!("{left}, {} starts more", refused.len() + 1)).or_default() += 1;
+        ok(sandbox.runtime.stop(&sandbox.id, Duration::ZERO).await, "stop");
     }
     println!("cut: {CUTS} starts were cut off within {whole:?}; there was {found:?}");
     assert!(in_the_way.is_empty(), "{in_the_way:#?}");
-    // containerd may still clean up after the last one, and the agent starts again as well when it could not.
-    for _ in 0..5 {
-        if sandbox.runtime.start(&sandbox.id).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    assert!(sandbox.running().await, "{}", sandbox.how_it_is().await);
     sandbox.remove().await;
 }
 

@@ -595,6 +595,30 @@ impl Containerd {
         holds_for(is_empty, patience).await;
     }
 
+    /// Takes away the cgroup that a start has left that was cut off, because an agent ended in the middle of it or an answer
+    /// did not come in time, with the processes that may be in it. For a container of which containerd knows no task.
+    ///
+    /// The next start must not go into it. runsc puts no limits on a cgroup that it has not made, and does not remove it at
+    /// the end. And once it has seen a `cgroup.kill`, the kernel ends at once whatever runsc starts in it.
+    async fn clear_cut_off(&self, container_id: &str) -> Result<(), RuntimeError> {
+        let Some(dir) = self.own_cgroup(container_id) else { return Ok(()) };
+        if !crate::cgroup::is_empty(&dir) {
+            self.kill_by_kernel(container_id);
+            let is_over = || self.own_cgroup(container_id).is_none_or(|dir| crate::cgroup::is_empty(&dir));
+            if tokio::time::timeout(KILLED_EXIT_TIMEOUT, holds_for(is_over, Duration::ZERO)).await.is_err() {
+                return Err(RuntimeError::Other(format!("what is left of {container_id} did not exit after SIGKILL")));
+            }
+        }
+        match crate::cgroup::remove(&dir) {
+            Ok(()) => {
+                tracing::warn!(container = container_id, "took away what a start had left that was cut off");
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(RuntimeError::Other(format!("cannot remove the cgroup that is left of {container_id}: {e}"))),
+        }
+    }
+
     /// `cgroup.kill` of the task's own cgroup. `false`: it has none, or the kernel cannot do that.
     fn kill_by_kernel(&self, container_id: &str) -> bool {
         self.exit_codes.forget(container_id);
@@ -1352,6 +1376,7 @@ impl RuntimeDriver for Containerd {
                 && tokio::time::timeout(SHIM_TELLS_WITHIN + KILL_NOTE_TIMEOUT, is_left).await.is_ok();
             self.remove_task(container_id, !is_over).await?;
         }
+        self.clear_cut_off(container_id).await?;
         self.ending.forget(container_id);
         let mut mounts = self.rootfs_mounts(container_id).await?;
         let (runtime, kind, direct_spec, rules) = self.runtime_and_kind(container_id).await?;
@@ -1413,6 +1438,7 @@ impl RuntimeDriver for Containerd {
             Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => {
                 tracing::warn!(container = container_id, "removing a half-deleted task");
                 self.remove_task(container_id, true).await?;
+                self.clear_cut_off(container_id).await?;
                 with_timeout(CALL_TIMEOUT, self.tasks().create(request)).await?
             }
             result => result?,
@@ -1451,7 +1477,9 @@ impl RuntimeDriver for Containerd {
         // The grace time counts from here: a shim that does not answer its
         // state call has already taken a part of it.
         let began = tokio::time::Instant::now();
-        let Some(TaskState { status, .. }) = self.task(container_id).await? else { return Ok(()) };
+        let Some(TaskState { status, .. }) = self.task(container_id).await? else {
+            return self.clear_cut_off(container_id).await;
+        };
         let mut told = true;
         // Unknown is a task whose shim did not answer in time (a sandbox that
         // does not answer holds `runsc state`): it may well live, so it is ended.

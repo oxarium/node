@@ -284,6 +284,16 @@ pub fn is_empty(cgroup_dir: &Path) -> bool {
     std::fs::read_to_string(cgroup_dir.join("cgroup.events")).is_ok_and(|v| field(&v, "populated") == Some(0))
 }
 
+/// Removes a cgroup that has no process any more, with those below it.
+pub fn remove(cgroup_dir: &Path) -> std::io::Result<()> {
+    for below in std::fs::read_dir(cgroup_dir)?.flatten() {
+        if below.file_type().is_ok_and(|t| t.is_dir()) {
+            remove(&below.path())?;
+        }
+    }
+    std::fs::remove_dir(cgroup_dir)
+}
+
 fn is_gone(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(nix::errno::Errno::ENODEV as i32)
 }
@@ -503,6 +513,10 @@ mod tests {
             assert_eq!(is_empty(root), empty, "{events:?}");
         }
         assert!(!is_empty(&root.join("gone")), "nobody has said so");
+        let below = root.join("one/below/it");
+        std::fs::create_dir_all(&below).unwrap_or_else(|e| panic!("{e}"));
+        assert!(remove(&root.join("one")).is_ok() && !root.join("one").exists());
+        assert_eq!(remove(&root.join("one")).map_err(|e| e.kind()), Err(std::io::ErrorKind::NotFound));
         assert_eq!(oom_group(root), None);
         set_oom_group(root).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(oom_group(root), Some(true));
