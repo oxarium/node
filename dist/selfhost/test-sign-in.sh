@@ -98,6 +98,7 @@ End users of E can sign in once its database is ready.
 Not named here: 2 more."
 
 # --- status, and the end of a restore: time passes only while it sleeps ---
+unset SECONDS # bash's own runs on with the clock, and a second of the test counted as one of the wait
 sleep() { SECONDS=$((SECONDS + $1)); }
 sign_in_rows() { if [ $SECONDS -lt "$READY" ]; then echo "$BEFORE"; else echo "$AFTER"; fi; }
 SECONDS=0 READY=0 BEFORE="" AFTER='works||Kopi'
