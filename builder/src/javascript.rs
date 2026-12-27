@@ -108,7 +108,13 @@ fn first_number(text: &str) -> Option<u32> {
 // ---------------------------------------------------------------------------
 
 /// Commands for the own computer: they build again with every change.
-const DEVELOPMENT: [&str; 21] = [
+const DEVELOPMENT: [&str; 27] = [
+    "browser-sync",
+    "gulp",
+    "grunt",
+    "live-server",
+    "lite-server",
+    "parcel",
     "concurrently",
     "turbo",
     "nx",
@@ -133,7 +139,10 @@ const DEVELOPMENT: [&str; 21] = [
 ];
 
 /// Commands that build: on the server that is done before the start.
-const BUILDING: [&str; 15] = [
+const BUILDING: [&str; 18] = [
+    "gulp build",
+    "grunt build",
+    "parcel build",
     "tsc",
     "tsup",
     "swc",
@@ -171,11 +180,19 @@ const TABLES: [&str; 15] = [
     "node ace migration:run",
 ];
 
-/// `npx prisma` is `prisma` here: the programs of the packages are on the path.
-fn without_runner(part: &str) -> &str {
+/// `npx prisma` is `prisma` here: the programs of the packages are on the path. And `dotenv -- next start` is
+/// `next start`: the variables of a server are there without a file.
+fn without_runner(mut part: &str) -> &str {
     const RUNNERS: [&str; 8] =
         ["npx --yes ", "npx -y ", "npx ", "bunx ", "pnpm exec ", "pnpm dlx ", "yarn exec ", "npm exec -- "];
-    RUNNERS.iter().find_map(|runner| part.strip_prefix(runner)).unwrap_or(part).trim_start()
+    let reads_a_file = |tool: &str| begins(tool, "dotenv") || begins(tool, "dotenvx run");
+    loop {
+        let behind = || part.split_once(" -- ").filter(|(tool, _)| reads_a_file(tool)).map(|(_, rest)| rest);
+        match RUNNERS.iter().find_map(|runner| part.strip_prefix(runner)).or_else(behind) {
+            Some(rest) => part = rest.trim_start(),
+            None => return part,
+        }
+    }
 }
 
 fn is_for_tables(part: &str) -> bool {
@@ -809,10 +826,9 @@ fn known(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Found, St
     };
     let server = |framework, command: &str, start: Start| {
         let start_command = start.command.join(" && ");
-        // What the start script would build is built once, before.
-        let build = own_build(command).or_else(|| {
-            (package.script("build").is_none() && !start.build.is_empty()).then(|| start.build.join(" && "))
-        });
+        // What the start script would build is built once, before. It knows better than what is usual.
+        let first = (package.script("build").is_none() && !start.build.is_empty()).then(|| start.build.join(" && "));
+        let build = first.or_else(|| own_build(command));
         let fetched = |part: &String| {
             let name = program(part).split([' ', '@']).next().unwrap_or_default();
             FETCHED.iter().find(|(known, _)| *known == name && !package.has(name)).map(|(_, with)| *with)
@@ -1297,6 +1313,9 @@ mod tests {
             (None, some("node dist/a.js"))
         );
         assert_eq!(start(&[("start", "tsc && node dist/a.js")]), (some("tsc"), some("node dist/a.js")));
+        // It builds in its own way, without the tool that its framework usually has for it.
+        let nest = json(&["@nestjs/core"], &[], &[("prestart:prod", "tsc"), ("start:prod", "node dist/main.js")]);
+        assert_eq!(found(&nest, &[]).build.as_deref(), Some("tsc"));
         assert_eq!(
             start(&[("build", "tsc"), ("start", "npx prisma migrate deploy && node dist/a.js")]),
             (None, some("node dist/a.js"))
