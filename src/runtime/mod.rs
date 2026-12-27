@@ -302,6 +302,8 @@ pub enum RuntimeError {
     NotFound(String),
     /// Pulling or resolving the image failed: retry with backoff.
     Image(String),
+    /// The image's transfer broke off on its way: ask for it again.
+    Transfer(String),
     /// The instance can never run as specified (e.g. no command in the
     /// image, unknown user): reported as failed, not retried until the
     /// generation changes.
@@ -313,6 +315,11 @@ impl RuntimeError {
     pub fn is_permanent(&self) -> bool {
         matches!(self, Self::Invalid(_))
     }
+
+    /// Whether the same pull may go well in a moment.
+    fn passes(&self) -> bool {
+        matches!(self, Self::Transfer(_) | Self::Unavailable(_))
+    }
 }
 
 impl fmt::Display for RuntimeError {
@@ -320,7 +327,7 @@ impl fmt::Display for RuntimeError {
         match self {
             Self::Unavailable(m) => write!(f, "runtime unavailable: {m}"),
             Self::NotFound(m) => write!(f, "not found: {m}"),
-            Self::Image(m) => write!(f, "image: {m}"),
+            Self::Image(m) | Self::Transfer(m) => write!(f, "image: {m}"),
             Self::Invalid(m) => f.write_str(m),
             Self::Other(m) => f.write_str(m),
         }
@@ -450,6 +457,11 @@ type PullWaiter = watch::Receiver<Option<Result<(), RuntimeError>>>;
 /// An image and the digest of the credential it is pulled with.
 type PullKey = (ImageRef, Option<[u8; 32]>);
 
+/// How long to wait before an image is asked for again whose transfer broke off.
+const PULL_PAUSES: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(8), Duration::from_secs(20)];
+/// After this long it is not asked for again: somebody waits for an answer.
+const PULL_PATIENCE: Duration = Duration::from_secs(15 * 60);
+
 /// Coalesces concurrent pulls of the same image with the same credential
 /// (many instances created at once share one pull). Pulls with different
 /// credentials stay apart: one caller's bad token never fails another's
@@ -492,7 +504,7 @@ impl<R: RuntimeDriver> Puller<R> {
                     let auth = auth.cloned();
                     tokio::spawn(async move {
                         tracing::info!(image = %image, authenticated = auth.is_some(), "pulling image");
-                        let result = this.runtime.pull(&image, auth.as_ref()).await;
+                        let result = this.pull(&image, auth.as_ref()).await;
                         this.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
                         let _ = tx.send(Some(result));
                     });
@@ -503,6 +515,22 @@ impl<R: RuntimeDriver> Puller<R> {
         match rx.wait_for(Option::is_some).await {
             Ok(result) => result.clone().unwrap_or_else(|| Err(RuntimeError::Other("pull ended".into()))),
             Err(_) => Err(RuntimeError::Other("pull task ended".into())),
+        }
+    }
+
+    /// One lost connection is no reason to give up a deployment: an image whose transfer broke off
+    /// is asked for again, as when the runtime is away. One that a registry refuses is not.
+    async fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
+        let begun = tokio::time::Instant::now();
+        let mut pauses = PULL_PAUSES.into_iter();
+        loop {
+            let error = match self.runtime.pull(image, auth).await {
+                Err(e) if e.passes() && begun.elapsed() < PULL_PATIENCE => e,
+                result => return result,
+            };
+            let Some(pause) = pauses.next() else { return Err(error) };
+            tracing::warn!(image = %image, error = %error, retry_s = pause.as_secs(), "the image's transfer broke off");
+            tokio::time::sleep(pause).await;
         }
     }
 }

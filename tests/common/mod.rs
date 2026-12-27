@@ -71,6 +71,8 @@ struct RuntimeState {
     images: HashSet<String>,
     next_pid: u32,
     pulls: u32,
+    /// Pulls still to come whose transfer breaks off.
+    broken_pulls: u32,
     /// `(image, registry, token)` of every authenticated pull.
     pull_auth: Vec<(String, String, String)>,
     /// Images that need this bearer token.
@@ -284,6 +286,11 @@ impl FakeRuntime {
         self.with(|s| s.pulls)
     }
 
+    /// The transfers of the next `n` pulls break off.
+    pub fn break_pulls(&self, n: u32) {
+        self.with(|s| s.broken_pulls = n);
+    }
+
     pub fn pull_auth(&self) -> Vec<(String, String, String)> {
         self.with(|s| s.pull_auth.clone())
     }
@@ -436,6 +443,10 @@ impl RuntimeDriver for FakeRuntime {
         tokio::time::sleep(Duration::from_millis(50)).await;
         self.with(|s| {
             s.pulls += 1;
+            if s.broken_pulls > 0 {
+                s.broken_pulls -= 1;
+                return Err(RuntimeError::Transfer(format!("pull {image}: read: connection reset by peer")));
+            }
             let token = auth.map(|a| a.token.expose().to_owned());
             if let Some(a) = auth {
                 s.pull_auth.push((image.as_str().to_owned(), a.registry.clone(), a.token.expose().to_owned()));
