@@ -14,6 +14,7 @@ django-environ
 django-late
 django-poetry
 django
+django-old
 dockerfile-caddy
 dockerfile-code
 dockerfile-command

@@ -67,14 +67,28 @@ lock() {
     uv pip compile --quiet --no-header --no-annotate --python "$version" "$@" -o /tmp/locked.txt "$needed" /tmp/add.txt
 }
 fits() { [ -z "$PYTHON" ] || uv python list --only-downloads "$PYTHON" 2>/dev/null | grep -q "cpython-$1\."; }
+# Django starts only with a Python that its version knows: later ones have lost modules that it stands on.
+knows() {
+    case $(sed -nE 's/^django==([0-9]+\.[0-9]+).*/\1/p' /tmp/locked.txt) in
+        1.*) newest=8 ;;
+        2.* | 3.0 | 3.1) newest=9 ;;
+        3.2 | 4.0) newest=10 ;;
+        4.1) newest=11 ;;
+        4.2 | 5.0) newest=12 ;;
+        5.1) newest=13 ;;
+        *) return 0 ;;
+    esac
+    [ "${1#3.}" -le "$newest" ]
+}
 chosen="" first=""
-for version in 3.14 3.13 3.12 3.11 3.10 3.9 3.8; do
+# 3.15 is new: only who asks for it gets it.
+for version in 3.14 3.13 3.12 3.11 3.10 3.9 3.8 3.15; do
     fits $version || continue
+    [ $version != 3.15 ] || [ -z "$first" ] || break
     first=${first:-$version}
-    if lock $version "$@" 2>/tmp/why; then
-        chosen=$version
-        break
-    fi
+    lock $version "$@" 2>/tmp/why || continue
+    chosen=$version
+    ! knows $version || break
 done
 [ -n "$first" ] || fail "there is no Python $PYTHON"
 if [ -z "$chosen" ]; then
@@ -86,6 +100,11 @@ fi
 # SQLAlchemy 2.1 looks for psycopg where the versions before it took psycopg2.
 if grep -q '^sqlalchemy==2\.[1-9]' /tmp/locked.txt && grep -q '^psycopg2' /tmp/locked.txt && ! grep -q '^psycopg==' /tmp/locked.txt; then
     echo 'psycopg[binary]' >> /tmp/add.txt
+    lock "$chosen" "$@" 2>/dev/null
+fi
+# Django before 4.2 speaks with psycopg2 alone.
+if grep -qE '^django==([123]\.|4\.[01]\.)' /tmp/locked.txt && grep -qxF 'psycopg[binary]' /tmp/add.txt; then
+    sed -i 's/^psycopg\[binary\]$/psycopg2-binary/' /tmp/add.txt
     lock "$chosen" "$@" 2>/dev/null
 fi
 echo "Python $chosen"
@@ -125,10 +144,11 @@ _own = importlib.import_module(os.environ["OXARIUM_DJANGO_SETTINGS"])
 globals().update({name: value for name, value in vars(_own).items() if name.isupper()})
 _given = globals()
 
-# A project that names no host answers only the computer it is written on.
-# Nothing comes here but requests for this app's own addresses.
-if not _given.get("ALLOWED_HOSTS"):
-    ALLOWED_HOSTS = ["*"]
+# A project that names no host answers only the computer it is written on, and one that names some may not know the
+# address that it has here. Nothing comes here but requests for this app's own addresses.
+_hosts = _given.get("ALLOWED_HOSTS") or ["*"]
+_own_hosts = {urlsplit(os.environ.get(name, "")).hostname for name in ("OXARIUM_URL", "OXARIUM_SERVICE_URL")}
+ALLOWED_HOSTS = [*([_hosts] if isinstance(_hosts, str) else _hosts), *sorted(_own_hosts - {None})]
 if os.environ.get("OXARIUM_BUILDING") and not _given.get("SECRET_KEY"):
     SECRET_KEY = "only while it is built"
 
