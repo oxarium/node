@@ -1,0 +1,39 @@
+# An image that unpacks to far more than its layers say, loaded by containerd and given up on the way.
+name: try
+
+on:
+  push:
+    branches: ["try/image-bomb"]
+
+permissions:
+  contents: read
+
+jobs:
+  bomb:
+    name: An image that unpacks without end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: containerd
+        run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
+      - name: The images
+        run: |
+          df -h /; df -i /; skopeo --version
+          docker run -d --name registry -p 127.0.0.1:5000:5000 registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04 >/dev/null
+          for image in "zeros 8" "files 2000000"; do
+            read -r kind count <<<"$image"
+            python3 -I -B dev/try/bomb.py make "$RUNNER_TEMP/$kind" "$kind" "$count"
+            skopeo copy -q --dest-tls-verify=false "oci:$RUNNER_TEMP/$kind:x" "docker://127.0.0.1:5000/$kind:x"
+          done
+          df -h /
+      - name: Given up on the way
+        run: |
+          pull() { sudo python3 -I -B dev/try/bomb.py pull "$RUNNER_TEMP/gvisor-runtime/bin/ctr" "$RUNNER_TEMP/gvisor-runtime/containerd.sock" "$@"; }
+          for _ in 1 2 3; do pull 127.0.0.1:5000/zeros:x $((1 << 30)) 1000000000; done
+          for _ in 1 2 3; do pull 127.0.0.1:5000/files:x $((1 << 60)) 200000; done
+          pull 127.0.0.1:5000/zeros:x $((1 << 60)) 1000000000
+          pull 127.0.0.1:5000/files:x $((1 << 60)) 1000000000
+      - name: containerd's log
+        if: ${{ always() }}
+        run: sudo tail -n 60 "$RUNNER_TEMP/gvisor-runtime/containerd.log" | cut -c1-500
