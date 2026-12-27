@@ -721,8 +721,9 @@ impl Containerd {
     async fn state_of(&self, container_id: &str, process: &api::containerd::v1::types::Process) -> TaskState {
         let mut state = task_state(process);
         // For runsc a sandbox is "stopped" as soon as it is gone. Its shim notes the end some milliseconds
-        // later, and until then its answer has no time and the exit code 0: what has failed would have succeeded.
-        if matches!(state.status, TaskStatus::Stopped { .. }) && state.exited_at.is_none() {
+        // later, and until then it says 0, also with a time when the note comes while it answers: what has
+        // failed would have succeeded. Who waits gets his answer after the note.
+        if state.status == (TaskStatus::Stopped { exit_code: 0 }) {
             state.status = match self.wait_exec(container_id, "", KILL_NOTE_TIMEOUT).await {
                 Some(Ok(exit_code)) => TaskStatus::Stopped { exit_code },
                 // Asked again at the next look.
@@ -1990,9 +1991,9 @@ mod tests {
         assert_eq!(stop_signal(&Container::default(), &image(Some("SIGINT"))), None);
     }
 
-    /// What gVisor's shim says of a sandbox that is gone before it has noted the end: Go's zero time, and 0.
-    fn just_ended(id: String) -> api::containerd::v1::types::Process {
-        let exited_at = Some(prost_types::Timestamp { seconds: -62_135_596_800, nanos: 0 });
+    /// What gVisor's shim says of a sandbox that is gone: 0, before it has noted the end and while it does.
+    fn just_ended(id: String, seconds: i64) -> api::containerd::v1::types::Process {
+        let exited_at = Some(prost_types::Timestamp { seconds, nanos: 0 });
         let status = ProcStatus::Stopped.into();
         api::containerd::v1::types::Process { id, pid: 42, status, exited_at, ..Default::default() }
     }
@@ -2047,11 +2048,13 @@ mod tests {
                 }
                 "/containerd.services.tasks.v1.Tasks/Get" => {
                     let id = tasks::GetRequest::decode(asked).unwrap().container_id;
-                    vec![tasks::GetResponse { process: self.ended.map(|_| just_ended(id)) }.encode_to_vec()]
+                    // Go's zero time.
+                    let process = self.ended.map(|_| just_ended(id, -62_135_596_800));
+                    vec![tasks::GetResponse { process }.encode_to_vec()]
                 }
                 "/containerd.services.tasks.v1.Tasks/List" => {
                     let ended = self.containers.iter().filter(|_| self.ended.is_some());
-                    let tasks = ended.map(|c| just_ended(c.id.clone())).collect();
+                    let tasks = ended.map(|c| just_ended(c.id.clone(), 1_798_000_000)).collect();
                     vec![tasks::ListTasksResponse { tasks }.encode_to_vec()]
                 }
                 "/containerd.services.tasks.v1.Tasks/Wait" => {
