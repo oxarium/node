@@ -1513,9 +1513,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         PgConn::connect(&layout.socket(), "postgres", database, CONNECT_TIMEOUT).await
     }
 
+    /// `None`: nobody knows.
     async fn task_running(&self, container_id: &str) -> Option<bool> {
         match self.ctx.runtime.inspect(container_id).await {
-            Ok(Some(w)) => Some(w.is_running()),
+            Ok(Some(w)) => w.runs(),
             Ok(None) => Some(false),
             Err(_) => None,
         }
@@ -2025,13 +2026,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
-    /// Called when some task on the node exited.
+    /// Called when some task on the node exited, and when the server has not answered.
     async fn detect_exit(&mut self) {
         if self.phase != Phase::Running {
             return;
         }
         let Some(c) = self.container.clone() else { return };
-        if self.task_running(&c.id).await == Some(false) {
+        let running = self.task_running(&c.id).await;
+        // Nobody knows: asked again a second later. A database that is only slow goes on.
+        self.check_task |= running.is_none();
+        if running == Some(false) {
             let killed = self.count_oom_kills(&c.id);
             let kind = if killed { "oom_killed" } else { self.exit_kind(&c.id).await };
             let reason = self.exit_reason(&c.id).await;

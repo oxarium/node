@@ -683,6 +683,39 @@ async fn a_database_stays_in_the_rules_until_it_is_gone() {
     }
 }
 
+/// containerd gives a shim two seconds to say how its task is. On a server that is short of everything that is not enough,
+/// and what runs goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::unwrap_used)]
+async fn a_workload_goes_on_while_nobody_knows_whether_it_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let id = "0193eeee-0000-7000-8000-000000000013";
+    cp.set_instances(&node, vec![instance(id, 1)]);
+    let agent = start_agent(&config, &runtime, &network);
+    let runs = || reported_instance(&cp, &node, id).filter(|i| i["state"] == "running");
+    eventually("it runs", WAIT, runs).await;
+    let (container, _) = runtime.container(id).unwrap();
+
+    runtime.nobody_knows(true);
+    // Another one of the node has ended.
+    runtime.crash("another", 0);
+    // Several passes (`resync_interval`).
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(runs().map(|i| i["restarts"].clone()), Some(json!(0)));
+    assert_eq!(runtime.container(id).map(|(_, c)| c.starts), Some(1));
+
+    // One that has ended meanwhile starts again as soon as somebody knows it.
+    runtime.crash(&container, 137);
+    runtime.nobody_knows(false);
+    eventually("it starts again", WAIT, || runtime.container(id).filter(|(_, c)| c.starts == 2)).await;
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
 /// A copy waits a minute for its turn on a busy machine.
 const COPY_WAIT: Duration = Duration::from_secs(100);
 
@@ -823,6 +856,37 @@ async fn a_copy_goes_on_with_its_backup_under_the_next_agent() {
     assert!(report["error"].as_str().is_some_and(|e| e.starts_with("pg_dump: ")), "{report}");
     assert_eq!(started(), Some(first_start), "the backup is fetched again");
     assert!(network.attached().is_empty(), "it is packed with a network");
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
+/// The same for a database, whose server does not answer either at such a moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root"]
+#[allow(clippy::unwrap_used)]
+async fn a_database_goes_on_while_nobody_knows_whether_it_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cp, config, node, id, _) = node_with_copy(tmp.path(), json!({ "mode": "new" })).await;
+    let runtime = Arc::new(FakeRuntime::default());
+    let network = Arc::new(FakeNetwork::default());
+    let first = start_mortal_agent(&config, &runtime, &network);
+    let started = || runtime.container(id).filter(|(_, c)| c.first_start.is_some());
+    let (container, _) = eventually("its container runs", COPY_WAIT, started).await;
+    first.shutdown_background();
+
+    // The next agent takes it for a database that runs. There is no server in it that could answer.
+    let agent = start_agent(&config, &runtime, &network);
+    let runs = || reported_instance(&cp, &node, id).filter(|i| i["state"] == "running");
+    let before = eventually("the next agent has it", COPY_WAIT, runs).await["restarts"].clone();
+    runtime.nobody_knows(true);
+    runtime.crash("another", 0);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(runs().map(|i| i["restarts"].clone()), Some(before.clone()));
+    assert_eq!(runtime.container(id).map(|(_, c)| c.starts), Some(1));
+
+    runtime.crash(&container, 1);
+    runtime.nobody_knows(false);
+    let restarts = || reported_instance(&cp, &node, id).map(|i| i["restarts"].clone()).filter(|now| *now != before);
+    eventually("its end is counted", COPY_WAIT, restarts).await;
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 

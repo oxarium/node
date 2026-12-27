@@ -134,7 +134,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
           OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
-        run: cargo test --locked --test agent -- --ignored --test-threads=1 a_copy_ a_backup_
+        run: cargo test --locked --test agent -- --ignored --test-threads=1 a_copy_ a_backup_ a_database_
       # The backups of the apps' disks: owners that only root can give, what the first release has
       # stored, and 200,000 files in 64 MiB of memory (only this test binary runs under sudo).
       - name: Backups of the apps' disks

@@ -231,8 +231,9 @@ impl Sandbox {
         status
     }
 
+    /// Whether it has not ended, for all that is known: one that the kernel holds back may not answer in time.
     async fn running(&self) -> bool {
-        ok(self.runtime.inspect(&self.id).await, "inspect").is_some_and(|w| w.is_running())
+        ok(self.runtime.inspect(&self.id).await, "inspect").is_some_and(|w| w.may_run())
     }
 
     /// What it has written to its output, in all its runs.
@@ -894,6 +895,10 @@ async fn a_sandbox_that_does_not_answer_still_stops() {
     for pid in &sentry {
         assert!(ok(Command::new("kill").args(["-STOP", &pid.to_string()]).status(), "kill -STOP").success());
     }
+    let asked = Instant::now();
+    let seen = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect");
+    println!("stopped: after {} ms nobody knows whether it runs", asked.elapsed().as_millis());
+    assert_eq!(seen.map(|w| (w.runs(), w.may_run())), Some((None, true)));
     let grace = Duration::from_secs(3);
     let began = Instant::now();
     let stop = async {
