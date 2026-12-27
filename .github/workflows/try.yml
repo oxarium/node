@@ -1,0 +1,105 @@
+# What a build costs on a server with two processors, with how little memory it still ends well, and whether it runs in gVisor.
+name: try
+
+on:
+  push:
+    branches: ["try/builds"]
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  BUILDER: ghcr.io/oxarium/builder:0.1.0
+  STATIC: ghcr.io/oxarium/static:0.1.0
+
+jobs:
+  builds:
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: next-app }
+          - { project: vite-react }
+          - { project: fastapi, start: "uvicorn main:app --host 0.0.0.0 --port 8080" }
+          - { project: site }
+          - { project: nextjs }
+          - { project: vite }
+          - { project: node }
+          - { project: bun, kind: bun }
+          - { project: go }
+          - { project: rust }
+          - { project: python, start: "python app.py" }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: oxarium/cli
+          ref: 44c00b35113c02399bd1f3afb77ae663586b1047  # v0.1.0
+          path: cli
+          persist-credentials: false
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: The images that are out
+        run: |
+          docker pull -q "$BUILDER" && docker pull -q "$STATIC"
+          docker image inspect -f '{{index .RepoTags 0}}: {{.Size}} bytes on the disk' "$BUILDER" "$STATIC"
+          for image in "$BUILDER" "$STATIC"; do
+            digest=$(docker buildx imagetools inspect --raw "$image" | jq -r '[.manifests[]? | select(.platform.architecture == "amd64")][0].digest // empty')
+            docker buildx imagetools inspect --raw "${image%:*}${digest:+@$digest}${digest:-:${image##*:}}" 2>/dev/null \
+              | jq -r --arg i "$image" '$i + ": " + ([.layers[].size] | add | tostring) + " bytes to load, layers " + ([.layers[].size] | tostring)' || true
+          done
+      - name: What is in the builder's image
+        if: matrix.project == 'site'
+        run: |
+          docker run --rm --user 0:0 --entrypoint sh "$BUILDER" -c 'find / -xdev -type f -size +200k -exec ls -l {} + | sort -k5 -n -r | head -60; cat /etc/alpine-release; apk info 2>/dev/null | tr "\n" " "'
+      - name: gVisor
+        run: |
+          pin() { sed -n "s/^$1=//p" dist/selfhost/oxarium-install; }
+          curl -fsSL --retry 5 --retry-all-errors -o gvisor.tar.zst "https://storage.googleapis.com/gvisor/releases/release/$(pin GVISOR_RELEASE)/x86_64/gvisor.tar.zstd"
+          echo "$(pin GVISOR_SHA512)  gvisor.tar.zst" | sha512sum -c -
+          mkdir gvisor && tar -C gvisor --zstd -xf gvisor.tar.zst
+          sudo install -m 0755 gvisor/runsc /usr/local/bin/
+          sudo cp -a gvisor/gvisor-bin /usr/local/bin/gvisor-bin
+          [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json
+          sudo jq '. + {runtimes: {runsc: {path: "/usr/local/bin/runsc"}, "runsc-traced": {path: "/usr/local/bin/runsc",
+            runtimeArgs: ["--debug", "--strace", "--debug-log=/var/tmp/traced/"]}}}' /etc/docker/daemon.json > daemon.json
+          sudo install -m 0644 daemon.json /etc/docker/daemon.json
+          sudo mkdir -p /var/tmp/traced && sudo systemctl restart docker
+      - name: The source
+        run: |
+          set -euo pipefail
+          t=$PWD/source; name=${{ matrix.project }}; CLI_TEMPLATES=cli/templates; mkdir -p "$t"
+          service() { :; }; fail() { echo "$*"; exit 1; }
+          case "$name" in
+            next-app) (cd "$t" && npx --yes create-next-app@latest next-app --yes --use-npm --disable-git) ;;
+            vite-react) (cd "$t" && npm create --yes vite@latest vite-react -- --template react-ts --no-interactive && cd vite-react && npm install --package-lock-only) ;;
+            fastapi)
+              mkdir "$t/fastapi"; echo 'fastapi[standard]' > "$t/fastapi/requirements.txt"
+              printf 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/")\ndef hello():\n    return {"hello": "world"}\n' > "$t/fastapi/main.py" ;;
+            site) mkdir "$t/site"; echo '<!doctype html><title>a site</title><h1>a site</h1>' > "$t/site/index.html" ;;
+            *) mkdir -p "$t/$name"; eval "$(sed -n '/^  case "\$name" in$/,/^  esac$/p' dev/e2e-builder.sh)" ;;
+          esac
+          rm -rf "$t/$name/node_modules" "$t/$name/.next"
+          cat "$t/$name/package.json" 2>/dev/null || true; ls -la "$t/$name"
+      - name: Measure
+        env:
+          START: ${{ matrix.start }}
+          KIND: ${{ matrix.kind }}
+        run: sudo -E python3 -B try/builds.py ${{ matrix.project }} source/${{ matrix.project }} ${{ matrix.project }}.json.gz
+      - name: The calls of the one that was traced
+        if: always() && matrix.project == 'site'
+        run: |
+          sudo sh -c 'ls -la /var/tmp/traced; cat /var/tmp/traced/*boot* 2>/dev/null | grep -E "errno=|panic|unimplemented|Unsupported" | grep -v -E "errno=(2|11|4|110) " | tail -150' || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: builds-${{ matrix.project }}
+          path: ${{ matrix.project }}.json.gz
+          if-no-files-found: ignore
+          retention-days: 14
