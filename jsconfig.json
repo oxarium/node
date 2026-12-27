@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@oxarium/sdk": ["./vendor/oxarium-sdk.js"],
+      "@oxarium/sdk/client": ["./vendor/oxarium-sdk-client.js"]
+    }
+  }
+}
