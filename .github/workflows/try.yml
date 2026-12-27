@@ -4,7 +4,7 @@ name: try
 
 on:
   push:
-    branches: ["try/every-project"]
+    branches: ["try/every-project-2"]
 
 permissions:
   contents: read
@@ -55,7 +55,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 4
       matrix:
         part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
@@ -92,7 +92,8 @@ jobs:
         env:
           OXA_TEST_PROGRAM: ${{ github.workspace }}/made/oxarium-node
           PROJECTS: ${{ github.workspace }}/source
-          SIZES: "512 768 1536 3072"
+          # After 512: what servers with 2, 4 and 8 GB give a build.
+          SIZES: "512 784 1552 3072"
         run: |
           # The runner's Docker lets nothing through but its own.
           sudo iptables -P FORWARD ACCEPT
@@ -106,7 +107,8 @@ jobs:
             [ "$(jq -r .fails "$file")" = "" ] || continue
             docker image inspect "tried-$name" >/dev/null 2>&1 || { echo "RESULT $name: was not built"; continue; }
             docker tag "tried-$name" tried
-            docker rm -f db web-runc web-runsc >/dev/null 2>&1 || true
+            docker rm -f db web-runc web-runsc next bare >/dev/null 2>&1 || true
+            docker volume rm data-runc data-runsc >/dev/null 2>&1 || true
             echo "== $name"
             STAGE=run timeout 900 builder/try/app.sh "$name" > "run-$name.log" 2>&1 || tail -n 60 "run-$name.log"
             grep '^RESULT\|^BAD\|^== run' "run-$name.log" || true
