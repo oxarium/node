@@ -1052,6 +1052,104 @@ async fn leave_a_shim(program: &str, id: &str, silent: bool) {
     assert_eq!(shims_of(id).len(), 1, "{program} is still there");
 }
 
+/// What there is of it beside what containerd says.
+fn look(what: &str, id: &str, more: &str) {
+    let out = ok(Command::new("bash").args(["dev/try/look.sh", id, more]).output(), "look");
+    println!("== {what}\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+/// Starts it again and again, as the agent does, and says what comes of it.
+async fn tries(sandbox: &Sandbox, what: &str, limit: Duration) {
+    let (began, mut last, mut refused) = (Instant::now(), String::new(), 0);
+    loop {
+        let one = Instant::now();
+        let Err(e) = sandbox.runtime.start(&sandbox.id).await else {
+            println!("RESULT {what}: it starts after {:?}, {refused} refused before", began.elapsed());
+            break;
+        };
+        refused += 1;
+        if e.to_string() != last {
+            last = e.to_string();
+            println!("RESULT {what}: refused in {:?}, {:?} after the first: {last}", one.elapsed(), began.elapsed());
+            look(&format!("{what}: refused"), &sandbox.id, "containerd");
+        }
+        if began.elapsed() > limit {
+            println!("RESULT {what}: it does not start within {limit:?}, {refused} refused");
+            look(&format!("{what}: given up"), &sandbox.id, "containerd");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let began = Instant::now();
+    println!("the stop: {:?} in {:?}", sandbox.runtime.stop(&sandbox.id, Duration::ZERO).await, began.elapsed());
+}
+
+/// Ends every shim of it, and lets containerd clean up.
+async fn end_shims(id: &str) {
+    let shims = shims_of(id);
+    for pid in &shims {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    if !shims.is_empty() {
+        tokio::time::sleep(Duration::from_secs(7)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a look, no test"]
+async fn what_is_there_after_a_start_that_was_cut_off() {
+    let sandbox = Sandbox::created("lab", &["python3", "-c", SLEEP], 128 * MIB, Vec::new()).await;
+    let id = sandbox.id.as_str();
+    for silent in [true, false] {
+        let what = format!("a shim made by hand, silent {silent}");
+        leave_a_shim("containerd-shim-runsc-v1", id, silent).await;
+        look(&what, id, "");
+        tries(&sandbox, &what, Duration::from_secs(if silent { 240 } else { 90 })).await;
+        // As it was, and with that shim ended from outside.
+        end_shims(id).await;
+        tries(&sandbox, &format!("{what}, then ended"), Duration::from_secs(40)).await;
+        end_shims(id).await;
+    }
+    let (mut known, mut left, mut quick) = (0, 0, Vec::new());
+    for n in 0..1200u32 {
+        // Half a millisecond to 30 ms, three times.
+        let cut = Duration::from_micros(500 + u64::from(n % 400) * 75);
+        let _ = tokio::time::timeout(cut, sandbox.runtime.start(id)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if ok(sandbox.runtime.inspect(id).await, "inspect").and_then(|w| w.task).is_some() {
+            known += 1;
+        } else if !shims_of(id).is_empty() {
+            left += 1;
+            println!("RESULT cut after {cut:?}: containerd knows no task, and there is a shim");
+            look("a shim that a cut has left", id, "");
+            if left <= 3 {
+                tries(&sandbox, "a shim that a cut has left", Duration::from_secs(60)).await;
+            } else {
+                let began = Instant::now();
+                let how = sandbox.runtime.start(id).await.map(drop).map_err(|e| e.to_string());
+                quick.push(format!("{how:?} in {:?}", began.elapsed()));
+            }
+            end_shims(id).await;
+        }
+        let _ = sandbox.runtime.stop(id, Duration::ZERO).await;
+    }
+    println!(
+        "RESULT of 1200 starts that were cut off {left} left a shim that containerd does not know, {known} a task"
+    );
+    println!("RESULT the starts after the later ones: {quick:#?}");
+    // How long the look at all processes takes that a start does now: with and without a task there is one.
+    let mut took = Vec::new();
+    for _ in 0..20 {
+        let began = Instant::now();
+        ok(sandbox.runtime.stop(id, Duration::ZERO).await, "stop");
+        took.push(began.elapsed());
+    }
+    took.sort();
+    println!("RESULT a stop without a task takes {:?}, among {} processes", took[10], all_processes().count());
+    tries(&sandbox, "in the end", Duration::from_secs(30)).await;
+    sandbox.remove().await;
+}
+
 /// It needs runc beside the shims.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, cgroup v2, containerd, runc and runsc: CI runs it as root"]

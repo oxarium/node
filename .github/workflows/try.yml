@@ -1,0 +1,52 @@
+# What a start leaves that was cut off, and whether the app starts again: with the agent as it is now, and without its last
+# repairs. Each one is built on its own machine.
+name: try
+
+on:
+  push:
+    branches: ["try/left-shims"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  cut:
+    name: ${{ matrix.agent }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { agent: "now", at: "", lab: 1, rounds: 8 }
+          - { agent: "without the end of the shim", at: "2e8c46ce5f330a683ec576decf7311eb5f0882a2", lab: 1, rounds: 2 }
+          - { agent: "without a cgroup of its own", at: "0272b3746dcbede32471f47709768c29569fbacb", lab: 0, rounds: 2 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 60 }
+      - name: Its agent
+        if: ${{ matrix.at != '' }}
+        run: |
+          git rm -rq --cached src && rm -rf src && git checkout ${{ matrix.at }} -- src
+          git status --short | head -n 20
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends nftables >/dev/null
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: cargo test --locked --test gvisor --no-run --message-format=json-render-diagnostics >built.json
+      - name: containerd and gVisor
+        run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
+      - name: Starts that are cut off
+        run: dev/try/cut-starts.sh ${{ matrix.lab }} ${{ matrix.rounds }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ always() }}
+        with: { name: "said-${{ matrix.lab }}-${{ matrix.rounds }}", path: said/, retention-days: 3 }
+      - name: containerd's log
+        if: ${{ always() }}
+        run: sudo grep -av 'goroutine stack dump' "$RUNNER_TEMP/gvisor-runtime/containerd.log" | tail -n 500 | cut -c1-600
