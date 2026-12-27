@@ -15,8 +15,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use oxarium_node::cgroup::{
-    CommonLook, kill_all, limit_all, memory_look, oom_kills, own_ooms, page_cache_bytes, processes, protect_children,
-    set_memory,
+    CommonLook, keep_files, kill_all, limit_all, memory_look, oom_kills, own_ooms, page_cache_bytes, processes,
+    protect_children, set_memory,
 };
 
 const MIB: u64 = 1 << 20;
@@ -207,4 +207,46 @@ fn an_app_ends_for_the_limit_of_all_containers_together_and_a_database_stays() {
         let _ = one.wait();
     }
     until("they are gone", || [&db, &app].iter().all(|child| processes(child).is_empty()));
+}
+
+#[test]
+#[ignore = "needs root and cgroup v2: CI runs it as root"]
+fn what_an_app_reads_all_the_time_stays_with_it_while_another_takes_all_there_is() {
+    let root = PathBuf::from(format!("/sys/fs/cgroup/oxarium-files-test-{}", std::process::id()));
+    let (quiet, greedy) = (root.join("quiet"), root.join("greedy"));
+    assert_eq!(limit_all(&root, Some(256 * MIB)).ok(), Some(Some(256 * MIB)));
+    let _tree = Tree { root: root.clone(), children: vec![quiet.clone(), greedy.clone()] };
+    ok(std::fs::write(root.join("cgroup.subtree_control"), "+memory"), "enable the memory controller");
+    for child in [&quiet, &greedy] {
+        ok(std::fs::create_dir(child), "a container's cgroup");
+        let _ = std::fs::write(child.join("memory.swap.max"), "0");
+    }
+    // Its program, written past the page cache so that it is the app's when the app reads it.
+    let data = ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")), "a data directory");
+    let program = data.path().join("program");
+    let written = Command::new("dd")
+        .args(["if=/dev/zero", "bs=1M", "count=24", "oflag=direct", "status=none"])
+        .arg(format!("of={}", program.display()))
+        .status();
+    assert!(ok(written, "dd").success(), "writing the program");
+    let files = || page_cache_bytes(&quiet).unwrap_or(0) / MIB;
+    let [taken, kept] = [None, Some(64 * MIB)].map(|keep| {
+        assert!(run_in(&quiet, &format!("dd if={} of=/dev/null bs=1M status=none", program.display())), "it reads");
+        assert!(files() >= 20, "{} MiB are in memory", files());
+        keep_files(&root, keep);
+        let mut one = start_in(&greedy, 500, "exec tail /dev/zero");
+        until("hardly anything is left", || left(&root).is_some_and(|left| left < 28 * MIB));
+        std::thread::sleep(Duration::from_millis(500));
+        let still = files();
+        assert_eq!(oom_kills(&greedy), Some(0), "it goes on, held back");
+        ok(kill_all(&greedy), "the end of the greedy one");
+        let _ = one.wait();
+        until("it is gone", || processes(&greedy).is_empty() && left(&root) > Some(100 * MIB));
+        still
+    });
+    println!("of the 24 MiB of its program {taken} were left to it, and {kept} when they are kept");
+    assert!(taken < 12, "the test proves nothing: {taken}");
+    assert!(kept >= 20, "{kept}");
+    keep_files(&root, None);
+    assert_eq!([&quiet, &greedy].map(|child| read_u64(&child.join("memory.min"))), [0, 0]);
 }
