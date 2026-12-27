@@ -8,6 +8,7 @@
 //! - a sandbox that crawls at its memory limit is seen by the crawl rule
 //!   (or killed by the kernel as a whole) and ended at once;
 //! - one that the kernel ended is deleted as soon as it is seen gone;
+//! - the first one of a server ends as every other;
 //! - what ends at once says its own exit code, and a command that is not there
 //!   is told at once;
 //! - a health command that runsc starts for the agent sees and says the same as
@@ -328,6 +329,25 @@ async fn fifty_jobs_with_nothing_to_do_all_end_with_0() {
     }
     let other: Vec<_> = ends.iter().filter(|end| **end != Some(TaskStatus::Stopped { exit_code: 0 })).collect();
     assert!(other.is_empty(), "{} of {}: {other:?}", other.len(), ends.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn the_first_one_of_a_server_ends_as_every_other() {
+    // As after a start of the server.
+    let all = Path::new("/sys/fs/cgroup/oxarium");
+    let _ = std::fs::remove_dir(WAITING);
+    let _ = std::fs::remove_dir(all);
+    assert!(!all.exists(), "a container of another test is there");
+    let first = Sandbox::start("first", SLEEP, 128 * MIB).await;
+    let second = Sandbox::start("second", SLEEP, 128 * MIB).await;
+    let began = Instant::now();
+    first.remove().await;
+    let took = began.elapsed();
+    println!("first: its end took {} ms", took.as_millis());
+    let runs = second.running().await;
+    second.remove().await;
+    assert!(runs && took < Duration::from_secs(4), "{took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

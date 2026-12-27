@@ -1183,6 +1183,8 @@ impl RuntimeDriver for Containerd {
         create_log(&stderr)?;
         if gvisor {
             remove_stale_filestore(&mounts, container_id);
+            // runsc would take it for its own if it made it, and could not remove it while others are in it.
+            let _ = std::fs::create_dir_all(self.config.cgroup_root.join("oxarium"));
         }
         // Plain paths of existing regular files: both shims append to each
         // one separately. The runc shim's `file://` scheme would send both
