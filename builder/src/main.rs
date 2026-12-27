@@ -192,6 +192,7 @@ fn main() {
     std::process::exit(match arguments.as_slice() {
         [word, directory] if word == "plan" => show(&places, Path::new(directory)),
         [word] if word == "why" => why(),
+        [word] if word == "port" => port(),
         [word] if word == SOURCE_IS_THERE => run(&places, true),
         _ => run(&places, false),
     });
@@ -207,6 +208,13 @@ fn why() -> i32 {
         }
     }
     println!("{}", redactor.detail(&reason::of(&output.tail())));
+    0
+}
+
+/// `oxarium-build port`: the port that an image tells whose configuration comes in, or nothing. For `builder/try`.
+fn port() -> i32 {
+    let configuration = serde_json::from_reader(std::io::stdin()).unwrap_or_default();
+    println!("{}", http::port_of(&configuration).map(|port| port.to_string()).unwrap_or_default());
     0
 }
 
@@ -615,7 +623,7 @@ impl Build<'_> {
             s.state = "succeeded";
             s.digest = Some(digest.clone());
             s.image_bytes = Some(image_bytes);
-            s.port = port;
+            s.port = port.or(plan.port);
             s.duration_ms = Some(duration_ms);
         });
         self.reporter.log(&format!(
