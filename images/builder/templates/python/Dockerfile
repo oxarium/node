@@ -227,7 +227,7 @@ FROM base AS runtime
 WORKDIR /app
 ARG DJANGO=""
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PATH=/app/.venv/bin:$PATH HOME=/app HOST=0.0.0.0 \
-    FORWARDED_ALLOW_IPS=* GUNICORN_CMD_ARGS="--threads 8" GRADIO_SERVER_NAME=0.0.0.0 \
+    FORWARDED_ALLOW_IPS=* GUNICORN_CMD_ARGS="--threads 8" GRADIO_SERVER_NAME=0.0.0.0 UVICORN_HOST=0.0.0.0 FLASK_RUN_HOST=0.0.0.0 \
     PYTHONPATH=${DJANGO:+/etc/oxarium/python} OXARIUM_DJANGO_SETTINGS=${DJANGO} DJANGO_SETTINGS_MODULE=${DJANGO:+oxarium_settings}
 COPY --from=build /etc/oxarium/python /etc/oxarium/python
 COPY --from=build /python /python
@@ -244,7 +244,7 @@ RUN chown 10001:10001 /app && { [ -z "$ROOM" ] || sh -ec "$ROOM" room .; }
 # command is read by the shell at start, so quotes and $PORT in it work.
 ARG PORT=8080
 ARG START
-ENV PORT=${PORT} GRADIO_SERVER_PORT=${PORT} OXARIUM_START=${START}
+ENV PORT=${PORT} GRADIO_SERVER_PORT=${PORT} UVICORN_PORT=${PORT} FLASK_RUN_PORT=${PORT} OXARIUM_START=${START}
 USER 10001:10001
 EXPOSE ${PORT}
 CMD ["sh", "-c", "[ ! -f /etc/oxarium/python/collect-at-start ] || python manage.py collectstatic --noinput; eval \"$OXARIUM_START\""]
