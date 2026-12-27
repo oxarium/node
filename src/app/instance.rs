@@ -64,7 +64,7 @@ use crate::runtime::{
 use crate::secret::redact;
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver};
-use crate::validate::{DEFAULT_START_TIMEOUT_S, HealthCheck, RunState, Sandbox};
+use crate::validate::{ContainerSpec, DEFAULT_START_TIMEOUT_S, HealthCheck, RunState, Sandbox};
 
 /// The CPU limit of a starting task is lifted for this long at most.
 const START_BOOST: Duration = Duration::from_secs(15);
@@ -334,11 +334,13 @@ fn persisted_path(state: &StateDir, id: &str) -> PathBuf {
     state.root().join("apps").join(format!("{id}.json"))
 }
 
-/// The limit of a task that has one apart from what it counts (`resources.memory_max_bytes`). It is
-/// written after every start: it may have changed since the container was made.
-fn limit_memory(cgroup: Option<&Path>, max: Option<u64>) {
-    if max.is_some() {
-        crate::cgroup::set_memory(cgroup, 0, max);
+/// The memory limit of a task, written after every start: it may have changed since the container was made. The
+/// platform's own services hold themselves below theirs; an app waits at it ([`crate::cgroup::hold_at`]).
+fn limit_memory(cgroup: Option<&Path>, spec: &ContainerSpec) {
+    match (spec.identity, spec.resources.memory_max_bytes) {
+        (None, _) => crate::cgroup::hold_at(cgroup, spec.resources.memory_limit()),
+        (Some(_), Some(max)) => crate::cgroup::set_memory(cgroup, 0, Some(max)),
+        (Some(_), None) => {}
     }
 }
 
@@ -834,7 +836,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         {
             // `hosts` and the memory limit converge in place, also while the instance runs.
             if self.started_at.is_some() {
-                limit_memory(self.ctx.runtime.cgroup_dir(&c.id).as_deref(), d.spec.resources.memory_max_bytes);
+                limit_memory(self.ctx.runtime.cgroup_dir(&c.id).as_deref(), &d.spec);
             }
             match self.write_files(&app, &c.id) {
                 Ok(changed) => {
@@ -1138,6 +1140,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Ok(pid) => {
                 let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
                 self.oom_baseline = cgroup.as_deref().and_then(oom_kills).unwrap_or(0);
+                limit_memory(cgroup.as_deref(), &d.spec);
                 match &app.build {
                     // A build keeps its CPU limit from the first moment.
                     Some(b) => {
@@ -1149,7 +1152,6 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                             d.spec.resources.cpu_millis,
                             d.spec.identity.is_some(),
                         );
-                        limit_memory(cgroup.as_deref(), d.spec.resources.memory_max_bytes);
                         self.boost = Some(StartBoost::begin(cgroup, START_BOOST));
                     }
                 }
@@ -1567,9 +1569,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Some(c) = &self.container
             && let Some(usage) = self.ctx.runtime.cgroup_dir(&c.id).as_deref().and_then(crate::metrics::cgroup_usage)
         {
-            self.memory_bytes = usage.memory_bytes;
-            self.persisted.memory_bytes = usage.memory_bytes;
-            if crawl::near(usage.memory_bytes, d.spec.resources.memory_limit()) {
+            // What it takes above its limit for a moment is nobody's number.
+            let limit = d.spec.resources.memory_limit();
+            self.memory_bytes = usage.memory_bytes.min(limit);
+            self.persisted.memory_bytes = self.memory_bytes;
+            if crawl::near(usage.memory_bytes, limit) {
                 self.next_crawl_check.get_or_insert(now);
             }
             if let Some((at, before)) = self.last_cpu {
@@ -1656,6 +1660,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         let dir = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id));
         let look = dir.as_deref().and_then(crate::cgroup::memory_stall);
+        if look.as_ref().is_some_and(|look| self.crawl.stood_still(now, look))
+            && dir.as_deref().is_some_and(crate::cgroup::waits_for_disk)
+        {
+            self.crawl.reset();
+        }
         // Below 90 % again: back to the usual samples.
         self.next_crawl_check = look.as_ref().filter(|m| crawl::near_limit(m)).map(|_| now + crawl::CHECK_EVERY);
         self.crawl.observe(now, look)

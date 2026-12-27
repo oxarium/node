@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use oxarium_node::app::crawl::Crawl;
-use oxarium_node::cgroup::{memory_stall, oom_group, processes};
+use oxarium_node::cgroup::{hold_at, memory_stall, oom_group, processes};
 use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
 use oxarium_node::runtime::{
     BindMount, BuilderProfile, CreateRequest, RuntimeDriver, TaskStatus, WorkloadKey, WorkloadKind, WorkloadNetwork,
@@ -143,7 +143,7 @@ impl Sandbox {
     async fn start(name: &str, script: &str, memory: u64) -> Self {
         let sandbox = Self::created(name, &["python3", "-c", script], memory, Vec::new()).await;
         let began = Instant::now();
-        ok(sandbox.runtime.start(&sandbox.id).await, "start");
+        sandbox.start_held().await;
         println!("{name}: start took {} ms", began.elapsed().as_millis());
         sandbox
     }
@@ -211,9 +211,15 @@ impl Sandbox {
         self.runtime.cgroup_dir(&self.id).unwrap_or_else(|| panic!("no cgroup"))
     }
 
+    /// Starts it as the agent does: it waits at its memory limit.
+    async fn start_held(&self) {
+        ok(self.runtime.start(&self.id).await, "start");
+        hold_at(self.runtime.cgroup_dir(&self.id).as_deref(), self.request.spec.resources.memory_limit());
+    }
+
     /// Starts it, and says how it has ended.
     async fn run(&self) -> Option<TaskStatus> {
-        ok(self.runtime.start(&self.id).await, "start");
+        self.start_held().await;
         assert!(ok(self.runtime.wait_stopped(&self.id, Duration::from_secs(30)).await, "wait"), "it has not ended");
         let status = ok(self.runtime.inspect(&self.id).await, "inspect").and_then(|w| w.task).map(|t| t.status);
         ok(self.runtime.delete_task(&self.id).await, "delete");
@@ -812,7 +818,7 @@ async fn a_sandbox_that_crawls_at_its_limit_is_ended_at_once() {
     // Back at once.
     ok(sandbox.runtime.delete_task(&sandbox.id).await, "delete");
     let began = Instant::now();
-    ok(sandbox.runtime.start(&sandbox.id).await, "start again");
+    sandbox.start_held().await;
     let task = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect").and_then(|w| w.task);
     assert!(task.as_ref().is_some_and(|t| t.status == TaskStatus::Running), "{task:?}");
     println!(

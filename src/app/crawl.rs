@@ -16,6 +16,11 @@
 //! [`MIN_REFAULTS_PER_S`] file pages a second were read again right after the
 //! kernel took them (`workingset_refault_file`).
 //!
+//! An app that writes faster than the disk waits at its limit too
+//! ([`crate::cgroup::hold_at`]), for as long as it writes, and that is no
+//! crawl: when a look finds that it stood still and that it is the disk that
+//! it waits for ([`crate::cgroup::waits_for_disk`]), the window begins anew.
+//!
 //! Only apps (services and cron runs) are looked at this way: a database may
 //! live at its limit on purpose, and a build has limits of its own. Looking
 //! costs nothing below [`WATCH_FROM_PERCENT`] (the usual samples read the
@@ -63,6 +68,11 @@ impl Crawl {
         self.looks.clear();
     }
 
+    /// Whether the task mostly waited for memory since the look before.
+    pub fn stood_still(&self, now: Instant, look: &MemoryStall) -> bool {
+        self.looks.back().is_some_and(|(at, before)| waited(before, look, now.duration_since(*at)))
+    }
+
     /// One look (`None`: the cgroup is gone). `true` when the task has been
     /// at its limit for the whole [`WINDOW`] and crawled during it.
     pub fn observe(&mut self, now: Instant, look: Option<MemoryStall>) -> bool {
@@ -77,18 +87,20 @@ impl Crawl {
         }
         let Some(&(since, base)) = self.looks.front() else { return false };
         let span = now.duration_since(since);
-        if span < WINDOW {
-            return false;
+        span >= WINDOW && waited(&base, &look, span)
+    }
+}
+
+/// Whether a task waited for memory for most of the time between two looks.
+fn waited(before: &MemoryStall, after: &MemoryStall, span: Duration) -> bool {
+    match (before.full_stall_us, after.full_stall_us) {
+        (Some(before), Some(after)) => {
+            let span_us = u64::try_from(span.as_micros()).unwrap_or(u64::MAX);
+            after.saturating_sub(before).saturating_mul(100) >= span_us.saturating_mul(MIN_STALL_PERCENT)
         }
-        match (base.full_stall_us, look.full_stall_us) {
-            (Some(before), Some(after)) => {
-                let span_us = u64::try_from(span.as_micros()).unwrap_or(u64::MAX);
-                after.saturating_sub(before).saturating_mul(100) >= span_us.saturating_mul(MIN_STALL_PERCENT)
-            }
-            _ => {
-                look.limit_hits > base.limit_hits
-                    && look.refaults.saturating_sub(base.refaults) >= MIN_REFAULTS_PER_S.saturating_mul(span.as_secs())
-            }
+        _ => {
+            let refaults = after.refaults.saturating_sub(before.refaults);
+            after.limit_hits > before.limit_hits && refaults >= MIN_REFAULTS_PER_S.saturating_mul(span.as_secs())
         }
     }
 }
@@ -188,6 +200,19 @@ mod tests {
         for s in 0..=20 {
             assert!(!quiet.observe(at(s), no_psi(LIMIT, 100, s * 12_000)), "the limit was not hit again");
         }
+    }
+
+    #[test]
+    fn who_stood_still_since_the_last_look() {
+        let start = Instant::now();
+        let mut crawl = Crawl::default();
+        let stood_still = |crawl: &Crawl, stall_us| {
+            let look = psi(LIMIT, stall_us).unwrap_or_default();
+            crawl.stood_still(start + Duration::from_secs(1), &look)
+        };
+        assert!(!stood_still(&crawl, 900_000), "the first look");
+        assert!(!crawl.observe(start, psi(LIMIT, 100_000)));
+        assert!(stood_still(&crawl, 600_000) && !stood_still(&crawl, 590_000));
     }
 
     #[test]
