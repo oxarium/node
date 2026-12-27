@@ -29,6 +29,8 @@
 //! have been idle longest sleep, or else a build ends, or the app that is
 //! furthest above what was counted for it. The same when they stand still a
 //! little further below, as one app can at its own limit ([`super::crawl`]).
+//! Until then each container keeps some of its files ([`cgroup::keep_files`]),
+//! so that those that need nothing answer as before.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -186,6 +188,7 @@ impl Pressure {
         tracing::info!(total, ?may_hold, ?limit, "the memory of all containers together");
         let at_their_limit = Arc::new(Notify::new());
         let (mut used_up, mut crawl, mut closely) = (UsedUp::default(), Crawl::default(), false);
+        let mut kept = None::<Instant>;
         loop {
             if closely {
                 tokio::time::sleep(LOOK_CLOSELY).await;
@@ -207,11 +210,21 @@ impl Pressure {
                 .and_then(|look| Some((look, look.limit?)))
                 .filter(|(look, limit)| look.left().is_some_and(|left| left < limit / SHORT_BELOW));
             closely = short.is_some();
+            let now = Instant::now();
             let Some((look, limit)) = short else {
                 (used_up, crawl) = Default::default();
+                if kept.take().is_some() {
+                    cgroup::keep_files(all, None);
+                }
                 continue;
             };
-            let now = Instant::now();
+            // Again after a while: some have come since, and less is left. Only half of that, because when all is kept the
+            // kernel has nothing more to give for the next file that somebody reads, and would end one of them for it.
+            if kept.is_none_or(|at| now.duration_since(at) >= LOOK_EVERY) {
+                let left = look.left().unwrap_or_default();
+                cgroup::keep_files(all, Some(used_up_below(limit).min(left / 2)));
+                kept = Some(now);
+            }
             let why = if used_up.observe(now, look) {
                 "all containers together have used up their memory"
             } else if crawl.observe(now, Some(look.memory), limit) == Some(Finds::Crawls) {
