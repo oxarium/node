@@ -34,7 +34,19 @@ case $name in
   *) how="" ;;
 esac
 [ -z "$how" ] || printf '[services.web]\nbuild = "%s -trimpath -ldflags=\x27-s -w\x27 -o server %s"\n' "$how" "$at" | put oxarium.toml
-case $name in *--w1) seen+=(NG_BUILD_MAX_WORKERS=1 NODE_OPTIONS=--max-old-space-size=384) ;; esac
+base=${name%%--*}
+# Its create command has made it under its own name.
+if [ "$name" != "$base" ] && [ -f "$made/$base/package.json" ]; then
+  [ ! -d "$made/$name" ] || cp -a "$made/$name/." "$made/$base/"
+  rm -rf "${made:?}/$name"; mv "$made/$base" "$made/$name"
+fi
+case $name in
+  *--w1) seen+=(NG_BUILD_MAX_WORKERS=1 NODE_OPTIONS=--max-old-space-size=384) ;;
+  *--nc4) printf '\nnetworkConcurrency: 4\n' >> "$made/$name/pnpm-workspace.yaml" ;;
+  *--age0) printf '\nminimumReleaseAge: 0\n' >> "$made/$name/pnpm-workspace.yaml" ;;
+  *--both) printf '\nnetworkConcurrency: 4\nminimumReleaseAge: 0\n' >> "$made/$name/pnpm-workspace.yaml" ;;
+esac
+[ ! -f "$made/$name/pnpm-workspace.yaml" ] || cat "$made/$name/pnpm-workspace.yaml"
 declare -p path text needs fails says env memory also seen seen_then adds kept > "source/$name.vars"
 printf '%s\n' "${seen[@]}" | jq -Rn --arg fails "$fails" \
   '{ fails: $fails, seen: ([inputs | select(. != "") | capture("^(?<key>[^=]+)=(?<value>.*)$")] | from_entries) }' > "source/$name.json"

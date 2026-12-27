@@ -400,6 +400,9 @@ async fn measure_what_projects_need() {
                 images.join(", ")
             );
             println!("steps of {name}, {what}, {size} MiB\n{}", steps.join("\n"));
+            let lines = node.cp.log_lines(&id("aaaa", n)).unwrap_or_default();
+            let said = lines.iter().filter_map(|line| line["line"].as_str()).find(|line| line.contains(" processors, "));
+            println!("  {}", said.unwrap_or_default());
             let good = report["failure"].is_null();
             if !good && !refused {
                 tokio::time::sleep(Duration::from_secs(3)).await;

@@ -4,7 +4,7 @@ name: try
 
 on:
   push:
-    branches: ["try/small-builds"]
+    branches: ["try/small-builds-2"]
 
 permissions:
   contents: read
@@ -93,7 +93,7 @@ jobs:
           OXA_TEST_PROGRAM: ${{ github.workspace }}/made/oxarium-node
           PROJECTS: ${{ github.workspace }}/source
           # After 512: what servers with 2, 4 and 8 GB give a build.
-          SIZES: "640 784 1024 1280 1552"
+          SIZES: "512 640 784 1024 1552"
         run: |
           # The runner's Docker lets nothing through but its own.
           sudo iptables -P FORWARD ACCEPT
@@ -102,7 +102,7 @@ jobs:
       - name: In short
         if: ${{ !cancelled() }}
         run: |
-          grep -h '^project: \|^steps of\|^  *[0-9]* s ' builds.log | cut -c1-400
+          grep -h '^project: \|^steps of\|^  *[0-9]* s \|memory [0-9]* MiB, ' builds.log | cut -c1-400
       - name: The kernel's log
         if: ${{ !cancelled() }}
         run: sudo dmesg | grep -i 'oom-kill\|killed process\|segfault' | tail -n 40

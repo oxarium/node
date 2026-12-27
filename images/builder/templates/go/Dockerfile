@@ -21,9 +21,13 @@ ARG BUILD=""
 # KEY=VALUE lines, so they are not stored in an image layer.
 # Another value with every change of them: the cache does not look into a secret.
 ARG BUILD_ENV_MARK=""
+# A server with 2 GB gives a build 784 MiB. The compiler of one large package takes half of that, and cleans up late.
 RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
     set -a; if [ -f /run/oxarium/build.env ]; then . /run/oxarium/build.env; fi; set +a; \
     mkdir /out; \
+    memory=$(awk '/^MemTotal/ {print int($2 / 1024)}' /proc/meminfo); \
+    [ "$memory" -gt 1400 ] || export GOFLAGS="$GOFLAGS -p=1" GOGC="${GOGC:-30}"; \
+    echo "memory $memory MiB, $(nproc) processors, GOFLAGS $GOFLAGS, GOGC $GOGC"; \
     if [ -n "$BUILD" ]; then sh -c "$BUILD" && { [ ! -f server ] || mv server /out/server; }; \
     elif [ "$CGO" = 0 ]; then go build -trimpath -ldflags="-s -w" -o /out/server "$PACKAGE"; \
     else go build -trimpath -ldflags='-s -w -linkmode external -extldflags "-static"' -o /out/server "$PACKAGE"; fi
