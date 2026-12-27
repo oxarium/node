@@ -4,7 +4,8 @@
 # pinned commit with fewer plugins) and three images: oxarium-postgres, oxarium-builder and
 # oxarium-static.
 #
-# - workflow_dispatch (any ref): builds everything; uploads the agent as an artifact. Publishes nothing.
+# - workflow_dispatch (any ref): builds everything; uploads the agent and the images of builds as artifacts. Publishes
+#   nothing.
 # - tag v*: also pushes the images to GHCR and makes a release (v0.1.0-rc.1, with a suffix: a pre-release).
 # Actions are pinned by commit SHA; only GITHUB_TOKEN is used.
 name: release
@@ -158,10 +159,17 @@ jobs:
           if [ "$PUBLISH" = true ]; then
             digest=$(docker buildx imagetools inspect "$ref:$v" --format '{{json .Manifest.Digest}}' | tr -d '"')
             echo "$ref@$digest" | tee -a "$GITHUB_STEP_SUMMARY" > "image-${{ matrix.image }}.txt"
+          elif [ -n "${built:-}" ]; then
+            # For the test of a whole server, which builds a project with it (oxarium/oxarium, tests/one-server).
+            mkdir dry && docker save -o dry/image.tar "$built"
+            (cd dry && sha256sum image.tar > SHA256SUMS)
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: env.PUBLISH == 'true'
         with: { name: "image-${{ matrix.image }}", path: "image-${{ matrix.image }}.txt" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: env.PUBLISH != 'true' && matrix.image != 'postgres'
+        with: { name: "oxarium-${{ matrix.image }}", path: dry/, retention-days: 14 }
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
