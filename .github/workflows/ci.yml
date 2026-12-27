@@ -104,6 +104,8 @@ jobs:
           echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/no-main.conf >/dev/null
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql-18
           /usr/lib/postgresql/18/bin/postgres --version
+      - name: An SSH server for the builder's tests (each connection starts one of its own)
+        run: test -x /usr/sbin/sshd || sudo apt-get install -y -qq --no-install-recommends openssh-server
       - name: Build
         run: cargo test --locked --workspace --all-targets --no-run
       - name: Tests

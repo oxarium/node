@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER};
 use sha2::{Digest, Sha256};
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
 
 /// ring, as everywhere in the fleet (builds statically, no C++ toolchain).
 #[allow(deprecated)]
@@ -18,13 +18,25 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-pub fn agent(timeout: Duration) -> ureq::Agent {
+/// `ca`: a file with the certificates that are trusted instead of the usual ones.
+pub fn agent(timeout: Duration, ca: Option<&Path>) -> Result<ureq::Agent, String> {
+    let roots = match ca {
+        Some(file) => {
+            let pem = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let certificates = parse_pem(&pem).filter_map(|item| match item {
+                Ok(PemItem::Certificate(certificate)) => Some(certificate),
+                _ => None,
+            });
+            RootCerts::Specific(Arc::new(certificates.collect()))
+        }
+        None => RootCerts::WebPki,
+    };
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::WebPki)
+        .root_certs(roots)
         .unversioned_rustls_crypto_provider(provider())
         .build();
-    ureq::Agent::config_builder()
+    let agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .timeout_connect(Some(Duration::from_secs(20).min(timeout)))
         .max_redirects(0)
@@ -34,7 +46,20 @@ pub fn agent(timeout: Duration) -> ureq::Agent {
         .user_agent("oxarium-build")
         .tls_config(tls)
         .build()
-        .new_agent()
+        .new_agent();
+    Ok(agent)
+}
+
+/// Where the server of `url` sends whoever asks for it.
+pub fn sent_on(agent: &ureq::Agent, url: &str, basic: Option<&str>) -> Result<String, String> {
+    let mut request = agent.get(url);
+    if let Some(basic) = basic {
+        request = request.header("Authorization", format!("Basic {basic}"));
+    }
+    let response = request.call().map_err(|e| format!("request failed: {e}"))?;
+    let to = response.headers().get("location").filter(|_| response.status().is_redirection());
+    let to = to.and_then(|to| to.to_str().ok()).ok_or("it sends on, but not where to")?;
+    Ok(to.to_owned())
 }
 
 /// Downloads `url` to `destination` (at most `max_bytes`) and returns the
@@ -302,7 +327,7 @@ mod tests {
 
     #[test]
     fn the_password_is_not_sent_to_a_plain_http_token_service() {
-        let agent = agent(Duration::from_secs(1));
+        let agent = agent(Duration::from_secs(1), None).unwrap();
         let registry =
             Registry { agent: &agent, host: "r.example.com", plain_http: false, username: "oxa-build", token: "t" };
         let error =

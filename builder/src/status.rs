@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::git::Taken;
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -72,6 +74,9 @@ pub struct ServiceStatus {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Status {
     pub phase: Phase,
+    /// What was taken from a repository. An archive has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Taken>,
     pub current_service: Option<String>,
     pub services: Vec<ServiceStatus>,
     pub failure: Option<Failure>,
@@ -82,6 +87,7 @@ impl Default for Status {
     fn default() -> Self {
         Self {
             phase: Phase::Fetching,
+            source: None,
             current_service: None,
             services: Vec::new(),
             failure: None,
@@ -156,8 +162,14 @@ mod tests {
         );
         status.failure = Some(Failure::BuildOutOfMemory);
         status.failure_detail = Some("killed".into());
+        let sha = "ab".repeat(20);
+        status.source = Some(Taken { sha: sha.clone(), branch: Some("main".into()), ..Taken::default() });
         file.write(&status).unwrap();
         assert_eq!(read()["failure"], "build_out_of_memory");
+        assert_eq!(
+            read()["source"],
+            serde_json::json!({ "sha": sha, "branch": "main", "message": "", "author": "", "host_key": null })
+        );
         // No temporary file is left, and nothing else appears in the directory.
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["status.json"]);

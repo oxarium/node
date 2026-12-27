@@ -9,6 +9,10 @@
 //! The source is untrusted: nothing from it or from the spec is run through
 //! a shell by this program, its paths are resolved inside the checkout, and
 //! no secret of the spec reaches a log, an argument list or the status.
+//!
+//! It has two halves. The first one fetches the source and then becomes the
+//! second one, a new program: what opens the source is in no file and in no
+//! process any more when the first step of a build runs.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod artifact;
@@ -16,6 +20,7 @@ mod buildkit;
 mod config;
 mod detect;
 mod fetch;
+mod git;
 mod http;
 mod paths;
 mod plan;
@@ -23,12 +28,15 @@ mod redact;
 mod spec;
 mod status;
 
+use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use redact::Redactor;
+use serde::{Deserialize, Serialize};
 use spec::{Source, Spec};
 use status::{Fail, Failure, Phase, ServiceStatus, Status, StatusFile};
 
@@ -38,6 +46,10 @@ const MAX_SOURCE_ENTRIES: u64 = 500_000;
 /// Unpacked source when the spec gives no disk size.
 const DEFAULT_DISK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MEMORY_EVENTS: &str = "/sys/fs/cgroup/memory.events";
+/// What the agent sends to the control plane when the spec has no address for it.
+const ARTIFACTS: &str = "artifacts.tar.zst";
+/// The argument of the second half.
+const SOURCE_IS_THERE: &str = "source-is-there";
 
 /// Where things are; the defaults are the contract's, the variables exist for tests.
 struct Places {
@@ -45,6 +57,8 @@ struct Places {
     workspace: PathBuf,
     templates: PathBuf,
     http_registries: Vec<String>,
+    /// The certificates that a repository's server is checked with, instead of the usual ones.
+    ca: Option<PathBuf>,
 }
 
 impl Places {
@@ -58,7 +72,63 @@ impl Places {
             http_registries: buildkit::http_registries(
                 &std::env::var("OXARIUM_BUILD_HTTP_REGISTRIES").unwrap_or_default(),
             ),
+            ca: std::env::var_os("OXARIUM_BUILD_CA").map(PathBuf::from),
         }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.workspace.join(".oxarium")
+    }
+
+    fn source(&self) -> PathBuf {
+        self.workspace.join("src")
+    }
+
+    /// On the instance's tmpfs.
+    fn secrets(&self) -> PathBuf {
+        self.build_dir.join(".secrets")
+    }
+}
+
+/// What a half of the builder begins with.
+#[derive(Default, Serialize, Deserialize)]
+struct Given {
+    /// The build spec as the agent has written it. The second half has it without its source.
+    spec: String,
+    /// How long the first half has taken.
+    elapsed_ms: u64,
+    taken: Option<git::Taken>,
+}
+
+impl Given {
+    fn by_the_agent(places: &Places) -> Result<Self, String> {
+        let mut spec = String::new();
+        std::fs::File::open(places.build_dir.join("spec.json"))
+            .and_then(|file| file.take(spec::MAX_SPEC_BYTES + 1).read_to_string(&mut spec))
+            .map_err(|e| format!("spec.json cannot be read: {e}"))?;
+        if spec.len() as u64 > spec::MAX_SPEC_BYTES {
+            return Err("spec.json is larger than 1 MiB".into());
+        }
+        Ok(Self { spec, ..Self::default() })
+    }
+
+    fn by_the_first_half(places: &Places) -> Result<Self, String> {
+        let file = places.secrets().join("given.json");
+        let given = std::fs::read(&file).map_err(|e| format!("the first half has left nothing: {e}"))?;
+        std::fs::remove_file(&file).map_err(|e| format!("what the first half has left: {e}"))?;
+        serde_json::from_slice(&given).map_err(|_| "the first half has left something else".into())
+    }
+
+    /// Becomes the second half. Returns only when that did not work.
+    fn go_on(mut self, places: &Places) -> Result<(), String> {
+        let mut spec: serde_json::Value = serde_json::from_str(&self.spec).map_err(|_| "the spec is not JSON")?;
+        spec["source"] = serde_json::Value::Null;
+        self.spec = spec.to_string();
+        let given = serde_json::to_vec(&self).map_err(|e| e.to_string())?;
+        buildkit::write_private(&places.secrets().join("given.json"), &given).map_err(|e| e.to_string())?;
+        std::fs::remove_file(places.build_dir.join("spec.json")).map_err(|e| format!("spec.json: {e}"))?;
+        let program = std::env::current_exe().map_err(|e| e.to_string())?;
+        Err(std::process::Command::new(program).arg(SOURCE_IS_THERE).exec().to_string())
     }
 }
 
@@ -107,42 +177,38 @@ impl Reporter {
 }
 
 fn main() {
-    std::process::exit(run(&Places::from_env()));
+    let source_is_there = std::env::args().nth(1).as_deref() == Some(SOURCE_IS_THERE);
+    std::process::exit(run(&Places::from_env(), source_is_there));
 }
 
-fn run(places: &Places) -> i32 {
+fn run(places: &Places, source_is_there: bool) -> i32 {
     let file = StatusFile::new(&places.build_dir);
     let started = Instant::now();
     // Before the spec is known there is no secret to hide and nothing of it is printed.
-    let spec = std::fs::File::open(places.build_dir.join("spec.json"))
-        .and_then(|f| {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            f.take(spec::MAX_SPEC_BYTES + 1).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        })
-        .map_err(|e| format!("spec.json cannot be read: {e}"))
-        .and_then(|bytes| {
-            if bytes.len() as u64 > spec::MAX_SPEC_BYTES {
-                Err("spec.json is larger than 1 MiB".to_owned())
-            } else {
-                spec::parse(&bytes)
-            }
-        });
-    let spec = match spec {
-        Ok(spec) => spec,
+    let (given, failure) = if source_is_there {
+        (Given::by_the_first_half(places), Failure::BuildFailed)
+    } else {
+        (Given::by_the_agent(places), Failure::ConfigInvalid)
+    };
+    let read = given.and_then(|given| spec::parse(given.spec.as_bytes()).map(|spec| (given, spec)));
+    let (given, spec) = match read {
+        Ok(read) => read,
         Err(detail) => {
             let reporter = Reporter { status: Mutex::default(), file, redactor: Redactor::default() };
-            reporter.fail(&Fail::new(Failure::ConfigInvalid, detail));
-            return Failure::ConfigInvalid.exit_code();
+            reporter.fail(&Fail::new(failure, detail));
+            return failure.exit_code();
         }
     };
-    let reporter = Arc::new(Reporter { status: Mutex::default(), file, redactor: Redactor::of(&spec) });
-    reporter.update(|_| {});
+    let started = started.checked_sub(Duration::from_millis(given.elapsed_ms)).unwrap_or(started);
+    let status = Status { source: given.taken.clone(), ..Status::default() };
+    let reporter = Arc::new(Reporter { status: Mutex::new(status), file, redactor: Redactor::of(&spec) });
+    if !source_is_there {
+        reporter.update(|_| {});
+    }
     watchdog(&reporter, started, spec.timeout_s);
 
-    let mut build = Build { spec: &spec, places, reporter: &reporter, daemon: None, files: None, secrets: None };
-    let outcome = build.run();
+    let mut build = Build { spec: &spec, places, reporter: &reporter, daemon: None, files: None };
+    let outcome = if source_is_there { build.run() } else { build.fetch(given, started) };
     let code = match &outcome {
         Ok(()) => 0,
         Err(fail) => {
@@ -185,7 +251,6 @@ struct Build<'a> {
     daemon: Option<buildkit::Process>,
     /// What travels in the artefact archive, once the source is read.
     files: Option<artifact::SourceFiles>,
-    secrets: Option<PathBuf>,
 }
 
 fn private_dir(path: &Path) -> std::io::Result<()> {
@@ -200,34 +265,32 @@ impl Build<'_> {
         Fail::new(Failure::BuildFailed, format!("{what}: {e}"))
     }
 
-    fn run(&mut self) -> Result<(), Fail> {
-        let spec = self.spec;
-        let state = self.places.workspace.join(".oxarium");
-        let source = self.places.workspace.join("src");
+    /// The first half: brings the source and becomes the second one. Returns only when something went wrong.
+    fn fetch(&self, given: Given, started: Instant) -> Result<(), Fail> {
+        let (state, source, secrets) = (self.places.state(), self.places.source(), self.places.secrets());
         // A workspace is used once; whatever is there is not the source.
-        for dir in [&state, &source] {
+        for dir in [&state, &source, &secrets] {
             if dir.symlink_metadata().is_ok() {
                 std::fs::remove_dir_all(dir).map_err(|e| self.internal("the workspace cannot be prepared", e))?;
             }
         }
-        for dir in [state.clone(), state.join("run"), state.join("home"), state.join("tmp"), source.clone()] {
-            private_dir(&dir).map_err(|e| self.internal("the workspace cannot be prepared", e))?;
+        for dir in [&state, &state.join("run"), &state.join("home"), &state.join("tmp"), &source, &secrets] {
+            private_dir(dir).map_err(|e| self.internal("the workspace cannot be prepared", e))?;
         }
-        // Secrets on the instance's tmpfs when it is writable, else in the workspace.
-        let secrets = [self.places.build_dir.join(".secrets"), state.join("secrets")]
-            .into_iter()
-            .find(|dir| {
-                let _ = std::fs::remove_dir_all(dir);
-                private_dir(dir).is_ok()
-            })
-            .ok_or_else(|| self.internal("no place for the credentials", "not writable"))?;
-        self.secrets = Some(secrets.clone());
+        let taken = self.source().map_err(|detail| Fail::new(Failure::SourceFetchFailed, detail))?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let given = Given { elapsed_ms, taken, ..given };
+        given.go_on(self.places).map_err(|e| self.internal("the builder cannot go on with the source", e))
+    }
+
+    /// The second half.
+    fn run(&mut self) -> Result<(), Fail> {
+        let spec = self.spec;
+        let (state, secrets) = (self.places.state(), self.places.secrets());
         let dirs = buildkit::Dirs { state: state.clone(), secrets: secrets.clone() };
 
-        self.fetch(&state, &source, &secrets)?;
-
         self.reporter.update(|s| s.phase = Phase::Detecting);
-        let checkout = paths::Checkout::open(&source).map_err(|e| self.internal("the source", e))?;
+        let checkout = paths::Checkout::open(&self.places.source()).map_err(|e| self.internal("the source", e))?;
         let invalid = |detail: String| Fail::new(Failure::ConfigInvalid, detail);
         let config_text = checkout
             .read(checkout.root(), config::FILE, config::MAX_BYTES)
@@ -333,63 +396,42 @@ impl Build<'_> {
         if status.success() { Ok(()) } else { Err(buildkit::failure_line(&output.tail())) }
     }
 
-    fn fetch(&self, state: &Path, source: &Path, secrets: &Path) -> Result<(), Fail> {
-        let failed = |detail: String| Fail::new(Failure::SourceFetchFailed, detail);
-        match &self.spec.source {
+    /// Brings the source, and says what was taken from a repository.
+    fn source(&self) -> Result<Option<git::Taken>, String> {
+        let source = self.places.source();
+        match self.spec.source.as_ref().ok_or("the build spec has no source")? {
             Source::Archive { url, sha256 } => {
                 self.reporter.log("fetching the source archive");
-                let archive = state.join("source.tar.zst");
-                let agent = http::agent(Duration::from_secs(self.spec.timeout_s));
-                let actual = http::download(&agent, url.expose(), &archive, MAX_SOURCE_BYTES).map_err(failed)?;
+                let archive = self.places.state().join("source.tar.zst");
+                let agent = http::agent(Duration::from_secs(self.spec.timeout_s), None)?;
+                let actual = http::download(&agent, url.expose(), &archive, MAX_SOURCE_BYTES)?;
                 if &actual != sha256 {
-                    return Err(failed("the source archive does not have the SHA-256 of the build spec".into()));
+                    return Err("the source archive does not have the SHA-256 of the build spec".into());
                 }
                 let disk = match self.spec.resources.disk_bytes {
                     0 => DEFAULT_DISK_BYTES,
                     bytes => bytes,
                 };
                 let limits = fetch::Limits { bytes: disk, entries: MAX_SOURCE_ENTRIES };
-                let bytes = fetch::unpack_zst(&archive, source, limits).map_err(failed)?;
+                let bytes = fetch::unpack_zst(&archive, &source, limits)?;
                 let _ = std::fs::remove_file(&archive);
                 self.reporter.log(&format!("source unpacked: {bytes} bytes"));
+                Ok(None)
             }
-            Source::Git { clone_url, sha, token } => {
-                self.reporter.log(&format!("fetching commit {sha}"));
-                let config = secrets.join("gitconfig");
-                let text =
-                    fetch::git_config(clone_url.expose(), token.as_ref().map(spec::Secret::expose)).map_err(failed)?;
-                buildkit::write_private(&config, text.as_bytes()).map_err(|e| failed(format!("git: {e}")))?;
-                let result = self.git_fetch(&config, &state.join("home"), source, sha);
-                let _ = std::fs::remove_file(&config);
-                result.map_err(failed)?;
-                // The build context is the tree; the repository data is not part of it.
-                std::fs::remove_dir_all(source.join(".git")).map_err(|e| failed(format!("git: {e}")))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn git_fetch(&self, config: &Path, home: &Path, source: &Path, sha: &str) -> Result<(), String> {
-        for step in fetch::git_steps(sha) {
-            let mut command = fetch::git(config, home, source);
-            command.args(&step);
-            let process = buildkit::Process::spawn(command, "git: ", &self.reporter.redactor)
-                .map_err(|e| format!("git cannot be run: {e}"))?;
-            let (status, output) = process.wait(|_| {}).map_err(|e| format!("git: {e}"))?;
-            if !status.success() {
-                return Err(format!("git {} failed: {}", step[0], output.tail().last().cloned().unwrap_or_default()));
+            Source::Git(repository) => {
+                self.reporter.log(&format!("fetching {}", repository.clone_url.expose()));
+                let places = git::Places {
+                    private: &self.places.secrets().join("git"),
+                    home: &self.places.state().join("home"),
+                    into: &source,
+                    ca: self.places.ca.as_deref(),
+                };
+                let taken = git::fetch(repository, places, &self.reporter.redactor)?;
+                let branch = taken.branch.as_deref().map(|branch| format!(" of {branch}")).unwrap_or_default();
+                self.reporter.log(&format!("commit {}{branch}", taken.sha));
+                Ok(Some(taken))
             }
         }
-        let mut command = fetch::git(config, home, source);
-        let head = command
-            .args(["rev-parse", "HEAD"])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("git: {e}"))?;
-        if !head.status.success() || String::from_utf8_lossy(&head.stdout).trim() != sha {
-            return Err("the fetched commit is not the one of the build spec".into());
-        }
-        Ok(())
     }
 
     /// `build_out_of_memory` when the cgroup counted an OOM kill since `before`.
@@ -464,7 +506,7 @@ impl Build<'_> {
             })?;
         // The registry is asked for what it holds under that digest: its
         // compressed size, and the proof that the push arrived.
-        let agent = http::agent(Duration::from_secs(60));
+        let agent = http::agent(Duration::from_secs(60), None).map_err(|e| self.internal("the registry", e))?;
         let registry = http::Registry {
             agent: &agent,
             host: &spec.push.registry,
@@ -497,12 +539,18 @@ impl Build<'_> {
         Ok(())
     }
 
-    /// Packs and uploads the artefact archive with `result` as `result.json`.
+    /// Packs the artefact archive with `result` as `result.json`, and uploads it or leaves it to the agent.
     fn upload(&self, result: &Status) -> Result<(), String> {
-        let Some(url) = &self.spec.artifacts_url else { return Ok(()) };
         let empty = artifact::SourceFiles::default();
         let archive = artifact::pack(&result.to_json(), self.files.as_ref().unwrap_or(&empty))?;
-        let agent = http::agent(Duration::from_secs(120));
+        let Some(url) = &self.spec.artifacts_url else {
+            // Whoever sees it sees all of it.
+            let unfinished = self.places.build_dir.join(".artifacts.tmp");
+            return buildkit::write_private(&unfinished, &archive)
+                .and_then(|()| std::fs::rename(&unfinished, self.places.build_dir.join(ARTIFACTS)))
+                .map_err(|e| e.to_string());
+        };
+        let agent = http::agent(Duration::from_secs(120), None)?;
         http::put(&agent, url.expose(), &archive)?;
         self.reporter.log(&format!("artefact archive uploaded: {} bytes", archive.len()));
         Ok(())
@@ -512,8 +560,6 @@ impl Build<'_> {
         if let Some(daemon) = self.daemon.take() {
             daemon.stop(Duration::from_secs(5));
         }
-        if let Some(secrets) = self.secrets.take() {
-            let _ = std::fs::remove_dir_all(secrets);
-        }
+        let _ = std::fs::remove_dir_all(self.places.secrets());
     }
 }
