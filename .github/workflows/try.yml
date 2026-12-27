@@ -1,0 +1,37 @@
+# The builder alone, on one machine.
+name: try
+
+on:
+  push:
+    branches: ["try/builder"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  builder:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - name: Formatting
+        run: cargo fmt -p oxarium-build --check
+      - name: Tests
+        run: |
+          test -x /usr/sbin/sshd || sudo apt-get install -y -qq --no-install-recommends openssh-server
+          cargo test --locked -p oxarium-build --no-fail-fast
+      - name: Clippy
+        if: always()
+        run: cargo clippy --locked -p oxarium-build --all-targets -- -D warnings
