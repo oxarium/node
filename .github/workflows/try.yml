@@ -34,6 +34,12 @@ jobs:
           for _ in 1 2 3; do pull 127.0.0.1:5000/files:x $((1 << 60)) 200000; done
           pull 127.0.0.1:5000/zeros:x $((1 << 60)) 1000000000
           pull 127.0.0.1:5000/files:x $((1 << 60)) 1000000000
+      - name: Into a container and out of it
+        if: ${{ !cancelled() }}
+        run: |
+          image=docker.io/library/python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
+          sudo "$RUNNER_TEMP/gvisor-runtime/bin/ctr" --address "$RUNNER_TEMP/gvisor-runtime/containerd.sock" -n pipes images pull --platform linux/amd64 "$image" >/dev/null
+          sudo python3 -I -B dev/try/pipes.py "$RUNNER_TEMP/gvisor-runtime/bin/ctr" "$RUNNER_TEMP/gvisor-runtime/containerd.sock" "$image"
       - name: containerd's log
         if: ${{ always() }}
         run: sudo tail -n 60 "$RUNNER_TEMP/gvisor-runtime/containerd.log" | cut -c1-500
