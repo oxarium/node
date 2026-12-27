@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use crate::choice::Unclear;
 use crate::paths::Checkout;
 use crate::{go, javascript, php, python, rust};
 
@@ -122,7 +123,7 @@ pub fn text(checkout: &Checkout, dir: &Path, names: &[&str]) -> Option<String> {
 
 /// What `dir` is, by the contract's table. `Ok(None)`: nothing known. `Err`:
 /// known, and why it cannot run as it is.
-pub fn detect(checkout: &Checkout, dir: &Path) -> Result<Option<Found>, String> {
+pub fn detect(checkout: &Checkout, dir: &Path) -> Result<Option<Found>, Unclear> {
     let has = |name: &str| checkout.has_file(dir, name);
     if has("Dockerfile") {
         return Ok(Some(Found::new(Builder::Dockerfile)));
@@ -136,7 +137,7 @@ pub fn detect(checkout: &Checkout, dir: &Path) -> Result<Option<Found>, String> 
         return Ok(Some(python::found(checkout, dir)));
     }
     if let Some(package) = javascript::package(checkout, dir) {
-        return javascript::detect(checkout, dir, &package);
+        return Ok(javascript::detect(checkout, dir, &package)?);
     }
     if has("go.mod") {
         return go::found(checkout, dir).map(Some);
@@ -200,7 +201,7 @@ pub mod tests {
     /// What the top of these files is.
     pub fn what(files: &[(&str, &str)]) -> Result<Option<Found>, String> {
         let (_tmp, checkout) = dir(files);
-        detect(&checkout, checkout.root())
+        detect(&checkout, checkout.root()).map_err(|why| why.detail)
     }
 
     #[test]
