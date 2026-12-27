@@ -508,8 +508,21 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
     }
 
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
-        let _busy = self.change().await?;
-        self.inner.end_now(container_id).await
+        // The end comes first. To start containerd takes memory and the disk, and what is to end may have used up the one
+        // and keep the other busy: then that takes seconds, or fails, and nobody on the server gets on until it is over.
+        let ended = self.inner.kill_first(container_id);
+        match self.change().await {
+            Ok(_busy) => self.inner.end_now(container_id).await,
+            Err(e) if ended => {
+                tracing::warn!(container = container_id, error = %e, "a task was ended, and containerd does not know it yet");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn kill_first(&self, container_id: &str) -> bool {
+        self.inner.kill_first(container_id)
     }
 
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
@@ -647,6 +660,8 @@ mod tests {
         status: StdMutex<TaskStatus>,
         cgroups: PathBuf,
         exec_for: Duration,
+        /// Whether containerd was there, each time that the kernel was to end something.
+        kills: StdMutex<Vec<bool>>,
     }
 
     impl Fake {
@@ -758,6 +773,10 @@ mod tests {
         async fn stop(&self, _id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
             self.check()
         }
+        fn kill_first(&self, _id: &str) -> bool {
+            lock(&self.kills).push(self.up.load(Ordering::SeqCst));
+            true
+        }
         async fn remove(&self, _id: &str, _timeout: Duration) -> Result<(), RuntimeError> {
             self.check()
         }
@@ -774,11 +793,15 @@ mod tests {
 
     struct FakeUnit {
         up: Arc<AtomicBool>,
+        refuses: AtomicBool,
     }
 
     impl Unit for FakeUnit {
         async fn start(&self) -> Result<(), String> {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            if self.refuses.load(Ordering::SeqCst) {
+                return Err("timed out".to_owned());
+            }
             self.up.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -823,8 +846,9 @@ mod tests {
             status: StdMutex::new(TaskStatus::Running),
             cgroups: dir.path().to_path_buf(),
             exec_for,
+            kills: StdMutex::default(),
         });
-        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone() }, Some(AFTER));
+        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone(), refuses: AtomicBool::new(false) }, Some(AFTER));
         Setup { idle, fake, up, child, events, _dir: dir }
     }
 
@@ -876,6 +900,20 @@ mod tests {
         let lists = s.fake.lists.load(Ordering::SeqCst);
         s.idle.list().await.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(s.fake.lists.load(Ordering::SeqCst), lists + 1);
+    }
+
+    #[tokio::test]
+    async fn what_is_to_end_at_once_ends_before_it_is_started() {
+        let s = setup(Duration::ZERO);
+        until("stopped", || s.idle.counts().1 == 1).await;
+        assert_eq!(s.idle.end_now(ID).await, Ok(()));
+        assert_eq!((lock(&s.fake.kills).as_slice(), s.idle.counts().0), ([false].as_slice(), 1));
+        // It has ended also when containerd does not come up: only that does not know it yet.
+        until("stopped", || s.idle.counts().1 == 2).await;
+        s.idle.unit.refuses.store(true, Ordering::SeqCst);
+        assert_eq!(s.idle.end_now(ID).await, Ok(()));
+        assert!(s.idle.signal(ID, 9).await.is_err());
+        assert_eq!((lock(&s.fake.kills).as_slice(), s.idle.counts().0), ([false, false].as_slice(), 1));
     }
 
     #[tokio::test]
@@ -969,8 +1007,9 @@ mod tests {
             status: StdMutex::new(TaskStatus::Running),
             cgroups: PathBuf::from("/nonexistent"),
             exec_for: Duration::ZERO,
+            kills: StdMutex::default(),
         });
-        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone() }, None);
+        let idle = Idle::new(fake.clone(), FakeUnit { up: up.clone(), refuses: AtomicBool::new(false) }, None);
         idle.prewarm();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(idle.list().await.map(|l| l.len()), Ok(1));

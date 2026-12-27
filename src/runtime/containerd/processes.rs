@@ -48,14 +48,24 @@ impl Ending {
     }
 
     pub(super) fn begin<'a>(&'a self, container_id: &'a str) -> Ends<'a> {
-        self.all().insert(container_id.to_owned());
+        self.expect(container_id);
         Ends(self, container_id)
+    }
+
+    /// Its end has begun, and whoever is to see it through comes later: until the end of the next
+    /// [`Ending::begin`], or until the container starts again.
+    pub(super) fn expect(&self, container_id: &str) {
+        self.all().insert(container_id.to_owned());
+    }
+
+    pub(super) fn forget(&self, container_id: &str) {
+        self.all().remove(container_id);
     }
 }
 
 impl Drop for Ends<'_> {
     fn drop(&mut self) {
-        self.0.all().remove(self.1);
+        self.0.forget(self.1);
     }
 }
 
@@ -343,6 +353,11 @@ mod tests {
         let one = ending.begin("a");
         assert!(ending.all().contains("a") && !ending.all().contains("b"));
         drop(one);
+        assert!(ending.all().is_empty());
+        // The kernel has ended it, and the runtime hears of it later.
+        ending.expect("a");
+        assert!(ending.all().contains("a"));
+        drop(ending.begin("a"));
         assert!(ending.all().is_empty());
     }
 }

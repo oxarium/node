@@ -1042,5 +1042,17 @@ async fn a_sandbox_that_keeps_more_than_its_limit_is_ended_at_once() {
     let task = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect").and_then(|w| w.task);
     assert!(task.as_ref().is_some_and(|t| t.status == TaskStatus::Running), "{task:?}");
     println!("leak: started again in {} ms", began.elapsed().as_millis());
+    // The same when containerd sleeps: the kernel ends it first, and the runtime sees it through.
+    let began = Instant::now();
+    assert!(sandbox.runtime.kill_first(&sandbox.id), "the kernel cannot end it");
+    while !processes(&dir).is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(1), "it goes on");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let gone = began.elapsed();
+    ok(sandbox.runtime.end_now(&sandbox.id).await, "end_now");
+    println!("leak: gone after {} ms, and the runtime knew it after {}", gone.as_millis(), began.elapsed().as_millis());
+    let status = ok(sandbox.runtime.inspect(&sandbox.id).await, "inspect").and_then(|w| w.task).map(|t| t.status);
+    assert!(matches!(status, Some(TaskStatus::Stopped { exit_code }) if exit_code != 0), "{status:?}");
     sandbox.remove().await;
 }
