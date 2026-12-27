@@ -17,7 +17,7 @@ const MAX_CODE: usize = 300;
 /// `package.json`, as far as the builder reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Package {
-    name: Option<String>,
+    pub name: Option<String>,
     /// It is the top of several packages.
     workspaces: bool,
     /// What it runs with, and the version it names.
@@ -532,21 +532,26 @@ fn plain_version(version: &str) -> Option<&str> {
     fits.then_some(version)
 }
 
+/// The lockfiles, each with the manager that writes it.
+const LOCKS: [(&str, &str); 6] = [
+    ("pnpm", "pnpm-lock.yaml"),
+    ("yarn", "yarn.lock"),
+    ("bun", "bun.lock"),
+    ("bun", "bun.lockb"),
+    ("npm", "package-lock.json"),
+    ("npm", "npm-shrinkwrap.json"),
+];
+
+/// Whether a lockfile lies in `dir` itself.
+pub fn is_locked(checkout: &Checkout, dir: &Path) -> bool {
+    LOCKS.iter().any(|(_, file)| checkout.has_file(dir, file))
+}
+
 fn manager(checkout: &Checkout, dir: &Path, package: &Package) -> (&'static str, String) {
     let named = package.manager.as_deref().and_then(|m| m.split_once('@'));
     let is_named = |manager: &str| named.is_some_and(|(name, _)| name == manager);
-    let locks: Vec<&str> = [
-        ("pnpm", "pnpm-lock.yaml"),
-        ("yarn", "yarn.lock"),
-        ("bun", "bun.lock"),
-        ("bun", "bun.lockb"),
-        ("npm", "package-lock.json"),
-        ("npm", "npm-shrinkwrap.json"),
-    ]
-    .into_iter()
-    .filter(|(_, file)| checkout.has_file(dir, file))
-    .map(|(manager, _)| manager)
-    .collect();
+    let locks = LOCKS.into_iter().filter(|(_, file)| checkout.has_file(dir, file));
+    let locks: Vec<&str> = locks.map(|(manager, _)| manager).collect();
     // Of several lockfiles the one of the manager that is named counts, and a name without a lockfile only when there is none.
     let name = match locks.iter().find(|manager| is_named(manager)).or(locks.first()) {
         Some(manager) => manager,

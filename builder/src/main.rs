@@ -24,6 +24,7 @@ mod command;
 mod config;
 mod detect;
 mod disk;
+mod dockerfile;
 mod fetch;
 mod git;
 mod go;
@@ -558,7 +559,12 @@ impl Build<'_> {
             s.current_service = Some(name.clone());
         });
         set(&|s| s.state = "building");
-        self.reporter.log(&format!("building service {name} with the {} builder", plan.builder.as_str()));
+        let from = plan.from.as_deref().map(|from| match from {
+            "" => ", from the top of the repository".to_owned(),
+            folder => format!(", from {folder}"),
+        });
+        let from = from.unwrap_or_default();
+        self.reporter.log(&format!("building service {name} with the {} builder{from}", plan.builder.as_str()));
 
         let secrets = buildkit::SecretFiles::write(&dirs.secrets, &spec.build_env, &plan.secrets)
             .map_err(|e| self.internal("the build variables", e))?;
