@@ -342,6 +342,23 @@ time.sleep(600)
 """
 
 
+SMALL_ONES = """
+import os, time
+kids = 0
+try:
+    while True:
+        if os.fork() == 0:
+            os.execv('/usr/bin/sleep', ['sleep', '600'])
+        kids += 1
+        if kids % 20 == 0:
+            print(kids, flush=True)
+except OSError as e:
+    print('stopped at', kids, 'by', e.strerror, flush=True)
+time.sleep(2)
+os._exit(0)
+"""
+
+
 def look_at(name):
     """What a command that comes from outside takes: the programs of the runtime that serve it, and what the server has less."""
     pids, size = [], 0
@@ -374,7 +391,7 @@ def commands(name, folder, group):
         programs, size, after = look_at(name)
         said.append({"many": many, "answered": lines.count("there"), "first_s": round(first, 2), "last_s": round(last, 2), "programs": programs, "pss_mib": size,
                      "server_has_less_mib": before - after, "container_mib": (int(read(f"{group}/memory.current") or 0) >> 20) - inside,
-                     "errors": {e for one in there for e in [one.communicate()[1].strip()[-160:]] if e} and "some"})
+                     "errors": sorted({e for one in there for e in [one.communicate()[1].strip()[-160:]] if e})[:2]})
     print(json.dumps({"commands at once, from outside": said}), flush=True)
     with open(f"{group}/cgroup.kill", "w") as f:
         f.write("1")
@@ -407,12 +424,7 @@ def goes(name, folder, group):
     print(json.dumps({"went": n, "tasks of the server, in ms": round((time.time() - began) * 1000)}), flush=True)
 
 
-run("one limit for the root and its /tmp", TOGETHER, root=256, tmp_in_root=True)
-run("the same as a normal user", TOGETHER.replace("open('/half'", "open('/dev/null'").replace("fill('/b')", "fill('/tmp/b')"), root=256, tmp_in_root=True, user=1000)
-run("the server's disk is full first", FILLS % (["/work"],), root=1024, disk=300)
-for pids in (1100, 2048, 4096):
-    run("users", USERS % 6, pids=pids, nproc=512, memory=2048)
-run("goes with 500 processes", KILLED_LATE % 500, pids=2048, nproc=512, memory=1024, during=goes)
-run("goes with 1500 processes", KILLED_LATE % 1500, pids=4096, memory=2048, during=goes)
-run("commands", ["sleep", "600"], memory=1024, during=commands)
-run("commands by the first process", BY_THE_FIRST, memory=1024)
+run("commands", ["sleep", "600"], memory=2048, during=commands)
+run("commands by the first process", BY_THE_FIRST, memory=2048)
+for memory in (128, 256, 512):
+    run("small programs without end", SMALL_ONES, pids=2048, nproc=512, memory=memory)
