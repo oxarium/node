@@ -40,19 +40,42 @@ def kernel_kib():
 
 
 def table():
-    with open("/proc/net/nf_conntrack") as f:
-        return f.readlines()
+    return subprocess.run(["conntrack", "-L"], capture_output=True, text=True).stdout.splitlines()
+
+
+def states():
+    """What the entries are at this moment, the most frequent first."""
+    kinds = {}
+    for line in table():
+        words = line.split()
+        kind = f"{words[0]} {words[3]}" if words[0] == "tcp" else words[0]
+        kinds[kind] = kinds.get(kind, 0) + 1
+    return dict(sorted(kinds.items(), key=lambda k: -k[1])[:5])
+
+
+def box():
+    """A new one: with the one before it all its sockets are gone. The second address is somebody else's."""
+    sh("ip link del b0; ip netns del box", check=False)
+    sh("""ip netns add box; ip link add b0 type veth peer name e0 netns box; ip addr add 10.99.1.1/24 dev b0; ip link set b0 up
+ip -n box addr add 10.99.1.2/24 dev e0; ip -n box addr add 10.99.1.3/24 dev e0; ip -n box link set e0 up; ip -n box link set lo up; ip -n box route add default via 10.99.1.1""")
 
 
 def empty():
-    sh("conntrack -F", check=False)
-    time.sleep(3)
+    """Until it stays so: a socket of before that says one more word is a new entry."""
+    quiet = 0
+    for _ in range(120):
+        if number(SYS + "count") > 300:
+            sh("conntrack -F", check=False)
+            quiet = 0
+        elif (quiet := quiet + 1) == 4:
+            return
+        time.sleep(1)
+    raise SystemExit("the table does not get empty")
 
 
-sh("""ip netns add box; ip netns add far
-ip link add b0 type veth peer name e0 netns box; ip link add f0 type veth peer name e0 netns far
-ip addr add 10.99.1.1/24 dev b0; ip addr add 10.99.2.1/24 dev f0; ip link set b0 up; ip link set f0 up
-ip -n box addr add 10.99.1.2/24 dev e0; ip -n box link set e0 up; ip -n box link set lo up; ip -n box route add default via 10.99.1.1
+sh("""ip netns add far
+ip link add f0 type veth peer name e0 netns far
+ip addr add 10.99.2.1/24 dev f0; ip link set f0 up
 ip -n far addr add 10.99.2.2/24 dev e0; ip -n far addr add 10.99.2.77/24 dev e0; ip -n far link set e0 up; ip -n far link set lo up; ip -n far route add default via 10.99.2.1
 ip netns exec far iptables -A INPUT -d 10.99.2.77 -j DROP
 sysctl -qw net.ipv4.ip_forward=1
@@ -134,6 +157,23 @@ table inet lim {
 """
 
 
+# The neighbour with an address of its own, behind the same rules: one connection ten times a second, until it is told to stop.
+NEIGHBOUR = """
+import select, socket, sys, time
+asked = good = 0
+while not select.select([sys.stdin], [], [], 0.1)[0]:
+    asked += 1
+    try:
+        with socket.create_connection(('10.99.2.2', 8001), 3, ('10.99.1.3', 0)) as s:
+            s.settimeout(3)
+            s.sendall(b'x')
+            good += s.recv(1) == b'x'
+    except OSError:
+        pass
+print(asked, good, flush=True)
+"""
+
+
 def beside(over, waits):
     """Somebody else on this server, who wants one connection ten times a second meanwhile."""
     while not over.wait(0.1):
@@ -158,25 +198,31 @@ def tries(what, program, *args, rules=False):
     if rules:
         subprocess.run(["nft", "-f", "-"], text=True, check=True, input=RULES)
     empty()
+    box()
     before, kernel = number(SYS + "count"), kernel_kib()
     most, over, waits = [0], threading.Event(), []
 
     def watch():
         while not over.wait(0.1):
-            most.append(number(SYS + "count") - before)
+            most.append(number(SYS + "count"))
 
     threads = [threading.Thread(target=watch), threading.Thread(target=beside, args=(over, waits))]
     for one in threads:
         one.start()
-    done = subprocess.run(["ip", "netns", "exec", "box", "python3", "-I", "-c", program, *map(str, args)], text=True, capture_output=True)
+    inside = ["ip", "netns", "exec", "box", "python3", "-I", "-c"]
+    neighbour = subprocess.Popen([*inside, NEIGHBOUR], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    done = subprocess.run([*inside, program, *map(str, args)], text=True, capture_output=True)
     ended, after = time.time(), kernel_kib()
+    of_it = states()
+    asked, good = neighbour.communicate("stop")[0].split()
     # The program is gone, and what it has put into the table is still there.
     time.sleep(6)
-    left = number(SYS + "count") - before
+    left = number(SYS + "count")
     over.set()
     for one in threads:
         one.join()
-    row = {"what": what, "rules": rules, "said": done.stdout.split() or done.stderr[-300:], "most_in_the_table": max(most),
+    row = {"what": what, "rules": rules, "said": done.stdout.split() or done.stderr[-300:], "before": before, "most_in_the_table": max(most), "at_its_end": of_it,
+           "neighbour": {"asked": int(asked), "answered": int(good)},
            "slab_mib": round((after[0] - kernel[0]) / 1024, 1), "of_it_entries_mib": round((after[1] - kernel[1]) / 1024, 1),
            "dropped_by_rate_and_by_count": re.findall(r"counter packets (\d+)", sh("nft list table inet lim", check=False)),
            "beside": answers([w for w in waits if w[0] < ended]), "left_after_6_s": left, "beside_in_these": answers([w for w in waits if w[0] >= ended])}
