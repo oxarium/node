@@ -1,0 +1,70 @@
+# Where the layers of a build lie in gVisor's sandbox: how long it takes, and whether the image is the same.
+name: try
+
+on:
+  push:
+    branches: ["try/builds-inside"]
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  BUILDER: ghcr.io/oxarium/builder:0.1.0
+  STATIC: ghcr.io/oxarium/static:0.1.0
+
+jobs:
+  ways:
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: layers, ways: "runc gofer inside inside+root inside+root+calm" }
+          - { project: next-app, ways: "gofer inside+root inside inside+root+one inside+root+one+zstd runc runc+one runc+one+zstd" }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: oxarium/cli
+          ref: 44c00b35113c02399bd1f3afb77ae663586b1047  # v0.1.0
+          path: cli
+          persist-credentials: false
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: gVisor
+        run: |
+          docker pull -q "$BUILDER" && docker pull -q "$STATIC"
+          pin() { sed -n "s/^$1=//p" dist/selfhost/oxarium-install; }
+          curl -fsSL --retry 5 --retry-all-errors -o gvisor.tar.zst "https://storage.googleapis.com/gvisor/releases/release/$(pin GVISOR_RELEASE)/x86_64/gvisor.tar.zstd"
+          echo "$(pin GVISOR_SHA512)  gvisor.tar.zst" | sha512sum -c -
+          mkdir gvisor && tar -C gvisor --zstd -xf gvisor.tar.zst
+          sudo install -m 0755 gvisor/runsc /usr/local/bin/
+          sudo cp -a gvisor/gvisor-bin /usr/local/bin/gvisor-bin
+          [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json
+          sudo jq '. + {runtimes: {runsc: {path: "/usr/local/bin/runsc"}}}' /etc/docker/daemon.json > daemon.json
+          sudo install -m 0644 daemon.json /etc/docker/daemon.json
+          sudo systemctl restart docker
+      - name: The source
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          case "${{ matrix.project }}" in
+            next-app) (cd source && npx --yes create-next-app@latest next-app --yes --use-npm --disable-git); rm -rf source/next-app/node_modules source/next-app/.next ;;
+            layers) cp -r try/layers source/layers ;;
+          esac
+      - name: Measure
+        env:
+          WAYS: ${{ matrix.ways }}
+        run: sudo -E python3 -B try/ways.py ${{ matrix.project }} source/${{ matrix.project }} ${{ matrix.project }}.json.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ways-${{ matrix.project }}
+          path: ${{ matrix.project }}.json.gz
+          if-no-files-found: ignore
+          retention-days: 14
