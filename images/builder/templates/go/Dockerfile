@@ -23,19 +23,37 @@ ARG BUILD=""
 ARG BUILD_ENV_MARK=""
 # A server with 2 GB gives a build 784 MiB. The compiler takes half of that for one large package, and cleans up late.
 # Gin brings one that needs more than there is, unless the compiler leaves out what only makes MessagePack faster.
-RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
-    set -a; if [ -f /run/oxarium/build.env ]; then . /run/oxarium/build.env; fi; set +a; \
-    mkdir /out; \
-    memory=$(awk '/^MemTotal/ {print int($2 / 1024)}' /proc/meminfo); \
-    if [ "$memory" -le 1400 ]; then \
-      export GOGC="${GOGC:-30}"; \
-      case $GOFLAGS in *-tags*) ;; *) GOFLAGS="$GOFLAGS -tags=codec.notmono,codec.notfastpath" ;; esac; \
-      export GOFLAGS="$GOFLAGS -p=1"; \
-      echo "$memory MiB of memory for this build: packages are compiled one by one"; \
-    fi; \
-    if [ -n "$BUILD" ]; then sh -c "$BUILD" && { [ ! -f server ] || mv server /out/server; }; \
-    elif [ "$CGO" = 0 ]; then go build -trimpath -ldflags="-s -w" -o /out/server "$PACKAGE"; \
+COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/build-program
+#!/bin/sh
+if [ -f /run/oxarium/build.env ]; then set -a; . /run/oxarium/build.env; set +a; fi
+mkdir /out
+compile() {
+    if [ -n "$BUILD" ]; then sh -c "$BUILD" && { [ ! -f server ] || mv server /out/server; }
+    elif [ "$CGO" = 0 ]; then go build -trimpath -ldflags="-s -w" -o /out/server "$PACKAGE"
     else go build -trimpath -ldflags='-s -w -linkmode external -extldflags "-static"' -o /out/server "$PACKAGE"; fi
+}
+one_by_one() {
+    export GOGC="${GOGC:-30}"
+    case $GOFLAGS in *-tags*) ;; *) GOFLAGS="$GOFLAGS -tags=codec.notmono,codec.notfastpath" ;; esac
+    export GOFLAGS="$GOFLAGS -p=1"
+}
+memory=$(awk '/^MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
+if [ "$memory" -le 1400 ]; then
+    echo "$memory MiB of memory for this build: packages are compiled one by one"
+    one_by_one
+    compile
+    exit
+fi
+{ compile 2>&1; echo $? >/tmp/ended; } | tee /tmp/said
+if [ "$(cat /tmp/ended)" != 0 ] && grep -q 'signal: killed' /tmp/said; then
+    echo "The compiler needed more memory than this build has: once more, packages one by one."
+    one_by_one
+    compile
+    exit
+fi
+exit "$(cat /tmp/ended)"
+SCRIPT
+RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env build-program
 
 FROM ${RUNTIME_IMAGE} AS runtime
 RUN apk add --no-cache tzdata && addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
