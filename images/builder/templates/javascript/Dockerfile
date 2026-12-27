@@ -86,20 +86,70 @@ ARG BUILD=""
 # Variables that some code looks for as soon as it is read, and that no build has: something stands in for them,
 # what is written here behind the name, if anything is.
 ARG STAND_INS=""
+# The same for the addresses of its databases, where a build fails without them.
+ARG ADDRESSES=""
+# A framework whose project is set up for another host, and the version of the adapter that it gets for a server.
+ARG ADAPTER=""
+COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/take-adapter
+#!/bin/sh
+# take-adapter FRAMEWORK [VERSION]: what the project takes for another host gives way to what its framework has for a server.
+add() {
+    echo "This project is set up for another host. Here it is built with $1."
+    if [ -f /app/pnpm-lock.yaml ]; then pnpm add --ignore-workspace-root-check --ignore-scripts "$1"
+    elif [ -f /app/yarn.lock ] && grep -q '^__metadata:' /app/yarn.lock; then yarn add "$1"
+    elif [ -f /app/yarn.lock ]; then yarn add --ignore-workspace-root-check --ignore-engines --non-interactive "$1"
+    elif [ -f /app/bun.lock ] || [ -f /app/bun.lockb ]; then bun add "$1"
+    else npm install --legacy-peer-deps "$1"; fi
+}
+instead() {
+    theirs=$1 ours=$2; shift 2
+    for file in "$@"; do
+        [ ! -f "$file" ] || sed -i -E "s#(['\"])$theirs(/[^'\"]*)?['\"]#\\1$ours\\1#g" "$file"
+    done
+}
+version_of() {
+    for folder in node_modules /app/node_modules; do
+        [ ! -f "$folder/$1/package.json" ] || { node -p 'JSON.parse(fs.readFileSync(process.argv[1])).version' "$folder/$1/package.json"; return; }
+    done
+}
+framework=$1 version=${2:+@$2}
+case $framework in
+    svelte)
+        add "@sveltejs/adapter-node$version" || exit 1
+        instead '@sveltejs/adapter-(vercel|netlify|cloudflare-workers|cloudflare)' @sveltejs/adapter-node svelte.config.* vite.config.* ;;
+    astro)
+        if [ "$2" = files ]; then
+            # All of its pages are made while it is built: files need no adapter.
+            echo 'export default () => undefined;' >oxarium-adapter.mjs
+        else
+            add "@astrojs/node$version" || exit 1
+            printf '%s\n' "import node from '@astrojs/node';" "export default () => node({ mode: 'standalone' });" >oxarium-adapter.mjs
+        fi
+        instead '@astrojs/(vercel|netlify|cloudflare)' ./oxarium-adapter.mjs astro.config.* ;;
+    react-router) add "@react-router/serve@$(version_of react-router)" ;;
+    remix) add "@remix-run/serve@$(version_of @remix-run/react)" ;;
+esac
+SCRIPT
 COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/build-project
 #!/bin/sh
 if [ -f /run/oxarium/build.env ]; then set -a; . /run/oxarium/build.env; set +a; fi
 export PATH="$PWD/node_modules/.bin:/app/node_modules/.bin:$PATH" SKIP_ENV_VALIDATION=1
-for stand_in in $STAND_INS; do
-    name=${stand_in%%=*}
-    printenv "$name" >/dev/null && continue
-    case $stand_in in
-        *=*) value=${stand_in#*=} ;;
-        DATABASE_URL) value=postgresql://build:build@127.0.0.1:5432/build ;;
-        *) value=stands-in-while-it-is-built-only-0123456789 ;;
-    esac
-    export "$name=$value"
-done
+stand_in() {
+    for stand_in in $1; do
+        name=${stand_in%%=*}
+        printenv "$name" >/dev/null && continue
+        case $stand_in in
+            *=*) value=${stand_in#*=} ;;
+            DATABASE_URL) value=postgresql://build:build@127.0.0.1:5432/build ;;
+            *) value=stands-in-while-it-is-built-only-0123456789 ;;
+        esac
+        export "$name=$value"
+    done
+}
+stand_in "$STAND_INS"
+# npm runs no script of a project that names another manager in `devEngines`, or another version of it.
+if grep -q '"devEngines"' package.json /app/package.json 2>/dev/null; then export npm_config_force=true npm_config_loglevel=error; fi
+[ -z "$ADAPTER" ] || take-adapter $ADAPTER || { echo "Error: the adapter for a server could not be installed"; exit 1; }
 build() { if [ -n "$BUILD" ]; then sh -c "$BUILD"; else npm run build --if-present; fi; }
 { build 2>&1; echo $? >/tmp/ended; } | tee /tmp/said
 code=$(cat /tmp/ended)
@@ -181,6 +231,8 @@ FROM runtime AS server
 COPY --from=pruned /app/node_modules* /app/node_modules/
 COPY --from=pruned --chown=10001:10001 --exclude=node_modules --exclude=**/.next/cache /app /app/
 RUN chown 10001:10001 /app && { [ -z "$ROOM" ] || sh -ec "$ROOM" room .; }
+# Astro keeps the sessions of visitors beside its packages.
+RUN for config in astro.config.*; do [ ! -f "$config" ] || install -d -o 10001 -g 10001 node_modules/.astro/sessions; done
 # The port the service listens on and its start command (`start` of
 # oxarium.toml, else what detection found). It must listen on $PORT. The
 # command is read by the shell at start, so quotes and $PORT in it work.

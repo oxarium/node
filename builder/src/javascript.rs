@@ -11,6 +11,8 @@ use crate::detect::{Builder, Found, text};
 use crate::paths::Checkout;
 
 const MAX_PACKAGE_BYTES: u64 = 1024 * 1024;
+/// Files of one kind that are looked through.
+const MAX_CODE: usize = 300;
 
 /// `package.json`, as far as the builder reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -544,8 +546,8 @@ enum Run {
     Server(&'static str, &'static str),
     /// A server that is all in `.output`.
     Nitro,
-    /// It is set up for another host: the sentence says how it runs here.
-    Elsewhere(&'static str),
+    /// It is set up for another host: its framework's own adapter for a server takes the place of that one.
+    Elsewhere,
     /// No more than a name: its scripts say the rest.
     Scripts,
 }
@@ -570,25 +572,22 @@ const fn row(
     Framework { name, package, with, build, run }
 }
 
-const ASTRO: Run = Run::Elsewhere(
-    "Astro is set up for another host here: use the adapter @astrojs/node with mode \"standalone\", or no adapter for a site of files",
-);
-const SVELTE: Run = Run::Elsewhere(
-    "SvelteKit is set up for another host here: use @sveltejs/adapter-node, or @sveltejs/adapter-static for a site of files",
-);
+/// Which adapter for a server goes with which version of its framework. A later one gets the newest.
+const ASTRO_NODE: [(u32, u32); 6] = [(2, 5), (3, 6), (4, 8), (5, 9), (6, 10), (7, 11)];
+const SVELTE_NODE: [(u32, u32); 3] = [(1, 1), (2, 5), (3, 6)];
 
 /// First match wins, so what stands on something else of the list comes before it.
-const FRAMEWORKS: [Framework; 36] = [
+const FRAMEWORKS: [Framework; 37] = [
     row("Astro", "astro", Some("@astrojs/node"), "astro build", Run::Server("start", "node dist/server/entry.mjs")),
-    row("Astro", "astro", Some("@astrojs/vercel"), "astro build", ASTRO),
-    row("Astro", "astro", Some("@astrojs/netlify"), "astro build", ASTRO),
-    row("Astro", "astro", Some("@astrojs/cloudflare"), "astro build", ASTRO),
+    row("Astro", "astro", Some("@astrojs/vercel"), "astro build", Run::Elsewhere),
+    row("Astro", "astro", Some("@astrojs/netlify"), "astro build", Run::Elsewhere),
+    row("Astro", "astro", Some("@astrojs/cloudflare"), "astro build", Run::Elsewhere),
     row("Astro", "astro", None, "astro build", Run::Files("dist", false)),
     row("SvelteKit", "@sveltejs/kit", Some("@sveltejs/adapter-static"), "vite build", Run::Files("build", false)),
     row("SvelteKit", "@sveltejs/kit", Some("@sveltejs/adapter-node"), "vite build", Run::Server("start", "node build")),
-    row("SvelteKit", "@sveltejs/kit", Some("@sveltejs/adapter-vercel"), "vite build", SVELTE),
-    row("SvelteKit", "@sveltejs/kit", Some("@sveltejs/adapter-netlify"), "vite build", SVELTE),
-    row("SvelteKit", "@sveltejs/kit", Some("@sveltejs/adapter-cloudflare"), "vite build", SVELTE),
+    row("SvelteKit", "@sveltejs/kit", Some("@sveltejs/adapter-vercel"), "vite build", Run::Elsewhere),
+    row("SvelteKit", "@sveltejs/kit", Some("@sveltejs/adapter-netlify"), "vite build", Run::Elsewhere),
+    row("SvelteKit", "@sveltejs/kit", Some("@sveltejs/adapter-cloudflare"), "vite build", Run::Elsewhere),
     row("SvelteKit", "@sveltejs/kit", None, "vite build", Run::Server("start", "node build")),
     row("Nuxt", "nuxt", None, "nuxt build", Run::Nitro),
     row("TanStack Start", "@tanstack/react-start", None, "vite build", Run::Nitro),
@@ -612,10 +611,23 @@ const FRAMEWORKS: [Framework; 36] = [
         "react-router build",
         Run::Server("start", "react-router-serve ./build/server/index.js"),
     ),
-    row("React Router", "@react-router/dev", None, "react-router build", Run::Files("build/client", true)),
+    row(
+        "React Router",
+        "@react-router/dev",
+        None,
+        "react-router build",
+        Run::Server("start", "react-router-serve ./build/server/index.js"),
+    ),
     row(
         "Remix",
         "@remix-run/serve",
+        None,
+        "remix vite:build",
+        Run::Server("start", "remix-serve ./build/server/index.js"),
+    ),
+    row(
+        "Remix",
+        "@remix-run/dev",
         None,
         "remix vite:build",
         Run::Server("start", "remix-serve ./build/server/index.js"),
@@ -667,6 +679,36 @@ fn setting(text: &str, key: &str) -> Option<String> {
 fn config(checkout: &Checkout, dir: &Path, name: &str) -> String {
     let names = ["ts", "mts", "js", "mjs", "cjs"].map(|end| format!("{name}.config.{end}"));
     text(checkout, dir, &names.each_ref().map(String::as_str)).unwrap_or_default()
+}
+
+/// `node scripts/start.js`: a script that opens the pages on the own computer. On a server they are files.
+fn shows_only(checkout: &Checkout, dir: &Path, start: &Start) -> bool {
+    const TOOLS: [&str; 5] = ["browser-sync", "browserSync", "concurrently", "live-server", "webpack-dev-server"];
+    let file = start.command.last().and_then(|last| program(last).strip_prefix("node "));
+    let code = file.and_then(|file| text(checkout, dir, &[file.trim()])).unwrap_or_default();
+    TOOLS.iter().any(|tool| code.contains(tool))
+}
+
+/// The files of a project in which its pages and what answers for them lie.
+fn code<'a>(checkout: &'a Checkout, dir: &'a Path) -> impl Iterator<Item = String> + 'a {
+    let ends = [".astro", ".svelte", ".vue", ".ts", ".js", ".mjs", ".tsx", ".jsx"];
+    let files = ends.into_iter().flat_map(move |end| checkout.files(&dir.join("src"), end, MAX_CODE));
+    files.filter_map(move |file| text(checkout, &dir.join("src"), &[&file]))
+}
+
+/// What only Cloudflare hands to a project, as its code reads it. With `?.` it has an answer for its lack.
+fn binding(checkout: &Checkout, dir: &Path) -> Option<&'static str> {
+    const BINDINGS: [&str; 4] = ["platform.env", "platform!.env", "locals.runtime.env", "cloudflare:workers"];
+    code(checkout, dir).find_map(|code| BINDINGS.into_iter().find(|words| code.contains(words)))
+}
+
+/// Whether some page of an Astro project is made when somebody asks for it. The others are files.
+fn answers_itself(checkout: &Checkout, dir: &Path, config: &str) -> bool {
+    matches!(setting(config, "output").as_deref(), Some("server" | "hybrid"))
+        || code(checkout, dir).any(|code| {
+            let code: String = code.split_whitespace().collect();
+            ["prerender=false", "server:defer", "defineAction("].iter().any(|words| code.contains(words))
+        })
 }
 
 /// A folder that a configuration names, when it is one inside the service.
@@ -810,7 +852,36 @@ fn known(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Found, St
         let name = Some(known.name);
         match known.run {
             Run::Scripts => {}
-            Run::Elsewhere(sentence) => return Err(sentence.to_owned()),
+            Run::Elsewhere => {
+                if known.with.is_some_and(|theirs| theirs.ends_with("cloudflare"))
+                    && let Some(binding) = binding(checkout, dir)
+                {
+                    return Err(format!(
+                        "this {} app reads {binding}, which only Cloudflare has: it runs here when it reads its \
+                         environment instead, and an address for each database or bucket",
+                        known.name
+                    ));
+                }
+                let version = |list: &[(u32, u32)]| {
+                    let major = package.major(known.package);
+                    let fits = list.iter().find(|(framework, _)| Some(*framework) == major);
+                    fits.map(|(_, adapter)| adapter.to_string()).unwrap_or_default()
+                };
+                let (adapter, start) = if known.package == "astro" {
+                    let config = config(checkout, dir, "astro");
+                    let folder = folder(setting(&config, "outDir")).unwrap_or_else(|| "dist".to_owned());
+                    if !answers_itself(checkout, dir, &config) {
+                        let found = files(name, known.build, folder, false);
+                        return Ok(Found { args: vec![("ADAPTER", "astro files".to_owned())], ..found });
+                    }
+                    (format!("astro {}", version(&ASTRO_NODE)), format!("node {folder}/server/entry.mjs"))
+                } else {
+                    (format!("svelte {}", version(&SVELTE_NODE)), "node build".to_owned())
+                };
+                // Its start script, when there is one, is for that other host.
+                let found = server(name, known.build, command(&start));
+                return Ok(Found { args: vec![("ADAPTER", adapter.trim_end().to_owned())], ..found });
+            }
             Run::Files(output, spa) => {
                 let named = match known.package {
                     "astro" => folder(setting(&config(checkout, dir, "astro"), "outDir")),
@@ -850,12 +921,31 @@ fn known(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Found, St
                 });
             }
             Run::Server(script, usual) => {
-                if known.name == "React Router"
-                    && setting(&config(checkout, dir, "react-router"), "ssr").as_deref() == Some("false")
-                {
+                let own = package.started_by(&[script]);
+                let set = match known.name {
+                    "React Router" => Some("react-router"),
+                    "Remix" => Some("vite"),
+                    _ => None,
+                };
+                if set.is_some_and(|file| setting(&config(checkout, dir, file), "ssr").as_deref() == Some("false")) {
                     return Ok(files(name, known.build, "build/client".into(), true));
                 }
-                let found = server(name, known.build, package.started_by(&[script]).unwrap_or_else(|| command(usual)));
+                let mut args = Vec::new();
+                if known.package.ends_with("/dev") && own.is_none() {
+                    // What it builds is for workers, and not for a server.
+                    let workers = ["@cloudflare/vite-plugin", "@react-router/cloudflare", "@remix-run/cloudflare"];
+                    if workers.iter().any(|name| package.has(name)) {
+                        let (serve, _) = usual.split_once(' ').unwrap_or((usual, ""));
+                        return Err(format!(
+                            "{} is set up for Cloudflare's workers here: with its own server, {serve}, it runs here too",
+                            known.name
+                        ));
+                    }
+                    // The server that its framework has for it, in the version of the rest.
+                    args.push(("ADAPTER", if set == Some("vite") { "remix" } else { "react-router" }.to_owned()));
+                }
+                let mut found = server(name, known.build, own.unwrap_or_else(|| command(usual)));
+                found.args.extend(args);
                 // adapter-auto takes adapter-node where this variable stands: it is another host's name for it.
                 let auto = known.package == "@sveltejs/kit" && package.has("@sveltejs/adapter-auto");
                 let build = match known.package {
@@ -873,7 +963,8 @@ fn known(checkout: &Checkout, dir: &Path, package: &Package) -> Result<Found, St
         }
     }
     let name = known.map(|known| known.name);
-    if let Some(start) = package.started_by(&["start:prod", "start:production", "start"]) {
+    let start = package.started_by(&["start:prod", "start:production", "start"]);
+    if let Some(start) = start.filter(|start| !shows_only(checkout, dir, start)) {
         // A server that only hands out files: ours takes less memory.
         if let ([one], Some((output, spa))) =
             (start.command.as_slice(), start.command.first().and_then(|c| served_folder(c)))
@@ -1096,15 +1187,52 @@ mod tests {
     }
 
     #[test]
-    fn a_project_for_another_host_says_how_it_runs_here() {
-        for (needs, word) in [
-            (["@sveltejs/kit", "@sveltejs/adapter-vercel"], "@sveltejs/adapter-node"),
-            (["astro", "@astrojs/cloudflare"], "@astrojs/node"),
-        ] {
-            let package = json(&needs, &[], &[("build", "x")]);
-            let why = what(&[("package.json", &package)]).unwrap_err();
-            assert!(why.contains(word), "{why}");
-        }
+    fn a_project_for_another_host_gets_the_adapter_for_a_server() {
+        let is = |needs: &[&str], files: &[(&str, &str)]| {
+            let found = found(&json(needs, &[], &[("build", "x"), ("start", "wrangler dev")]), files);
+            let adapter = found.args.into_iter().find(|(name, _)| *name == "ADAPTER").map(|(_, value)| value);
+            (adapter.unwrap_or_default(), found.start.or(found.output).unwrap_or_default())
+        };
+        let becomes = |adapter: &str, runs: &str| (adapter.to_owned(), runs.to_owned());
+        let vercel = ["@sveltejs/kit=^2.5.0", "@sveltejs/adapter-vercel"];
+        assert_eq!(is(&vercel, &[]), becomes("svelte 5", "node build"));
+        assert_eq!(is(&["@sveltejs/kit=next", "@sveltejs/adapter-netlify"], &[]), becomes("svelte", "node build"));
+        // Pages that are made while it is built are files, and need no server.
+        let astro = ["astro=^5.1.0", "@astrojs/cloudflare"];
+        let page = [("src/pages/index.astro", "---\nexport const prerender = false;\n---")];
+        assert_eq!(is(&astro, &[]), becomes("astro files", "dist"));
+        assert_eq!(is(&astro, &page), becomes("astro 9", "node dist/server/entry.mjs"));
+        let config =
+            [("astro.config.mjs", "export default defineConfig({\n  output: 'server',\n  outDir: './out',\n})")];
+        assert_eq!(is(&astro, &config), becomes("astro 9", "node out/server/entry.mjs"));
+        // What only that host hands to it.
+        let reads = [("src/routes/+page.server.ts", "export const load = ({ platform }) => platform!.env.DB")];
+        let kit = json(&["@sveltejs/kit", "@sveltejs/adapter-cloudflare"], &[], &[("build", "vite build")]);
+        let why = what(&[("package.json", &kit), reads[0]]).unwrap_err();
+        assert!(why.starts_with("this SvelteKit app reads platform!.env, which only Cloudflare has"), "{why}");
+    }
+
+    #[test]
+    fn react_router_without_a_server_of_its_own() {
+        let is = |needs: &[&str], scripts: &[(&str, &str)], files: &[(&str, &str)]| {
+            let found = found(&json(needs, &["vite"], scripts), files);
+            let adapter = found.args.into_iter().find(|(name, _)| *name == "ADAPTER").map(|(_, value)| value);
+            (found.framework, adapter.unwrap_or_default(), found.start.or(found.output).unwrap_or_default())
+        };
+        let becomes = |name, adapter: &str, runs: &str| (Some(name), adapter.to_owned(), runs.to_owned());
+        let router = ["@react-router/dev", "@react-router/node"];
+        let start = "react-router-serve ./build/server/index.js";
+        assert_eq!(is(&router, &[], &[]), becomes("React Router", "react-router", start));
+        assert_eq!(is(&router, &[("start", "node server.js")], &[]), becomes("React Router", "", "node server.js"));
+        let files = [("react-router.config.ts", "export default { ssr: false };")];
+        assert_eq!(is(&router, &[], &files), becomes("React Router", "", "build/client"));
+        assert_eq!(
+            is(&["@remix-run/dev", "@remix-run/react"], &[], &[]),
+            becomes("Remix", "remix", "remix-serve ./build/server/index.js")
+        );
+        let workers = json(&["@react-router/dev", "@cloudflare/vite-plugin"], &[], &[("build", "react-router build")]);
+        let why = what(&[("package.json", &workers)]).unwrap_err();
+        assert!(why.contains("Cloudflare's workers") && why.contains("react-router-serve"), "{why}");
     }
 
     #[test]

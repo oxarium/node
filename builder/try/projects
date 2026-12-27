@@ -3,6 +3,8 @@ angular
 angular-ssr
 astro-node
 astro
+astro-vercel
+astro-vercel-files
 berry
 cakephp
 cra
@@ -54,6 +56,7 @@ plain-python
 python-port
 python-procfile
 react-router
+react-router-bare
 rust-axum
 rust
 rust-workspace
@@ -64,6 +67,7 @@ sqlite-node
 strapi
 streamlit
 sveltekit
+sveltekit-vercel
 symfony
 tanstack-start
 torch
