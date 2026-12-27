@@ -552,8 +552,11 @@ mod tests {
         let port = ok(listener.local_addr()).port();
         let tcp = ok(connect("127.0.0.1", port, 20_000).await);
         assert_eq!(ok(SockRef::from(&tcp).recv_buffer_size()), 40_000);
-        drop((tcp, listener));
-        assert!(connect("127.0.0.1", port, 20_000).await.is_err());
+        // Nobody ever listens here. A port that was closed a moment ago may answer still: a process that another test
+        // starts holds it until its `exec`.
+        let bound = ok(tokio::net::TcpSocket::new_v4());
+        ok(bound.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()));
+        assert!(connect("127.0.0.1", ok(bound.local_addr()).port(), 20_000).await.is_err());
     }
 
     #[tokio::test]
