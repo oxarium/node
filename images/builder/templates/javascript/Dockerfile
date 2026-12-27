@@ -1,0 +1,219 @@
+# Everything with a package.json. One file for all of it, so that installing is written once.
+#   MANAGER   the stage that installs: npm, pnpm, yarn or bun
+#   target    what runs the result: `server` (Node.js), `bun-server`, `next` (the standalone
+#             server of Next.js), `next-release` (the same, and beside it all that a command
+#             before the release may need) or `files` (the platform's static server)
+#   DIR       in a workspace: the directory of the app, from the top of it
+# Debian and not Alpine: many packages come with finished binaries for it only.
+# Base images are pinned by digest.
+ARG BUN_IMAGE=oven/bun:1.5.0-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d
+ARG STATIC_BASE=scratch
+ARG NODE=24
+ARG MANAGER=npm
+
+FROM node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS node22
+FROM node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS node24
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS node26
+FROM ${BUN_IMAGE} AS bun-image
+
+FROM node${NODE} AS npm
+ARG SYSTEM=""
+RUN if [ -n "$SYSTEM" ]; then apt-get update -qq && apt-get install -y -qq --no-install-recommends $SYSTEM >/dev/null && rm -rf /var/lib/apt/lists/*; fi
+# Nobody answers questions here. Packages run their own scripts with every
+# manager, as they always did with npm: many fetch or build a binary there.
+ENV CI=true DO_NOT_TRACK=1 \
+    NPM_CONFIG_FUND=false NPM_CONFIG_AUDIT=false NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true PNPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true \
+    YARN_NODE_LINKER=node-modules YARN_ENABLE_TELEMETRY=0 \
+    NEXT_TELEMETRY_DISABLED=1 NEXT_PRIVATE_STANDALONE=true ASTRO_TELEMETRY_DISABLED=1 \
+    NUXT_TELEMETRY_DISABLED=1 GATSBY_TELEMETRY_DISABLED=1 NG_CLI_ANALYTICS=false
+COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/install-packages
+#!/bin/sh
+# Installs by the lockfile, so that what was tried is what runs.
+by_lockfile() {
+    if [ -f pnpm-lock.yaml ] && command -v pnpm; then pnpm install --frozen-lockfile
+    elif [ -f yarn.lock ] && grep -q '^__metadata:' yarn.lock; then yarn install --immutable
+    elif [ -f yarn.lock ]; then yarn install --frozen-lockfile --ignore-engines --non-interactive
+    elif [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile
+    elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then npm ci
+    else npm install; fi
+}
+# What it says is shown and kept: the reason of a failure is in it.
+try() {
+    { "$@" 2>&1; echo $? >/tmp/ended; } | tee /tmp/said
+    return "$(cat /tmp/ended)"
+}
+try by_lockfile && exit 0
+if grep -q 'code EUSAGE' /tmp/said; then
+    echo "package-lock.json does not fit package.json: installing by package.json."
+    try npm install && exit 0
+fi
+if ! command -v make >/dev/null && grep -qiE 'gyp|not found: make|spawn git|git: not found' /tmp/said; then
+    echo "A package is built here or comes from Git: fetching a compiler and git, then once more."
+    apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 make g++ git ca-certificates >/dev/null
+    try by_lockfile && exit 0
+fi
+exit 1
+SCRIPT
+
+FROM npm AS pnpm
+ARG MANAGER_PACKAGE=pnpm@10
+RUN npm install -g --silent "$MANAGER_PACKAGE"
+
+FROM npm AS yarn
+ARG MANAGER_PACKAGE=yarn@1.22.22
+RUN rm -f /usr/local/bin/yarn /usr/local/bin/yarnpkg && npm install -g --silent "$MANAGER_PACKAGE"
+
+FROM npm AS bun
+COPY --from=bun-image /usr/local/bin/bun /usr/local/bin/bun
+RUN ln -s bun /usr/local/bin/bunx
+
+FROM ${MANAGER} AS build
+ARG DIR=""
+WORKDIR /app
+# First only what installing reads, so that a change of the code keeps this layer.
+COPY --parents package.json package-lock.json* npm-shrinkwrap.json* pnpm-lock.yaml* pnpm-workspace.yaml* .pnpmfile.cjs* \
+    yarn.lock* .yarnrc* .yarn* bun.lock* bunfig.toml* .npmrc* patches* **/package.json **/schema.prisma ./
+# The script of a package may want more of the project than that: then once more, with all of it.
+RUN install-packages || { echo "Installing needs more than the lists of packages: once more, with the whole project."; touch /install-again; }
+COPY . .
+RUN if [ -f /install-again ]; then install-packages || { echo "Error: the packages could not be installed"; exit 1; }; fi
+WORKDIR /app/${DIR}
+# The build command (`build` of oxarium.toml, else what detection found). Empty:
+# the package's own build script, if there is one.
+ARG BUILD=""
+# Variables that some code looks for as soon as it is read, and that no build has: something stands in for them.
+ARG STAND_INS=""
+COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/build-project
+#!/bin/sh
+if [ -f /run/oxarium/build.env ]; then set -a; . /run/oxarium/build.env; set +a; fi
+export PATH="$PWD/node_modules/.bin:/app/node_modules/.bin:$PATH" SKIP_ENV_VALIDATION=1
+for name in $STAND_INS; do
+    printenv "$name" >/dev/null && continue
+    case $name in DATABASE_URL) value=postgresql://build:build@127.0.0.1:5432/build ;; *) value=stands-in-while-it-is-built-only-0123456789 ;; esac
+    export "$name=$value"
+done
+build() { if [ -n "$BUILD" ]; then sh -c "$BUILD"; else npm run build --if-present; fi; }
+{ build 2>&1; echo $? >/tmp/ended; } | tee /tmp/said
+code=$(cat /tmp/ended)
+# A package-lock.json written on another system lacks the binaries of this one (npm/cli#4828).
+if [ "$code" != 0 ] && [ -f /app/package-lock.json ] && grep -qE 'npm/cli/issues/4828|Cannot find (native binding|module .*linux-x64)' /tmp/said; then
+    echo "package-lock.json lacks the binaries for this system: installing without it, then once more."
+    (cd /app && rm -rf node_modules package-lock.json && npm install) && build
+    code=$?
+fi
+exit "$code"
+SCRIPT
+# Build-time variables (`build_env`) arrive as an optional secret file of
+# KEY=VALUE lines, so they are not stored in an image layer.
+# Another value with every change of them: the cache does not look into a secret.
+ARG BUILD_ENV_MARK=""
+RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env build-project
+
+# Without what is only for development.
+FROM build AS pruned
+# All that the server needs of the app; empty: it needs the rest too.
+ARG KEEP=""
+# `all`: the start command is itself a package for development.
+ARG PACKAGES=production
+RUN if [ -n "$KEEP" ]; then \
+        mv "$KEEP" /keep && find /app -mindepth 1 -maxdepth 1 -exec rm -rf {} + && mkdir -p "/app/$DIR" && mv /keep "/app/$DIR/$KEEP"; \
+    elif [ "$PACKAGES" = all ]; then :; \
+    elif [ -f /app/pnpm-lock.yaml ]; then cd /app && pnpm prune --prod --ignore-scripts || :; \
+    elif [ -f /app/yarn.lock ] && ! grep -q '^__metadata:' /app/yarn.lock; then cd /app && yarn install --frozen-lockfile --ignore-engines --non-interactive --production --ignore-scripts --prefer-offline || :; \
+    elif [ -f /app/package-lock.json ]; then cd /app && npm prune --omit=dev --ignore-scripts || :; fi
+
+FROM npm AS runtime
+RUN groupadd -g 10001 app && useradd -u 10001 -g app -M -s /usr/sbin/nologin app
+# Servers that the start command would else fetch each time it starts.
+ARG ADD=""
+RUN [ -z "$ADD" ] || npm install -g --silent $ADD
+ARG DIR=""
+WORKDIR /app/${DIR}
+# Every interface: some servers listen only to the machine itself otherwise. Angular answers only hosts
+# that it is told, and nothing comes here but requests for this app's own addresses.
+ENV NODE_ENV=production HOST=0.0.0.0 FASTIFY_ADDRESS=0.0.0.0 NG_ALLOWED_HOSTS=* AUTH_TRUST_HOST=true \
+    CHECKPOINT_DISABLE=1 PRISMA_HIDE_UPDATE_MESSAGE=1 PATH=/app/${DIR}/node_modules/.bin:/app/node_modules/.bin:$PATH
+
+FROM build AS standalone
+RUN mkdir -p public
+FROM runtime AS next
+ARG PORT=8080
+ENV HOSTNAME=0.0.0.0 PORT=${PORT}
+COPY --from=standalone /app/${DIR}/.next/standalone /app/
+COPY --from=standalone /app/${DIR}/.next/static ./.next/static
+COPY --from=standalone /app/${DIR}/public ./public
+# The code stays read-only; only Next's cache is writable.
+RUN mkdir -p .next/cache && chown 10001:10001 .next/cache
+USER 10001:10001
+EXPOSE ${PORT}
+CMD ["node", "server.js"]
+
+FROM standalone AS standalone-inside
+RUN cp -R .next/static ".next/standalone/$DIR/.next/" && cp -R public ".next/standalone/$DIR/"
+FROM runtime AS next-release
+COPY --from=standalone-inside /app/node_modules* /app/node_modules/
+COPY --from=standalone-inside --chown=10001:10001 --exclude=node_modules --exclude=**/.next/cache /app /app/
+RUN chown 10001:10001 /app
+ARG PORT=8080
+ENV HOSTNAME=0.0.0.0 PORT=${PORT} OXARIUM_START=".next/standalone/${DIR}/server.js"
+USER 10001:10001
+EXPOSE ${PORT}
+CMD ["sh", "-c", "exec node \"$OXARIUM_START\""]
+
+FROM runtime AS server
+# The packages are a layer of their own: they stay when only the code changes.
+COPY --from=pruned /app/node_modules* /app/node_modules/
+COPY --from=pruned --chown=10001:10001 --exclude=node_modules --exclude=**/.next/cache /app /app/
+RUN chown 10001:10001 /app
+# The port the service listens on and its start command (`start` of
+# oxarium.toml, else what detection found). It must listen on $PORT. The
+# command is read by the shell at start, so quotes and $PORT in it work.
+ARG PORT=8080
+ARG START
+ENV PORT=${PORT} OXARIUM_START=${START}
+USER 10001:10001
+EXPOSE ${PORT}
+CMD ["sh", "-c", "eval \"$OXARIUM_START\""]
+
+FROM runtime AS bun-server
+COPY --from=bun-image /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=pruned /app/node_modules* /app/node_modules/
+COPY --from=pruned --chown=10001:10001 --exclude=node_modules --exclude=**/.next/cache /app /app/
+RUN chown 10001:10001 /app && ln -s bun /usr/local/bin/bunx
+ARG PORT=8080
+ARG START
+ENV PORT=${PORT} OXARIUM_START=${START}
+USER 10001:10001
+EXPOSE ${PORT}
+CMD ["sh", "-c", "eval \"$OXARIUM_START\""]
+
+FROM build AS out
+# The folder with the pages (`output` of oxarium.toml, else what detection found).
+ARG OUTPUT=""
+COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/take-pages
+#!/bin/sh
+for folder in "$OUTPUT" dist build out public _site www .output/public; do
+    [ -n "$folder" ] && [ -f "$folder/index.html" ] && break
+    folder=""
+done
+# A single page without a build is served as it lies there.
+[ -n "$folder" ] || { [ -n "$OUTPUT" ] && [ -d "$OUTPUT" ] && folder=$OUTPUT; }
+if [ -z "$folder" ]; then
+    echo "Error: the build left no index.html${OUTPUT:+ in $OUTPUT}, and package.json has no start script. Name the folder with the pages as output in oxarium.toml, or add a start script."
+    exit 1
+fi
+cp -R "$folder" /out
+# Each text also in small, for browsers that take it so: nothing is compressed while somebody waits.
+find /out -type f -size +1k \( -name '*.html' -o -name '*.js' -o -name '*.mjs' -o -name '*.css' -o -name '*.svg' \
+    -o -name '*.json' -o -name '*.xml' -o -name '*.txt' -o -name '*.wasm' \) -exec gzip -9 -k {} +
+SCRIPT
+RUN take-pages
+
+FROM ${STATIC_BASE} AS files
+COPY --from=out /out/ /srv/
+ARG PORT=8080
+# 1: the routes are in the browser, so a path that names no file gets the start page.
+ARG SPA=""
+ENV PORT=${PORT} OXARIUM_STATIC_SPA=${SPA}
+EXPOSE ${PORT}

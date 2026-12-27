@@ -125,8 +125,14 @@ pub struct Spec {
     pub source: Option<Source>,
     #[serde(default)]
     pub services: Vec<SpecService>,
+    /// The variables of the project that its builds see.
     #[serde(default)]
     pub build_env: BTreeMap<String, Secret>,
+    /// Another one with every change of them: a layer of the cache knows nothing of the secrets that it was made with.
+    pub build_env_mark: Option<String>,
+    /// The names of those that builds do not see.
+    #[serde(default)]
+    pub build_env_unseen: Vec<String>,
     pub push: Push,
     #[serde(default)]
     pub cache: bool,
@@ -186,6 +192,23 @@ pub fn valid_env_key(key: &str) -> bool {
         && b.len() <= 256
         && (b[0].is_ascii_alphabetic() || b[0] == b'_')
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// How the names begin whose values a framework writes into the pages of a site, where every visitor reads them.
+const PUBLIC_PREFIXES: [&str; 9] = [
+    "NEXT_PUBLIC_",
+    "VITE_",
+    "PUBLIC_",
+    "NUXT_PUBLIC_",
+    "REACT_APP_",
+    "GATSBY_",
+    "EXPO_PUBLIC_",
+    "NG_APP_",
+    "VUE_APP_",
+];
+
+pub fn is_public_key(key: &str) -> bool {
+    PUBLIC_PREFIXES.iter().any(|start| key.starts_with(start))
 }
 
 /// Parses and checks the spec. The error is safe to report.
@@ -310,6 +333,12 @@ fn check(spec: &Spec) -> Result<(), String> {
             return Err(format!("spec: build_env {key} contains a NUL byte"));
         }
     }
+    if spec.build_env_mark.as_ref().is_some_and(|mark| !hex(mark, &[16])) {
+        return Err("spec: build_env_mark must be 16 lowercase hex digits".into());
+    }
+    if !spec.build_env_unseen.iter().all(|name| valid_env_key(name)) {
+        return Err("spec: build_env_unseen has something else than variable names".into());
+    }
     if let Some(base) = &spec.static_base
         && !paths::is_image_reference(base)
     {
@@ -354,7 +383,8 @@ pub mod tests {
                 { "name": "web", "root": "apps/web", "builder": "auto", "dockerfile": null, "build": null,
                   "start": null, "output": null, "port": 8080, "repository": "registry.example.com/p4k9x2m7qa/web" }
             ],
-            "build_env": { "NEXT_PUBLIC_API_URL": ENV_VALUE },
+            "build_env": { "SENTRY_AUTH_TOKEN": ENV_VALUE }, "build_env_mark": "0123456789abcdef",
+            "build_env_unseen": ["STRIPE_SECRET_KEY"],
             "push": { "registry": "registry.example.com", "repository_prefix": "registry.example.com/p4k9x2m7qa",
                       "username": "oxa-build", "token": TOKEN },
             "cache": true,
@@ -380,7 +410,8 @@ pub mod tests {
         assert_eq!(spec.services[0].builder.as_deref(), Some("auto"));
         assert_eq!(spec.services[0].start, None);
         assert_eq!(spec.services[0].port, Some(8080));
-        assert_eq!(spec.build_env["NEXT_PUBLIC_API_URL"].expose(), ENV_VALUE);
+        assert_eq!(spec.build_env["SENTRY_AUTH_TOKEN"].expose(), ENV_VALUE);
+        assert_eq!((spec.build_env_mark.as_deref(), spec.build_env_unseen.len()), (Some("0123456789abcdef"), 1));
         assert!(spec.cache);
         assert_eq!(spec.max_image_bytes, Some(1073741824));
         assert_eq!(spec.resources.disk_bytes, 2147483648);
@@ -525,6 +556,8 @@ pub mod tests {
             ("/services/0/port", ENV_VALUE.into()),
             ("/build_env/NEXT_PUBLIC_API_URL", serde_json::json!([ENV_VALUE])),
             ("/build_env/bad-key", ENV_VALUE.into()),
+            ("/build_env_mark", "one more".into()),
+            ("/build_env_unseen", serde_json::json!(["A", "a b"])),
             ("/static_base", "registry.example.com/static:1 --opt x".into()),
             ("/timeout_s", 0.into()),
         ];

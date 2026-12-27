@@ -1,30 +1,45 @@
-# Go service: a static binary of the main package in the service root, on Alpine.
+# Go service: a static binary of the project's program on Alpine, with the files that lie beside its code.
 # Base images are pinned by digest.
 ARG GO_IMAGE=golang:1.26-alpine3.25@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd
 ARG RUNTIME_IMAGE=alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 FROM ${GO_IMAGE} AS build
+# `1`: a module is partly written in C.
+ARG CGO=0
+RUN apk add --no-cache git $([ "$CGO" = 0 ] || echo gcc musl-dev)
 WORKDIR /src
-ENV CGO_ENABLED=0 GOFLAGS=-buildvcs=false
+# A newer Go than this one is fetched when go.mod asks for it.
+ENV CGO_ENABLED=${CGO} GOFLAGS=-buildvcs=false GOTOOLCHAIN=auto
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
+# The program (`./cmd/server`), and the build command (`build` of oxarium.toml) that takes its place:
+# it leaves a file `server` in the project's folder, or `start` names what it leaves.
+ARG PACKAGE=.
+ARG BUILD=""
 # Build-time variables (`build_env`) arrive as an optional secret file of
 # KEY=VALUE lines, so they are not stored in an image layer.
+# Another value with every change of them: the cache does not look into a secret.
+ARG BUILD_ENV_MARK=""
 RUN --mount=type=secret,id=oxarium_build_env,target=/run/oxarium/build.env \
     set -a; if [ -f /run/oxarium/build.env ]; then . /run/oxarium/build.env; fi; set +a; \
-    go build -trimpath -ldflags="-s -w" -o /out/server .
+    mkdir /out; \
+    if [ -n "$BUILD" ]; then sh -c "$BUILD" && { [ ! -f server ] || mv server /out/server; }; \
+    elif [ "$CGO" = 0 ]; then go build -trimpath -ldflags="-s -w" -o /out/server "$PACKAGE"; \
+    else go build -trimpath -ldflags='-s -w -linkmode external -extldflags "-static"' -o /out/server "$PACKAGE"; fi
 
 FROM ${RUNTIME_IMAGE} AS runtime
-RUN addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
+RUN apk add --no-cache tzdata && addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
 WORKDIR /app
-COPY --from=build /out/server /app/server
+COPY --from=build --chown=10001:10001 --exclude=**/*.go --exclude=vendor /src ./
+COPY --from=build /out/ /usr/local/bin/
+RUN chown 10001:10001 /app
 # The port the service listens on and its start command (`start` of
 # oxarium.toml, else what detection found). It must listen on $PORT. The
 # command is read by the shell at start, so quotes and $PORT in it work.
 ARG PORT=8080
 ARG START
-ENV PORT=${PORT} OXARIUM_START=${START}
+ENV PORT=${PORT} GIN_MODE=release OXARIUM_START=${START}
 USER 10001:10001
 EXPOSE ${PORT}
-CMD ["sh", "-c", "eval \"exec $OXARIUM_START\""]
+CMD ["sh", "-c", "eval \"$OXARIUM_START\""]

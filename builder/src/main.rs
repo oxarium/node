@@ -8,7 +8,8 @@
 //!
 //! The source is untrusted: nothing from it or from the spec is run through
 //! a shell by this program, its paths are resolved inside the checkout, and
-//! no secret of the spec reaches a log, an argument list or the status.
+//! no secret of the spec reaches a log or the status, or an argument list:
+//! only a variable that the project's own Dockerfile declares as an `ARG`.
 //!
 //! It has two halves. The first one fetches the source and then becomes the
 //! second one, a new program: what opens the source is in no file and in no
@@ -17,14 +18,22 @@
 
 mod artifact;
 mod buildkit;
+mod command;
 mod config;
 mod detect;
 mod fetch;
 mod git;
+mod go;
 mod http;
+mod javascript;
+mod needs;
 mod paths;
+mod php;
 mod plan;
+mod port;
+mod python;
 mod redact;
+mod rust;
 mod spec;
 mod status;
 
@@ -177,8 +186,44 @@ impl Reporter {
 }
 
 fn main() {
-    let source_is_there = std::env::args().nth(1).as_deref() == Some(SOURCE_IS_THERE);
-    std::process::exit(run(&Places::from_env(), source_is_there));
+    let places = Places::from_env();
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    std::process::exit(match arguments.as_slice() {
+        [word, directory] if word == "plan" => show(&places, Path::new(directory)),
+        [word] if word == SOURCE_IS_THERE => run(&places, true),
+        _ => run(&places, false),
+    });
+}
+
+/// `oxarium-build plan <directory>`: prints what would be built from a
+/// directory, one JSON object for each service, and builds nothing.
+fn show(places: &Places, directory: &Path) -> i32 {
+    let plans = || -> Result<Vec<plan::ServicePlan>, String> {
+        let checkout = paths::Checkout::open(directory)?;
+        let file = checkout.read(checkout.root(), config::FILE, config::MAX_BYTES)?;
+        let file = file.map(String::from_utf8).transpose().map_err(|_| format!("{} is not UTF-8", config::FILE))?;
+        let config = file.as_deref().map(config::parse).transpose()?;
+        // Nothing is fetched or pushed: these stand where a build has its own.
+        let spec = spec::parse(
+            br#"{ "deployment_id": "plan", "timeout_s": 60, "static_base": "registry.invalid/static:1",
+                "source": null,
+                "push": { "registry": "registry.invalid", "repository_prefix": "registry.invalid/plan",
+                          "username": "plan", "token": "plan" } }"#,
+        )?;
+        plan::plan(&spec, config.as_ref(), &checkout, &places.templates).map_err(|fail| fail.detail)
+    };
+    match plans() {
+        Ok(plans) => {
+            for plan in &plans {
+                println!("{}", plan.to_json());
+            }
+            0
+        }
+        Err(detail) => {
+            eprintln!("oxarium-build: {detail}");
+            1
+        }
+    }
 }
 
 fn run(places: &Places, source_is_there: bool) -> i32 {
@@ -302,12 +347,16 @@ impl Build<'_> {
         self.files = Some(artifact::collect(&checkout, config_text.as_deref(), config.as_ref()).map_err(invalid)?);
         for plan in &plans {
             self.reporter.log(&format!(
-                "service {}: builder {}, runtime {}, start {}",
+                "service {}: {}builder {}, runtime {}, start {}",
                 plan.name,
+                plan.framework.map(|name| format!("{name}, ")).unwrap_or_default(),
                 plan.builder.as_str(),
                 plan.builder.runtime(),
                 plan.start.as_deref().unwrap_or("-")
             ));
+            for line in plan.needs.sentences() {
+                self.reporter.log(&format!("service {}: {line}", plan.name));
+            }
         }
         self.reporter.update(|s| {
             s.services = plans
@@ -316,14 +365,26 @@ impl Build<'_> {
                     name: plan.name.clone(),
                     state: "pending",
                     builder: Some(plan.builder.as_str()),
+                    framework: plan.framework,
+                    needs: plan.needs.clone(),
                     runtime: Some(plan.builder.runtime()),
                     digest: None,
                     image_bytes: None,
+                    port: None,
                     start: plan.start.clone(),
+                    build_env: plan.missed.clone(),
                     duration_ms: None,
                 })
                 .collect();
         });
+
+        let missed: std::collections::BTreeSet<&str> =
+            plans.iter().flat_map(|plan| &plan.missed).map(String::as_str).collect();
+        if !missed.is_empty() {
+            let names = missed.into_iter().collect::<Vec<_>>().join(", ");
+            let detail = format!("{} lists {names} for the build, which does not see it yet", config::FILE);
+            return Err(Fail::new(Failure::BuildEnvMissed, detail));
+        }
 
         self.reporter.update(|s| s.phase = Phase::Building);
         private_dir(&secrets.join("docker")).map_err(|e| self.internal("the registry credentials", e))?;
@@ -373,12 +434,9 @@ impl Build<'_> {
 
     fn cache_pass(&self, plan: &plan::ServicePlan, dirs: &buildkit::Dirs) -> Result<(), String> {
         let spec = self.spec;
-        // The same inputs as the build, the secret included, so that every step is answered from the local state.
-        let env = buildkit::build_env_file(&spec.build_env, plan.build_env.as_deref());
-        let secret_file = dirs.secrets.join("build.env");
-        if !env.is_empty() {
-            buildkit::write_private(&secret_file, env.as_bytes()).map_err(|e| format!("the build variables: {e}"))?;
-        }
+        // The same inputs as the build, the secrets included, so that every step is answered from the local state.
+        let secrets = buildkit::SecretFiles::write(&dirs.secrets, &spec.build_env, &plan.secrets)
+            .map_err(|e| format!("the build variables: {e}"))?;
         let address = dirs.socket();
         let tag = format!("d-{}", spec.deployment_id);
         let metadata_file = dirs.state.join("metadata.json");
@@ -386,12 +444,11 @@ impl Build<'_> {
             address: &address,
             tag: &tag,
             cache: true,
-            secret_file: (!env.is_empty()).then_some(secret_file.as_path()),
+            secrets: &secrets,
             metadata_file: &metadata_file,
         };
         let waited = buildkit::buildctl(dirs, &buildkit::cache_export_arguments(plan, &run), &self.reporter.redactor)
             .and_then(|process| process.wait(|_| {}));
-        let _ = std::fs::remove_file(&secret_file);
         let (status, output) = waited.map_err(|e| format!("buildctl: {e}"))?;
         if status.success() { Ok(()) } else { Err(buildkit::failure_line(&output.tail())) }
     }
@@ -462,14 +519,8 @@ impl Build<'_> {
         set(&|s| s.state = "building");
         self.reporter.log(&format!("building service {name} with the {} builder", plan.builder.as_str()));
 
-        let env = buildkit::build_env_file(&spec.build_env, plan.build_env.as_deref());
-        let secret_file = dirs.secrets.join("build.env");
-        if env.is_empty() {
-            let _ = std::fs::remove_file(&secret_file);
-        } else {
-            buildkit::write_private(&secret_file, env.as_bytes())
-                .map_err(|e| self.internal("the build variables", e))?;
-        }
+        let secrets = buildkit::SecretFiles::write(&dirs.secrets, &spec.build_env, &plan.secrets)
+            .map_err(|e| self.internal("the build variables", e))?;
         let metadata_file = dirs.state.join("metadata.json");
         let _ = std::fs::remove_file(&metadata_file);
         let address = dirs.socket();
@@ -478,7 +529,7 @@ impl Build<'_> {
             address: &address,
             tag: &tag,
             cache: spec.cache,
-            secret_file: (!env.is_empty()).then_some(secret_file.as_path()),
+            secrets: &secrets,
             metadata_file: &metadata_file,
         };
         let oom_before = buildkit::oom_kills(&std::fs::read_to_string(MEMORY_EVENTS).unwrap_or_default());
@@ -493,11 +544,18 @@ impl Build<'_> {
                 }
             })
             .map_err(|e| self.internal("buildctl", e))?;
-        let _ = std::fs::remove_file(&secret_file);
+        drop(secrets);
         if !status.success() {
-            return Err(
-                self.classify(oom_before, format!("service {name}: {}", buildkit::failure_line(&output.tail())))
-            );
+            let tail = output.tail();
+            let missed = plan::missed_by(&plan.unseen, &tail);
+            if !missed.is_empty() {
+                self.reporter.log(&format!(
+                    "the code reads {}, which builds do not see (variables of the project say which builds see)",
+                    missed.join(", ")
+                ));
+                set(&|s| s.build_env.clone_from(&missed));
+            }
+            return Err(self.classify(oom_before, format!("service {name}: {}", buildkit::failure_line(&tail))));
         }
         self.reporter.update(|s| s.phase = Phase::Pushing);
         let digest =
@@ -514,8 +572,8 @@ impl Build<'_> {
             username: &spec.push.username,
             token: spec.push.token.expose(),
         };
-        let image_bytes = registry
-            .image_bytes(&plan.repository, &digest)
+        let http::Pushed { bytes: image_bytes, port } = registry
+            .pushed(&plan.repository, &digest)
             .map_err(|e| Fail::new(Failure::BuildFailed, format!("service {name}: {e}")))?;
         if let Some(max) = spec.max_image_bytes
             && image_bytes > max
@@ -530,6 +588,7 @@ impl Build<'_> {
             s.state = "succeeded";
             s.digest = Some(digest.clone());
             s.image_bytes = Some(image_bytes);
+            s.port = port;
             s.duration_ms = Some(duration_ms);
         });
         self.reporter.log(&format!(

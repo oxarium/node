@@ -3,7 +3,7 @@
 
 use data_encoding::BASE64;
 
-use crate::spec::Spec;
+use crate::spec::{Spec, is_public_key};
 
 pub const MASK: &str = "[redacted]";
 
@@ -43,7 +43,8 @@ impl Redactor {
                 );
             }
         }
-        secrets.extend(spec.build_env.values().map(|v| v.expose().to_owned()).filter(|v| v.len() >= MIN_ENV_SECRET));
+        let private = spec.build_env.iter().filter(|(name, _)| !is_public_key(name));
+        secrets.extend(private.map(|(_, v)| v.expose().to_owned()).filter(|v| v.len() >= MIN_ENV_SECRET));
         Self::new(secrets)
     }
 
@@ -80,6 +81,7 @@ mod tests {
         let mut d = document();
         d["build_env"]["DEBUG"] = "1".into();
         d["build_env"]["MULTI"] = "line one\nline two".into();
+        d["build_env"]["NEXT_PUBLIC_SITE"] = "shop.example.com".into();
         let redactor = Redactor::of(&spec_of(&d).unwrap());
         let basic = BASE64.encode(format!("oxa-build:{TOKEN}").as_bytes());
         let text = format!(
@@ -94,6 +96,8 @@ mod tests {
         }
         // A short build variable is left alone.
         assert!(clean.ends_with("step 1 of 12"), "{clean}");
+        // What every visitor reads is no secret.
+        assert_eq!(redactor.line("built for shop.example.com"), "built for shop.example.com");
         assert_eq!(redactor.line("Pushed"), "Pushed");
         assert_eq!(redactor.line("a\x1b[2Jb\x07c\td"), "a[2Jbc\td");
     }

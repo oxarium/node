@@ -87,19 +87,49 @@ pub fn http_registries(value: &str) -> Vec<String> {
     value.split(',').map(str::trim).filter(|h| crate::paths::is_registry_host(h)).map(str::to_owned).collect()
 }
 
-/// The `KEY='value'` lines of the build secret for one service. `keys`:
-/// the variables the service may see (`None`: all).
-pub fn build_env_file(env: &BTreeMap<String, Secret>, keys: Option<&[String]>) -> String {
+/// The `KEY='value'` lines of the build secret.
+fn build_env_file(env: &BTreeMap<String, Secret>) -> String {
     let mut text = String::new();
     for (key, value) in env {
-        if keys.is_none_or(|keys| keys.contains(key)) {
-            text.push_str(key);
-            text.push_str("='");
-            text.push_str(&value.expose().replace('\'', "'\\''"));
-            text.push_str("'\n");
-        }
+        text.push_str(key);
+        text.push_str("='");
+        text.push_str(&value.expose().replace('\'', "'\\''"));
+        text.push_str("'\n");
     }
     text
+}
+
+/// The variables of a build as files, by the names that a Dockerfile mounts them with. They are gone with this value.
+#[derive(Debug)]
+pub struct SecretFiles(Vec<(String, PathBuf)>);
+
+impl SecretFiles {
+    /// All of them in one file for the templates, and each of `alone` in its own.
+    pub fn write(dir: &Path, env: &BTreeMap<String, Secret>, alone: &[String]) -> std::io::Result<Self> {
+        let mut files = Self(Vec::new());
+        if env.is_empty() {
+            return Ok(files);
+        }
+        let mut add = |name: &str, path: PathBuf, text: &str| {
+            files.0.push((name.to_owned(), path.clone()));
+            write_private(&path, text.as_bytes())
+        };
+        add(BUILD_ENV_SECRET, dir.join("build.env"), &build_env_file(env))?;
+        for name in alone {
+            if let Some(value) = env.get(name) {
+                add(name, dir.join(format!("{name}.value")), value.expose())?;
+            }
+        }
+        Ok(files)
+    }
+}
+
+impl Drop for SecretFiles {
+    fn drop(&mut self) {
+        for (_, path) in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// What one `buildctl build` needs besides the plan.
@@ -109,7 +139,7 @@ pub struct BuildRun<'a> {
     /// `d-<deployment id>`.
     pub tag: &'a str,
     pub cache: bool,
-    pub secret_file: Option<&'a Path>,
+    pub secrets: &'a SecretFiles,
     pub metadata_file: &'a Path,
 }
 
@@ -161,11 +191,14 @@ fn solve_arguments(plan: &ServicePlan, run: &BuildRun) -> Vec<OsString> {
         "--opt".into(),
         format!("filename={}", plan.dockerfile_name).into(),
     ];
+    if let Some(target) = plan.target {
+        args.extend(["--opt".into(), format!("target={target}").into()]);
+    }
     for (key, value) in &plan.args {
         args.extend(["--opt".into(), format!("build-arg:{key}={value}").into()]);
     }
-    if let Some(file) = run.secret_file {
-        args.extend(["--secret".into(), pair(&format!("id={BUILD_ENV_SECRET},src="), file)]);
+    for (name, file) in &run.secrets.0 {
+        args.extend(["--secret".into(), pair(&format!("id={name},src="), file)]);
     }
     args
 }
@@ -364,22 +397,31 @@ mod tests {
             name: "web".into(),
             repository: "registry.example.com/p4k9x2m7qa/web".into(),
             builder: Builder::Node,
+            framework: None,
+            needs: crate::needs::Needs::default(),
             start: Some("node -e \"a,b\" --x=y".into()),
             context: "/workspace/src/apps/web, x=y".into(),
-            dockerfile_dir: "/usr/share/oxarium-builder/templates/node".into(),
+            dockerfile_dir: "/usr/share/oxarium-builder/templates/javascript".into(),
             dockerfile_name: "Dockerfile".into(),
+            target: Some("server"),
             args: vec![("PORT".into(), "8080".into()), ("START".into(), "node -e \"a,b\" --x=y; $(id)".into())],
-            build_env: None,
+            missed: Vec::new(),
+            unseen: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 
     #[test]
     fn arguments_are_single_values_without_secrets() {
+        let secrets = SecretFiles(vec![
+            (BUILD_ENV_SECRET.to_owned(), "/run/oxarium/build/.secrets/build.env".into()),
+            ("NPM_TOKEN".to_owned(), "/run/oxarium/build/.secrets/NPM_TOKEN.value".into()),
+        ]);
         let run = BuildRun {
             address: "unix:///workspace/.oxarium/run/buildkitd.sock",
             tag: "d-0193",
             cache: true,
-            secret_file: Some(Path::new("/run/oxarium/build/.secrets/build.env")),
+            secrets: &secrets,
             metadata_file: Path::new("/workspace/.oxarium/metadata.json"),
         };
         let args: Vec<String> = build_arguments(&plan(), &run).into_iter().map(|a| a.into_string().unwrap()).collect();
@@ -395,9 +437,11 @@ mod tests {
                 "--local",
                 "context=/workspace/src/apps/web, x=y",
                 "--local",
-                "dockerfile=/usr/share/oxarium-builder/templates/node",
+                "dockerfile=/usr/share/oxarium-builder/templates/javascript",
                 "--opt",
                 "filename=Dockerfile",
+                "--opt",
+                "target=server",
                 "--opt",
                 "build-arg:PORT=8080",
                 "--opt",
@@ -405,6 +449,8 @@ mod tests {
                 "build-arg:START=node -e \"a,b\" --x=y; $(id)",
                 "--secret",
                 "id=oxarium_build_env,src=/run/oxarium/build/.secrets/build.env",
+                "--secret",
+                "id=NPM_TOKEN,src=/run/oxarium/build/.secrets/NPM_TOKEN.value",
                 "--output",
                 "type=image,name=registry.example.com/p4k9x2m7qa/web:d-0193,push=true",
                 "--import-cache",
@@ -416,12 +462,12 @@ mod tests {
         // The export pass solves the same inputs, without an image output.
         let export: Vec<String> =
             cache_export_arguments(&plan(), &run).into_iter().map(|a| a.into_string().unwrap()).collect();
-        assert_eq!(export[..18], args[..18]);
+        assert_eq!(export[..22], args[..22]);
         assert_eq!(
-            export[18..],
+            export[22..],
             ["--export-cache", "type=registry,ref=registry.example.com/p4k9x2m7qa/web:buildcache,mode=max"]
         );
-        let bare = BuildRun { cache: false, secret_file: None, ..run };
+        let bare = BuildRun { cache: false, secrets: &SecretFiles(Vec::new()), ..run };
         let args = build_arguments(&plan(), &bare);
         assert!(!args.iter().any(|a| a == "--secret" || a == "--import-cache" || a == "--export-cache"));
     }
@@ -447,9 +493,14 @@ mod tests {
             ("C".to_owned(), Secret::new("other")),
         ]
         .into();
-        assert_eq!(build_env_file(&env, None), "A='plain'\nB='it'\\''s $(id) `x` \"q\"\nline'\nC='other'\n");
-        assert_eq!(build_env_file(&env, Some(&["C".to_owned(), "MISSING".to_owned()])), "C='other'\n");
-        assert_eq!(build_env_file(&env, Some(&[])), "");
+        let files = SecretFiles::write(tmp.path(), &env, &["C".to_owned(), "MISSING".to_owned()]).unwrap();
+        let written: Vec<(&str, String)> =
+            files.0.iter().map(|(name, path)| (name.as_str(), std::fs::read_to_string(path).unwrap())).collect();
+        let all = "A='plain'\nB='it'\\''s $(id) `x` \"q\"\nline'\nC='other'\n".to_owned();
+        assert_eq!(written, [(BUILD_ENV_SECRET, all), ("C", "other".to_owned())]);
+        drop(files);
+        assert!(!tmp.path().join("build.env").exists() && !tmp.path().join("C.value").exists());
+        assert!(SecretFiles::write(tmp.path(), &BTreeMap::new(), &[]).unwrap().0.is_empty());
 
         // The daemon and the client get no variable of the builder's own environment.
         let mut command = Command::new("buildctl");

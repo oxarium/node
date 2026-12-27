@@ -1,0 +1,823 @@
+//! What a project needs beside its code, as far as its code says so: keys that
+//! are made once, its database, the command before each release, and what only
+//! a person can answer. The control plane decides what comes of it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::detect::{Builder, text};
+use crate::javascript::{self, Package};
+use crate::paths::Checkout;
+use crate::spec::valid_env_key;
+use crate::{php, python};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Needs {
+    /// Variables that take any value, as long as nobody knows it and it stays: by name, how it is made.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, &'static str>,
+    /// It works with PostgreSQL. `DATABASE_URL` says where it is, and each of these names a part of that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<Names>,
+    /// What brings the tables up to date, before each release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// It keeps its data in files of its own, SQLite's for example.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disk: bool,
+    /// What else it works with, by the name of the add-on: `redis`, `mysql`, `mongodb`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub addons: BTreeMap<&'static str, Names>,
+    /// What its example of a `.env` lists besides.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<Asked>,
+}
+
+/// Variables, and which part of an address each takes: `host`, `port`, `user`, `password`, `name`, `url`,
+/// `direct_url` (past the pooler), or `type:` and the word that the project has for this kind of database.
+pub type Names = BTreeMap<String, String>;
+
+/// A variable that a person has to look at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Asked {
+    pub name: String,
+    /// What stands in the example. Empty where it is, or where it might open something.
+    pub example: String,
+}
+
+impl Needs {
+    /// For the log of the build.
+    pub fn sentences(&self) -> Vec<String> {
+        let mut said = Vec::new();
+        if !self.secrets.is_empty() {
+            let names: Vec<&str> = self.secrets.keys().map(String::as_str).collect();
+            said.push(format!("keys that are made for it: {}", names.join(", ")));
+        }
+        if self.database.is_some() {
+            said.push("it works with PostgreSQL".to_owned());
+        }
+        for (addon, names) in &self.addons {
+            let names: Vec<&str> = names.keys().map(String::as_str).collect();
+            said.push(format!("it works with {addon}: {}", names.join(", ")));
+        }
+        if let Some(command) = &self.release {
+            said.push(format!("before each release: {command}"));
+        }
+        if self.disk {
+            said.push("it keeps its data in files, which the next deployment does not have".to_owned());
+        }
+        if !self.variables.is_empty() {
+            let names: Vec<&str> = self.variables.iter().map(|asked| asked.name.as_str()).collect();
+            said.push(format!("its example of a .env also lists {}", names.join(", ")));
+        }
+        said
+    }
+}
+
+const MAX_FILES: usize = 300;
+const MAX_ASKED: usize = 50;
+const MAX_EXAMPLE_CHARS: usize = 200;
+
+/// Keys that a project makes up for itself, and the form that its framework wants.
+const OWN_KEYS: [(&str, &str); 32] = [
+    ("ACCESS_TOKEN_SECRET", "hex:32"),
+    ("ADMIN_JWT_SECRET", "hex:32"),
+    ("API_TOKEN_SALT", "hex:32"),
+    ("APP_KEY", "base64:32"),
+    ("APP_KEYS", "hex:32"),
+    ("APP_SECRET", "hex:16"),
+    ("APP_SECRET_KEY", "hex:32"),
+    ("AUTH_SECRET", "hex:32"),
+    ("BETTER_AUTH_SECRET", "hex:32"),
+    ("COOKIE_PASSWORD", "hex:32"),
+    ("COOKIE_SECRET", "hex:32"),
+    ("CRON_SECRET", "hex:32"),
+    ("CSRF_SECRET", "hex:32"),
+    ("DJANGO_SECRET_KEY", "hex:32"),
+    ("FLASK_SECRET_KEY", "hex:32"),
+    ("JWT_ACCESS_SECRET", "hex:32"),
+    ("JWT_REFRESH_SECRET", "hex:32"),
+    ("JWT_SECRET", "hex:32"),
+    ("JWT_SECRET_KEY", "hex:32"),
+    ("NEXTAUTH_SECRET", "hex:32"),
+    ("NUXT_SESSION_PASSWORD", "hex:32"),
+    ("PAYLOAD_SECRET", "hex:32"),
+    ("REFRESH_TOKEN_SECRET", "hex:32"),
+    ("SECRET_KEY", "hex:32"),
+    ("SECRET_KEY_BASE", "hex:64"),
+    ("SECURITY_SALT", "hex:32"),
+    ("SESSION_KEY", "hex:32"),
+    ("SESSION_PASSWORD", "hex:32"),
+    ("SESSION_SECRET", "hex:32"),
+    ("SESSION_SECRET_KEY", "hex:32"),
+    ("TOKEN_SECRET", "hex:32"),
+    ("TRANSFER_TOKEN_SALT", "hex:32"),
+];
+
+/// What the platform says itself, or what only the own computer needs.
+const GIVEN: [&str; 19] = [
+    "APP_DEBUG",
+    "APP_ENV",
+    "APP_PORT",
+    "APP_URL",
+    "AUTH_TRUST_HOST",
+    "AUTH_URL",
+    "BETTER_AUTH_URL",
+    "DATABASE_URL",
+    "DEBUG",
+    "HOST",
+    "HOSTNAME",
+    "HTTP_PORT",
+    "LISTEN_PORT",
+    "NEXTAUTH_URL",
+    "NODE_ENV",
+    "NODE_PORT",
+    "PORT",
+    "SERVER_PORT",
+    "TZ",
+];
+
+const OF_LARAVEL: [&str; 16] = [
+    "APP_",
+    "AWS_",
+    "BCRYPT_",
+    "BROADCAST_",
+    "CACHE_",
+    "DB_",
+    "FILESYSTEM_",
+    "LOG_",
+    "MAIL_",
+    "MEMCACHED_",
+    "PHP_",
+    "PUSHER_",
+    "QUEUE_",
+    "REDIS_",
+    "SESSION_",
+    "VITE_",
+];
+
+const EXAMPLES: [&str; 10] = [
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    ".env.example.local",
+    ".env.local.example",
+    ".env.production.example",
+    "env.example",
+    "example.env",
+    "sample.env",
+];
+
+/// The lines of a `.env`: names and what stands behind them.
+fn lines(text: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((name, value)) = line.split_once('=') else { continue };
+        let name = name.trim();
+        if line.starts_with('#') || !valid_env_key(name) || found.iter().any(|(known, _)| known == name) {
+            continue;
+        }
+        let value = value.trim();
+        let value = match value.chars().next() {
+            Some(quote @ ('"' | '\'' | '`')) => value[1..].split(quote).next().unwrap_or_default(),
+            _ => value.split(" #").next().unwrap_or_default().trim_end(),
+        };
+        found.push((name.to_owned(), value.to_owned()));
+    }
+    found
+}
+
+/// Whose address the beginning of a name speaks of: that of the project's own database, or the kind it names.
+const WHOSE: [(&str, Option<&str>); 16] = [
+    ("SQLALCHEMY_DATABASE_", None),
+    ("DATABASE_", None),
+    ("TYPEORM_", None),
+    ("DB_", None),
+    ("SQL_", None),
+    ("POSTGRESQL_", Some("postgres")),
+    ("POSTGRES_", Some("postgres")),
+    ("PG_", Some("postgres")),
+    ("PG", Some("postgres")),
+    ("MYSQL_", Some("mysql")),
+    ("MYSQL", Some("mysql")),
+    ("MARIADB_", Some("mysql")),
+    ("MONGODB_", Some("mongodb")),
+    ("MONGO_", Some("mongodb")),
+    ("REDIS_", Some("redis")),
+    ("REDIS", Some("redis")),
+];
+
+/// The end of such a name, and the part of the address that it takes.
+const PARTS: [(&str, &str); 31] = [
+    ("HOST", "host"),
+    ("HOSTNAME", "host"),
+    ("SERVER", "host"),
+    ("PORT", "port"),
+    ("USER", "user"),
+    ("USERNAME", "user"),
+    ("PASSWORD", "password"),
+    ("PASS", "password"),
+    ("PWD", "password"),
+    ("NAME", "name"),
+    ("DATABASE", "name"),
+    ("DB", "name"),
+    ("DBNAME", "name"),
+    ("URL", "url"),
+    ("URI", "url"),
+    ("DSN", "url"),
+    ("CONNECTION_STRING", "url"),
+    ("CONNECTION_URL", "url"),
+    ("CONNECTION_URI", "url"),
+    ("PRISMA_URL", "url"),
+    ("DIRECT_URL", "direct_url"),
+    ("URL_NON_POOLING", "direct_url"),
+    ("URL_UNPOOLED", "direct_url"),
+    ("MIGRATION_URL", "direct_url"),
+    ("CONNECTION", "type"),
+    ("TYPE", "type"),
+    ("DIALECT", "type"),
+    ("CLIENT", "type"),
+    ("DRIVER", "type"),
+    ("ENGINE", "type"),
+    ("PROVIDER", "type"),
+];
+
+/// `POSTGRES_USER`: whose address, and which part of it.
+fn part_of(name: &str) -> Option<(Option<&'static str>, &'static str)> {
+    if matches!(name, "DIRECT_URL" | "DIRECT_DATABASE_URL") {
+        return Some((None, "direct_url"));
+    }
+    WHOSE.iter().find_map(|(begin, whose)| {
+        let end = name.strip_prefix(begin)?;
+        let part = PARTS.iter().find(|(known, _)| *known == end)?.1;
+        // Redis has numbers for its databases, and one kind.
+        (*whose != Some("redis") || !matches!(part, "name" | "type")).then_some((*whose, part))
+    })
+}
+
+/// A kind of database, the words that speak of it, and its port.
+const KINDS: [(&str, &[&str], &str); 5] = [
+    ("postgres", &["postgres", "pgsql", "prisma+postgres"], "5432"),
+    ("mysql", &["mysql", "mariadb"], "3306"),
+    ("mongodb", &["mongo"], "27017"),
+    ("redis", &["redis"], "6379"),
+    ("sqlite", &["sqlite", "file:", "libsql"], "none"),
+];
+
+/// The kind of database that an example speaks of: `postgres://…`, `3306`, `pgsql`.
+fn kind_in(part: &str, value: &str) -> Option<&'static str> {
+    let value = value.to_ascii_lowercase();
+    if part == "type" && value == "pg" {
+        return Some("postgres");
+    }
+    let found = KINDS.iter().find(|(_, words, port)| match part {
+        "port" => value == *port,
+        "type" if !value.contains("://") => words.iter().any(|word| value.contains(word)),
+        "type" | "url" | "direct_url" => words.iter().any(|word| value.starts_with(word)),
+        _ => false,
+    });
+    found.map(|(kind, ..)| *kind)
+}
+
+/// Whether what stands in an example might open something: it is not repeated.
+fn is_private(name: &str, value: &str) -> bool {
+    let word = |part: &str| name.split('_').any(|word| word == part);
+    ["KEY", "SECRET", "TOKEN", "PASSWORD", "PASS", "PWD", "SALT", "DSN", "CREDENTIALS", "PRIVATE"]
+        .iter()
+        .any(|part| word(part))
+        || value.split_once("://").is_some_and(|(_, rest)| rest.split('/').next().unwrap_or(rest).contains('@'))
+}
+
+/// Own keys and the parts of an address, where a line of code reads them from its environment.
+fn read_in(file: &str, line: &str, names: &mut BTreeSet<String>) {
+    let small = line.to_ascii_lowercase();
+    // A file that is all about it says it only once: `env.ts`, `config/database.ts`.
+    if !small.contains("env") && !small.contains("config") && !file.contains("env") && !file.contains("config") {
+        return;
+    }
+    // `SECRET_KEY = os.environ["SHOP_KEY"]`: the name on the left is the code's own.
+    let line = match line.split_once('=') {
+        Some((left, right)) if !left.contains(['(', '[', '{', '\'', '"']) => right,
+        _ => line,
+    };
+    for word in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if OWN_KEYS.iter().any(|(name, _)| *name == word) || part_of(word).is_some() {
+            names.insert(word.to_owned());
+        }
+    }
+}
+
+/// Which of these variables the code names somewhere below `dir`.
+pub fn named_in(checkout: &Checkout, dir: &Path, builder: Builder, names: &[String]) -> Vec<String> {
+    let ends: &[&str] = match builder {
+        Builder::Nextjs | Builder::Node | Builder::Bun | Builder::Vite => {
+            &[".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx", ".jsx", ".svelte", ".vue", ".astro"]
+        }
+        Builder::Go => &[".go"],
+        Builder::Rust => &[".rs"],
+        Builder::Python => &[".py"],
+        Builder::Php => &[".php"],
+        Builder::Dockerfile | Builder::Static => &[],
+    };
+    let mut left: Vec<&String> = names.iter().collect();
+    for file in ends.iter().flat_map(|end| checkout.files(dir, end, MAX_FILES)) {
+        if left.is_empty() {
+            break;
+        }
+        let code = text(checkout, dir, &[&file]).unwrap_or_default();
+        let words: BTreeSet<&str> = code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+        left.retain(|name| !words.contains(name.as_str()));
+    }
+    names.iter().filter(|name| !left.contains(name)).cloned().collect()
+}
+
+fn read_by_the_code(checkout: &Checkout, dir: &Path, builder: Builder) -> BTreeSet<String> {
+    let ends: &[&str] = match builder {
+        Builder::Nextjs | Builder::Node | Builder::Bun | Builder::Vite => {
+            &[".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx"]
+        }
+        Builder::Go => &[".go"],
+        Builder::Rust => &[".rs"],
+        Builder::Python => &[".py"],
+        Builder::Php | Builder::Dockerfile | Builder::Static => &[],
+    };
+    let mut names = BTreeSet::new();
+    for file in ends.iter().flat_map(|end| checkout.files(dir, end, MAX_FILES)) {
+        let code = text(checkout, dir, &[&file]).unwrap_or_default();
+        code.lines().for_each(|line| read_in(&file, line, &mut names));
+    }
+    names
+}
+
+/// `whole`: the top of the workspace that `dir` belongs to.
+pub fn needs(
+    checkout: &Checkout,
+    whole: Option<&Path>,
+    dir: &Path,
+    builder: Builder,
+    framework: Option<&str>,
+    start: Option<&str>,
+) -> Needs {
+    let mut needs = Needs::default();
+    let runs = builder.runtime() == "container";
+    let example = |dir: &Path| text(checkout, dir, &EXAMPLES);
+    let mut listed = lines(&example(dir).or_else(|| whole.and_then(example)).unwrap_or_default());
+    if framework == Some("Symfony") {
+        // Its own defaults, which it reads itself: what is empty there has to come from somewhere.
+        listed = lines(&text(checkout, dir, &[".env"]).unwrap_or_default());
+        listed.retain(|(name, value)| value.is_empty() || name == "DATABASE_URL");
+    }
+    let named = |name: &str| listed.iter().find(|(known, _)| known == name).map(|(_, value)| value.as_str());
+    let read = if runs { read_by_the_code(checkout, dir, builder) } else { BTreeSet::new() };
+    for (name, kind) in OWN_KEYS.into_iter().filter(|_| runs) {
+        if named(name).is_some() || read.contains(name) {
+            needs.secrets.insert(name.to_owned(), kind);
+        }
+    }
+
+    if framework == Some("Strapi") {
+        needs.secrets.insert("ENCRYPTION_KEY".to_owned(), "hex:16");
+    }
+    let known = match builder {
+        _ if !runs => Known::default(),
+        Builder::Php => php::needs(checkout, dir, framework),
+        Builder::Python => python::needs(checkout, dir, framework, start),
+        Builder::Go | Builder::Rust => {
+            let list = text(checkout, dir, &["go.mod", "Cargo.toml"]).unwrap_or_default();
+            let drivers: [(&str, &[&str]); 4] = [
+                ("postgres", &["jackc/pgx", "lib/pq", "driver/postgres", "pgdriver", "postgres"]),
+                ("mysql", &["mysql"]),
+                ("mongodb", &["mongo-driver", "mongodb"]),
+                ("redis", &["redis", "redigo"]),
+            ];
+            Known { speaks: speaks(&drivers, |name| list.contains(name)), ..Known::default() }
+        }
+        _ => match javascript::package(checkout, dir) {
+            Some(package) => of_a_package(checkout, whole, dir, &package, start),
+            None => Known::default(),
+        },
+    };
+    needs.secrets.extend(known.secrets);
+
+    // Its database: what its example says, else what it has a driver for.
+    let all = || listed.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+    let own = all().find_map(|(name, value)| match part_of(name)? {
+        (None, part) => kind_in(part, value),
+        _ => None,
+    });
+    let main = own.or_else(|| known.speaks.iter().copied().find(|kind| *kind != "redis"));
+    // Its example lists Redis whether it is used or not.
+    let without_redis =
+        framework == Some("Laravel") && !all().any(|(name, value)| value == "redis" && !name.starts_with("REDIS_"));
+    let mut kinds: BTreeMap<&'static str, Names> = BTreeMap::new();
+    let code = read.iter().filter(|name| named(name).is_none()).map(|name| (name.as_str(), ""));
+    for (name, value) in all().chain(code).filter(|_| runs) {
+        let Some((whose, part)) = part_of(name) else { continue };
+        let Some(kind) = whose.or(main).filter(|kind| *kind != "redis" || !without_redis) else { continue };
+        let word = value.len() <= 40 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b));
+        let part = match part {
+            "type" if value.contains("://") => "url".to_owned(),
+            // Which word it wants is only known from its example.
+            "type" if value.is_empty() || !word => continue,
+            "type" => format!("type:{value}"),
+            part => part.to_owned(),
+        };
+        kinds.entry(kind).or_default().insert(name.to_owned(), part);
+    }
+    // A name for the password alone leads nowhere.
+    kinds.retain(|_, names| names.values().any(|part| matches!(part.as_str(), "host" | "url")));
+    needs.disk = kinds.remove("sqlite").is_some();
+    needs.database = kinds.remove("postgres").or_else(|| known.database.then(Names::new));
+    if let Some(names) = &mut needs.database {
+        // Every environment with a database has this one.
+        names.remove("DATABASE_URL");
+        if framework == Some("Strapi") {
+            // It takes SQLite where nobody says otherwise.
+            names.insert("DATABASE_CLIENT".to_owned(), "type:postgres".to_owned());
+        }
+    }
+    needs.addons = kinds;
+    // A Dockerfile brings what it needs, and says itself when it runs it.
+    needs.release = known.release.filter(|_| needs.database.is_some() && builder != Builder::Dockerfile);
+    needs.disk |= known.disk || (runs && opens_sqlite(checkout, dir, builder));
+    needs.disk &= needs.database.is_none();
+
+    let taken =
+        |name: &String| needs.database.iter().chain(needs.addons.values()).any(|names| names.contains_key(name));
+    listed.retain(|(name, _)| {
+        let given = GIVEN.contains(&name.as_str()) && (name != "DATABASE_URL" || needs.database.is_some());
+        // Laravel's own names: its configuration has an answer for each of them.
+        let of_laravel =
+            matches!(framework, Some("Laravel" | "Statamic")) && OF_LARAVEL.iter().any(|start| name.starts_with(start));
+        !given && !of_laravel && !taken(name) && !needs.secrets.contains_key(name)
+    });
+    needs.variables = listed
+        .into_iter()
+        .take(MAX_ASKED)
+        .map(|(name, value)| {
+            let shown = !is_private(&name, &value) && !value.chars().any(char::is_control);
+            let example = if shown { value.chars().take(MAX_EXAMPLE_CHARS).collect() } else { String::new() };
+            Asked { name, example }
+        })
+        .collect();
+    needs
+}
+
+/// What a language knows of its frameworks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    pub secrets: BTreeMap<String, &'static str>,
+    /// It works with a PostgreSQL, whatever its code says.
+    pub database: bool,
+    /// What it has drivers for: then the address that it reads is one of these.
+    pub speaks: Vec<&'static str>,
+    pub release: Option<String>,
+    pub disk: bool,
+}
+
+/// The kinds of database that it has a driver for.
+pub fn speaks(drivers: &[(&'static str, &[&str])], has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    drivers.iter().filter(|(_, names)| names.iter().any(|name| has(name))).map(|(kind, _)| *kind).collect()
+}
+
+/// Whether it stands on SQLite: its data is a file beside the code.
+fn opens_sqlite(checkout: &Checkout, dir: &Path, builder: Builder) -> bool {
+    let (files, words): (&[&str], &[&str]) = match builder {
+        Builder::Go => (&["go.mod"], &["sqlite", "pocketbase"]),
+        Builder::Rust => (&["Cargo.toml"], &["rusqlite", "sqlite"]),
+        Builder::Dockerfile => (&["Gemfile"], &["sqlite3"]),
+        Builder::Nextjs | Builder::Node | Builder::Bun => {
+            (&["package.json"], &["\"better-sqlite3\"", "\"sqlite3\"", "\"sqlite\""])
+        }
+        _ => return false,
+    };
+    text(checkout, dir, files).is_some_and(|list| words.iter().any(|word| list.contains(word)))
+}
+
+/// The schema of Prisma, in one file or in a folder of them.
+fn prisma_schema(checkout: &Checkout, dir: &Path) -> Option<String> {
+    let files = ["prisma/schema.prisma", "schema.prisma", "prisma/schema/schema.prisma", "src/prisma/schema.prisma"];
+    text(checkout, dir, &files).or_else(|| {
+        let file = checkout
+            .files(dir, ".prisma", 20)
+            .into_iter()
+            .find(|file| text(checkout, dir, &[file]).is_some_and(|schema| schema.contains("datasource")))?;
+        text(checkout, dir, &[&file])
+    })
+}
+
+/// Prisma writes the code of its client, often to a folder that is not in the repository. Its older versions do
+/// it when they are installed, the others only when they are told: `None`, when a script does.
+pub fn writes_a_client(checkout: &Checkout, dir: &Path, package: &Package) -> Option<&'static str> {
+    let schema = prisma_schema(checkout, dir).filter(|_| package.has("prisma"))?;
+    let late = package.major("prisma").is_some_and(|major| major >= 7) || schema.contains("output");
+    let told = package.says(&["install", "postinstall", "prepare", "prebuild", "build"], "prisma generate");
+    (late && !told).then_some("prisma generate")
+}
+
+/// `provider = "postgresql"` behind `datasource`.
+fn prisma_provider(schema: &str) -> Option<&str> {
+    let block = schema.split_once("datasource ")?.1.split('}').next()?;
+    let line = block.lines().map(str::trim).find(|line| line.starts_with("provider"))?;
+    line.split(['"', '\'']).nth(1)
+}
+
+fn of_a_package(
+    checkout: &Checkout,
+    whole: Option<&Path>,
+    dir: &Path,
+    package: &Package,
+    start: Option<&str>,
+) -> Known {
+    const DRIVERS: [(&str, &[&str]); 4] = [
+        (
+            "postgres",
+            &[
+                "pg",
+                "postgres",
+                "pg-promise",
+                "slonik",
+                "@neondatabase/serverless",
+                "@vercel/postgres",
+                "@prisma/adapter-pg",
+                "@auth/pg-adapter",
+                "@payloadcms/db-postgres",
+                "@databases/pg",
+                "@mikro-orm/postgresql",
+            ],
+        ),
+        ("mysql", &["mysql2", "mysql", "mariadb", "@mikro-orm/mysql", "@prisma/adapter-mariadb"]),
+        ("mongodb", &["mongoose", "mongodb", "@payloadcms/db-mongodb", "@mikro-orm/mongodb"]),
+        ("redis", &["ioredis", "redis", "bullmq", "bull", "connect-redis", "@keyv/redis"]),
+    ];
+    let mut known = Known { speaks: speaks(&DRIVERS, |name| package.has(name)), ..Known::default() };
+    let own = |command: &str| start.is_some_and(|start| start.contains(command));
+
+    if package.has("prisma") || package.has("@prisma/client") {
+        // In a workspace the schema often lies in a package of its own: that one brings its tables up to date.
+        if let Some(schema) = prisma_schema(checkout, dir) {
+            known.disk = prisma_provider(&schema) == Some("sqlite");
+            if matches!(prisma_provider(&schema), Some("postgresql" | "postgres")) {
+                known.database = true;
+                let has_migrations = checkout.has_file(dir, "prisma/migrations/migration_lock.toml")
+                    || !checkout.files(dir, "migration.sql", 1).is_empty();
+                // Without migrations the tables follow the schema, and what would lose data is refused.
+                let command = if has_migrations { "prisma migrate deploy" } else { "prisma db push" };
+                known.release = (!own("prisma migrate") && !own("prisma db push")).then(|| command.to_owned());
+            }
+        } else if whole.is_some() && known.speaks.is_empty() {
+            known.speaks.push("postgres");
+        }
+    } else if package.has("drizzle-orm") {
+        let config = text(checkout, dir, &["drizzle.config.ts", "drizzle.config.js", "drizzle.config.mjs"]);
+        let config = config.unwrap_or_default();
+        let postgres = ["postgresql", "\"pg\"", "'pg'"].iter().any(|name| config.contains(name));
+        known.database |= postgres;
+        // Many a project does it at its start, with the function that Drizzle has for it.
+        let at_start = [".ts", ".js", ".mjs"].iter().any(|end| {
+            let files = checkout.files(dir, end, MAX_FILES);
+            files.iter().any(|file| text(checkout, dir, &[file]).is_some_and(|code| code.contains("/migrator")))
+        });
+        let has_migrations = !checkout.files(dir, "meta/_journal.json", 1).is_empty();
+        if postgres && has_migrations && !at_start && package.has("drizzle-kit") && !own("drizzle-kit") {
+            known.release = Some("drizzle-kit migrate".to_owned());
+        }
+    } else if package.has("@adonisjs/lucid") && !checkout.files(&dir.join("database/migrations"), ".ts", 1).is_empty() {
+        known.release = Some("cd build && node ace migration:run --force".to_owned());
+    }
+    known
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::tests::dir;
+
+    fn of(builder: Builder, framework: Option<&str>, start: Option<&str>, files: &[(&str, &str)]) -> Needs {
+        let (_tmp, checkout) = dir(files);
+        needs(&checkout, None, checkout.root(), builder, framework, start)
+    }
+
+    fn keys(needs: &Needs) -> Vec<&str> {
+        needs.secrets.keys().map(String::as_str).collect()
+    }
+
+    fn asked(needs: &Needs) -> Vec<(&str, &str)> {
+        needs.variables.iter().map(|asked| (asked.name.as_str(), asked.example.as_str())).collect()
+    }
+
+    #[test]
+    fn the_example_of_an_env_file() {
+        let example = "# The shop\nDATABASE_URL=\"postgresql://shop:shop@localhost:5432/shop\"\nJWT_SECRET=change-me\n\
+             export SMTP_HOST=smtp.example.com # for mail\nSTRIPE_SECRET_KEY=sk_test_123\nPORT=3000\nNODE_ENV=development\n\
+             NEXT_PUBLIC_NAME='My shop'\n#OLD=1\nnot a line\nSMTP_HOST=twice\nCACHE=redis://me:pw@cache:6379\n";
+        let found = of(Builder::Node, None, None, &[("package.json", "{}"), (".env.example", example)]);
+        assert_eq!(keys(&found), ["JWT_SECRET"]);
+        assert_eq!(found.database, Some(Names::new()));
+        assert_eq!(
+            asked(&found),
+            [
+                ("SMTP_HOST", "smtp.example.com"),
+                ("STRIPE_SECRET_KEY", ""),
+                ("NEXT_PUBLIC_NAME", "My shop"),
+                ("CACHE", "")
+            ]
+        );
+        // Another database than the one that is there.
+        let mysql =
+            of(Builder::Node, None, None, &[("package.json", "{}"), (".env.sample", "DATABASE_URL=mysql://a@b/c")]);
+        assert_eq!((&mysql.database, asked(&mysql)), (&None, vec![]));
+        assert_eq!(names(&mysql.addons["mysql"]), [("DATABASE_URL", "url")]);
+        // Files for visitors: nothing of it is there when somebody looks at them.
+        let site = of(
+            Builder::Vite,
+            Some("React"),
+            None,
+            &[("package.json", "{}"), (".env.example", "VITE_API=https://a\nJWT_SECRET=")],
+        );
+        assert_eq!(
+            (keys(&site), site.database.is_some(), asked(&site)),
+            (vec![], false, vec![("VITE_API", "https://a"), ("JWT_SECRET", "")])
+        );
+    }
+
+    fn names(names: &Names) -> Vec<(&str, &str)> {
+        names.iter().map(|(name, part)| (name.as_str(), part.as_str())).collect()
+    }
+
+    #[test]
+    fn an_address_in_parts() {
+        let of = |package: &str, example: &str, code: &str| {
+            of(
+                Builder::Node,
+                None,
+                None,
+                &[("package.json", package), (".env.example", example), ("src/config.ts", code)],
+            )
+        };
+        let pg = r#"{"dependencies": {"typeorm": "1", "pg": "8"}}"#;
+        let example = "DB_TYPE=postgres\nDB_HOST=localhost\nDB_PORT=5432\nDB_USERNAME=me\nDB_PASSWORD=me\nDB_NAME=shop\nDB_SCHEMA=public\nLOG=info";
+        let found = of(pg, example, "");
+        assert_eq!(
+            names(found.database.as_ref().unwrap()),
+            [
+                ("DB_HOST", "host"),
+                ("DB_NAME", "name"),
+                ("DB_PASSWORD", "password"),
+                ("DB_PORT", "port"),
+                ("DB_TYPE", "type:postgres"),
+                ("DB_USERNAME", "user")
+            ]
+        );
+        assert_eq!(asked(&found), [("DB_SCHEMA", "public"), ("LOG", "info")]);
+        // Only the code says so, and which of the two it is, its driver.
+        let code = "export default { host: process.env.DB_HOST, pass: process.env.DB_PASS };";
+        assert_eq!(names(of(pg, "", code).database.as_ref().unwrap()), [("DB_HOST", "host"), ("DB_PASS", "password")]);
+        let mysql =
+            of(r#"{"dependencies": {"mysql2": "3", "ioredis": "5"}}"#, "REDIS_HOST=localhost\nREDIS_DB=0", code);
+        assert_eq!(mysql.database, None);
+        assert_eq!(names(&mysql.addons["mysql"]), [("DB_HOST", "host"), ("DB_PASS", "password")]);
+        assert_eq!(
+            (names(&mysql.addons["redis"]), asked(&mysql)),
+            (vec![("REDIS_HOST", "host")], vec![("REDIS_DB", "0")])
+        );
+        // The first user of a database is for a compose file.
+        let example = "DATABASE_URL=postgres://a@b/c\nDIRECT_URL=postgres://a@b/c\nMONGO_INITDB_ROOT_USERNAME=a";
+        let compose = of(pg, example, "");
+        assert_eq!(names(compose.database.as_ref().unwrap()), [("DIRECT_URL", "direct_url")]);
+        assert_eq!(asked(&compose), [("MONGO_INITDB_ROOT_USERNAME", "a")]);
+        // A file beside the code.
+        let file = of("{}", "DATABASE_URL=file:./dev.db", "");
+        assert_eq!((file.database, file.disk, file.addons.len()), (None, true, 0));
+    }
+
+    #[test]
+    fn what_the_code_reads() {
+        let of_code = |package: &str, file: &str, code: &str| {
+            of(Builder::Node, None, None, &[("package.json", package), (file, code)])
+        };
+        let code = "const secret = process.env.SESSION_SECRET;\nconst AUTH_SECRET = 'fixed';\nconst stripe = process.env.STRIPE_SECRET_KEY;";
+        assert_eq!(keys(&of_code("{}", "index.js", code)), ["SESSION_SECRET"]);
+        assert_eq!(keys(&of_code("{}", "src/env.ts", "  JWT_SECRET: z.string().min(32),")), ["JWT_SECRET"]);
+        let reads = "const pool = new Pool({ connectionString: process.env.DATABASE_URL });";
+        assert!(of_code(r#"{"dependencies": {"pg": "8"}}"#, "db.js", reads).database.is_some());
+        // Whose driver is for something else.
+        let mysql = of_code(r#"{"dependencies": {"mysql2": "3"}}"#, "db.js", reads);
+        assert_eq!((mysql.database, names(&mysql.addons["mysql"])), (None, vec![("DATABASE_URL", "url")]));
+        assert_eq!(of_code(r#"{"dependencies": {"pg": "8"}}"#, "db.js", "new Pool({ host: 'db' })").database, None);
+        let python = "import os\nSECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'no')\n";
+        assert_eq!(
+            keys(&of(Builder::Python, Some("Django"), None, &[("shop/settings.py", python)])),
+            ["DJANGO_SECRET_KEY"]
+        );
+        let go = [
+            ("go.mod", "require github.com/jackc/pgx/v5 v5.7"),
+            ("main.go", "pgx.Connect(ctx, os.Getenv(\"DATABASE_URL\"))"),
+        ];
+        assert!(of(Builder::Go, None, None, &go).database.is_some());
+    }
+
+    #[test]
+    fn variables_that_the_code_names() {
+        let (_tmp, checkout) = dir(&[
+            ("lib/pay.ts", "export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!)"),
+            ("lib/notes.md", "RESEND_API_KEY"),
+            ("node_modules/x/index.js", "process.env.AWS_SECRET"),
+            ("page.svelte", "import { MAIL_KEY } from '$env/static/private'"),
+        ]);
+        let names = ["AWS_SECRET", "MAIL_KEY", "RESEND_API_KEY", "STRIPE_SECRET", "STRIPE_SECRET_KEY"];
+        let names: Vec<String> = names.map(str::to_owned).to_vec();
+        let found = |builder| named_in(&checkout, checkout.root(), builder, &names);
+        assert_eq!(found(Builder::Nextjs), ["MAIL_KEY", "STRIPE_SECRET_KEY"]);
+        assert!(found(Builder::Go).is_empty());
+    }
+
+    #[test]
+    fn frameworks_with_tables() {
+        let release = |needs: Needs| (needs.database.is_some(), needs.release);
+        let some = |text: &str| Some(text.to_owned());
+        let laravel = of(
+            Builder::Php,
+            Some("Laravel"),
+            Some("serve"),
+            &[
+                ("artisan", ""),
+                ("database/migrations/a.php", ""),
+                (".env.example", "APP_KEY=\nDB_HOST=\nMAIL_FROM=a@example.com\nMIDTRANS_KEY="),
+            ],
+        );
+        assert_eq!((keys(&laravel), asked(&laravel)), (vec!["APP_KEY"], vec![("MIDTRANS_KEY", "")]));
+        assert!(laravel.addons.is_empty());
+        assert_eq!(release(laravel), (true, some("php artisan migrate --force")));
+        // It runs with PostgreSQL as well; whoever needs the other one adds it.
+        let example =
+            "DB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PASSWORD=\nREDIS_HOST=127.0.0.1\nQUEUE_CONNECTION=redis";
+        let older = of(Builder::Php, Some("Laravel"), Some("serve"), &[("artisan", ""), (".env.example", example)]);
+        assert_eq!((older.database, names(&older.addons["redis"])), (Some(Names::new()), vec![("REDIS_HOST", "host")]));
+        assert_eq!(
+            names(&older.addons["mysql"]),
+            [("DB_CONNECTION", "type:mysql"), ("DB_HOST", "host"), ("DB_PASSWORD", "password")]
+        );
+        // Its recipe has moved them.
+        for folder in ["migrations", "src/Migrations"] {
+            let file = format!("{folder}/Version1.php");
+            let files = [(".env", "APP_SECRET=\nDATABASE_URL=\"postgresql://app@127.0.0.1/app\""), (file.as_str(), "")];
+            let symfony = of(Builder::Php, Some("Symfony"), Some("serve"), &files);
+            assert_eq!(keys(&symfony), ["APP_SECRET"]);
+            let command = "php bin/console doctrine:migrations:migrate --no-interaction --allow-no-migration";
+            assert_eq!(release(symfony), (true, some(command)));
+        }
+        let django = of(Builder::Python, Some("Django"), None, &[("requirements.txt", "Django")]);
+        assert_eq!(release(django), (true, some("python manage.py migrate --noinput")));
+        let elsewhere = of(Builder::Python, Some("Django"), None, &[("requirements.txt", "Django\nmysqlclient")]);
+        assert_eq!(release(elsewhere), (false, None));
+        let flask = [
+            ("requirements.txt", "flask\nflask-migrate\npsycopg2"),
+            ("migrations/env.py", "current_app"),
+            ("shop.py", "URI = os.environ['DATABASE_URL']"),
+        ];
+        assert_eq!(
+            release(of(Builder::Python, Some("Flask"), Some("gunicorn 'shop:app' --bind 0.0.0.0:$PORT"), &flask)),
+            (true, some("flask --app 'shop:app' db upgrade"))
+        );
+    }
+
+    #[test]
+    fn prisma_and_drizzle() {
+        let of = |package: &str, start: Option<&str>, files: &[(&str, &str)]| {
+            let mut all = vec![("package.json", package)];
+            all.extend_from_slice(files);
+            let needs = of(Builder::Node, None, start, &all);
+            (needs.database.is_some(), needs.release, needs.disk)
+        };
+        let some = |text: &str| Some(text.to_owned());
+        let prisma = r#"{"dependencies": {"@prisma/client": "7"}, "devDependencies": {"prisma": "7"}}"#;
+        let schema = |provider: &str| {
+            format!(
+                "generator client {{\n  provider = \"prisma-client\"\n}}\ndatasource db {{\n  provider = \"{provider}\"\n}}\n"
+            )
+        };
+        let postgres = schema("postgresql");
+        assert_eq!(of(prisma, None, &[("prisma/schema.prisma", &postgres)]), (true, some("prisma db push"), false));
+        let migrated = [("prisma/schema.prisma", postgres.as_str()), ("prisma/migrations/1_init/migration.sql", "")];
+        assert_eq!(of(prisma, None, &migrated), (true, some("prisma migrate deploy"), false));
+        assert_eq!(of(prisma, Some("prisma migrate deploy && node a.js"), &migrated), (true, None, false));
+        assert_eq!(of(prisma, None, &[("prisma/schema.prisma", &schema("sqlite"))]), (false, None, true));
+        assert_eq!(of(prisma, None, &[("prisma/schema.prisma", &schema("mysql"))]), (false, None, false));
+
+        let drizzle =
+            r#"{"dependencies": {"drizzle-orm": "0.45", "pg": "8"}, "devDependencies": {"drizzle-kit": "0.31"}}"#;
+        let config = ("drizzle.config.ts", "export default defineConfig({ dialect: 'postgresql' })");
+        let journal = ("drizzle/meta/_journal.json", "{}");
+        assert_eq!(of(drizzle, None, &[config, journal]), (true, some("drizzle-kit migrate"), false));
+        assert_eq!(of(drizzle, None, &[config]), (true, None, false));
+        let itself = ("src/db.ts", "import { migrate } from 'drizzle-orm/node-postgres/migrator';");
+        assert_eq!(of(drizzle, None, &[config, journal, itself]), (true, None, false));
+        assert_eq!(of(r#"{"dependencies": {"better-sqlite3": "12"}}"#, None, &[]), (false, None, true));
+    }
+}

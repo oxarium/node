@@ -35,8 +35,8 @@ const SERVICE_KEYS: [&str; 17] = [
 const HEALTH_KEYS: [&str; 4] = ["path", "interval_s", "timeout_s", "start_timeout_s"];
 const DATABASE_KEYS: [&str; 2] = ["migrations", "seed"];
 const RELEASE_KEYS: [&str; 2] = ["command", "service"];
-pub const BUILDERS: [&str; 10] =
-    ["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python"];
+pub const BUILDERS: [&str; 11] =
+    ["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python", "php"];
 const KINDS: [&str; 4] = ["web", "api", "worker", "cron"];
 /// Longest `build` or `start` command.
 pub const MAX_COMMAND_BYTES: usize = 1000;
@@ -61,6 +61,15 @@ pub struct Config {
     /// Directory of `*.sql` files.
     pub migrations: Option<String>,
     pub seed: Option<String>,
+    /// The control plane runs it; the image it runs in is made here.
+    pub release: Option<Release>,
+}
+
+/// The release command and the service whose image it runs in (`None`: the first).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Release {
+    pub command: String,
+    pub service: Option<String>,
 }
 
 pub fn valid_command(command: &str) -> bool {
@@ -197,6 +206,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "release" => {
                 let t = table(value, "release").map_err(|e| format!("{FILE}: {e}"))?;
                 unknown(t, &RELEASE_KEYS, "release.").map_err(|e| format!("{FILE}: {e}"))?;
+                let get = |key: &str| string(t, key, "release.").map_err(|e| format!("{FILE}: {e}"));
+                config.release =
+                    Some(Release { command: get("command")?.unwrap_or_default(), service: get("service")? });
             }
             other => return Err(format!("{FILE}: unknown key {other}")),
         }
@@ -268,6 +280,8 @@ service = "api"
         assert_eq!(config.services["api"].build_env, None);
         assert_eq!(config.migrations.as_deref(), Some("db/migrations"));
         assert_eq!(config.seed.as_deref(), Some("db/seed.sql"));
+        let release = Release { command: "npx prisma migrate deploy".into(), service: Some("api".into()) };
+        assert_eq!(config.release, Some(release));
         assert_eq!(parse("").unwrap(), Config::default());
     }
 
