@@ -452,6 +452,14 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
             let files = files.map(|(name, value)| format!("{name}={}", disk::while_built(value)));
             let names: Vec<String> = needs.secrets.keys().cloned().chain(database).chain(files).collect();
             args.push(("STAND_INS".to_owned(), names.join(" ")));
+            // Other code calls an address as soon as it has one: these only for a build that fails without.
+            let kinds = needs.database.iter().map(|names| ("postgres", names));
+            let kinds = kinds.chain(needs.addons.iter().map(|(kind, names)| (*kind, names)));
+            let addresses: Vec<String> = kinds
+                .flat_map(|(kind, names)| names.iter().map(move |(name, part)| (name, needs::stand_in(kind, part))))
+                .filter_map(|(name, value)| Some(format!("{name}={}", value?)))
+                .collect();
+            args.push(("ADDRESSES".to_owned(), addresses.join(" ")));
         }
         Builder::Php => {
             args.push(("ROOT".to_owned(), output.unwrap_or_else(|| ".".to_owned())));
@@ -588,6 +596,19 @@ mod tests {
             (Some("node a.js"), Some("prisma migrate deploy"))
         );
         assert_eq!((arg(&found, "PACKAGES"), arg(&found, "BUILD")), (Some("all"), None));
+    }
+
+    /// Only a build that fails without them gets these.
+    #[test]
+    fn addresses_for_a_build_that_asks() {
+        let next = r#"{"dependencies": {"next": "16", "pg": "8", "ioredis": "5"}, "scripts": {"build": "next build"}}"#;
+        let example = "POSTGRES_URL=postgres://a@b/c\nREDIS_HOST=localhost\nAUTH_SECRET=";
+        let found = unnamed(&[("package.json", next), (".env.example", example)]).unwrap();
+        assert_eq!(arg(&found, "STAND_INS"), Some("AUTH_SECRET DATABASE_URL"));
+        assert_eq!(
+            arg(&found, "ADDRESSES"),
+            Some("POSTGRES_URL=postgresql://build:build@127.0.0.1:5432/build REDIS_HOST=127.0.0.1")
+        );
     }
 
     /// The command before a release does not see the disk that the file is on.

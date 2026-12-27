@@ -11,7 +11,8 @@ const LONGEST: usize = 420;
 const ENOUGH: usize = 120;
 
 /// The templates try some things twice, and say so. Only the last try counts.
-const AGAIN: [&str; 3] = ["then once more.", "fetching a compiler.", "installing by package.json."];
+const AGAIN: [&str; 4] =
+    ["then once more.", "fetching a compiler.", "installing by package.json.", "with one that leads nowhere."];
 
 /// They say that something is wrong, and what comes below.
 const ANNOUNCES: [&str; 11] = [

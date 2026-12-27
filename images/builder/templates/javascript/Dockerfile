@@ -172,6 +172,13 @@ if grep -q '"devEngines"' package.json /app/package.json 2>/dev/null; then expor
 build() { if [ -n "$BUILD" ]; then sh -c "$BUILD"; else npm run build --if-present; fi; }
 { build 2>&1; echo $? >/tmp/ended; } | tee /tmp/said
 code=$(cat /tmp/ended)
+if [ "$code" != 0 ] && [ -n "$ADDRESSES" ] &&
+    grep -qiE "$(echo "$ADDRESSES" | sed 's/=[^ ]*//g; s/ /|/g')|environment variable|connection string|not (set|defined|provided)|(is|are) (missing|required|undefined)|missing|invalid url" /tmp/said; then
+    echo "The code asks for the address of its database while it is built: once more, with one that leads nowhere."
+    stand_in "$ADDRESSES"
+    { build 2>&1; echo $? >/tmp/ended; } | tee /tmp/said
+    code=$(cat /tmp/ended)
+fi
 # A package-lock.json written on another system lacks the binaries of this one (npm/cli#4828).
 if [ "$code" != 0 ] && [ -f /app/package-lock.json ] && grep -qE 'npm/cli/issues/4828|Cannot find (native binding|module .*linux-x64)' /tmp/said; then
     echo "package-lock.json lacks the binaries for this system: installing without it, then once more."
