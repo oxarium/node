@@ -18,7 +18,7 @@ export default function Home({ initial }) {
   if (!me.signIn) {
     return (
       <main>
-        <h1>Next.js on Oxarium, version 1</h1>
+        <h1>Next.js on Oxarium, version 2</h1>
         <p>Sign-in is off for this project.</p>
       </main>
     );
@@ -26,7 +26,7 @@ export default function Home({ initial }) {
   if (!me.user) {
     return (
       <main>
-        <h1>Next.js on Oxarium, version 1</h1>
+        <h1>Next.js on Oxarium, version 2</h1>
         <button onClick={() => login()}>Sign in</button>
       </main>
     );
