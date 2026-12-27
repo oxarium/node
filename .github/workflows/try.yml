@@ -26,6 +26,11 @@ jobs:
         run: |
           uname -r; nproc; free -m | sed -n 2p
           sudo python3 -I -B dev/try/limits.py "$RUNNER_TEMP/gvisor-runtime/bin/runsc" /var/lib/limits-image "$PWD/limits.json"
+      - name: Connections
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y -qq conntrack nftables >/dev/null
+          sudo python3 -I -B dev/try/connections.py "$PWD/connections.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
-        with: { name: limits, path: limits.json, retention-days: 7, if-no-files-found: ignore }
+        with: { name: limits, path: "*.json", retention-days: 7, if-no-files-found: ignore }
