@@ -41,7 +41,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::alarm::Alarms;
-use super::crawl::{Crawl, Finds};
+use super::crawl::{Crawl, Finds, at_least_per_s};
 use crate::cgroup::{self, CommonLook};
 
 /// Memory kept free beyond what the waking instance is expected to use.
@@ -63,6 +63,10 @@ const SHORT_BELOW: u64 = 4;
 /// It is used up when not even this part of the limit is left, a sixteenth, but at least and at most so much.
 const USED_UP_BELOW: u64 = 16;
 const USED_UP_MIB: (u64, u64) = (64, 256);
+/// With less than this there is no room for the pages of the program of a single app.
+const HARDLY_ANY: u64 = 32 << 20;
+/// Pages a second that they read again from the disk then: about 160 MiB.
+const READ_AGAIN_PER_S: u64 = 40_000;
 
 struct Candidate {
     idle_since: Instant,
@@ -78,8 +82,10 @@ struct Running {
 }
 
 /// Whether the memory of all containers together is used up, look by look: hardly anything is left below their limit, that
-/// limit holds them back, and somebody has waited for memory most of the time since the last look. Twice in a row, because
-/// a program that begins there does all that for a moment.
+/// limit holds them back, and somebody has waited for memory most of the time since the last look. Or somebody reads what
+/// was just taken from it again and again, from a disk that is so fast that it waits only for a moment each time: an app
+/// that does something twice a second never waits most of the time, and still crawls. Twice in a row, because a program that
+/// begins there does all that for a moment.
 #[derive(Debug, Default)]
 struct UsedUp {
     before: Option<(Instant, CommonLook)>,
@@ -90,11 +96,14 @@ impl UsedUp {
     fn observe(&mut self, now: Instant, look: CommonLook) -> bool {
         let found = self.before.replace((now, look)).is_some_and(|(at, before)| {
             let span = now.duration_since(at);
+            let read_again = look.memory.back.saturating_sub(before.memory.back);
             // What has happened since an older look says little about this moment.
             span < LOOK_CLOSELY * 3
-                && look.left().zip(look.limit).is_some_and(|(left, limit)| left < used_up_below(limit))
                 && look.held_back > before.held_back
-                && waited(&before, &look, span)
+                && look.left().zip(look.limit).is_some_and(|(left, limit)| {
+                    (left < used_up_below(limit) && waited(&before, &look, span))
+                        || (left < HARDLY_ANY && at_least_per_s(read_again, span, READ_AGAIN_PER_S))
+                })
         });
         std::mem::replace(&mut self.found, found) && found
     }
@@ -468,6 +477,16 @@ mod tests {
         assert_eq!(finds(&[at(24, 1); 100]), None, "little is left, and everybody gets on");
         assert_eq!(finds(&[at(95, 90); 100]), None, "there is some");
         assert_eq!(finds(&[(5, false, Some(90), 0); 100]), None, "one waits at its own limit");
+        // Read again from a fast disk in that half second.
+        let reads = |pages: u64| (18, true, Some(15), pages);
+        assert_eq!(finds(&[reads(30_000); 3]), Some(2), "nobody waits long, and nobody gets on");
+        assert_eq!(finds(&[0, 90_000, 9_000, 90_000, 60_000].map(reads)), Some(4), "twice in a row");
+        assert_eq!(finds(&[reads(9_000); 100]), None, "somebody reads a little again");
+        assert_eq!(
+            finds(&[(40, true, Some(15), 90_000); 100]),
+            None,
+            "one reads more than fits, and the others get on"
+        );
         // A kernel that does not count who waits.
         assert_eq!((finds(&[(5, true, None, 9_000); 9]), finds(&[(5, true, None, 90); 100])), (Some(2), None));
         let below = [591, 1_462, 3_169, 60_000].map(|mib| used_up_below(mib << 20) >> 20);
