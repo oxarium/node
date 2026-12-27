@@ -56,7 +56,7 @@ use oxarium_node::config::Config;
 use oxarium_node::identity::WireguardKey;
 use oxarium_node::network::NetworkDriver;
 use oxarium_node::network::host::HostNetwork;
-use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig};
+use oxarium_node::runtime::containerd::{Containerd, ContainerdConfig, Tmp};
 use oxarium_node::runtime::{Puller, RuntimeDriver, RuntimeError};
 use oxarium_node::state::StateDir;
 use oxarium_node::validate::ImageRef;
@@ -167,6 +167,7 @@ fn containerd(config: &Config) -> Containerd {
             registry_hosts_dir: None,
             direct_runc: None,
             program: setting("OXA_TEST_PROGRAM", "/usr/local/bin/oxarium-node"),
+            tmp: Some(Tmp::below(&config.state_dir)),
         }),
         "containerd",
     )
@@ -436,6 +437,58 @@ async fn a_container_has_what_its_compose_file_says() {
     node.set(vec![]);
     node.until("it was asked to end", 20, || said().ends_with("asked\n").then_some(())).await;
     println!("ended after {} ms", began.elapsed().as_millis());
+    node.end().await;
+}
+
+/// Each app here may use 128 MiB and writes more than that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn an_app_has_its_tmp_on_the_disk_and_keeps_what_it_brings_itself() {
+    let node = Node::start().await;
+    let script = "{ stat -c '%a %u' /tmp; id -u; df -k /tmp | tail -1 | awk '{ print $2 }'; ls -A /tmp\n\
+                  dd if=/dev/zero of=/tmp/large bs=1M count=300 2>/dev/null\n\
+                  stat -c %s /tmp/large; } > /out/said 2>&1\n\
+                  touch /out/ready\n\
+                  while :; do sleep 60 & wait; done";
+    let an_app = |n: u8, more: Value| {
+        let mut fields = json!({
+            "command": ["sh", "-c", script],
+            "user": "www-data",
+            "resources": { "cpu_millis": 1000, "memory_bytes": 128 * MIB },
+            "volumes": [volume(10 + n, "/out")]
+        });
+        if let (Some(fields), Some(more)) = (fields.as_object_mut(), more.as_object()) {
+            fields.extend(more.clone());
+        }
+        app(n, 1, BUSYBOX, &fields)
+    };
+    let init = json!({ "path": "/tmp/init.sh", "content": BASE64.encode(b"true"), "mode": "0555" });
+    node.set(vec![
+        an_app(1, json!({})),
+        an_app(2, json!({ "tmpfs": [{ "path": "/tmp", "bytes": 8 * MIB }] })),
+        an_app(3, json!({ "volumes": [volume(13, "/out"), volume(3, "/tmp")] })),
+        an_app(4, json!({ "files": [init] })),
+    ]);
+    let mut said = Vec::new();
+    for n in 1..=4 {
+        node.running(n, 1, 120).await;
+        let out = node.data(10 + n);
+        node.until(&format!("the answers of app {n}"), 120, || out.join("ready").exists().then_some(())).await;
+        said.push(std::fs::read_to_string(out.join("said")).unwrap_or_default());
+    }
+    println!("tmp: {said:#?}");
+    let Tmp { dir, bytes } = Tmp::below(&node.config.state_dir);
+    let size = bytes.div_ceil(4096) * 4;
+    assert_eq!(said[0], format!("1777 0\n33\n{size}\n{}\n", 300 * MIB), "on the disk");
+    assert_eq!(said[1], format!("1777 0\n33\n8192\n{}\n", 8 * MIB), "its own, in memory");
+    assert!(said[2].ends_with(&format!("\n{}\n", 300 * MIB)), "its volume");
+    assert_eq!(ok(std::fs::metadata(node.data(3).join("large")), "the file in the volume").len(), 300 * MIB);
+    assert!(said[3].ends_with(&format!("\ninit.sh\n{}\n", 300 * MIB)), "a part of its root");
+    let folders = || std::fs::read_dir(&dir).into_iter().flatten().flatten();
+    let files: Vec<_> = folders().filter_map(|folder| std::fs::read_dir(folder.path()).ok()).flatten().collect();
+    assert_eq!(files.len(), 1, "of the first one alone: {files:?}");
+    node.set(vec![]);
+    node.until("the folders went with the apps", 60, || (folders().count() == 0).then_some(())).await;
     node.end().await;
 }
 

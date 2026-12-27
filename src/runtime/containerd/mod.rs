@@ -22,6 +22,7 @@ mod processes;
 mod rootfs;
 mod sentry;
 pub mod spec;
+mod tmp;
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -70,6 +71,7 @@ use crate::validate::{ImageRef, Sandbox};
 
 pub use self::direct::Launcher;
 use self::direct::{Direct, Streams};
+pub use self::tmp::Tmp;
 
 const SIGTERM: u32 = 15;
 const SIGKILL: u32 = 9;
@@ -121,6 +123,8 @@ pub struct ContainerdConfig {
     pub direct_runc: Option<Launcher>,
     /// The agent's own program, for its helpers. It has to run without any library.
     pub program: PathBuf,
+    /// `None`: what an app in gVisor puts into `/tmp` counts as its memory ([`tmp`]).
+    pub tmp: Option<Tmp>,
 }
 
 pub struct Containerd {
@@ -610,11 +614,7 @@ impl Containerd {
         }
         for Found { id, spec, .. } in found {
             let Some(spec) = spec else { continue };
-            let update = containers::UpdateContainerRequest {
-                container: Some(containers::Container { id: id.clone(), spec: Some(spec), ..Default::default() }),
-                update_mask: Some(prost_types::FieldMask { paths: vec!["spec".to_owned()] }),
-            };
-            if let Err(e) = with_timeout(CALL_TIMEOUT, self.containers().update(update)).await {
+            if let Err(e) = self.update_spec(&id, spec).await {
                 tracing::warn!(container = %id, error = %e, "cannot change the oom_score_adj of its next start");
             }
         }
@@ -906,7 +906,49 @@ impl Containerd {
         if let Ok(mounts) = self.rootfs_mounts(container_id).await {
             clear_volatile_marker(&mounts, container_id);
         }
+        if let Some(Err(e)) = self.config.tmp.as_ref().map(|tmp| tmp.clear(container_id)) {
+            tracing::warn!(container = container_id, error = %e, "cannot remove what was in its /tmp");
+        }
         Ok(())
+    }
+
+    /// Gives an app in gVisor its `/tmp` ([`tmp`]). `false`: it or its image has something there already.
+    async fn add_tmp(&self, container_id: &str, spec: &mut serde_json::Value) -> Result<bool, RuntimeError> {
+        let Some(tmp) = self.config.tmp.as_ref().filter(|_| !tmp::is_taken(spec)) else { return Ok(false) };
+        let image = rootfs::image_of(self.rootfs_mounts(container_id).await?);
+        let target = self.config.run_dir.join("views").join(container_id);
+        let looked = tokio::task::spawn_blocking(move || rootfs::with_view(&image, &target, tmp::is_free)).await;
+        let is_free = looked
+            .map_err(|e| RuntimeError::Other(e.to_string()))?
+            .map_err(|e| RuntimeError::Other(format!("cannot read the image's files: {e}")))?;
+        if is_free {
+            tmp.add(container_id, spec).map_err(|e| RuntimeError::Other(format!("the folder of its /tmp: {e}")))?;
+        }
+        Ok(is_free)
+    }
+
+    /// The same for an app that an agent before this one made: from its next start on.
+    async fn add_tmp_later(&self, container_id: &str) -> Result<bool, RuntimeError> {
+        let get = containers::GetContainerRequest { id: container_id.to_owned() };
+        let container = with_timeout(CALL_TIMEOUT, self.containers().get(get)).await?.into_inner().container;
+        let Some(Any { type_url, value }) = container.and_then(|container| container.spec) else { return Ok(false) };
+        let mut spec = serde_json::from_slice(&value).map_err(|e| RuntimeError::Other(e.to_string()))?;
+        let added = self.add_tmp(container_id, &mut spec).await?;
+        if added {
+            let value = serde_json::to_vec(&spec).map_err(|e| RuntimeError::Other(e.to_string()))?;
+            self.update_spec(container_id, Any { type_url, value }).await?;
+        }
+        Ok(added)
+    }
+
+    /// Changes the spec of a container for its next start.
+    async fn update_spec(&self, container_id: &str, spec: Any) -> Result<(), RuntimeError> {
+        let container = containers::Container { id: container_id.to_owned(), spec: Some(spec), ..Default::default() };
+        let update = containers::UpdateContainerRequest {
+            container: Some(container),
+            update_mask: Some(prost_types::FieldMask { paths: vec!["spec".to_owned()] }),
+        };
+        with_timeout(CALL_TIMEOUT, self.containers().update(update)).await.map(drop)
     }
 
     fn resolver_for(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Option<RegistryResolver> {
@@ -1062,6 +1104,16 @@ impl RuntimeDriver for Containerd {
         }
         if first {
             self.place(found).await;
+            let in_gvisor = |w: &&ObservedWorkload| w.kind == WorkloadKind::App && w.sandbox == Sandbox::Gvisor;
+            for ObservedWorkload { container_id, .. } in listed.iter().filter(in_gvisor) {
+                match self.add_tmp_later(container_id).await {
+                    Ok(true) => {
+                        tracing::info!(container = %container_id, "its /tmp is on the disk from its next start on")
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(container = %container_id, error = %e, "its /tmp stays in memory"),
+                }
+            }
             self.placed.store(true, Ordering::Relaxed);
         }
         Ok(listed)
@@ -1124,8 +1176,7 @@ impl RuntimeDriver for Containerd {
         let result = async {
             let user = self.user_and_volumes(req, &process, &chain_id, &lease, &id).await?;
             let cgroups_path = format!("/oxarium/{id}");
-            let spec = spec::build(req, &process, &user, &cgroups_path)?;
-            let spec_bytes = serde_json::to_vec(&spec).map_err(|e| RuntimeError::Other(e.to_string()))?;
+            let mut spec = spec::build(req, &process, &user, &cgroups_path)?;
 
             match with_timeout(
                 CALL_TIMEOUT,
@@ -1146,6 +1197,13 @@ impl RuntimeDriver for Containerd {
                 Err(RuntimeError::NotFound(m)) => return Err(RuntimeError::Image(format!("layers not unpacked: {m}"))),
                 Err(e) => return Err(e),
             }
+            if req.kind == WorkloadKind::App
+                && req.spec.sandbox == Sandbox::Gvisor
+                && let Err(e) = self.add_tmp(&id, &mut spec).await
+            {
+                tracing::warn!(container = %id, error = %e, "its /tmp lies in memory");
+            }
+            let spec_bytes = serde_json::to_vec(&spec).map_err(|e| RuntimeError::Other(e.to_string()))?;
 
             let mut labels = HashMap::from([
                 (LABEL_MANAGED.to_owned(), "true".to_owned()),
@@ -1247,6 +1305,9 @@ impl RuntimeDriver for Containerd {
         create_log(&stderr)?;
         if gvisor {
             remove_stale_filestore(&mounts, container_id);
+            if let Some(tmp) = self.config.tmp.as_ref().filter(|_| kind == WorkloadKind::App) {
+                tmp.renew(container_id).map_err(|e| RuntimeError::Other(format!("the folder of its /tmp: {e}")))?;
+            }
             // runsc would take it for its own if it made it, and could not remove it while others are in it.
             let _ = std::fs::create_dir_all(self.config.cgroup_root.join("oxarium"));
         }
@@ -1417,6 +1478,9 @@ impl RuntimeDriver for Containerd {
         self.exit_codes.remove(container_id);
         if let Some(runsc) = &self.runsc {
             runsc.forget(container_id);
+        }
+        if let Some(Err(e)) = self.config.tmp.as_ref().map(|tmp| tmp.remove(container_id)) {
+            tracing::warn!(container = container_id, error = %e, "cannot remove the folder of its /tmp");
         }
         match with_timeout(
             CALL_TIMEOUT,
@@ -2111,6 +2175,7 @@ mod tests {
                 registry_hosts_dir: None,
                 direct_runc: None,
                 program: "/nowhere".into(),
+                tmp: None,
             })
             .unwrap()
         }
