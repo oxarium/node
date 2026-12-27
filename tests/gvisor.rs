@@ -422,6 +422,38 @@ async fn fifty_jobs_with_nothing_to_do_all_end_with_0() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
+async fn a_job_that_has_failed_never_looks_as_if_it_had_succeeded() {
+    let mut jobs = Vec::new();
+    for n in 0..5 {
+        let fails = ["sh", "-c", "sleep 0.2; exit 3"];
+        jobs.push(Sandbox::created(&format!("fails-{n}"), &fails, 128 * MIB, Vec::new()).await);
+    }
+    let ends = futures_util::future::join_all(jobs.iter().map(|job| async move {
+        let mut ends = Vec::new();
+        for _ in 0..10 {
+            ok(job.runtime.start(&job.id).await, "start");
+            // Somebody looks all the time, also at the moment in which it ends.
+            ends.push(loop {
+                let looked = ok(job.runtime.inspect(&job.id).await, "inspect").and_then(|w| w.task);
+                match looked.map(|task| task.status) {
+                    Some(TaskStatus::Running | TaskStatus::Unknown) => {}
+                    other => break other,
+                }
+            });
+            ok(job.runtime.delete_task(&job.id).await, "delete");
+        }
+        ends
+    }));
+    let ends: Vec<_> = ok(tokio::time::timeout(Duration::from_secs(120), ends).await, "their ends").concat();
+    for job in jobs {
+        job.remove().await;
+    }
+    let other: Vec<_> = ends.iter().filter(|end| **end != Some(TaskStatus::Stopped { exit_code: 3 })).collect();
+    assert!(other.is_empty(), "{} of {}: {other:?}", other.len(), ends.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, cgroup v2, containerd and runsc: CI runs it as root"]
 async fn the_first_one_of_a_server_ends_as_every_other() {
     // As after a start of the server.
     let all = Path::new("/sys/fs/cgroup/oxarium");

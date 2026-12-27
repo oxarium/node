@@ -92,8 +92,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// its caller and can leave the shim and bundle behind (the task is gone
 /// from `Get` but `Create` reports it as existing).
 const DELETE_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long the runtime may take to note an end that came from the kernel
-/// (`cgroup.kill`, an OOM): its answer only keeps its books right.
+/// How long the runtime may take to note that a container has ended, usually some milliseconds.
 const KILL_NOTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a task has to be gone after SIGKILL.
 const KILLED_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -709,15 +708,27 @@ impl Containerd {
         )
         .await
         {
-            Ok(response) => Ok(response.into_inner().process.map(|p| self.state_of(container_id, &p))),
+            Ok(response) => match response.into_inner().process {
+                Some(process) => Ok(Some(self.state_of(container_id, &process).await)),
+                None => Ok(None),
+            },
             Err(RuntimeError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
     /// As the shim tells it, with the exit code of a sandbox that it has come too late for.
-    fn state_of(&self, container_id: &str, process: &api::containerd::v1::types::Process) -> TaskState {
+    async fn state_of(&self, container_id: &str, process: &api::containerd::v1::types::Process) -> TaskState {
         let mut state = task_state(process);
+        // For runsc a sandbox is "stopped" as soon as it is gone. Its shim notes the end some milliseconds
+        // later, and until then its answer has no time and the exit code 0: what has failed would have succeeded.
+        if matches!(state.status, TaskStatus::Stopped { .. }) && state.exited_at.is_none() {
+            state.status = match self.wait_exec(container_id, "", KILL_NOTE_TIMEOUT).await {
+                Some(Ok(exit_code)) => TaskStatus::Stopped { exit_code },
+                // Asked again at the next look.
+                _ => TaskStatus::Unknown,
+            };
+        }
         if state.status == (TaskStatus::Stopped { exit_code: sentry::NOT_KNOWN })
             && let Some(exit_code) = self.exit_codes.of(container_id)
             // What the kernel has ended did not end by itself, whatever its sandbox says.
@@ -1040,8 +1051,8 @@ impl RuntimeDriver for Containerd {
                 .await?
                 .into_inner()
                 .tasks;
-        let mut by_id: HashMap<String, TaskState> =
-            processes.iter().map(|p| (p.id.clone(), self.state_of(&p.id, p))).collect();
+        let states = processes.iter().map(|p| async move { (p.id.clone(), self.state_of(&p.id, p).await) });
+        let mut by_id: HashMap<String, TaskState> = futures_util::future::join_all(states).await.into_iter().collect();
         if let Some(direct) = &self.direct {
             by_id.extend(direct.list().await?);
         }
@@ -1935,6 +1946,8 @@ mod tests {
         made: Mutex<Vec<String>>,
         /// What was changed of which container.
         changed: Mutex<Vec<(Vec<String>, containers::Container)>>,
+        /// The containers have ended a moment ago, and this is what their shim notes, if it does. `None`: they have no task.
+        ended: Option<Option<u32>>,
     }
 
     #[test]
@@ -1975,6 +1988,13 @@ mod tests {
         }
         assert_eq!(stop_signal(&Container { stop_signal: Some(3), ..of_stack }, &image(Some("SIGINT"))), Some(3));
         assert_eq!(stop_signal(&Container::default(), &image(Some("SIGINT"))), None);
+    }
+
+    /// What gVisor's shim says of a sandbox that is gone before it has noted the end: Go's zero time, and 0.
+    fn just_ended(id: String) -> api::containerd::v1::types::Process {
+        let exited_at = Some(prost_types::Timestamp { seconds: -62_135_596_800, nanos: 0 });
+        let status = ProcStatus::Stopped.into();
+        api::containerd::v1::types::Process { id, pid: 42, status, exited_at, ..Default::default() }
     }
 
     fn digest_of(bytes: &[u8]) -> String {
@@ -2025,6 +2045,19 @@ mod tests {
                     self.changed.lock().unwrap().push((asked.update_mask.unwrap().paths, asked.container.unwrap()));
                     vec![vec![]]
                 }
+                "/containerd.services.tasks.v1.Tasks/Get" => {
+                    let id = tasks::GetRequest::decode(asked).unwrap().container_id;
+                    vec![tasks::GetResponse { process: self.ended.map(|_| just_ended(id)) }.encode_to_vec()]
+                }
+                "/containerd.services.tasks.v1.Tasks/List" => {
+                    let ended = self.containers.iter().filter(|_| self.ended.is_some());
+                    let tasks = ended.map(|c| just_ended(c.id.clone())).collect();
+                    vec![tasks::ListTasksResponse { tasks }.encode_to_vec()]
+                }
+                "/containerd.services.tasks.v1.Tasks/Wait" => {
+                    let exited_at = Some(prost_types::Timestamp { seconds: 1_798_000_000, nanos: 0 });
+                    vec![tasks::WaitResponse { exit_status: self.ended.flatten().unwrap(), exited_at }.encode_to_vec()]
+                }
                 _ => vec![vec![]],
             }
         }
@@ -2042,6 +2075,9 @@ mod tests {
                         async move {
                             let call = request.uri().path().to_owned();
                             let asked = request.into_body().collect().await?.to_bytes();
+                            if call.ends_with("Tasks/Wait") && fake.ended == Some(None) {
+                                std::future::pending::<()>().await;
+                            }
                             let messages = fake.answer(&call, &asked[5..]).into_iter().map(|message| {
                                 let mut frame = vec![0];
                                 frame.extend(u32::try_from(message.len()).unwrap().to_be_bytes());
@@ -2102,6 +2138,30 @@ mod tests {
         let containerd = Arc::new(Fake { containers: all, ..Default::default() }).serve(dir.path());
         let listed: Vec<WorkloadKey> = containerd.list().await.unwrap().into_iter().map(|w| w.key).collect();
         assert_eq!(listed, keys);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn an_exit_code_that_the_shim_has_not_noted_yet_is_not_0() {
+        let key = WorkloadKey::new("0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee", 3);
+        let job = containers::Container {
+            id: key.container_id(),
+            labels: HashMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_INSTANCE.to_owned(), key.instance_id.clone()),
+                (LABEL_GENERATION.to_owned(), key.generation.to_string()),
+            ]),
+            ..Default::default()
+        };
+        for (ended, expected) in [(Some(3), TaskStatus::Stopped { exit_code: 3 }), (None, TaskStatus::Unknown)] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = Fake { containers: vec![job.clone()], ended: Some(ended), ..Default::default() };
+            let containerd = Arc::new(fake).serve(dir.path());
+            let looked = containerd.task(&job.id).await.unwrap().map(|task| task.status);
+            assert_eq!(looked, Some(expected));
+            let listed = containerd.list().await.unwrap().remove(0).task.map(|task| task.status);
+            assert_eq!(listed, Some(expected));
+        }
     }
 
     #[tokio::test]
