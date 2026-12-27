@@ -26,16 +26,17 @@ fn parse_cpu_line(stat: &str) -> Option<CpuTimes> {
     Some(CpuTimes { busy: total.saturating_sub(idle), total })
 }
 
-fn parse_meminfo(text: &str) -> (u64, u64) {
+/// `MemTotal`, and `MemAvailable` where the kernel says it. Zero is an answer too: the server has nothing left.
+fn parse_meminfo(text: &str) -> (u64, Option<u64>) {
     let mut total = 0;
-    let mut available = 0;
+    let mut available = None;
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let (Some(key), Some(value)) = (it.next(), it.next()) else { continue };
-        let kib: u64 = value.parse().unwrap_or(0);
+        let bytes = value.parse::<u64>().ok().map(|kib| kib * 1024);
         match key {
-            "MemTotal:" => total = kib * 1024,
-            "MemAvailable:" => available = kib * 1024,
+            "MemTotal:" => total = bytes.unwrap_or(0),
+            "MemAvailable:" => available = bytes,
             _ => {}
         }
     }
@@ -44,8 +45,7 @@ fn parse_meminfo(text: &str) -> (u64, u64) {
 
 /// `MemAvailable` of the node, in bytes.
 pub fn mem_available() -> Option<u64> {
-    let (_, available) = parse_meminfo(&read_small(Path::new("/proc/meminfo"))?);
-    (available > 0).then_some(available)
+    parse_meminfo(&read_small(Path::new("/proc/meminfo"))?).1
 }
 
 /// `MemTotal` of the node, in bytes.
@@ -82,7 +82,7 @@ pub fn disk_usage(path: &Path) -> (u64, u64) {
 }
 
 pub fn capacity(disk_path: &Path) -> Capacity {
-    let (memory, _) = read_small(Path::new("/proc/meminfo")).map(|t| parse_meminfo(&t)).unwrap_or((0, 0));
+    let (memory, _) = read_small(Path::new("/proc/meminfo")).map(|t| parse_meminfo(&t)).unwrap_or_default();
     let (used, avail) = disk_usage(disk_path);
     Capacity { cpu_millis: cpu_count() * 1000, memory_bytes: memory, disk_bytes: used + avail }
 }
@@ -118,7 +118,8 @@ impl UsageSampler {
             self.last = Some((cur, Instant::now()));
         }
         let (mem_total, mem_available) =
-            read_small(Path::new("/proc/meminfo")).map(|t| parse_meminfo(&t)).unwrap_or((0, 0));
+            read_small(Path::new("/proc/meminfo")).map(|t| parse_meminfo(&t)).unwrap_or_default();
+        let mem_available = mem_available.unwrap_or(0);
         let (disk_used, disk_available) = disk_usage(&self.disk_path);
         let load1 = read_small(Path::new("/proc/loadavg"))
             .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
@@ -184,7 +185,15 @@ mod tests {
         let stat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4\nbtime 1700000000\n";
         assert_eq!(parse_cpu_line(stat), Some(CpuTimes { busy: 150, total: 1000 }));
         let mem = "MemTotal:       8000000 kB\nMemFree:  1 kB\nMemAvailable:   6000000 kB\n";
-        assert_eq!(parse_meminfo(mem), (8_192_000_000, 6_144_000_000));
+        assert_eq!(parse_meminfo(mem), (8_192_000_000, Some(6_144_000_000)));
+    }
+
+    #[test]
+    fn a_server_with_nothing_left_is_not_one_that_says_nothing() {
+        let available = |line: &str| parse_meminfo(&format!("MemTotal: 2000000 kB\n{line}")).1;
+        assert_eq!(available("MemAvailable:         0 kB\n"), Some(0));
+        assert_eq!(available("MemFree:              0 kB\n"), None);
+        assert_eq!(available("MemAvailable:         ? kB\n"), None);
     }
 
     #[test]
