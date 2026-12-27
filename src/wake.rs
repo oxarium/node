@@ -38,12 +38,13 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioTimer;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
+use crate::in_turn::in_turn;
 use crate::validate::{ServiceIdentity, parse_uuid};
 use crate::{app, postgres};
 
@@ -335,12 +336,12 @@ pub async fn serve(addr: SocketAddr, tls: Arc<rustls::ServerConfig>, registry: R
             let _permit = permit;
             let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else { return };
             let identity = caller(tls.get_ref().1.peer_certificates());
-            let service = service_fn(move |req| handle(req, registry.clone(), identity));
+            let (io, service) = in_turn(tls, service_fn(move |req| handle(req, registry.clone(), identity)));
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10))
                 .max_buf_size(16 * 1024)
-                .serve_connection(TokioIo::new(tls), service)
+                .serve_connection(io, service)
                 .await;
         });
     }

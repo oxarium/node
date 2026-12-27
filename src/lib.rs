@@ -20,6 +20,7 @@
 //! - [`disks`]: backups of the apps' disks (`app-backups.md`): a program of its own in this binary.
 //! - [`exec`]: commands that a person runs in the container of an app (`exec.md`).
 //! - [`wake`]: the wake API of sleeping databases and apps.
+//! - [`in_turn`]: the requests of a connection are served one after the other.
 //! - [`logs`]: instance output as chunks for storage and as a live tail.
 //! - [`secret`], [`cgroup`]: secret values; the start boost and OOM counter.
 //! - [`named`]: locks by name.
@@ -36,6 +37,7 @@ pub mod config;
 pub mod disks;
 pub mod exec;
 pub mod identity;
+pub mod in_turn;
 pub mod logs;
 pub mod metrics;
 pub mod named;
