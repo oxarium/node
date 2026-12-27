@@ -120,6 +120,20 @@ print(n, round(time.time() - began, 2), flush=True)
 """
 
 
+# For each address by itself, so that one rule is enough for all sandboxes of a server.
+RULES = """
+table inet lim {
+    set rates { type ipv4_addr; size 1024; flags dynamic; }
+    set conns { type ipv4_addr; size 1024; flags dynamic; }
+    chain out {
+        type filter hook forward priority -5; policy accept;
+        iifname "b0" ct state new add @rates { ip saddr limit rate over 100/second burst 200 packets } counter drop
+        iifname "b0" ct state new add @conns { ip saddr ct count over 512 } counter drop
+    }
+}
+"""
+
+
 def beside(over, waits):
     """Somebody else on this server, who wants one connection ten times a second meanwhile."""
     while not over.wait(0.1):
@@ -131,15 +145,18 @@ def beside(over, waits):
                 good = s.recv(1) == b"x"
         except OSError:
             good = False
-        waits.append((time.time() - began, good))
+        waits.append((began, time.time() - began, good))
+
+
+def answers(waits):
+    times = sorted(t * 1000 for _, t, good in waits if good)
+    return {"asked": len(waits), "answered": len(times), "median_ms": round(times[len(times) // 2], 1) if times else None, "slowest_ms": round(times[-1]) if times else None}
 
 
 def tries(what, program, *args, rules=False):
     sh("nft delete table inet lim", check=False)
     if rules:
-        subprocess.run(["nft", "-f", "-"], text=True, check=True, input="""table inet lim { chain out { type filter hook forward priority -5; policy accept;
-            iifname "b0" ct state new limit rate over 100/second burst 200 packets counter drop
-            iifname "b0" ct state new ct count over 512 counter drop } }""")
+        subprocess.run(["nft", "-f", "-"], text=True, check=True, input=RULES)
     empty()
     before, kernel = number(SYS + "count"), kernel_kib()
     most, over, waits = [0], threading.Event(), []
@@ -152,15 +169,17 @@ def tries(what, program, *args, rules=False):
     for one in threads:
         one.start()
     done = subprocess.run(["ip", "netns", "exec", "box", "python3", "-I", "-c", program, *map(str, args)], text=True, capture_output=True)
-    after = kernel_kib()
+    ended, after = time.time(), kernel_kib()
+    # The program is gone, and what it has put into the table is still there.
+    time.sleep(6)
+    left = number(SYS + "count") - before
     over.set()
     for one in threads:
         one.join()
-    times = sorted(t * 1000 for t, good in waits if good)
     row = {"what": what, "rules": rules, "said": done.stdout.split() or done.stderr[-300:], "most_in_the_table": max(most),
            "slab_mib": round((after[0] - kernel[0]) / 1024, 1), "of_it_entries_mib": round((after[1] - kernel[1]) / 1024, 1),
            "dropped_by_rate_and_by_count": re.findall(r"counter packets (\d+)", sh("nft list table inet lim", check=False)),
-           "beside": {"asked": len(waits), "answered": len(times), "median_ms": round(times[len(times) // 2], 1) if times else None, "slowest_ms": round(times[-1]) if times else None}}
+           "beside": answers([w for w in waits if w[0] < ended]), "left_after_6_s": left, "beside_in_these": answers([w for w in waits if w[0] >= ended])}
     print(json.dumps(row), flush=True)
     out.setdefault("rows", []).append(row)
 

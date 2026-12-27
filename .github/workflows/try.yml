@@ -1,4 +1,4 @@
-# What gVisor holds a container to that runs code of strangers: its disk, its processes, its sockets.
+# The kernel's one table of connections: how a program fills it, with a limit and without, and what a browser needs of it.
 name: try
 
 on:
@@ -9,28 +9,16 @@ permissions:
   contents: read
 
 jobs:
-  limits:
-    name: Disk, processes, sockets
+  connections:
+    name: Connections
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: gVisor
-        run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
-      - name: The files of an image
-        run: |
-          image=python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
-          sudo mkdir -p /var/lib/limits-image
-          docker export "$(docker create "$image")" | sudo tar -x -C /var/lib/limits-image
-      - name: Limits
-        run: |
-          uname -r; nproc; free -m | sed -n 2p
-          sudo python3 -I -B dev/try/limits.py "$RUNNER_TEMP/gvisor-runtime/bin/runsc" /var/lib/limits-image "$PWD/limits.json"
       - name: Connections
-        if: ${{ !cancelled() }}
         run: |
           sudo apt-get install -y -qq conntrack nftables >/dev/null
           sudo python3 -I -B dev/try/connections.py "$PWD/connections.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
-        with: { name: limits, path: "*.json", retention-days: 7, if-no-files-found: ignore }
+        with: { name: connections, path: "*.json", retention-days: 7, if-no-files-found: ignore }
