@@ -7,12 +7,16 @@
 //! - a step of a build finds nothing that opens the repository or the registry: in no file, no variable and no process;
 //! - a build goes on while the agent restarts, and what it leaves behind arrives;
 //! - what a project says in `oxarium.toml` is in its images and in what the control plane gets, and no secret is;
+//! - a service of a project keeps its disk: what its image has there is in it at first, the versions write to it one
+//!   after the other, and nobody else stands still for its backup;
 //! - a build that needs more memory or more time than it has says so.
 //!
 //! Needs what `containers.rs` needs, and Docker with `oxarium-builder:1` and `oxarium-static:1` (`images/*/build.sh`),
 //! `git`, `curl`, `sshd` in /usr/sbin, and a kernel that forwards to everybody; ignored by default. CI runs it as root
 //! (`.github/workflows/builds.yml`), one test after the other.
 
+#[path = "common/bucket.rs"]
+mod bucket;
 mod common;
 #[allow(dead_code)]
 #[path = "common/node.rs"]
@@ -21,16 +25,21 @@ mod node;
 #[path = "../builder/tests/server/mod.rs"]
 mod server;
 
+use std::collections::BTreeSet;
 use std::fs::File;
+use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use data_encoding::BASE64;
 use nix::sched::{CloneFlags, setns};
 use node::{MIB, Node, app, id, ok, setting, tcp};
 use oxarium_node::runtime::RuntimeDriver;
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use serde_json::{Value, json};
 use server::{AUTHOR, Https, Key, PASSWORD, Repository, Ssh, answer_of};
 use tempfile::TempDir;
@@ -454,6 +463,110 @@ async fn what_a_project_says_in_its_file_is_in_its_images_and_no_secret_is() {
     assert!(images.is_dir(), "{} has the images", images.display());
     assert_eq!(holds(&secrets, &[&images]), "");
     node.keeps_to_itself(&secrets, &secrets[..1]);
+    node.end().await;
+}
+
+/// It writes to its disk all the time, says there when it begins, and takes three seconds for its end.
+const KEEPS: &str = r#"
+cd /data
+echo "$WORD begins" >> log
+rm -f parts/gone
+trap 'for n in 1 2 3; do echo "$WORD ends" >> log; sleep 1; done; exit 0' TERM
+httpd -f -p "$PORT" -h /www &
+while :; do n=$((n + 1)); echo $n > now; done
+"#;
+
+/// Instance `n` of service `of` of a project's own code, as the control plane sends one that has a disk: it is in no
+/// stack, and has no name of its own.
+fn with_a_disk(n: u8, of: u8, image: &str, word: &str) -> Value {
+    let health = json!({ "http_path": "/", "port": 8080, "interval_s": 2, "timeout_s": 2, "failure_threshold": 3,
+                         "start_timeout_s": 60 });
+    let service = json!({ "id": id("5555", of), "environment_id": id("eeee", 1), "deployment_id": id("dddd", n),
+                          "kind": "web" });
+    let fields = json!({
+        "env": { "PORT": "8080" },
+        "secret_env": { "WORD": word },
+        "ports": tcp(8080),
+        "health": health,
+        "stop_grace_s": 10,
+        "service": service,
+        "volumes": [{ "id": id("cccc", of), "path": "/data", "read_only": false, "copy": true }]
+    });
+    app(n, 1, image, &fields)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs what containers.rs needs, Docker with the images of builds, git and sshd: CI runs it as root"]
+async fn a_service_of_a_project_keeps_its_disk_from_one_version_to_the_next() {
+    let internet = Internet::start();
+    let repository = Repository::new();
+    let recipe = format!(
+        "FROM {}\nCOPY keeps.sh /\nCOPY index.html /www/\n\
+         RUN mkdir -p /data/parts && echo 'of the image' | tee /data/parts/kept > /data/parts/gone \\\n\
+         && chown -R 10001:10002 /data && chmod 750 /data /data/parts && chmod 600 /data/parts/*\n\
+         USER 10001\nEXPOSE 8080\nCMD [\"sh\", \"/keeps.sh\"]\n",
+        internet.busybox()
+    );
+    repository.write("Dockerfile", &recipe);
+    repository.write("keeps.sh", KEEPS);
+    repository.write("index.html", "a page");
+    repository.commit("A service that writes");
+    repository.push("main");
+    let https = Https::on(Internet::listen(443), &repository);
+    let builder = internet.builder(&https);
+    let node = Node::with_registry().await;
+    let source = json!({ "type": "git", "clone_url": https.url("/open/app.git"), "branch": "main" });
+    node.set(vec![build(9, &builder, &source, &json!({}))]);
+    let image = Node::image(&node.built(9).await, "web");
+
+    // Beside it a service with another disk, and one without any.
+    let mut without = with_a_disk(3, 3, &image, "three");
+    without["spec"]["volumes"] = json!([]);
+    let others = [with_a_disk(2, 2, &image, "two"), without];
+    let with_others = |own: Value| {
+        let mut all = others.to_vec();
+        all.push(own);
+        all
+    };
+    node.set(with_others(with_a_disk(1, 1, &image, "one")));
+    for n in 1..=3 {
+        node.running(n, 1, 120).await;
+    }
+    let disk = node.data(1);
+    for (path, mode) in [("", 0o4_0750), ("parts", 0o4_0750), ("parts/kept", 0o10_0600)] {
+        let found = ok(std::fs::metadata(disk.join(path)), path);
+        assert_eq!((found.uid(), found.gid(), found.mode()), (10001, 10002, mode), "/data/{path} of the image");
+    }
+
+    // The kernel says of each container when it stops and when it goes on.
+    let told = ok(inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC), "inotify");
+    let watched = [1, 2, 3].map(|n| {
+        let cgroup = node.runtime.cgroup_dir(&format!("i-{}-g1", id("aaaa", n))).unwrap_or_default();
+        ok(inotify::add_watch(&told, cgroup.join("cgroup.events"), WatchFlags::MODIFY), "a watch")
+    });
+    let shop = Arc::new(bucket::Shop::default());
+    let mut order = bucket::params(shop.open(), &id("5e75", 1));
+    order["backup_id"] = json!(id("bbbb", 1));
+    order["why"] = json!("night");
+    order["disks"] = json!([{ "name": "data", "volume_id": id("cccc", 1) }]);
+    order["keep"] = json!({ "days": 40_000, "weeks": 4 });
+    let saved = node.ended(1, "disks.backup", order).await;
+    assert_eq!(saved["result"]["whole"], json!(true), "{saved}");
+    let mut stood = BTreeSet::new();
+    let mut buffer = [MaybeUninit::uninit(); 4096];
+    let mut events = inotify::Reader::new(&told, &mut buffer);
+    while let Ok(event) = events.next() {
+        stood.insert(event.wd());
+    }
+    assert_eq!(stood, BTreeSet::from([watched[0]]), "only the one that writes to that disk: {saved}");
+
+    // The next version of it is another instance, and the first one leaves for it.
+    node.set(with_others(with_a_disk(4, 1, &image, "four")));
+    node.running(4, 1, 60).await;
+    let log = ok(std::fs::read_to_string(disk.join("log")), "what they have said");
+    assert_eq!(log, "one begins\none ends\none ends\none ends\nfour begins\n", "one after the other");
+    // What the image has there does not come once more.
+    assert!(disk.join("parts/kept").exists() && !disk.join("parts/gone").exists(), "as the first one has left it");
     node.end().await;
 }
 
