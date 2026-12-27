@@ -955,7 +955,10 @@ async fn failed_health_checks_and_start_timeouts_restart_the_instance() {
     );
     let s = w.start(OTHER, LOCAL, 1, &slow);
     let v = until(&s, "start timeout", |v| v.phase == Phase::Restarting).await;
-    assert_eq!(v.message.as_deref(), Some("start_timeout: not ready within 1s; restarting in 1s"));
+    let said = format!(
+        "start_timeout: not ready within 1s: GET /healthz on port {port}: no response within 1s; restarting in 1s"
+    );
+    assert_eq!(v.message, Some(said));
     assert!(w.runtime.stops().iter().any(|c| c.contains(OTHER)), "the task that never got ready is stopped");
 }
 

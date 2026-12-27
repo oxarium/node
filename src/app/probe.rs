@@ -9,6 +9,10 @@ use std::time::Duration;
 use crate::reconciler::support;
 use crate::validate::{ContainerSpec, Protocol};
 
+/// Where apps listen when nobody tells them where.
+const USUAL: [u16; 17] =
+    [80, 1337, 3000, 3001, 3333, 4000, 4173, 4321, 5000, 5173, 7860, 8000, 8080, 8081, 8501, 8888, 9000];
+
 /// What "ready" means for an instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -73,6 +77,28 @@ pub async fn check(
             }
         }
     }
+}
+
+/// What the last [`check`] of an instance that never got ready has met, for whoever has deployed it. Where nothing
+/// listens on its port, it is looked for on those that apps take by themselves.
+pub async fn met(target: &Target, address: Ipv4Addr, error: &str) -> String {
+    let Some(port) = target.port() else { return error.to_owned() };
+    if let Target::Http { path, .. } = target
+        && !error.starts_with("connect: ")
+    {
+        return format!("GET {path} on port {port}: {error}");
+    }
+    if !error.contains("refused") {
+        return format!("port {port}: {error}");
+    }
+    let mut open = Vec::new();
+    for other in USUAL.into_iter().filter(|other| *other != port) {
+        if connect(address, other, Duration::from_millis(200)).await.is_ok() {
+            open.push(other.to_string());
+        }
+    }
+    let nothing = format!("nothing listens on port {port}");
+    if open.is_empty() { nothing } else { format!("{nothing}, but on {}", open.join(" and ")) }
 }
 
 #[cfg(test)]
@@ -145,8 +171,25 @@ mod tests {
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap_or_else(|e| panic!("{e}"));
         let closed_port = closed.local_addr().map(|a| a.port()).unwrap_or_default();
         drop(closed);
-        assert!(
-            check(&Target::Tcp { port: closed_port }, ip, short, long).await.is_err_and(|e| e.starts_with("connect"))
-        );
+        let target = Target::Tcp { port: closed_port };
+        let Err(refused) = check(&target, ip, short, long).await else { panic!("something listens there") };
+        assert!(refused.starts_with("connect"), "{refused}");
+        let said = met(&target, ip, &refused).await;
+        assert!(said.starts_with(&format!("nothing listens on port {closed_port}")), "{said}");
+        assert_eq!(met(&http, ip, "HTTP 500").await, format!("GET /healthz on port {port}: HTTP 500"));
+        assert_eq!(met(&target, ip, "connect: timed out").await, format!("port {closed_port}: connect: timed out"));
+    }
+
+    #[tokio::test]
+    async fn an_app_that_listens_elsewhere_is_found() {
+        // An address of its own: another test, or the computer itself, may have one of these on 127.0.0.1.
+        let ip = Ipv4Addr::new(127, 77, 3, 9);
+        let mut elsewhere = Vec::new();
+        for port in [8000, 3000] {
+            elsewhere.push(tokio::net::TcpListener::bind((ip, port)).await.unwrap_or_else(|e| panic!("{e}")));
+        }
+        let target = Target::Http { port: 8080, path: "/".to_owned() };
+        let said = met(&target, ip, "connect: Connection refused (os error 111)").await;
+        assert_eq!(said, "nothing listens on port 8080, but on 3000 and 8000");
     }
 }

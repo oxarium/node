@@ -285,7 +285,7 @@ struct Actor<R, N> {
     checks: JoinSet<(Duration, Result<(), String>)>,
     /// What the last one said, until the step that it brings.
     answer: Option<Result<(), String>>,
-    /// Why the command did not find a starting instance ready, the last time.
+    /// Why it was not ready yet, when it was looked at the last time.
     unwell: Option<String>,
     running_since: Option<Instant>,
     stable: bool,
@@ -1376,7 +1376,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let now = Instant::now();
         if now >= self.start_deadline {
             let timeout = self.start_deadline.saturating_duration_since(self.task_started).as_secs();
-            let why = self.unwell.take().map(|e| format!(": {e}")).unwrap_or_default();
+            let why = match self.unwell.take() {
+                Some(e) if self.health_command().is_some() => format!(": {e}"),
+                Some(e) => format!(": {}", probe::met(&Target::of(&d.spec), self.address, &e).await),
+                None => String::new(),
+            };
             let ended = self.stop_task(app).await;
             self.failure(and_ended(format!("start_timeout: not ready within {timeout}s{why}"), ended)).await;
             return;
@@ -1390,7 +1394,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Some(Ok(())) => self.ready(d).await,
             Some(Err(e)) => {
                 self.next_probe = Instant::now() + self.probe_pause();
-                self.unwell = self.health_command().is_some().then_some(e);
+                self.unwell = Some(e);
             }
         }
     }
