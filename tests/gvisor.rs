@@ -26,6 +26,7 @@
 //! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), with the versions
 //! the installer pins.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -821,4 +822,144 @@ async fn a_sandbox_that_crawls_at_its_limit_is_ended_at_once() {
         (since + ended + began.elapsed()).as_millis()
     );
     sandbox.remove().await;
+}
+
+/// Fills a folder as fast as it can.
+const FILLS: &str = r##"
+import os, sys, time
+mib, at = int(os.environ["MIB"]), os.environ["AT"]
+began = time.time()
+with open(at + "/large", "wb") as f:
+    for n in range(mib):
+        f.write(b"x" * (1 << 20))
+with open("/run/oxarium/build/said", "w") as f:
+    f.write(f"{mib / (time.time() - began):.0f} MiB/s")
+"##;
+
+fn stat(cgroup: &Path) -> BTreeMap<String, u64> {
+    let mut all = BTreeMap::new();
+    for file in ["memory.stat", "memory.events", "memory.current"] {
+        for line in std::fs::read_to_string(cgroup.join(file)).unwrap_or_default().lines() {
+            let mut parts = line.split(' ');
+            let (name, value) = (parts.next().unwrap_or_default(), parts.next());
+            let (name, value) = value.map_or((file, name), |value| (name, value));
+            all.insert(name.to_owned(), value.parse().unwrap_or_default());
+        }
+    }
+    all
+}
+
+/// Where it writes, its limit, how much it writes (MiB), what is kept between `memory.high` and the limit (a part of
+/// it), and how fast the disk may write (MiB/s).
+const CASES: [(&str, u64, u64, Option<u64>, Option<u64>); 14] = [
+    ("workspace", 192, 500, None, None),
+    ("volume", 192, 500, None, None),
+    ("workspace", 192, 500, Some(8), None),
+    ("runc-volume", 192, 500, None, None),
+    ("root", 192, 500, None, None),
+    ("workspace", 192, 500, Some(32), None),
+    ("runc-root", 192, 500, None, None),
+    ("workspace", 768, 1500, None, None),
+    ("volume", 512, 1200, None, None),
+    ("workspace", 192, 500, Some(16), None),
+    ("workspace", 384, 600, None, Some(60)),
+    ("volume", 384, 600, None, Some(60)),
+    ("runc-volume", 384, 600, None, Some(60)),
+    ("workspace", 384, 600, Some(16), Some(60)),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_a_workspace_with_little_memory() {
+    let mut plain = Sandbox::created("fills", &["python3", "-c", FILLS], 192 * MIB, Vec::new()).await;
+    ok(plain.runtime.remove(&plain.id, Duration::from_secs(1)).await, "remove");
+    let dir = plain.dir.path().to_path_buf();
+    let (spec_dir, volume) = (dir.join("spec"), dir.join("volume"));
+    for made in [&spec_dir, &volume] {
+        ok(std::fs::create_dir(made), "a folder");
+        ok(std::fs::set_permissions(made, std::fs::Permissions::from_mode(0o777)), "its mode");
+    }
+    plain.request.user = Some((0, 0));
+    for (source, destination) in [(&spec_dir, "/run/oxarium/build"), (&volume, "/volume")] {
+        plain.request.mounts.push(BindMount {
+            source: source.clone(),
+            destination: destination.into(),
+            read_only: false,
+        });
+    }
+    let mut build = plain.request.clone();
+    let workspace = as_a_build(&mut build, &dir, 4096 * MIB);
+    let disk = ok(
+        Command::new("sh")
+            .args(["-c", "lsblk -ndo MAJ:MIN /dev/$(lsblk -ndo PKNAME $(findmnt -no SOURCE -T $0) | head -1)"])
+            .arg(&dir)
+            .output(),
+        "the disk",
+    );
+    let disk = String::from_utf8_lossy(&disk.stdout).trim().to_owned();
+    println!("fills: the folders lie on {disk}");
+    println!(
+        "fills: where | limit | writes | part | disk | ended | said | s | anon+shmem | file | dirty | writeback | high, max, oom, oom_kill"
+    );
+    let first: usize = std::env::var("FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    for n in 0..CASES.len() * 4 {
+        let (place, limit, size, part, slow) = CASES[(first + n) % CASES.len()];
+        let _ = std::fs::remove_file(spec_dir.join("said"));
+        let _ = std::fs::remove_file(volume.join("large"));
+        let _ = std::fs::remove_dir_all(&workspace);
+        ok(std::fs::create_dir_all(&workspace), "workspace");
+        let mut request = if place == "workspace" { build.clone() } else { plain.request.clone() };
+        if place.starts_with("runc") {
+            request.spec.sandbox = validate::Sandbox::Runc;
+        }
+        let at = match place {
+            "workspace" => "/workspace",
+            "volume" | "runc-volume" => "/volume",
+            _ => "/tmp",
+        };
+        request.spec.env.insert("AT".into(), at.into());
+        request.spec.env.insert("MIB".into(), size.to_string());
+        request.spec.resources.memory_bytes = limit * MIB;
+        ok(plain.runtime.create(&request).await, "create");
+        ok(plain.runtime.start(&plain.id).await, "start");
+        let cgroup = plain.cgroup();
+        if let Some(part) = part {
+            let high = limit * MIB / part * (part - 1);
+            if let Err(e) = std::fs::write(cgroup.join("memory.high"), high.to_string()) {
+                println!("fills: no memory.high: {e}");
+            }
+        }
+        if let Some(rate) = slow
+            && let Err(e) = std::fs::write(cgroup.join("io.max"), format!("{disk} wbps={}", rate * MIB))
+        {
+            println!("fills: no io.max: {e}");
+        }
+        let began = Instant::now();
+        let mut most: BTreeMap<String, u64> = BTreeMap::new();
+        while plain.running().await && began.elapsed() < Duration::from_secs(120) {
+            let mut now = stat(&cgroup);
+            let held = now.get("anon").unwrap_or(&0) + now.get("shmem").unwrap_or(&0);
+            now.insert("held".into(), held);
+            for (name, value) in now {
+                let entry = most.entry(name).or_default();
+                *entry = value.max(*entry);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seconds = began.elapsed().as_secs_f32();
+        let task = ok(plain.runtime.inspect(&plain.id).await, "inspect").and_then(|w| w.task);
+        let ended = match task.map(|task| task.status) {
+            Some(TaskStatus::Stopped { exit_code: 0 }) => "well".to_owned(),
+            Some(TaskStatus::Stopped { exit_code }) => format!("KILLED {exit_code}"),
+            other => format!("{other:?}"),
+        };
+        let said = std::fs::read_to_string(spec_dir.join("said")).unwrap_or_else(|_| "nothing".into());
+        let mib = |name: &str| most.get(name).unwrap_or(&0) / MIB;
+        let events = ["high", "max", "oom", "oom_kill"].map(|name| *most.get(name).unwrap_or(&0));
+        let (held, file, dirty, back) = (mib("held"), mib("file"), mib("file_dirty"), mib("file_writeback"));
+        println!(
+            "fills: {place} | {limit} | {size} | {part:?} | {slow:?} | {ended} | {said} | {seconds:.1} | {held} | {file} | {dirty} | {back} | {events:?}"
+        );
+        ok(plain.runtime.remove(&plain.id, Duration::from_secs(1)).await, "remove");
+    }
 }

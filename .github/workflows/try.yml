@@ -1,0 +1,41 @@
+# How a workspace gets along with little memory.
+name: try
+
+on:
+  push:
+    branches: ["try/workspace-memory"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  memory:
+    name: memory, from case ${{ matrix.first }} on
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { first: [0, 1, 2, 7] }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: containerd and gVisor
+        run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
+      - name: The server
+        run: uname -r; sysctl vm.dirty_ratio vm.dirty_background_ratio; cat /sys/fs/cgroup/cgroup.controllers; df -hT /tmp / | cat; lsblk | cat
+      - name: Fills
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+          FIRST: ${{ matrix.first }}
+        run: cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture --exact measure_a_workspace_with_little_memory
+      - name: The kernel's log
+        if: ${{ !cancelled() }}
+        run: sudo dmesg | grep -i 'oom\|killed process\|out of memory' | tail -n 60
