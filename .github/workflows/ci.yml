@@ -50,6 +50,7 @@ jobs:
         run: >-
           shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh
           dist/selfhost/test-storage-root.sh dist/selfhost/test-own-storage.sh dist/selfhost/test-upgrade.sh
+          dist/selfhost/test-upgrade-asked.sh
           dist/selfhost/test-platform-backup.sh dist/selfhost/test-memory.sh dist/selfhost/test-sign-in.sh
           dev/ci-gvisor-runtime.sh dev/as-the-agent.sh
       - name: The storage's root secret follows backend.env
@@ -58,6 +59,8 @@ jobs:
         run: sudo dist/selfhost/test-own-storage.sh
       - name: What an upgrade leaves behind
         run: sudo dist/selfhost/test-upgrade.sh
+      - name: What root takes from the console, and what it does not
+        run: sudo dist/selfhost/test-upgrade-asked.sh
       - name: The installer waits for a platform backup that is under way
         run: sudo dist/selfhost/test-platform-backup.sh
       - name: How much memory the HTTP router gets
