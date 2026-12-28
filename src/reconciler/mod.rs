@@ -2265,7 +2265,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             self.last_postgres_image.take(),
             desired.postgres.iter().map(|p| p.spec.image.as_str()),
         );
-        let disk = disk_share(&self.settings.disk_path);
+        let disk = crate::metrics::disk(&self.settings.disk_path).used;
         self.prefetch(desired, disk);
         let pulls_idle = !self.pulls.values().any(|p| p.in_flight) && !self.ahead.in_flight();
         if pulls_idle && self.last_gc.is_none_or(|at| now.duration_since(at) >= IMAGE_GC_INTERVAL) {
@@ -2481,13 +2481,6 @@ pub async fn fence<R: RuntimeDriver, N: NetworkDriver>(
         tracing::warn!(error = %e, "network teardown incomplete");
     }
     if left == 0 { Ok(()) } else { Err(format!("{left} containers could not be removed")) }
-}
-
-/// The volume disk's used share (0 when unknown).
-fn disk_share(path: &std::path::Path) -> f64 {
-    let (used, available) = crate::metrics::disk_usage(path);
-    let total = used.saturating_add(available);
-    if total == 0 { 0.0 } else { used as f64 / total as f64 }
 }
 
 /// Prefetched images image GC keeps: all of them under 80 % disk, above it
