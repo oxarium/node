@@ -268,6 +268,19 @@ impl From<How> for journal::How {
     }
 }
 
+impl From<Why> for Word {
+    fn from(why: Why) -> Self {
+        match why {
+            Why::NotFound => Self::NotFound,
+            Why::NotAFile => Self::NotAFile,
+            Why::NotAllowed => Self::NotAllowed,
+            Why::TooLarge => Self::TooLarge,
+            Why::DiskFull => Self::DiskFull,
+            Why::Failed => Self::UnknownEnd,
+        }
+    }
+}
+
 /// Variables with their values. [`Secret`] cannot be written out by itself: this is for the pipe into the sandbox alone,
 /// where everybody may read them.
 mod variables {

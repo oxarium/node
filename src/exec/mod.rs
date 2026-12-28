@@ -154,7 +154,12 @@ fn begin<R: Processes>(
     left: Option<Duration>,
     commands: &mut JoinSet<()>,
 ) -> Result<(), Word> {
-    let What::Run(command) = what else { return Err(Word::NotRunning) };
+    let command = match what {
+        What::Run(command) => command,
+        // An agent before this one may have done it, in a sandbox that is not listed any more.
+        What::Handle(_) if left.is_none() => return Err(Word::UnknownEnd),
+        What::Look(_) | What::Handle(_) => return Err(Word::NotRunning),
+    };
     let Some(left) = left else {
         // One that has run is known here by its note. Only a sandbox that is not listed any more has left none.
         let is_listed = state.instances.iter().any(|instance| instance.id == command.instance_id)

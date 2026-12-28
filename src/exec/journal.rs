@@ -29,6 +29,11 @@ pub enum Word {
     /// Its sandbox ended with it, and that because of these.
     OutOfMemory,
     TooManyProcesses,
+    /// What was wanted with a file, and cannot be done.
+    NotAFile,
+    NotAllowed,
+    TooLarge,
+    DiskFull,
     /// It may have run, and nobody knows how it ended.
     UnknownEnd,
 }
@@ -46,6 +51,10 @@ impl Word {
             Self::ContainerEnded => "container_ended",
             Self::OutOfMemory => "out_of_memory",
             Self::TooManyProcesses => "too_many_processes",
+            Self::NotAFile => "not_a_file",
+            Self::NotAllowed => "not_allowed",
+            Self::TooLarge => "too_large",
+            Self::DiskFull => "disk_full",
             Self::UnknownEnd => "unknown_end",
         }
     }
