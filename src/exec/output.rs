@@ -13,6 +13,7 @@ use nix::errno::Errno;
 use nix::sys::stat::Mode;
 use tokio::io::{AsyncWriteExt, Interest};
 use tokio::net::unix::pipe;
+use tokio::task::coop::consume_budget;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::order::Input;
@@ -234,6 +235,8 @@ impl Pipes {
     /// end. Nothing is lost when it is dropped.
     pub async fn next(&mut self, free: usize, most: usize) -> Option<(usize, Vec<u8>)> {
         loop {
+            // A pipe that is never empty is never waited for, and then nobody else would have a turn.
+            consume_budget().await;
             let [out, err] = &self.ends;
             if out.is_none() && err.is_none() {
                 return None;
@@ -349,6 +352,10 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use tokio::task::yield_now;
 
     use super::*;
 
@@ -456,6 +463,27 @@ mod tests {
         let kept = ok(folder.kept());
         assert_eq!((kept.stdout.len(), kept.stderr.as_slice(), kept.cut), (KEPT, &b"done\n"[..], true));
         // Without a reader `yes` ends by itself.
+    }
+
+    #[tokio::test]
+    async fn a_pipe_that_is_never_empty_leaves_others_their_turn() {
+        let (reads, mut writes) = ok(io::pipe());
+        let mut pipes = Pipes::of([Some(ok(pipe::Receiver::from_owned_fd(reads.into()))), None]);
+        let turns = Arc::new(AtomicU32::new(0));
+        let counts = turns.clone();
+        let others = tokio::spawn(async move {
+            loop {
+                counts.fetch_add(1, Ordering::Relaxed);
+                yield_now().await;
+            }
+        });
+        for _ in 0..10_000 {
+            ok(writes.write_all(b"x"));
+            assert_eq!(pipes.next(0, 1).await, Some((0, b"x".to_vec())));
+        }
+        others.abort();
+        let turns = turns.load(Ordering::Relaxed);
+        assert!(turns >= 50, "{turns}");
     }
 
     #[tokio::test]
