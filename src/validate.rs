@@ -761,6 +761,25 @@ pub fn check_env_key(field: &str, key: &str, of_compose: bool) -> Result<(), Val
     if valid { Ok(()) } else { Err(invalid(format!("{field} key {:?} must {rule}", truncate(key, 64)))) }
 }
 
+/// Checks the plain variables of a container.
+pub fn check_env(env: &BTreeMap<String, String>, of_compose: bool) -> Result<(), ValidationError> {
+    if env.len() > MAX_ENV {
+        return Err(invalid(format!("env has more than {MAX_ENV} entries")));
+    }
+    let mut total = 0usize;
+    for (key, value) in env {
+        check_env_key("env", key, of_compose)?;
+        if value.len() > MAX_ENV_VALUE_BYTES || value.contains('\0') {
+            return Err(invalid(format!("env {key}: value too long or contains NUL")));
+        }
+        total += key.len() + value.len() + 2;
+    }
+    if total > MAX_ENV_TOTAL_BYTES {
+        return Err(invalid("env is larger than 256 KiB in total"));
+    }
+    Ok(())
+}
+
 /// `^[A-Za-z_][A-Za-z0-9_]{0,255}$`
 pub fn valid_env_key(key: &str) -> bool {
     let b = key.as_bytes();
@@ -814,20 +833,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
     let args = validate_argv("args", raw.args)?;
 
     let env = raw.env.unwrap_or_default();
-    if env.len() > MAX_ENV {
-        return Err(invalid(format!("env has more than {MAX_ENV} entries")));
-    }
-    let mut total = 0usize;
-    for (key, value) in &env {
-        check_env_key("env", key, raw.stack.as_ref().is_some_and(RawStack::of_compose))?;
-        if value.len() > MAX_ENV_VALUE_BYTES || value.contains('\0') {
-            return Err(invalid(format!("env {key}: value too long or contains NUL")));
-        }
-        total += key.len() + value.len() + 2;
-    }
-    if total > MAX_ENV_TOTAL_BYTES {
-        return Err(invalid("env is larger than 256 KiB in total"));
-    }
+    check_env(&env, raw.stack.as_ref().is_some_and(RawStack::of_compose))?;
 
     let cpu_millis = u32::try_from(raw.resources.cpu_millis)
         .ok()
