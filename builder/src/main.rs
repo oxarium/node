@@ -510,7 +510,8 @@ impl Build<'_> {
         buildkit::write_private(&secrets.join("docker/config.json"), docker_config.as_bytes())
             .map_err(|e| self.internal("the registry credentials", e))?;
         let daemon_config = state.join("buildkitd.toml");
-        std::fs::write(&daemon_config, buildkit::daemon_config(&dirs, &self.places.http_registries))
+        let memory = spec.resources.memory_bytes;
+        std::fs::write(&daemon_config, buildkit::daemon_config(&dirs, &self.places.http_registries, memory))
             .map_err(|e| self.internal("the BuildKit configuration", e))?;
         self.daemon = Some(
             buildkit::start_daemon(&dirs, &daemon_config, &self.reporter.redactor)
