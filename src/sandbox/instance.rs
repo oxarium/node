@@ -13,13 +13,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::container_id;
 use super::door::{Door, Doors, Ended, News};
 use super::folder::Folder;
+use super::images::Images;
 use super::record::{End, Record, Records};
 use super::spec::SandboxSpec;
 use super::talk::wire::{Broken, Gone};
@@ -61,8 +62,7 @@ pub struct Shared<R, N> {
     pub ctx: Arc<AppContext<R, N>>,
     pub records: Records,
     pub pace: Arc<Pace>,
-    /// Images come for them one after the other. No app waits for that.
-    pub images: Semaphore,
+    pub images: Images,
     pub doors: Arc<Doors>,
 }
 
@@ -573,24 +573,16 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     /// Its image is on the server when this returns. When it is wanted no longer the transfer stops.
     async fn load_image(&mut self, spec: &SandboxSpec, until: Instant) -> Result<(), End> {
-        let shared = self.shared.clone();
+        let (ctx, images, container) = (&self.shared.ctx, &self.shared.images, &self.container.id);
         let auth = spec.image_pull.as_ref();
         let auth = auth.map(|pull| PullAuth { registry: pull.registry.clone(), token: pull.token.clone() });
-        let is_there = || shared.ctx.runtime.image_ready(&spec.image);
-        if !matches!(is_there().await, Ok(true)) {
+        if !matches!(ctx.runtime.image_ready(&spec.image).await, Ok(true)) {
             self.say(InstanceState::Pulling);
         }
         let comes = async {
             loop {
-                let come = match is_there().await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {
-                        let _turn = shared.images.acquire().await;
-                        shared.ctx.puller.fetch(&spec.image, auth.as_ref(), &self.container.id).await
-                    }
-                    Err(e) => Err(e),
-                };
-                match come {
+                let loads = images.load(&ctx.puller, &spec.image, auth.as_ref(), spec.image_max_bytes, container);
+                match loads.await {
                     Err(RuntimeError::Unavailable(why)) => {
                         tracing::warn!(instance = %self.id, error = %why, "the image of a sandbox has to wait");
                         sleep(CONTAINERD_AGAIN).await;

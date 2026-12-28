@@ -4,7 +4,7 @@
 //! [`all`] is what the reconciler has of them, [`instance`] looks after one, [`record`] and [`folder`] are what there is of
 //! it on the server beside its container. [`inside`] is the program that runs in it, and [`talk`] how the agent speaks with
 //! that. [`commands`] are what somebody has run in it, [`files`] what goes in and comes out, and [`door`] is where these find
-//! it.
+//! it. [`images`] is about what they are made of.
 
 pub mod all;
 pub mod commands;
@@ -12,6 +12,7 @@ pub mod door;
 pub mod files;
 pub mod folder;
 pub mod group;
+pub mod images;
 pub mod inside;
 pub mod instance;
 pub mod record;
