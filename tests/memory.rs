@@ -5,6 +5,7 @@
 //!
 //! And all containers have one limit together ("All containers of a server have one limit
 //! together"): the kernel ends an app for it, not a database, and it holds for those that run.
+//! So have the sandboxes among them, with a share of the processors for all of them ("Sandboxes").
 //!
 //! And whoever only looks at files gives their names back, and the agent keeps its own program.
 //!
@@ -21,6 +22,8 @@ use oxarium_node::cgroup::{
     page_cache_bytes, processes, protect_children, set_memory,
 };
 use oxarium_node::identity::WireguardKey;
+use oxarium_node::sandbox::group;
+use oxarium_node::sandbox::spec::Weights;
 use oxarium_node::state::StateDir;
 
 const MIB: u64 = 1 << 20;
@@ -300,6 +303,41 @@ fn an_app_ends_for_the_limit_of_all_containers_together_and_a_database_stays() {
         let _ = one.wait();
     }
     until("they are gone", || [&db, &app].iter().all(|child| processes(child).is_empty()));
+}
+
+#[test]
+#[ignore = "needs root and cgroup v2: CI runs it as root"]
+fn all_sandboxes_have_one_limit_and_one_share_together() {
+    let root = PathBuf::from(format!("/sys/fs/cgroup/oxarium-sandboxes-test-{}", std::process::id()));
+    let (all, one) = (group::dir(&root), group::dir(&root).join("one"));
+    let _tree = Tree { root: root.clone(), children: vec![one.clone(), all.clone()] };
+    ok(std::fs::create_dir(&root), "the cgroup of all containers");
+    let set = |mib: u64| ok(group::set(&root, mib * MIB, Weights { cpu: 10, io: 10 }), "the cgroup of all sandboxes");
+    let limits = || ["memory.high", "memory.max"].map(|file| read_u64(&all.join(file)) / MIB);
+    // Nobody has had a limit in it: the kernel hands none down before it is asked to.
+    set(300);
+    assert_eq!((limits(), read_u64(&all.join("cpu.weight"))), ([332, 364], 10));
+    println!("io.weight: {:?}", std::fs::read_to_string(all.join("io.weight")));
+
+    ok(std::fs::create_dir(&one), "a sandbox's cgroup");
+    let mut runs = start_in(&one, 700, &holds(200));
+    until("it holds its memory", || own(&all) >= Some(200 * MIB));
+    set(100);
+    assert!(limits()[0] >= 232, "{:?}: it is not held back for a limit that came later", limits());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((ooms(&all), own(&all) >= Some(200 * MIB)), ((0, 0), true), "and it goes on");
+    ok(kill_all(&one), "its end");
+    let _ = runs.wait();
+    until("the limit is where it belongs", || {
+        set(100);
+        limits() == [132, 164]
+    });
+
+    // One that has no limit of its own ends at that of all of them.
+    let mut greedy = start_in(&one, 700, "exec tail /dev/zero");
+    let ended = ok(greedy.wait(), "the greedy one");
+    assert!(!ended.success() && ooms(&all).1 >= 1, "{ended}");
+    until("it is gone", || processes(&one).is_empty());
 }
 
 #[test]

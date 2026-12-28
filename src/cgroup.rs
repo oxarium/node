@@ -237,6 +237,15 @@ pub fn write(dir: &Path, file: &str, value: &str) -> std::io::Result<()> {
     std::fs::write(file, value)
 }
 
+/// Lets the cgroups in `dir` have a limit or a share of this kind (`memory`, `cpu`, `io`).
+pub fn hand_down(dir: &Path, controller: &str) -> std::io::Result<()> {
+    let file = dir.join("cgroup.subtree_control");
+    if std::fs::read_to_string(&file)?.split_whitespace().any(|has| has == controller) {
+        return Ok(());
+    }
+    std::fs::write(file, format!("+{controller}"))
+}
+
 /// `memory.low` of `parent` (the agent's `/oxarium`) = exactly the sum of its
 /// children's. cgroup2 is mounted with `memory_recursiveprot`: protection the
 /// parent has beyond that would go to children that were promised nothing, and
