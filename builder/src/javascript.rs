@@ -85,7 +85,7 @@ impl Package {
         first_number(self.version(name)?)
     }
 
-    fn script(&self, name: &str) -> Option<&str> {
+    pub fn script(&self, name: &str) -> Option<&str> {
         self.scripts.get(name).map(String::as_str)
     }
 
@@ -416,6 +416,15 @@ impl Package {
             };
             (!start.command.is_empty() && !start.command.iter().any(development)).then_some(start)
         })
+    }
+
+    /// What a script does that the command names, with the scripts that this one names in their places. `None`: it
+    /// names none.
+    pub fn script_of(&self, command: &str) -> Option<Vec<String>> {
+        names_script(self, command)?;
+        let mut all = Vec::new();
+        flat(self, command, "", 0, &mut all);
+        Some(all)
     }
 
     /// Whether one of these scripts, or one that it names, runs this.

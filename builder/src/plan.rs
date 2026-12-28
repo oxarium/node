@@ -42,7 +42,7 @@ pub struct ServicePlan {
     pub dockerfile_dir: PathBuf,
     pub dockerfile_name: String,
     /// The stage that is the result. `None`: the last one.
-    pub target: Option<&'static str>,
+    pub target: Option<String>,
     /// `--opt build-arg:` values.
     pub args: Vec<(String, String)>,
     /// Out of what the project has and its builds do not see: what the file lists for this one.
@@ -242,7 +242,7 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<Place, Fail> {
         return Ok(Place { root, found_in: None, found });
     }
     let failed = |why: Unclear| {
-        let choice = (!why.apps.is_empty()).then(|| Choice { service: name.clone(), apps: why.apps });
+        let choice = (!why.apps.is_empty()).then(|| Choice { service: name.clone(), apps: why.apps, compose: None });
         Fail { choice, ..Fail::new(Failure::DetectionFailed, format!("service {name}: {}", why.detail)) }
     };
     let below = |path: &str| {
@@ -354,7 +354,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
     let mut dockerfile_dir = templates.join(builder.as_str());
     let mut dockerfile_name = "Dockerfile".to_owned();
     let mut from = None;
-    let mut target = None;
+    let mut target: Option<&str> = None;
     let procfile = |kind: &str| {
         let text = detect::text(checkout, &root, &["Procfile"])?;
         command::of_a_procfile(&text, kind).filter(|_| builder == Builder::Python)
@@ -596,7 +596,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         from,
         dockerfile_dir,
         dockerfile_name,
-        target,
+        target: target.map(str::to_owned),
         args,
         missed,
         unseen,
@@ -646,7 +646,10 @@ mod tests {
         };
         let next = r#"{"dependencies": {"next": "16"}, "devDependencies": {"prisma": "7"}, "scripts": {"build": "prisma migrate deploy && next build"}}"#;
         let found = plan(None, next);
-        assert_eq!((found.target, arg(&found, "BUILD")), (Some("next-release"), Some("prisma generate && next build")));
+        assert_eq!(
+            (found.target.as_deref(), arg(&found, "BUILD")),
+            (Some("next-release"), Some("prisma generate && next build"))
+        );
         assert_eq!(
             (found.needs.release.as_deref(), found.needs.database.is_some()),
             (Some("prisma migrate deploy"), true)
@@ -654,7 +657,7 @@ mod tests {
         assert_eq!(arg(&found, "STAND_INS"), Some("DATABASE_URL"));
         // The file has the word, and its command runs in the same image.
         let told = plan(Some("[release]\ncommand = \"npx prisma db push\"\n"), next);
-        assert_eq!((told.target, told.needs.release), (Some("next-release"), None));
+        assert_eq!((told.target.as_deref(), told.needs.release), (Some("next-release"), None));
 
         let node = r#"{"devDependencies": {"prisma": "7"}, "scripts": {"postinstall": "prisma generate", "start": "prisma migrate deploy && node a.js"}}"#;
         let found = plan(None, node);
@@ -691,7 +694,7 @@ mod tests {
         let next = r#"{"dependencies": {"next": "16"}, "devDependencies": {"prisma": "7"}, "scripts": {"build": "next build"}}"#;
         let files = [("package.json", next), ("prisma/schema.prisma", prisma), ("prisma.config.ts", config)];
         let found = plan(None, &files);
-        assert_eq!((found.target, found.needs.release.as_deref()), (Some("next-release"), None));
+        assert_eq!((found.target.as_deref(), found.needs.release.as_deref()), (Some("next-release"), None));
         assert_eq!((arg(&found, "BEFORE"), arg(&found, "PACKAGES")), (Some("prisma db push"), Some("all")));
         assert_eq!((arg(&found, "STAND_INS"), arg(&found, "ROOM")), (Some("DATABASE_URL=file:/tmp/app.db"), None));
         assert_eq!(found.start.as_deref(), Some("prisma db push && node server.js"));
@@ -700,7 +703,10 @@ mod tests {
             plan(toml, &[("package.json", next), ("lib/db.ts", "import 'node:sqlite'\nopen('store/shop.db')")])
         };
         let found = named(None);
-        assert_eq!((found.target, arg(&found, "KEPT"), arg(&found, "BEFORE")), (Some("next"), Some("store/"), None));
+        assert_eq!(
+            (found.target.as_deref(), arg(&found, "KEPT"), arg(&found, "BEFORE")),
+            (Some("next"), Some("store/"), None)
+        );
         assert!(arg(&found, "ROOM").is_some_and(|room| room.contains("ln -s")));
         // Whoever has set a disk where the file is needs no link there.
         let set = named(Some("[services.web]\ndisks = { store = \"/app/store\" }\n"));
@@ -968,7 +974,7 @@ mod tests {
         assert_eq!(web.repository, "registry.example.com/p4k9x2m7qa/web");
         assert_eq!(web.context, tmp.path().canonicalize().unwrap().join("apps/web"));
         assert_eq!(web.dockerfile_dir, Path::new(TEMPLATES).join("javascript"));
-        assert_eq!((web.framework, web.target), (Some("Hono"), Some("server")));
+        assert_eq!((web.framework, web.target.as_deref()), (Some("Hono"), Some("server")));
         assert_eq!(web.start.as_deref(), Some("node src/index.js"));
         let args: Vec<(&str, &str)> = web.args.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
         let mark = ("BUILD_ENV_MARK", "0123456789abcdef");
@@ -1081,19 +1087,22 @@ port = 9000
 
         let p = one(&[("package.json", next)], web);
         assert_eq!((p.builder, p.start.as_deref(), arg(&p, "START")), (Builder::Nextjs, Some("node server.js"), None));
-        assert_eq!((p.target, arg(&p, "BUILD")), (Some("next"), None));
+        assert_eq!((p.target.as_deref(), arg(&p, "BUILD")), (Some("next"), None));
         let p = one(&[("package.json", vite)], &format!("{web}output = \"build\"\n"));
         assert_eq!((p.builder, p.start.as_deref(), arg(&p, "OUTPUT")), (Builder::Vite, None, Some("build")));
-        assert_eq!((p.target, arg(&p, "SPA"), arg(&p, "BUILD")), (Some("files"), Some("1"), Some("vite build")));
+        assert_eq!(
+            (p.target.as_deref(), arg(&p, "SPA"), arg(&p, "BUILD")),
+            (Some("files"), Some("1"), Some("vite build"))
+        );
         assert!(arg(&p, "STATIC_BASE").is_some());
         // Bun installs, and what starts it says what runs it.
         let p = one(&[("package.json", NODE), ("bun.lock", "")], web);
-        assert_eq!((p.builder, p.target, arg(&p, "MANAGER")), (Builder::Node, Some("server"), Some("bun")));
+        assert_eq!((p.builder, p.target.as_deref(), arg(&p, "MANAGER")), (Builder::Node, Some("server"), Some("bun")));
         let p = one(&[("package.json", NODE), ("bun.lock", "")], &format!("{web}start = \"bun src/index.js\"\n"));
-        assert_eq!((p.builder, p.target), (Builder::Bun, Some("bun-server")));
+        assert_eq!((p.builder, p.target.as_deref()), (Builder::Bun, Some("bun-server")));
         let p = one(&[("package.json", NODE)], &format!("{web}builder = \"bun\"\n"));
         assert_eq!(
-            (p.builder, p.target, p.start.as_deref()),
+            (p.builder, p.target.as_deref(), p.start.as_deref()),
             (Builder::Bun, Some("bun-server"), Some("node src/index.js"))
         );
         let p = one(&[("Cargo.toml", "")], &format!("{web}start = \"server --serve\"\n"));
