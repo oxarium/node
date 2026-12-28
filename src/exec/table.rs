@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use data_encoding::BASE64;
-use serde_json::{Value, json};
-use tokio::sync::Notify;
+use serde_json::json;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout};
 
 use super::journal::{End, How, Word};
@@ -17,10 +17,12 @@ use super::output::{Folder, KEPT};
 use crate::protocol::types::{OperationReport, OperationState};
 use crate::validate::DesiredState;
 
-/// As many commands run in one instance, and
+/// As many commands run in one instance,
 const MAX_PER_INSTANCE: usize = 8;
-/// as many on the server.
+/// as many in all services of the server,
 const MAX_OPEN: usize = 32;
+/// and as many in its sandboxes. The program in each does the work there, and here is what connects them with their clients.
+const MAX_IN_SANDBOXES: usize = 256;
 /// So much of what they wrote is in one report: as much as a single one may have written.
 const ROOM: usize = 2 * KEPT;
 /// An older desired state may still list one that this agent has told the end of.
@@ -34,13 +36,38 @@ pub struct Fresh {
     pub orders: Vec<Order>,
 }
 
+/// What has become of an order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    /// `disk_full`: its sandbox had no room left then.
+    Ended { end: End, disk_full: bool },
+    /// The command runs, and goes on without anybody.
+    Started,
+    /// How the command stands that was asked for. Without `how` it runs.
+    Seen { how: Option<How>, cut: bool, disk_full: bool },
+}
+
+impl From<End> for Over {
+    fn from(end: End) -> Self {
+        Self::Ended { end, disk_full: false }
+    }
+}
+
+impl From<Word> for Over {
+    fn from(word: Word) -> Self {
+        End { how: How::Failed(word), cut: false }.into()
+    }
+}
+
 struct Entry {
     instance_id: String,
+    /// The program in a sandbox starts it. That is no work for the server.
+    in_sandbox: bool,
     /// In the newest desired state.
     listed: bool,
     /// It counts until its process is gone.
     open: bool,
-    ended: Option<(End, Instant)>,
+    over: Option<(Over, Instant)>,
     /// What it wrote lies in its folder until the control plane has it.
     output: bool,
     /// The control plane has its end.
@@ -58,11 +85,19 @@ pub struct Table {
     state: Mutex<State>,
     came: Notify,
     changed: Notify,
+    /// Each time that the control plane lists something else, or has taken a report.
+    moves: watch::Sender<()>,
 }
 
 impl Table {
     pub fn new(run_dir: &Path) -> Self {
-        Self { run_dir: run_dir.to_owned(), state: Mutex::default(), came: Notify::new(), changed: Notify::new() }
+        Self {
+            run_dir: run_dir.to_owned(),
+            state: Mutex::default(),
+            came: Notify::new(),
+            changed: Notify::new(),
+            moves: watch::Sender::default(),
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -104,34 +139,44 @@ impl Table {
         for (id, entry) in &mut state.entries {
             entry.listed = orders.iter().any(|order| order.id == *id);
         }
-        orders.into_iter().filter(|order| !state.entries.contains_key(&order.id)).collect()
+        let unseen = orders.into_iter().filter(|order| !state.entries.contains_key(&order.id)).collect();
+        drop(state);
+        self.moves.send_replace(());
+        unseen
     }
 
     /// Gives a new command a place. `false`: there is none.
-    pub fn admit(&self, id: &str, instance_id: &str) -> bool {
+    pub fn admit(&self, id: &str, instance_id: &str, in_sandbox: bool) -> bool {
         let mut state = self.state();
         let open = state.entries.values().filter(|entry| entry.open);
-        let (all, own) =
-            open.fold((0, 0), |(all, own), entry| (all + 1, own + usize::from(entry.instance_id == instance_id)));
-        let free = all < MAX_OPEN && own < MAX_PER_INSTANCE;
+        let (all, own) = open.fold((0, 0), |(all, own), entry| {
+            (all + usize::from(entry.in_sandbox == in_sandbox), own + usize::from(entry.instance_id == instance_id))
+        });
+        let free = own < MAX_PER_INSTANCE && all < if in_sandbox { MAX_IN_SANDBOXES } else { MAX_OPEN };
         if free {
-            state.entries.insert(id.to_owned(), Entry { listed: true, open: true, ..Entry::new(instance_id) });
+            let entry = Entry { in_sandbox, listed: true, open: true, ..Entry::new(instance_id) };
+            state.entries.insert(id.to_owned(), entry);
         }
         free
     }
 
+    /// An order that needs no place: a question, or a command that may run in its sandbox already.
+    pub fn enter(&self, id: &str) {
+        self.state().entries.insert(id.to_owned(), Entry { in_sandbox: true, listed: true, ..Entry::new("") });
+    }
+
     /// A new command that does not run.
     pub fn refuse(&self, id: &str, word: Word) {
-        let ended = Some((End { how: How::Failed(word), cut: false }, Instant::now()));
-        self.state().entries.insert(id.to_owned(), Entry { listed: true, ended, ..Entry::new("") });
+        let over = Some((word.into(), Instant::now()));
+        self.state().entries.insert(id.to_owned(), Entry { listed: true, over, ..Entry::new("") });
         self.tell();
     }
 
     /// One that the agent before this one knew.
     pub fn adopt(&self, id: &str, instance_id: &str, end: Option<End>) {
-        let ended = end.map(|end| (end, Instant::now()));
+        let over = end.map(|end| (end.into(), Instant::now()));
         let output = end.is_some() && self.folder(id).exists();
-        let entry = Entry { open: end.is_none(), ended, output, ..Entry::new(instance_id) };
+        let entry = Entry { open: end.is_none(), over, output, ..Entry::new(instance_id) };
         self.state().entries.insert(id.to_owned(), entry);
     }
 
@@ -142,14 +187,31 @@ impl Table {
 
     /// Whether its end is known here.
     pub fn has_ended(&self, id: &str) -> bool {
-        self.state().entries.get(id).is_some_and(|entry| entry.ended.is_some())
+        self.state().entries.get(id).is_some_and(|entry| entry.over.is_some())
+    }
+
+    /// Returns when the control plane does not want it any more.
+    pub async fn unlisted(&self, id: &str) {
+        self.once(id, |entry| !entry.listed).await;
+    }
+
+    /// Returns when the control plane has its end.
+    pub async fn taken(&self, id: &str) {
+        self.once(id, |entry| entry.told).await;
+    }
+
+    async fn once(&self, id: &str, is: impl Fn(&Entry) -> bool) {
+        let mut moves = self.moves.subscribe();
+        while self.state().entries.get(id).is_some_and(|entry| !is(entry)) {
+            let _ = moves.changed().await;
+        }
     }
 
     /// How it ended. Only the first time counts.
-    pub fn end(&self, id: &str, end: End) {
+    pub fn end(&self, id: &str, over: impl Into<Over>) {
         let output = self.folder(id).exists();
-        if let Some(entry) = self.state().entries.get_mut(id).filter(|entry| entry.ended.is_none()) {
-            entry.ended = Some((end, Instant::now()));
+        if let Some(entry) = self.state().entries.get_mut(id).filter(|entry| entry.over.is_none()) {
+            entry.over = Some((over.into(), Instant::now()));
             entry.output = output;
         }
         self.tell();
@@ -181,7 +243,7 @@ impl Table {
     /// Those whose end was told a while ago. They are not known any more.
     pub fn forget_old(&self) -> Vec<String> {
         let mut state = self.state();
-        let old = |entry: &Entry| entry.ended.is_some_and(|(_, at)| at.elapsed() >= REMEMBERED);
+        let old = |entry: &Entry| entry.over.is_some_and(|(_, at)| at.elapsed() >= REMEMBERED);
         let done = |entry: &Entry| entry.told && !entry.listed && !entry.open && old(entry);
         let ids: Vec<String> = state.entries.iter().filter(|(_, e)| done(e)).map(|(id, _)| id.clone()).collect();
         state.entries.retain(|_, entry| !done(entry));
@@ -203,22 +265,22 @@ impl Table {
             if entry.told && !entry.listed {
                 continue;
             }
-            reports.push(match entry.ended {
-                Some((end, _)) if entry.output => {
-                    with_output.push((reports.len(), end));
+            reports.push(match entry.over {
+                Some((over, _)) if entry.output => {
+                    with_output.push((reports.len(), over));
                     running(id)
                 }
-                Some((end, _)) => ended(id, end, None),
+                Some((over, _)) => report(id, over, None),
                 None => running(id),
             });
         }
         let mut room = ROOM;
-        for (at, end) in with_output {
+        for (at, over) in with_output {
             let id = reports[at].id.clone();
             let folder = self.folder(&id);
             if let Some(left) = room.checked_sub(folder.size()) {
                 room = left;
-                reports[at] = ended(&id, end, Some(&folder));
+                reports[at] = report(&id, over, Some(&folder));
             }
         }
         reports
@@ -229,7 +291,7 @@ impl Table {
         let mut taken = Vec::new();
         let mut state = self.state();
         for report in reports.iter().filter(|report| report.state != OperationState::Running) {
-            let Some(entry) = state.entries.get_mut(&report.id).filter(|entry| entry.ended.is_some()) else { continue };
+            let Some(entry) = state.entries.get_mut(&report.id).filter(|entry| entry.over.is_some()) else { continue };
             entry.told = true;
             if std::mem::take(&mut entry.output) {
                 taken.push(self.folder(&report.id));
@@ -237,6 +299,7 @@ impl Table {
         }
         let more = state.entries.values().any(|entry| entry.output);
         drop(state);
+        self.moves.send_replace(());
         for folder in taken {
             if let Err(e) = folder.remove() {
                 tracing::warn!(error = %e, "cannot remove what a command wrote");
@@ -264,35 +327,48 @@ impl Drop for Open<'_> {
 impl Entry {
     fn new(instance_id: &str) -> Self {
         let instance_id = instance_id.to_owned();
-        Self { instance_id, listed: false, open: false, ended: None, output: false, told: false }
+        Self { instance_id, in_sandbox: false, listed: false, open: false, over: None, output: false, told: false }
     }
 }
 
-fn ended(id: &str, end: End, folder: Option<&Folder>) -> OperationReport {
-    let (state, message) = match end.how {
-        How::ExitCode(_) => (OperationState::Succeeded, None),
-        How::Failed(word) => (OperationState::Failed, Some(word.as_str().to_owned())),
+/// What the control plane hears of an order that is over. `folder`: what its command has written.
+fn report(id: &str, over: Over, folder: Option<&Folder>) -> OperationReport {
+    let (how, cut, disk_full) = match over {
+        Over::Ended { end, disk_full } => (Some(end.how), end.cut, disk_full),
+        Over::Started => (None, false, false),
+        Over::Seen { how, cut, disk_full } => (how, cut, disk_full),
     };
-    let exit_code = match end.how {
-        How::ExitCode(code) => json!(code),
-        How::Failed(_) => Value::Null,
+    let (exit_code, problem) = (how.and_then(How::exit_code), how.and_then(How::problem));
+    let kept = folder.and_then(|folder| folder.kept().ok());
+    let mut result = match over {
+        Over::Started => json!({ "started": true }),
+        Over::Seen { .. } => json!({ "running": how.is_none(), "exit_code": exit_code, "problem": problem }),
+        Over::Ended { .. } if kept.is_none() && problem.is_some() => json!({}),
+        Over::Ended { .. } => json!({ "exit_code": exit_code }),
     };
-    let result = match (folder.map(Folder::kept), end.how) {
-        (Some(Ok(kept)), _) => json!({
-            "exit_code": exit_code,
-            "stdout": BASE64.encode(&kept.stdout),
-            "stderr": BASE64.encode(&kept.stderr),
-            "truncated": kept.cut || end.cut,
-        }),
-        // Without the streams the control plane says itself that they are not whole.
-        (_, How::ExitCode(_)) => json!({ "exit_code": exit_code }),
-        (_, How::Failed(_)) => json!({}),
-    };
-    OperationReport { id: id.to_owned(), state, message, result }
+    // Without the streams the control plane says itself that they are not whole.
+    if let Some(kept) = kept {
+        result["stdout"] = json!(BASE64.encode(&kept.stdout));
+        result["stderr"] = json!(BASE64.encode(&kept.stderr));
+        result["truncated"] = json!(kept.cut || cut);
+    }
+    if disk_full {
+        result["disk_full"] = json!(true);
+    }
+    // A question that was answered has succeeded, whatever the answer is.
+    let failed = problem.filter(|_| matches!(over, Over::Ended { .. }));
+    OperationReport {
+        id: id.to_owned(),
+        state: if failed.is_some() { OperationState::Failed } else { OperationState::Succeeded },
+        message: failed.map(|word| word.as_str().to_owned()),
+        result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     fn ok<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
@@ -319,7 +395,7 @@ mod tests {
 
     /// A command that has written `text`.
     fn with_output(table: &Table, id: &str, text: &str) {
-        assert!(table.admit(id, "app"));
+        assert!(table.admit(id, "app", false));
         let folder = table.folder(id);
         ok(folder.make(false, true));
         ok(std::fs::write(folder.stdout().with_extension("newer"), text));
@@ -367,7 +443,7 @@ mod tests {
         let dir = ok(tempfile::tempdir());
         let table = Table::new(dir.path());
         assert!(table.unseen(vec![order("a"), order("b")]).len() == 2);
-        assert!(table.admit("a", "app") && table.admit("b", "app"));
+        assert!(table.admit("a", "app", false) && table.admit("b", "app", false));
         assert!(table.unseen(vec![order("a")]).is_empty());
         assert!(table.listed("a") && !table.listed("b"));
         // What is not listed any more is told all the same, until the control plane has its end.
@@ -387,18 +463,81 @@ mod tests {
     fn there_are_so_many_places() {
         let dir = ok(tempfile::tempdir());
         let table = Table::new(dir.path());
-        for i in 0..MAX_OPEN {
-            assert!(table.admit(&format!("{i}"), &format!("app {}", i / MAX_PER_INSTANCE)));
+        // Those in sandboxes take none from the others.
+        for i in 0..MAX_IN_SANDBOXES - 1 {
+            assert!(table.admit(&format!("s{i}"), &format!("sandbox {}", i / MAX_PER_INSTANCE), true));
         }
-        assert!(!table.admit("more", "another app"));
+        assert!(!table.admit("more", "sandbox 0", true), "8 of one sandbox");
+        table.enter("a question");
+        assert!(table.admit("the last", "another sandbox", true));
+        assert!(!table.admit("more", "a third one", true));
+        for i in 0..MAX_OPEN {
+            assert!(table.admit(&format!("{i}"), &format!("app {}", i / MAX_PER_INSTANCE), false));
+        }
+        assert!(!table.admit("more", "another app", false));
         // The place is free when the process is gone, not when its end is told.
         table.end("0", End { how: How::Failed(Word::TimedOut), cut: false });
-        assert!(!table.admit("more", "another app"));
+        assert!(!table.admit("more", "another app", false));
         table.close("0");
         table.close("8");
-        assert!(table.admit("a", "app 0"));
-        assert!(!table.admit("b", "app 0"), "8 of one instance");
-        assert!(table.admit("c", "app 1"));
+        assert!(table.admit("a", "app 0", false));
+        assert!(!table.admit("b", "app 0", false), "8 of one instance");
+        assert!(table.admit("c", "app 1", false));
+    }
+
+    #[test]
+    fn what_is_told_of_the_commands_in_a_sandbox() {
+        let dir = ok(tempfile::tempdir());
+        let table = Table::new(dir.path());
+        let cases = [
+            ("a", Over::Started, None),
+            ("b", Over::Ended { end: exit(1), disk_full: true }, Some(["out", "err"])),
+            ("c", Word::OutOfMemory.into(), None),
+            ("d", Over::Seen { how: None, cut: true, disk_full: false }, Some(["so far", ""])),
+            ("e", Over::Seen { how: Some(How::Failed(Word::TimedOut)), cut: false, disk_full: true }, None),
+        ];
+        for (id, over, output) in cases {
+            table.enter(id);
+            if let Some(streams) = output {
+                ok(table.folder(id).put(streams.map(str::as_bytes)));
+            }
+            table.end(id, over);
+        }
+        let text = |text: &str| BASE64.encode(text.as_bytes());
+        let ended = json!({ "exit_code": 1, "stdout": text("out"), "stderr": text("err"), "truncated": false, "disk_full": true });
+        let runs = json!({ "running": true, "exit_code": null, "problem": null, "stdout": text("so far"), "stderr": "",
+                           "truncated": true });
+        let seen = json!({ "running": false, "exit_code": null, "problem": "timed_out", "disk_full": true });
+        let expected = [
+            ("a", "succeeded", None, json!({ "started": true })),
+            ("b", "succeeded", None, ended),
+            ("c", "failed", Some("out_of_memory".to_owned()), json!({})),
+            ("d", "succeeded", None, runs),
+            ("e", "succeeded", None, seen),
+        ];
+        assert_eq!(told(&table), expected.map(|(id, state, word, result)| (id.to_owned(), state, word, result)));
+    }
+
+    #[tokio::test]
+    async fn whoever_looks_after_a_command_hears_what_the_control_plane_does() {
+        let dir = ok(tempfile::tempdir());
+        let table = Table::new(dir.path());
+        assert!(table.admit("a", "sandbox", true));
+        let soon = Duration::from_secs(20);
+        let (mut taken, mut unlisted) = (Box::pin(table.taken("a")), Box::pin(table.unlisted("a")));
+        assert!(is_quiet(&mut taken).await && is_quiet(&mut unlisted).await);
+        table.accepted(&table.reports());
+        assert!(is_quiet(&mut taken).await, "it has only heard that it runs");
+        table.end("a", exit(0));
+        table.accepted(&table.reports());
+        assert!(timeout(soon, taken).await.is_ok() && is_quiet(&mut unlisted).await);
+        assert_eq!(table.unseen(vec![order("b")]).len(), 1);
+        assert!(timeout(soon, unlisted).await.is_ok());
+        assert!(timeout(soon, table.taken("never there")).await.is_ok());
+    }
+
+    async fn is_quiet(of: &mut (impl Future<Output = ()> + Unpin)) -> bool {
+        timeout(Duration::from_millis(20), of).await.is_err()
     }
 
     #[test]
@@ -420,7 +559,7 @@ mod tests {
     async fn a_command_is_known_for_a_while_after_its_end_was_told() {
         let dir = ok(tempfile::tempdir());
         let table = Table::new(dir.path());
-        assert!(table.admit("a", "app"));
+        assert!(table.admit("a", "app", false));
         table.end("a", exit(0));
         table.close("a");
         tokio::time::advance(REMEMBERED).await;

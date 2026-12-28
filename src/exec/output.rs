@@ -76,6 +76,16 @@ impl Folder {
         Ok(())
     }
 
+    /// Anew, with what a command has written elsewhere, at most [`KEPT`] of each stream.
+    pub fn put(&self, streams: [&[u8]; 2]) -> io::Result<()> {
+        self.remove()?;
+        DirBuilder::new().recursive(true).mode(0o700).create(&self.0)?;
+        for (pipe, bytes) in [self.stdout(), self.stderr()].into_iter().zip(streams) {
+            Tail::open(pipe)?.add(bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn exists(&self) -> bool {
         self.0.is_dir()
     }

@@ -127,7 +127,7 @@ fn take<R: Processes>(ctx: &Arc<Context<R>>, Fresh { state, orders }: Fresh, com
             }
             (Some(until), Ok(What::Run(command))) => match runs_commands(&state, &command.instance_id) {
                 Err(word) => word,
-                Ok(()) if ctx.table.admit(&id, &command.instance_id) => {
+                Ok(()) if ctx.table.admit(&id, &command.instance_id, false) => {
                     commands.spawn(run::run(ctx.clone(), id, command, until));
                     continue;
                 }
