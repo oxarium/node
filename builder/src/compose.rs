@@ -14,8 +14,10 @@ use serde_json::Value;
 
 use crate::alone::{self, Made, Subject, joined, or_top};
 use crate::artifact::SourceFiles;
+use crate::by_hand::{self, Place};
 use crate::choice::{Listed, Offer};
 use crate::detect::Builder;
+use crate::entry::Entry;
 use crate::needs::Needs;
 use crate::paths::{self, Checkout};
 use crate::plan::ServicePlan;
@@ -229,6 +231,7 @@ impl App {
         }
         let args = self.args();
         let none = Vec::new();
+        let mut entries: BTreeMap<&str, Entry> = BTreeMap::new();
         for wanted in &self.wants.built {
             let same = |other: &&Wanted| {
                 other.service != wanted.service
@@ -244,6 +247,7 @@ impl App {
                 is_one_of_several: others.any(|other| other.has_ports || !wanted.has_ports),
             };
             let made = alone::decide(&subject, &mut |path| gathered.fits(path));
+            entries.insert(&wanted.service, Entry::of(&subject, &made));
             self.made.insert(wanted.service.clone(), made);
         }
         let is_left_out = |mount: &&Mounted| {
@@ -258,6 +262,29 @@ impl App {
         }
         let says = self.made.iter().map(|(service, made)| (service.clone(), made.says.clone()));
         self.repository.builds = says.collect();
+
+        let runs = |service: &&oxa_compose::Listed| {
+            service.started && self.made.get(&service.name).is_none_or(|made| !made.says.not_started)
+        };
+        let place = |service: &'_ oxa_compose::Listed| {
+            let wanted = self.wants.built.iter().find(|wanted| wanted.service == service.name);
+            let as_built = self.made.get(&service.name).is_some_and(|made| made.says.as_built);
+            let as_named = || Entry { does: service.starts.join(" "), ..Entry::default() };
+            Place {
+                service: service.name.clone(),
+                names: service.names.clone(),
+                entry: entries.remove(service.name.as_str()).unwrap_or_else(as_named),
+                instead: if as_built { service.starts.clone() } else { Vec::new() },
+                context: wanted.map(|wanted| wanted.context.clone()),
+                keeps: service.keeps,
+            }
+        };
+        let places: Vec<Place> = self.wants.services.iter().filter(runs).map(place).collect();
+        let mut folders = vec![folder_of(&self.repository.file)];
+        folders.extend(self.wants.built.iter().map(|wanted| wanted.context.as_str()));
+        let example = self.repository.example.as_ref().and_then(|path| self.repository.files.get(path));
+        let sets = [self.repository.compose.as_str(), example.map_or("", |file| &file.text)].join("\n");
+        self.repository.release = by_hand::find(checkout, &folders, &places, &self.repository.file, &sets);
     }
 
     /// The values for the `ARG`s of each Dockerfile, as far as they are known before somebody has read it.
@@ -297,10 +324,10 @@ impl App {
     /// For somebody who tries this: what is known of its services.
     pub fn to_json(&self) -> Value {
         let (offer, files) = (self.offer(false), self.repository.files.keys().collect::<Vec<_>>());
-        let Repository { builds, example, unfit, .. } = &self.repository;
+        let Repository { builds, example, unfit, release, .. } = &self.repository;
         serde_json::json!({
             "compose": offer, "builds": builds, "example": example, "files": files, "unfit": unfit,
-            "refused": self.refused, "notes": self.notes,
+            "refused": self.refused, "notes": self.notes, "release": release,
         })
     }
 

@@ -319,7 +319,7 @@ fn makes_something(command: Option<&[String]>) -> bool {
 }
 
 /// The files in a folder that people write, by the paths in it.
-fn files(checkout: &Checkout, at: &std::path::Path) -> Vec<String> {
+pub fn files(checkout: &Checkout, at: &std::path::Path) -> Vec<String> {
     let (mut all, mut level) = (Vec::new(), vec![String::new()]);
     for _ in 0..MAX_DEPTH {
         let mut next = Vec::new();
@@ -351,7 +351,7 @@ pub fn joined(folder: &str, name: &str) -> String {
 }
 
 /// The way to `path` from a folder that it lies in, or that it is.
-fn below<'p>(path: &'p str, folder: &str) -> Option<&'p str> {
+pub fn below<'p>(path: &'p str, folder: &str) -> Option<&'p str> {
     if folder.is_empty() {
         return Some(path);
     }
