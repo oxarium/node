@@ -7,12 +7,15 @@
 //! - one that takes more memory than it may have is held back while there is no agent, and ends with one, which says why;
 //! - it reaches the internet and nothing that is near it, and only who may reaches it;
 //! - what the control plane has for it runs in it, with and without somebody in front of it, and hears how it has ended;
-//! - files go into it and come out of it, the largest one as well as many small ones.
+//! - files go into it and come out of it, the largest one as well as many small ones;
+//! - five that do the worst they can end nobody else, and nobody waits long because of them.
 //!
 //! Needs what `containers.rs` needs, and a kernel that forwards to everybody; ignored by default. CI runs it as root
 //! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), one test after the other. What has to happen inside of a sandbox
 //! the tests ask for themselves, in the place of an agent that has gone.
 
+#[path = "sandboxes_gvisor/beside.rs"]
+mod beside;
 mod common;
 #[allow(dead_code)]
 #[path = "common/node.rs"]
