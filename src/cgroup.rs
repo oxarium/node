@@ -221,11 +221,24 @@ pub fn protect_children(parent: &Path) {
 }
 
 /// The memory that all containers together leave to the server itself: the console and its Postgres, the agent,
-/// containerd, the system and its kernel (fleet-protocol.md "All containers of a server have one limit together").
-/// Measured with two apps that take all there is: the console and SSH still answer within a second with 320 MiB on a
-/// server with 1 GB, and with 384 on one with 2 and one with 4. This is that and a little more.
+/// containerd, the system and its kernel (fleet-protocol.md "All containers of a server have one limit together"). At
+/// least so much, and one part of so many of what the server has beside that, up to a most.
+///
+/// This line is the only place that says it: the console and the installer hear from the agent what is left. Measured
+/// with two apps that take all there is: the console and SSH still answer within a second with 320 MiB on a server with
+/// 1 GB, and with 384 on one with 2 and one with 4. This is that and a little more.
+const SERVER_RESERVE: Reserve = Reserve { least: 320 << 20, one_of: 16, most: 1 << 30 };
+
+struct Reserve {
+    least: u64,
+    one_of: u64,
+    most: u64,
+}
+
+/// What a server with `total` bytes of memory keeps of it for itself ([`SERVER_RESERVE`]).
 pub fn server_reserve(total: u64) -> u64 {
-    ((320 << 20) + total / 16).min(1 << 30)
+    let Reserve { least, one_of, most } = SERVER_RESERVE;
+    (least + total / one_of).min(most)
 }
 
 /// What all containers together may hold on a server with `total` bytes of memory: that less `reserve`. `None` is
@@ -516,14 +529,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_a_server_keeps_for_itself_grows_with_it_up_to_a_gibibyte() {
-        let reserve = |mib: u64| server_reserve(mib << 20) >> 20;
-        assert_eq!([968, 1_974, 3_914, 7_940, 64_000].map(reserve), [380, 443, 564, 816, 1_024]);
-        let may_hold = |reserve: Option<u64>| all_may_hold(968 << 20, reserve).map(|most| most >> 20);
-        assert_eq!(
-            [None, Some(0), Some(256 << 20), Some(900 << 20)].map(may_hold),
-            [Some(587), None, Some(712), Some(484)]
-        );
+    fn a_server_keeps_no_less_the_larger_it_is_and_its_containers_get_half_of_it_at_least() {
+        let sizes = [968, 1_974, 3_914, 7_940, 64_000].map(|mib: u64| mib << 20);
+        let kept = sizes.map(server_reserve);
+        assert!(kept.is_sorted() && kept.iter().all(|keeps| (256 << 20..=1 << 30).contains(keeps)), "{kept:?}");
+        for (total, keeps) in sizes.into_iter().zip(kept) {
+            assert_eq!(all_may_hold(total, None), Some(total - keeps));
+        }
+        let small = server_reserve(400 << 20);
+        assert!(small > 200 << 20 && all_may_hold(400 << 20, None) == Some(200 << 20), "{small}");
+        // What the settings say instead.
+        let may_hold = |reserve: u64| all_may_hold(968 << 20, Some(reserve << 20)).map(|most| most >> 20);
+        assert_eq!([0, 256, 900].map(may_hold), [None, Some(712), Some(484)]);
     }
 
     #[test]
