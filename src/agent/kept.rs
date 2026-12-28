@@ -25,7 +25,7 @@ const MAX_BYTES: u64 = 2 * MAX_STATE as u64;
 /// Before a sealed content. No base64 begins like this.
 const SEALED: &str = "sealed:";
 /// How the kinds of the operations begin that are not kept.
-const NOT_KEPT: [&str; 2] = ["disks.", crate::exec::order::KIND];
+const NOT_KEPT: [&str; 3] = ["disks.", "sandbox.", crate::exec::order::KIND];
 /// What an instance has that holds something to seal.
 const SEALED_IN: [&str; 2] = ["\"files\"", "\"clone_url\""];
 /// Of a build. They are text, while a file comes as base64.
@@ -282,7 +282,8 @@ mod tests {
         let other = json!({ "id": "1", "kind": "image.prune", "params": { "keep": ["disks.backup"] } });
         let backup = json!({ "id": "2", "kind": "disks.backup", "params": { "encryption_key": "hunter2" } });
         let command = json!({ "id": "3", "kind": "instance.exec", "params": { "stdin": "aHVudGVyMg==", "env": { "WORD": "hunter2" } } });
-        let state = json!({ "generation": 7, "instances": [], "operations": [other, backup, command] });
+        let question = json!({ "id": "4", "kind": "sandbox.command", "params": { "do": "look" } });
+        let state = json!({ "generation": 7, "instances": [], "operations": [other, backup, command, question] });
         ok(kept.write(&ok(serde_json::to_vec(&state))));
         assert!(!on_disk(&kept).contains("hunter2") && !on_disk(&kept).contains("aHVudGVyMg"));
         let read: Value = ok(serde_json::from_slice(&ok(kept.read())));

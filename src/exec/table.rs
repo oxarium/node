@@ -300,7 +300,7 @@ mod tests {
     }
 
     fn order(id: &str) -> Order {
-        Order { id: id.to_owned(), deadline: None, command: Err(String::new()) }
+        Order { id: id.to_owned(), deadline: None, what: Err(String::new()) }
     }
 
     fn exit(code: u32) -> End {

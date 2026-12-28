@@ -85,7 +85,8 @@ pub async fn run<R: Processes>(ctx: Arc<Context<R>>, id: String, mut command: Co
         match begin(&ctx, &id, &command, &mut line, until).await {
             Ok(started) => {
                 tracing::info!(operation = %id, instance = %command.instance_id, "a command has started");
-                let time = Duration::from_secs(command.timeout_s.into());
+                // One with a client has as long as that stays.
+                let time = Duration::from_secs(command.timeout_s.unwrap_or_default().into());
                 let (input, terminal) = (command.stdin.take(), command.terminal);
                 // With its variables.
                 drop(command);
@@ -388,7 +389,7 @@ async fn start_one<R: Processes>(
             container_id: process.container_id.clone(),
             mark: mark.to_owned(),
             asked: Moment::now().map_err(failed)?,
-            timeout_s: command.timeout_s,
+            timeout_s: command.timeout_s.unwrap_or_default(),
             stream: command.stream,
             stdin: command.stdin.is_some(),
             runs: false,

@@ -2010,7 +2010,7 @@ mod tests {
         ]));
         assert_eq!(state.operations.iter().map(|o| o.id.clone()).collect::<Vec<_>>(), [id(41)]);
         // An id counts once, whatever it is of, and nobody could be told of one without.
-        let of = |order: &Order| (order.id.clone(), order.command.is_ok());
+        let of = |order: &Order| (order.id.clone(), order.what.is_ok());
         assert_eq!(state.commands.iter().map(of).collect::<Vec<_>>(), [(id(40), true), (id(42), false)]);
     }
 
