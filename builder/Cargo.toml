@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+# Reads a compose file as the control plane does.
+oxa-compose = { git = "https://github.com/oxarium/backend", rev = "442026c7cd63aae1b3b70a721232ea80a7377049" }
 toml = { version = "0.9.8", default-features = false, features = ["parse", "serde", "std"] }
 sha2 = { version = "0.11.3", default-features = false }
 data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }

@@ -1,7 +1,7 @@
 //! The artefact archive the control plane reads after the build: one
 //! `tar.zst` of at most 2 MiB with `result.json` (the final `build` block)
 //! and, when the source has them, `oxarium.toml`, `migrations/*.sql` and
-//! `seed.sql`.
+//! `seed.sql`, or `compose.json` where a compose file says what runs.
 
 use crate::config::Config;
 use crate::paths::Checkout;
@@ -95,7 +95,8 @@ pub fn pack(result_json: &str, files: &SourceFiles) -> Result<Vec<u8>, String> {
     let packed = ruzstd::encoding::compress_to_vec(&tar[..], ruzstd::encoding::CompressionLevel::Fastest);
     if packed.len() > MAX_BYTES {
         return Err(format!(
-            "the artefact archive (oxarium.toml, migrations, seed) is larger than 2 MiB: {} bytes",
+            "the artefact archive ({}) is larger than 2 MiB: {} bytes",
+            files.0.iter().map(|(name, _)| name.as_str()).take(5).collect::<Vec<_>>().join(", "),
             packed.len()
         ));
     }
