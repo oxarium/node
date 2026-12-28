@@ -623,6 +623,16 @@ impl<R: RuntimeDriver> Puller<R> {
         }
     }
 
+    /// The same for one who may want it no longer: when this is dropped the transfer stops, and what had come of the image
+    /// goes.
+    pub async fn fetch(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
+        if self.runtime.image_ready(image).await? {
+            return Ok(());
+        }
+        tracing::info!(image = %image, authenticated = auth.is_some(), "pulling the image of a sandbox");
+        self.pull(image, auth).await
+    }
+
     /// One lost connection is no reason to give up a deployment: an image whose transfer broke off
     /// is asked for again, as when the runtime is away. One that a registry refuses is not.
     async fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {

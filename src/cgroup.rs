@@ -505,6 +505,11 @@ pub fn own_ooms(cgroup_dir: &Path) -> Option<u64> {
     field(&std::fs::read_to_string(cgroup_dir.join("memory.events")).ok()?, "oom")
 }
 
+/// `max` of the cgroup's `pids.events`: how often a process of it got no other one, because it has as many as it may.
+pub fn pids_refused(cgroup_dir: &Path) -> Option<u64> {
+    field(&std::fs::read_to_string(cgroup_dir.join("pids.events")).ok()?, "max")
+}
+
 fn parse_oom_kills(events: &str) -> Option<u64> {
     events.lines().find_map(|l| l.strip_prefix("oom_kill ").and_then(|v| v.trim().parse().ok()))
 }

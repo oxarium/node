@@ -140,7 +140,7 @@ pub struct Usage {
     pub load1: f64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct InstanceReport {
     pub id: String,
     pub generation: u64,
