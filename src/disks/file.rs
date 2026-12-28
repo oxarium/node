@@ -217,18 +217,23 @@ mod tests {
         let (seen, _) = look(&file, true, &blocks);
         assert_eq!(seen, [(0, 1024, false), (1024, 1024, false), (2048, 512, false)]);
 
-        file.write_all_at(b"x", 1100 * KIB).unwrap();
+        // Another byte than the one there, whatever the noise has.
+        let change = |at: u64| {
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, at).unwrap();
+            file.write_all_at(&[!byte[0]], at).unwrap();
+        };
+        change(1100 * KIB);
         let (seen, blocks) = look(&file, true, &blocks);
         assert_eq!(seen.len(), 18);
         assert!(seen.iter().all(|(at, length, new)| *new == ((1024..2048).contains(at) && *length == 64)));
 
         // Another file under this name: it is not cut finer, and what is the same is still found.
-        file.write_all_at(b"y", 0).unwrap();
+        change(0);
         let (seen, _) = look(&file, false, &blocks);
         assert_eq!((seen[0], seen.iter().filter(|(_, _, new)| *new).count()), ((0, 1024, true), 1));
 
-        file.write_all_at(b"z", 1100 * KIB).unwrap();
-        file.write_all_at(b"y", 0).unwrap();
+        change(1100 * KIB);
         let (seen, _) = look(&file, true, &blocks);
         let new: Vec<_> = seen.iter().filter(|(_, _, new)| *new).map(|(at, length, _)| (*at, *length)).collect();
         assert_eq!((new.len(), new[0], new[16]), (17, (0, 64), (1088, 64)));
