@@ -249,7 +249,9 @@ async fn everybody_goes_on_beside_five_sandboxes_that_do_the_worst_they_can() {
     assert!(usual < Duration::from_millis(100) && longest < Duration::from_secs(2), "{usual:?}, {longest:?}");
     let half = thread::available_parallelism().map_or(1, usize::from) as f64 / 2.0;
     assert!(spent < half * lasted * 1.05, "{spent} s of {half} processors in {lasted} s");
-    assert!((50.0..100.0 * (lasted + 2.0)).contains(&written), "{written} MB in {lasted} s");
+    // Much or often: a disk that is full and written again may cost its file system's journal more than there is to write.
+    assert!(written > 50.0 || times > 1000.0 * lasted, "{written} MB in {times} pieces in {lasted} s");
+    assert!(written < 100.0 * (lasted + 2.0), "{written} MB in {lasted} s");
     assert!(times < 2000.0 * (lasted + 2.0), "{times} pieces in {lasted} s");
     assert!(heard as f64 > lasted / 3.0, "{heard} reports in {lasted} s");
 
