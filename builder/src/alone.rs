@@ -254,12 +254,7 @@ impl Candidate<'_> {
 
     /// What a service does that runs it with the words of its file.
     fn does(&self, wanted: &Wanted, packages: &[Package]) -> Option<Purpose> {
-        let (before, command) = match (&wanted.entrypoint, &wanted.command) {
-            // Another entry point is there without the command of the image.
-            (Some(before), command) => (before.as_slice(), command.as_deref().unwrap_or_default()),
-            (None, Some(command)) => (self.dockerfile.entrypoint(self.stage), command.as_slice()),
-            (None, None) => (self.dockerfile.entrypoint(self.stage), self.dockerfile.command(self.stage)),
-        };
+        let (before, command) = words(wanted, self.dockerfile, self.stage);
         does(before, command, packages)
     }
 
@@ -293,6 +288,16 @@ impl Candidate<'_> {
         } else {
             Has::Nothing
         }
+    }
+}
+
+/// What a service starts with the words of its file: what stands before each command, and the command.
+pub fn words<'w>(wanted: &'w Wanted, dockerfile: &'w Dockerfile, stage: usize) -> (&'w [String], &'w [String]) {
+    match (&wanted.entrypoint, &wanted.command) {
+        // Another entry point is there without the command of the image.
+        (Some(before), command) => (before.as_slice(), command.as_deref().unwrap_or_default()),
+        (None, Some(command)) => (dockerfile.entrypoint(stage), command.as_slice()),
+        (None, None) => (dockerfile.entrypoint(stage), dockerfile.command(stage)),
     }
 }
 
