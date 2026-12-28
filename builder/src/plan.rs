@@ -242,7 +242,7 @@ fn find(m: &Merged, checkout: &Checkout) -> Result<Place, Fail> {
         return Ok(Place { root, found_in: None, found });
     }
     let failed = |why: Unclear| {
-        let choice = (!why.apps.is_empty()).then(|| Choice { service: name.clone(), apps: why.apps });
+        let choice = (!why.apps.is_empty()).then(|| Choice { service: name.clone(), apps: why.apps, compose: None });
         Fail { choice, ..Fail::new(Failure::DetectionFailed, format!("service {name}: {}", why.detail)) }
     };
     let below = |path: &str| {
