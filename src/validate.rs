@@ -22,6 +22,7 @@ use crate::exec::order::{self, Order};
 use crate::identity;
 use crate::postgres::spec::{Extension, PostgresSpec, parse_postgres_spec, valid_app_name};
 use crate::protocol::types::RawDesiredState;
+use crate::sandbox::spec::{SandboxSpec, parse_sandbox_spec};
 
 pub const MAX_INSTANCES: usize = 1000;
 pub const MAX_OPERATIONS: usize = 1000;
@@ -1044,6 +1045,15 @@ pub struct DesiredPostgres {
     pub spec: Arc<PostgresSpec>,
 }
 
+/// A `sandbox` instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesiredSandbox {
+    pub id: String,
+    pub generation: u64,
+    pub desired: RunState,
+    pub spec: Arc<SandboxSpec>,
+}
+
 /// An instance the agent will not run; reported as `failed` with `message`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedInstance {
@@ -1140,6 +1150,9 @@ pub struct DesiredState {
     pub node: NodeInfo,
     pub instances: Vec<DesiredInstance>,
     pub postgres: Vec<DesiredPostgres>,
+    pub sandboxes: Vec<DesiredSandbox>,
+    /// What all sandboxes may hold together. Without it none starts.
+    pub sandboxes_memory_bytes: Option<u64>,
     pub rejected: Vec<RejectedInstance>,
     /// Refused entries that go on with the last spec the agent accepted, which is listed in
     /// `instances` or `postgres` in their place (fleet-protocol.md "A refused spec stops
@@ -1212,6 +1225,8 @@ impl DesiredState {
             node: NodeInfo::default(),
             instances: vec![],
             postgres: vec![],
+            sandboxes: vec![],
+            sandboxes_memory_bytes: None,
             rejected: vec![],
             carried: vec![],
             network: None,
@@ -1221,6 +1236,13 @@ impl DesiredState {
             log_tails: vec![],
             prefetch: vec![],
         }
+    }
+
+    /// The ids of the entries whose spec was accepted, of every kind.
+    fn accepted(&self) -> HashSet<&str> {
+        let instances = self.instances.iter().map(|i| i.id.as_str());
+        let postgres = self.postgres.iter().map(|p| p.id.as_str());
+        instances.chain(postgres).chain(self.sandboxes.iter().map(|s| s.id.as_str())).collect()
     }
 }
 
@@ -1240,6 +1262,7 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
 
     let mut instances = Vec::new();
     let mut postgres: Vec<DesiredPostgres> = Vec::new();
+    let mut sandboxes = Vec::new();
     let mut rejected = Vec::new();
     let mut seen = HashSet::new();
     for value in &raw.instances {
@@ -1265,6 +1288,13 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
                     });
                 } else {
                     postgres.push(instance);
+                }
+            }
+            Ok(Parsed::Sandbox(sandbox)) => {
+                if seen.insert(sandbox.id.clone()) {
+                    sandboxes.push(sandbox);
+                } else {
+                    tracing::warn!(instance = %sandbox.id, "duplicate instance id in desired state; ignoring the duplicate");
                 }
             }
             Ok(Parsed::Rejected(r)) => {
@@ -1318,6 +1348,8 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
         node,
         instances,
         postgres,
+        sandboxes,
+        sandboxes_memory_bytes: raw.sandboxes.as_ref().and_then(parse_sandboxes_memory),
         rejected,
         carried: vec![],
         network,
@@ -1344,8 +1376,7 @@ pub fn carry_accepted(
     let Some(previous) = previous.filter(|_| !state.rejected.is_empty()) else { return Ok((body.to_vec(), state)) };
     // A previous document that no longer reads carries nothing.
     let Ok(before) = parse_desired_state(previous, own_wg_public_key) else { return Ok((body.to_vec(), state)) };
-    let accepted: HashSet<&str> =
-        before.instances.iter().map(|i| i.id.as_str()).chain(before.postgres.iter().map(|p| p.id.as_str())).collect();
+    let accepted = before.accepted();
     let carry: HashSet<&str> =
         state.rejected.iter().map(|r| r.id.as_str()).filter(|id| accepted.contains(id)).collect();
     if carry.is_empty() {
@@ -1373,8 +1404,7 @@ pub fn carry_accepted(
     }
     let merged = serde_json::to_vec(&new).map_err(|e| invalid(format!("desired state: {e}")))?;
     let mut run = parse_desired_state(&merged, own_wg_public_key)?;
-    let listed: HashSet<&str> =
-        run.instances.iter().map(|i| i.id.as_str()).chain(run.postgres.iter().map(|p| p.id.as_str())).collect();
+    let listed = run.accepted();
     let carried = state.rejected.into_iter().filter(|r| listed.contains(r.id.as_str())).collect();
     run.carried = carried;
     Ok((merged, run))
@@ -1386,10 +1416,30 @@ fn parse_node_info(value: &serde_json::Value) -> NodeInfo {
     NodeInfo { id: field("id"), pool: field("pool"), status: field("status") }
 }
 
+/// `sandboxes` of the whole node: `{ "memory_bytes": <number> }`.
+fn parse_sandboxes_memory(value: &serde_json::Value) -> Option<u64> {
+    let bytes = value.get("memory_bytes").and_then(serde_json::Value::as_u64);
+    let bytes = bytes.filter(|b| (MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(b));
+    if bytes.is_none() {
+        tracing::warn!("ignoring sandboxes of the desired state: memory_bytes is not between 8 MiB and 1 TiB");
+    }
+    bytes
+}
+
 enum Parsed {
     Valid(Box<DesiredInstance>),
     Postgres(DesiredPostgres),
+    Sandbox(DesiredSandbox),
     Rejected(RejectedInstance),
+}
+
+/// The kinds of instances (`kind`).
+#[derive(Clone, Copy)]
+enum Kind {
+    Container,
+    Postgres,
+    Build,
+    Sandbox,
 }
 
 fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> {
@@ -1410,10 +1460,11 @@ fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> 
         },
         None => None,
     };
-    let (postgres, build) = match value.get("kind").and_then(|v| v.as_str()) {
-        Some("container") => (false, false),
-        Some("postgres") => (true, false),
-        Some("build") => (false, true),
+    let kind = match value.get("kind").and_then(|v| v.as_str()) {
+        Some("container") => Kind::Container,
+        Some("postgres") => Kind::Postgres,
+        Some("build") => Kind::Build,
+        Some("sandbox") => Kind::Sandbox,
         _ => return reject("unsupported_kind".to_owned()),
     };
     let desired = match value.get("desired_state").and_then(|v| v.as_str()) {
@@ -1422,13 +1473,22 @@ fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> 
         _ => return reject("invalid_spec: desired_state must be running or stopped".to_owned()),
     };
     let Some(spec) = value.get("spec") else { return reject("invalid_spec: missing spec".to_owned()) };
-    if postgres {
-        return match parse_postgres_spec(spec) {
-            Ok(spec) => Ok(Parsed::Postgres(DesiredPostgres { id, generation, desired, spec: Arc::new(spec) })),
-            Err(e) => reject(format!("invalid_spec: {e}")),
-        };
-    }
-    let parsed = if build { crate::app::build::parse_build_spec(spec) } else { parse_container_spec(spec) };
+    let parsed = match kind {
+        Kind::Postgres => {
+            return match parse_postgres_spec(spec) {
+                Ok(spec) => Ok(Parsed::Postgres(DesiredPostgres { id, generation, desired, spec: Arc::new(spec) })),
+                Err(e) => reject(format!("invalid_spec: {e}")),
+            };
+        }
+        Kind::Sandbox => {
+            return match parse_sandbox_spec(spec) {
+                Ok(spec) => Ok(Parsed::Sandbox(DesiredSandbox { id, generation, desired, spec: Arc::new(spec) })),
+                Err(e) => reject(format!("invalid_spec: {e}")),
+            };
+        }
+        Kind::Build => crate::app::build::parse_build_spec(spec),
+        Kind::Container => parse_container_spec(spec),
+    };
     match parsed {
         Ok(spec) => Ok(Parsed::Valid(Box::new(DesiredInstance { id, workload_id, generation, desired, spec }))),
         Err(e) => reject(format!("invalid_spec: {e}")),
@@ -2003,6 +2063,40 @@ mod tests {
         let (_, run) =
             carry_accepted(&doc(good(3), network(), json!([])), Some(&kept), None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((run.instances[0].generation, run.carried.len()), (3, 0));
+    }
+
+    #[test]
+    fn a_sandbox_is_an_entry_of_its_own() {
+        let bad = "0193aaaa-bbbb-7ccc-8ddd-000000000001";
+        let documents = |generation: u64, folder: &str, together: serde_json::Value| {
+            let mut spec = crate::sandbox::spec::tests::sample();
+            spec["folder"] = json!(folder);
+            let entry = |id: &str, spec: serde_json::Value| json!({ "id": id, "generation": generation, "kind": "sandbox", "desired_state": "running", "spec": spec });
+            let entries = json!([entry(ID, spec.clone()), entry(ID, spec), entry(bad, json!({ "image": "x" }))]);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&doc(entries, network(), json!([]))).unwrap_or_default();
+            document["sandboxes"] = together;
+            serde_json::to_vec(&document).unwrap_or_default()
+        };
+        let first = documents(1, "/work", json!({ "memory_bytes": 399_507_456 }));
+        let state = parse_desired_state(&first, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state.sandboxes_memory_bytes, Some(399_507_456));
+        let [sandbox] = state.sandboxes.as_slice() else { panic!("{:?}", state.sandboxes) };
+        assert_eq!((sandbox.id.as_str(), sandbox.generation, sandbox.desired), (ID, 1, RunState::Running));
+        assert_eq!((sandbox.spec.folder.as_str(), sandbox.spec.lifetime_s), ("/work", 900));
+        assert!(state.instances.is_empty(), "it is no app");
+        let [refused] = state.rejected.as_slice() else { panic!("{:?}", state.rejected) };
+        assert!(refused.id == bad && refused.message.starts_with("invalid_spec: "), "{refused:?}");
+
+        // One that runs goes on with what was accepted, as any other.
+        let next = documents(2, "work", json!({ "memory_bytes": 1 }));
+        let (_, state) = carry_accepted(&next, Some(&first), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state.sandboxes_memory_bytes, None, "too little for one");
+        assert_eq!(
+            state.sandboxes.iter().map(|s| (s.generation, s.spec.folder.as_str())).collect::<Vec<_>>(),
+            [(1, "/work")]
+        );
+        assert_eq!(state.carried.iter().map(|c| (c.id.as_str(), c.generation)).collect::<Vec<_>>(), [(ID, 2)]);
     }
 
     #[test]

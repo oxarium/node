@@ -712,6 +712,7 @@ async fn report_loop<N: NetworkDriver>(
             // Uploaded chunks are confirmed here; they leave the node when
             // this report is accepted.
             log_chunks: log_chunks.uploaded(MAX_CONFIRMED_CHUNKS),
+            cannot_sandbox: None,
         };
         last_attempt = Some(Instant::now());
         match shared.client().report(&report).await {

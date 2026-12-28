@@ -69,7 +69,7 @@ use crate::postgres::instance::{self as pg_instance, PgContext, Spawned};
 use crate::postgres::{OpResult, PgDesired, PgOp, WakeHandle};
 use crate::protocol::types::{
     DisksReport, InstanceReport, InstanceState, OperationReport, PrefetchReport, RunReport, RunState as RunOutcome,
-    VolumeReport,
+    SandboxEnd, SandboxReport, VolumeReport,
 };
 use crate::runtime::{
     BindMount, CreateRequest, ObservedWorkload, Processes, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus,
@@ -402,6 +402,7 @@ impl Tracker {
             postgres: None,
             app: None,
             build: None,
+            sandbox: None,
         }
     }
 }
@@ -2262,6 +2263,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
                             postgres: None,
                             app: Some(v.report.clone()),
                             build: v.build.clone(),
+                            sandbox: None,
                         }
                     }
                     None => InstanceReport {
@@ -2276,6 +2278,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
                         postgres: None,
                         app: Some(Default::default()),
                         build: None,
+                        sandbox: None,
                     },
                 };
                 instances.push(report);
@@ -2301,6 +2304,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
                         postgres: Some(v.report.clone()),
                         app: None,
                         build: None,
+                        sandbox: None,
                     }
                 }
                 None => InstanceReport {
@@ -2315,8 +2319,16 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
                     postgres: Some(Default::default()),
                     app: None,
                     build: None,
+                    sandbox: None,
                 },
             };
+            instances.push(report);
+        }
+        for s in &desired.sandboxes {
+            let mut report = Tracker::new(s.generation, 0).report(&s.id);
+            report.state = InstanceState::Failed;
+            report.message = Some("unsupported_kind".to_owned());
+            report.sandbox = Some(SandboxReport { end: Some(SandboxEnd::Failed), ..Default::default() });
             instances.push(report);
         }
         for r in &desired.rejected {
