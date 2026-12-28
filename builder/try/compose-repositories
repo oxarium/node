@@ -1,0 +1,111 @@
+activepieces/activepieces
+api-platform/api-platform
+AppFlowy-IO/AppFlowy-Cloud
+appwrite/appwrite
+Asabeneh/30-Days-Of-Python
+baptisteArno/typebot.io
+BookStackApp/BookStack
+BookStackApp/BookStack docker-compose.yml
+bradtraversy/docker-node-mongo
+bradtraversy/docker-node-mongo docker-compose.yml
+calcom/docker
+calcom/docker docker-compose.yaml
+chatwoot/chatwoot
+chatwoot/chatwoot docker-compose.yaml
+cookiecutter/cookiecutter-django
+crater-invoice/crater
+crater-invoice/crater docker-compose.yml
+directus/directus
+dockersamples/example-voting-app
+dockersamples/example-voting-app docker-compose.yml
+documenso/documenso
+dubinc/dub
+dunglas/symfony-docker
+dunglas/symfony-docker compose.prod.yaml
+fastapi/full-stack-fastapi-template
+fastapi/full-stack-fastapi-template compose.yml
+firefly-iii/docker
+flagsmith/flagsmith
+Flagsmith/flagsmith
+formbricks/formbricks
+getsentry/self-hosted
+getsentry/self-hosted docker-compose.yml
+go-gitea/gitea
+goldbergyoni/nodebestpractices
+gothinkster/realworld
+growthbook/growthbook
+hatchet-dev/hatchet
+hoppscotch/hoppscotch
+hoppscotch/hoppscotch docker-compose.yml
+immich-app/immich
+Infisical/infisical
+invoiceninja/dockerfiles
+koel/koel
+langfuse/langfuse
+langgenius/dify
+laravel/sail
+linkwarden/linkwarden
+lobehub/lobe-chat
+lukevella/rallly
+lukevella/rallly docker-compose.yml
+makeplane/plane
+makeplane/plane docker-compose.yml
+mastodon/mastodon
+mattermost/docker
+maybe-finance/maybe
+medplum/medplum
+medusajs/medusa-starter-default
+mendableai/firecrawl
+mendableai/firecrawl docker-compose.yaml
+midday-ai/midday
+Mintplex-Labs/anything-llm
+monicahq/monica
+monicahq/monica compose.yaml
+n8n-io/self-hosted-ai-starter-kit
+nickjj/docker-django-example
+nickjj/docker-django-example compose.yaml
+nickjj/docker-flask-example
+nickjj/docker-flask-example compose.yaml
+nickjj/docker-node-example
+nickjj/docker-node-example compose.yaml
+nickjj/docker-phoenix-example
+nickjj/docker-phoenix-example compose.yaml
+nickjj/docker-rails-example
+nickjj/docker-rails-example compose.yaml
+nocodb/nocodb
+novuhq/novu
+openstatusHQ/openstatus
+openstatusHQ/openstatus docker-compose.yaml
+open-webui/open-webui
+open-webui/open-webui docker-compose.yaml
+outline/outline
+paperless-ngx/paperless-ngx
+papermark/papermark
+plausible/analytics
+PostHog/posthog
+rallly/rallly
+reflex-dev/reflex
+RocketChat/Rocket.Chat
+saleor/saleor-platform
+snipe/snipe-it
+steven-tey/novel
+strapi/strapi
+supabase/supabase
+testdrivenio/django-on-docker
+testdrivenio/django-on-docker docker-compose.prod.yml
+tiangolo/full-stack
+triggerdotdev/trigger.dev
+twentyhq/twenty
+typebot-io/typebot.io
+umami-software/umami
+unkeyed/unkey
+Unleash/unleash
+usememos/memos
+vercel/next.js
+wagtail/bakerydemo
+wagtail/bakerydemo docker-compose.yml
+windmill-labs/windmill
+wsvincent/djangox
+zammad/zammad-docker-compose
+zauberzeug/nicegui
+zauberzeug/nicegui docker-compose.yml

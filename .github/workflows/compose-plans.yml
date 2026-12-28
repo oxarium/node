@@ -1,0 +1,25 @@
+# What public repositories with a compose file tell people to run by hand. Nothing is built, and nothing is kept.
+name: compose-plans
+
+on:
+  push:
+    branches: ["try/compose-plans"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compose-plans
+  cancel-in-progress: true
+
+jobs:
+  plans:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 -I builder/try/by_hand.py builder/try/compose-repositories
+        env:
+          GIT_TERMINAL_PROMPT: "0"
