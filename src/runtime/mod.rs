@@ -307,6 +307,15 @@ pub struct Fetched {
     pub files: u64,
 }
 
+impl Fetched {
+    pub fn exceeds(&self, most: &Self) -> bool {
+        self.packed > most.packed || self.unpacked > most.unpacked || self.files > most.files
+    }
+}
+
+/// Why an image is refused that has more than it may.
+pub const IMAGE_TOO_LARGE: &str = "image_too_large";
+
 /// What its image says about whoever runs in it, and where the server has what is written there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SandboxCreated {
@@ -421,13 +430,15 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// [`RuntimeDriver::pull`] for a container that is still to be made. What there is of the image until it is whole belongs
-    /// to that container: [`RuntimeDriver::fetched`] counts it, and it goes with [`RuntimeDriver::remove`]. The transfer
-    /// stops when this is dropped, and goes on where it was when somebody asks again.
+    /// to that container: [`RuntimeDriver::fetched`] counts it, and it goes with [`RuntimeDriver::remove`]. So does an image
+    /// that has more than `most` when it is whole ([`IMAGE_TOO_LARGE`]). The transfer stops when this is dropped, and goes on
+    /// where it was when somebody asks again.
     fn fetch(
         &self,
         _image: &ImageRef,
         _auth: Option<&PullAuth>,
         _container_id: &str,
+        _most: Fetched,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         async { Err(RuntimeError::Invalid("unsupported_operation: the runtime has no sandboxes".to_owned())) }
     }
@@ -670,9 +681,10 @@ impl<R: RuntimeDriver> Puller<R> {
         image: &ImageRef,
         auth: Option<&PullAuth>,
         container_id: &str,
+        most: Fetched,
     ) -> Result<(), RuntimeError> {
         tracing::info!(image = %image, authenticated = auth.is_some(), "pulling the image of a sandbox");
-        patiently(image, || self.runtime.fetch(image, auth, container_id)).await
+        patiently(image, || self.runtime.fetch(image, auth, container_id, most)).await
     }
 }
 

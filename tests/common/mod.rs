@@ -22,9 +22,10 @@ use nix::unistd::{Gid, Pid, getgroups};
 use oxarium_fakecp::Stream;
 use oxarium_node::network::{Connections, Flows, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
-    BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Fetched, Helper, MountedVolume,
-    NotStarted, ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError,
-    SandboxCreated, SandboxRequest, StartError, TaskState, TaskStatus, VolumeMount, Window, WorkloadKey, WorkloadKind,
+    BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Fetched, Helper, IMAGE_TOO_LARGE,
+    MountedVolume, NotStarted, ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver,
+    RuntimeError, SandboxCreated, SandboxRequest, StartError, TaskState, TaskStatus, VolumeMount, Window, WorkloadKey,
+    WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use serde_json::Value;
@@ -673,9 +674,19 @@ impl RuntimeDriver for FakeRuntime {
         })
     }
 
-    async fn fetch(&self, image: &ImageRef, auth: Option<&PullAuth>, container_id: &str) -> Result<(), RuntimeError> {
+    async fn fetch(
+        &self,
+        image: &ImageRef,
+        auth: Option<&PullAuth>,
+        container_id: &str,
+        most: Fetched,
+    ) -> Result<(), RuntimeError> {
         self.with(|s| s.fetches.insert(container_id.to_owned(), image.as_str().to_owned()));
         self.pull(image, auth).await?;
+        if self.fetched(container_id).await?.exceeds(&most) {
+            self.with(|s| s.images.remove(image.as_str()));
+            return Err(RuntimeError::Invalid(IMAGE_TOO_LARGE.to_owned()));
+        }
         self.with(|s| s.fetches.remove(container_id));
         Ok(())
     }

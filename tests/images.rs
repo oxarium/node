@@ -305,6 +305,16 @@ async fn an_image_that_takes_too_much_is_given_up_and_leaves_nothing() {
     assert_eq!(server.load(server.disk().used - 0.01, PLENTY, &zeros).await, given_up("disk_full"));
     server.leaves(&before).await;
 
+    // One that is there before anybody has looked at it.
+    let quick = server.registry.image("quick", self::files(2_000));
+    for most in [Fetched { files: 1_000, ..PLENTY }, Fetched { packed: MIB, ..PLENTY }] {
+        let began = Instant::now();
+        assert_eq!(server.load(1.0, most, &quick).await, given_up("image_too_large"));
+        println!("  given up after {} ms", began.elapsed().as_millis());
+        assert!(!ok(server.runtime.image_ready(&quick).await, "the image"));
+        server.leaves(&before).await;
+    }
+
     // containerd takes no more of a layer than its size is said to be.
     let layer = Blob { size: 1000, then: Then::GoesOn, ..Blob::whole(TAR, vec![7; 1000]) };
     let more = server.load(1.0, PLENTY, &server.registry.image("more", layer)).await;

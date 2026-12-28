@@ -1,8 +1,8 @@
 //! The images of sandboxes: how they come to the server, and how long they stay.
 //!
 //! Whoever makes a sandbox names an image that nobody here has looked into, and a layer may have a thousand times more in
-//! it than it weighs. So what there is of an image is counted while it comes. One that is larger than an image may be, or
-//! that fills the disk, is given up on the way, and goes with the container that it has come for.
+//! it than it weighs. So what there is of an image is counted while it comes, and once more when it is whole. One that is
+//! larger than an image may be, or that fills the disk, is given up, and goes with the container that it has come for.
 //!
 //! One that is there stays for a week after the last sandbox has begun with it, for the next one starts sooner that way.
 //! When each was used last is written down (`sandbox-images.json`), and so is known to the agent after this one.
@@ -18,7 +18,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::metrics::{self, Disk};
-use crate::runtime::{Fetched, PullAuth, Puller, RuntimeDriver, RuntimeError};
+use crate::runtime::{Fetched, IMAGE_TOO_LARGE, PullAuth, Puller, RuntimeDriver, RuntimeError};
 use crate::state::StateDir;
 use crate::validate::ImageRef;
 
@@ -42,9 +42,8 @@ const KEPT_S: i64 = 7 * 24 * 3600 + AGAIN_S;
 /// And no more of them than this, however small they are.
 const MOST_KEPT: usize = 200;
 
-/// Words that the console knows.
+/// A word that the console knows, as [`IMAGE_TOO_LARGE`].
 const DISK_FULL: &str = "disk_full";
-const TOO_LARGE: &str = "image_too_large";
 
 /// The disk that images come to, and what one may bring there.
 #[derive(Clone, Debug)]
@@ -126,15 +125,15 @@ impl Images {
         if before.used >= self.room.full {
             return Err(RuntimeError::Invalid(DISK_FULL.to_owned()));
         }
+        let most = Fetched { packed, unpacked: self.room.unpacked, files: self.room.files };
         let comes = async {
-            let mut comes = pin!(puller.fetch(image, auth, container_id));
+            let mut comes = pin!(puller.fetch(image, auth, container_id, most));
             if let Ok(come) = timeout(TURN, &mut comes).await {
                 return come;
             }
             drop(turn);
             comes.await
         };
-        let most = Fetched { packed, unpacked: self.room.unpacked, files: self.room.files };
         tokio::select! {
             come = comes => come,
             why = self.is_too_much(runtime, before, most, container_id) => Err(RuntimeError::Invalid(why.to_owned())),
@@ -161,9 +160,9 @@ impl Images {
                 continue;
             }
             match runtime.fetched(container_id).await {
-                Ok(has) if has.packed > most.packed || has.unpacked > most.unpacked || has.files > most.files => {
+                Ok(has) if has.exceeds(&most) => {
                     tracing::warn!(container = container_id, ?has, ?most, "an image is too large");
-                    return TOO_LARGE;
+                    return IMAGE_TOO_LARGE;
                 }
                 Ok(_) => {}
                 Err(e) => tracing::debug!(container = container_id, error = %e, "an image cannot be counted"),

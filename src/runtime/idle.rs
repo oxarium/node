@@ -568,9 +568,15 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
         self.inner.pull(image, auth).await
     }
 
-    async fn fetch(&self, image: &ImageRef, auth: Option<&PullAuth>, container_id: &str) -> Result<(), RuntimeError> {
+    async fn fetch(
+        &self,
+        image: &ImageRef,
+        auth: Option<&PullAuth>,
+        container_id: &str,
+        most: Fetched,
+    ) -> Result<(), RuntimeError> {
         let _busy = self.change().await?;
-        self.inner.fetch(image, auth, container_id).await
+        self.inner.fetch(image, auth, container_id, most).await
     }
 
     async fn fetched(&self, container_id: &str) -> Result<Fetched, RuntimeError> {

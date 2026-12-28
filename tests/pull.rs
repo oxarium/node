@@ -95,9 +95,15 @@ async fn one_for_a_sandbox_is_given_up_when_it_is_too_large() {
         assert!(begun.elapsed() < Duration::from_secs(12), "{:?}", begun.elapsed());
         assert_eq!((server.runtime.given_up(), server.runtime.pulls()), (before + 1, 0));
     }
+    // One that is there before anybody looks is no better.
+    server.runtime.pulls_take(Duration::ZERO);
+    for _ in 0..2 {
+        assert_eq!(server.load(&image(), "s-1").await, given_up("image_too_large"));
+    }
+    assert_eq!((server.runtime.given_up(), server.runtime.pulls()), (3, 2));
     server.runtime.has_come(image().as_str(), MOST);
     assert_eq!(server.load(&image(), "s-1").await, Ok(()));
-    assert_eq!((server.runtime.pulls(), server.runtime.fetches().len()), (1, 0));
+    assert_eq!((server.runtime.pulls(), server.runtime.fetches().len()), (3, 0));
 }
 
 #[tokio::test(start_paused = true)]

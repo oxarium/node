@@ -1298,8 +1298,14 @@ impl RuntimeDriver for Containerd {
         self.transfer_image(image, auth, None).await
     }
 
-    async fn fetch(&self, image: &ImageRef, auth: Option<&PullAuth>, container_id: &str) -> Result<(), RuntimeError> {
-        self.fetch_image(image, auth, container_id).await
+    async fn fetch(
+        &self,
+        image: &ImageRef,
+        auth: Option<&PullAuth>,
+        container_id: &str,
+        most: Fetched,
+    ) -> Result<(), RuntimeError> {
+        self.fetch_image(image, auth, container_id, most).await
     }
 
     async fn fetched(&self, container_id: &str) -> Result<Fetched, RuntimeError> {
