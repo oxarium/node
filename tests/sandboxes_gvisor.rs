@@ -439,6 +439,7 @@ async fn what_the_control_plane_has_for_a_sandbox_runs_in_it() {
     };
     node.until("the control plane hears that it runs", 30, runs).await;
     let mut again = slow.clone();
+    again["params"]["command"] = json!([]);
     again["deadline"] = json!("1970-01-01T00:00:00Z");
     ask(&node, &[again]);
     node.restart().await;

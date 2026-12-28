@@ -144,12 +144,15 @@ fn look_in(sandbox: u8, n: u8, command: u8, what: &str) -> Value {
     order(n, "sandbox.command", json!({ "instance_id": id(sandbox), "command_id": order_id(command), "do": what }))
 }
 
-/// The same once the control plane has handed it out: without its secrets, and too late for a start.
+/// The same once the control plane has handed it out: without its secrets and what it was, and too late for a start.
 pub fn listed_again(order: &Value) -> Value {
     let mut again = order.clone();
-    if again["kind"] == "instance.exec" {
-        again["params"] = with(again["params"].clone(), json!({ "env": {}, "stdin": null }));
-    }
+    let without = match again["kind"].as_str() {
+        Some("instance.exec") => json!({ "command": [], "env": {}, "stdin": null }),
+        Some("sandbox.file") => json!({ "path": "" }),
+        _ => json!({}),
+    };
+    again["params"] = with(again["params"].clone(), without);
     again["deadline"] = json!("1970-01-01T00:00:00Z");
     again
 }

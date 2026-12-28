@@ -93,7 +93,7 @@ pub struct Look {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     pub instance_id: String,
-    /// `None`: a shell, `bash` if the container has one, else `sh`.
+    /// `None`: a shell, `bash` if the container has one, else `sh`. There may be none in one that is only listed on.
     pub words: Option<Vec<String>>,
     /// Variables beside those of the container, or in their place.
     pub env: Vec<(String, Secret)>,
@@ -157,11 +157,14 @@ pub fn parse(operation: &Value) -> Result<Order, ValidationError> {
     let id = parse_uuid(id.ok_or_else(|| ValidationError("a command without id".to_owned()))?)?;
     let deadline = operation.get("deadline").and_then(Value::as_str).filter(|text| text.len() <= 40);
     let deadline = deadline.and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok());
+    // One that was handed out before is listed on with the first of all times, and may come without what it was: nothing
+    // begins with it any more, and it is there to be spoken of.
+    let is_new = deadline.is_some_and(|deadline| deadline > OffsetDateTime::UNIX_EPOCH);
     let params = operation.get("params").unwrap_or(&Value::Null);
     let what = match operation.get("kind").and_then(Value::as_str) {
         Some(ABOUT) => look(params).map(What::Look),
-        Some(FILE) => handle(params).map(What::Handle),
-        _ => command(params).map(What::Run),
+        Some(FILE) => handle(params, is_new).map(What::Handle),
+        _ => command(params, is_new).map(What::Run),
     };
     Ok(Order { id, deadline, what })
 }
@@ -191,7 +194,7 @@ fn look(params: &Value) -> Result<Look, String> {
     Ok(Look { instance_id: uuid(params, "instance_id")?, command_id: uuid(params, "command_id")?, end })
 }
 
-fn handle(params: &Value) -> Result<Handle, String> {
+fn handle(params: &Value, is_new: bool) -> Result<Handle, String> {
     let does = match params.get("do").and_then(Value::as_str) {
         Some("put") => Does::Put,
         // Whoever asks does not know which of the two is there.
@@ -199,7 +202,11 @@ fn handle(params: &Value) -> Result<Handle, String> {
         Some("delete") => Does::Delete,
         _ => return wrong("do", "be put, get, list or delete"),
     };
-    Ok(Handle { instance_id: uuid(params, "instance_id")?, does, path: path(params, "path")? })
+    let path = match params.get("path").and_then(Value::as_str) {
+        Some("") if !is_new => String::new(),
+        _ => path(params, "path")?,
+    };
+    Ok(Handle { instance_id: uuid(params, "instance_id")?, does, path })
 }
 
 fn path(params: &Value, name: &str) -> Result<String, String> {
@@ -209,7 +216,7 @@ fn path(params: &Value, name: &str) -> Result<String, String> {
     }
 }
 
-fn command(params: &Value) -> Result<Command, String> {
+fn command(params: &Value, is_new: bool) -> Result<Command, String> {
     let field = |name: &str| field(params, name);
     let flag = |name: &str| match field(name) {
         None => Ok(false),
@@ -218,6 +225,7 @@ fn command(params: &Value) -> Result<Command, String> {
     let instance_id = uuid(params, "instance_id")?;
     let words = match field("command") {
         None => None,
+        Some(Value::Array(list)) if list.is_empty() && !is_new => Some(Vec::new()),
         Some(list) => match words(list) {
             Some(words) => Some(words),
             None => return wrong("command", "be 1 to 64 words of 8 KiB together, the first not empty, none with NUL"),
@@ -436,6 +444,29 @@ mod tests {
             assert!(of("get", wrong).is_err_and(|why| why.starts_with("params.path must")));
         }
         assert!(!format!("{:?}", handle(Does::Put)).contains("a b"), "whose file it is stays between them");
+    }
+
+    #[test]
+    fn one_that_is_only_listed_on_may_come_without_what_it_was() {
+        let of = |kind: &str, params: &Value, deadline: &Value| {
+            let operation = json!({ "id": ID, "kind": kind, "params": params, "deadline": deadline });
+            parse(&operation).unwrap_or_else(|e| panic!("{e}")).what
+        };
+        let command = json!({
+            "instance_id": APP, "command": [], "env": {}, "stdin": null, "terminal": null, "timeout_s": 60,
+            "stream": false, "then_end": true
+        });
+        let file = json!({ "instance_id": APP, "do": "put", "path": "", "bytes": 7 });
+        for over in [json!("1970-01-01T00:00:00Z"), Value::Null] {
+            let Ok(What::Run(found)) = of(KIND, &command, &over) else { panic!("it is not taken") };
+            assert_eq!((found.words, found.in_sandbox.then_end), (Some(Vec::new()), true));
+            let Ok(What::Handle(found)) = of(FILE, &file, &over) else { panic!("it is not taken") };
+            assert_eq!((found.instance_id.as_str(), found.path.as_str()), (APP, ""));
+        }
+        // Nothing begins without it.
+        let new = json!("2026-12-26T20:00:30Z");
+        assert!(of(KIND, &command, &new).is_err_and(|why| why.starts_with("params.command must")));
+        assert!(of(FILE, &file, &new).is_err_and(|why| why.starts_with("params.path must")));
     }
 
     #[test]
