@@ -418,6 +418,15 @@ impl Package {
         })
     }
 
+    /// What a script does that the command names, with the scripts that this one names in their places. `None`: it
+    /// names none.
+    pub fn script_of(&self, command: &str) -> Option<Vec<String>> {
+        names_script(self, command)?;
+        let mut all = Vec::new();
+        flat(self, command, "", 0, &mut all);
+        Some(all)
+    }
+
     /// Whether one of these scripts, or one that it names, runs this.
     pub fn says(&self, scripts: &[&str], command: &str) -> bool {
         let mut all = Vec::new();
