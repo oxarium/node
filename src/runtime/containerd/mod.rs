@@ -703,14 +703,98 @@ impl Containerd {
         .mounts)
     }
 
+    /// The writable layer of a container, on those of its image. One that is there stays as it is.
+    async fn prepare_rootfs(&self, container_id: &str, chain_id: &str, lease: &str) -> Result<(), RuntimeError> {
+        let layer = snapshots::PrepareSnapshotRequest {
+            snapshotter: self.config.snapshotter.clone(),
+            key: container_id.to_owned(),
+            parent: chain_id.to_owned(),
+            labels: HashMap::new(),
+        };
+        match with_timeout(CALL_TIMEOUT, self.snapshots().prepare(request(layer, Some(lease)))).await {
+            Ok(_) => Ok(()),
+            Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => Ok(()),
+            Err(RuntimeError::NotFound(m)) => Err(RuntimeError::Image(format!("layers not unpacked: {m}"))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Writes a container down. One that is there stays as it is.
+    async fn record(&self, container: containers::Container, lease: &str) -> Result<(), RuntimeError> {
+        let record = containers::CreateContainerRequest { container: Some(container) };
+        match with_timeout(CALL_TIMEOUT, self.containers().create(request(record, Some(lease)))).await {
+            Ok(_) => Ok(()),
+            Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Makes the task of a container and starts it: the pid of its first process.
+    async fn run_task(
+        &self,
+        container_id: &str,
+        rootfs: Vec<api::containerd::types::Mount>,
+        [stdin, stdout, stderr]: [String; 3],
+        gvisor: bool,
+        rules: OomRules,
+    ) -> Result<u32, RuntimeError> {
+        let request = tasks::CreateTaskRequest {
+            container_id: container_id.to_owned(),
+            rootfs,
+            stdin,
+            stdout,
+            stderr,
+            terminal: false,
+            ..Default::default()
+        };
+        let created = match with_timeout(CALL_TIMEOUT, self.tasks().create(request.clone())).await {
+            // A task left half-deleted (its shim still registered) is not
+            // visible to `Get`: delete it and create again, once.
+            Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => {
+                tracing::warn!(container = container_id, "removing a half-deleted task");
+                self.remove_task(container_id, true).await?;
+                self.clear_cut_off(container_id).await?;
+                with_timeout(CALL_TIMEOUT, self.tasks().create(request)).await?
+            }
+            result => result?,
+        };
+        let pid = created.into_inner().pid;
+        // Before the start: a sandbox that ends at once takes no connection any more.
+        let sentry = if gvisor {
+            self.exit_codes.connect(&sentry::socket(&self.config.namespace, container_id), container_id).await
+        } else {
+            None
+        };
+        if let Err(e) = with_timeout(
+            CALL_TIMEOUT,
+            self.tasks().start(tasks::StartRequest { container_id: container_id.to_owned(), exec_id: String::new() }),
+        )
+        .await
+        {
+            drop(sentry);
+            // Without a wait for its end: a shim tells nobody of the end of what has not started.
+            let by_kernel =
+                self.own_cgroup(container_id).is_some_and(|dir| crate::cgroup::kill_all(&dir).unwrap_or(false));
+            if !by_kernel {
+                let _ = self.kill(container_id, 9).await;
+            }
+            let _ = self.remove_task(container_id, !by_kernel).await;
+            return Err(e);
+        }
+        if let Some(sentry) = sentry {
+            self.exit_codes.learn(sentry);
+        }
+        self.hold_to_spec(container_id, rules);
+        Ok(pid)
+    }
+
     /// Replaces the writable layer of a container by an empty one on the
     /// same image layers.
     async fn reset_rootfs(&self, container_id: &str) -> Result<(), RuntimeError> {
-        let snapshotter = self.config.snapshotter.clone();
         let info = with_timeout(
             CALL_TIMEOUT,
             self.snapshots().stat(snapshots::StatSnapshotRequest {
-                snapshotter: snapshotter.clone(),
+                snapshotter: self.config.snapshotter.clone(),
                 key: container_id.to_owned(),
             }),
         )
@@ -724,25 +808,12 @@ impl Containerd {
             with_timeout(
                 CALL_TIMEOUT,
                 self.snapshots().remove(snapshots::RemoveSnapshotRequest {
-                    snapshotter: snapshotter.clone(),
+                    snapshotter: self.config.snapshotter.clone(),
                     key: container_id.to_owned(),
                 }),
             )
             .await?;
-            with_timeout(
-                CALL_TIMEOUT,
-                self.snapshots().prepare(request(
-                    snapshots::PrepareSnapshotRequest {
-                        snapshotter,
-                        key: container_id.to_owned(),
-                        parent: info.parent,
-                        labels: HashMap::new(),
-                    },
-                    Some(&lease),
-                )),
-            )
-            .await?;
-            Ok(())
+            self.prepare_rootfs(container_id, &info.parent, &lease).await
         }
         .await;
         self.delete_lease(&lease).await;
@@ -1284,26 +1355,7 @@ impl RuntimeDriver for Containerd {
         let result = async {
             let user = self.user_and_volumes(req, &process, &chain_id, &lease, &id).await?;
             let mut spec = spec::build(req, &process, &user, &crate::cgroup::path_of(&id))?;
-
-            match with_timeout(
-                CALL_TIMEOUT,
-                self.snapshots().prepare(request(
-                    snapshots::PrepareSnapshotRequest {
-                        snapshotter: self.config.snapshotter.clone(),
-                        key: id.clone(),
-                        parent: chain_id.clone(),
-                        labels: HashMap::new(),
-                    },
-                    Some(&lease),
-                )),
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => {}
-                Err(RuntimeError::NotFound(m)) => return Err(RuntimeError::Image(format!("layers not unpacked: {m}"))),
-                Err(e) => return Err(e),
-            }
+            self.prepare_rootfs(&id, &chain_id, &lease).await?;
             // What a build writes is in its workspace.
             if req.kind == WorkloadKind::App
                 && req.builder.is_none()
@@ -1355,18 +1407,8 @@ impl RuntimeDriver for Containerd {
                 snapshot_key: id.clone(),
                 ..Default::default()
             };
-            let created = Created { uid: user.uid, gid: user.gid };
-            match with_timeout(
-                CALL_TIMEOUT,
-                self.containers()
-                    .create(request(containers::CreateContainerRequest { container: Some(container) }, Some(&lease))),
-            )
-            .await
-            {
-                Ok(_) => Ok(created),
-                Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => Ok(created),
-                Err(e) => Err(e),
-            }
+            self.record(container, &lease).await?;
+            Ok(Created { uid: user.uid, gid: user.gid })
         }
         .await;
         self.delete_lease(&lease).await;
@@ -1431,54 +1473,7 @@ impl RuntimeDriver for Containerd {
         // streams to the stdout file (it reads only that URI), and the runsc
         // shim has no such scheme.
         let uri = |path: &Path| path.display().to_string();
-        let request = tasks::CreateTaskRequest {
-            container_id: container_id.to_owned(),
-            rootfs: mounts,
-            stdin: String::new(),
-            stdout: uri(&stdout),
-            stderr: uri(&stderr),
-            terminal: false,
-            ..Default::default()
-        };
-        let created = match with_timeout(CALL_TIMEOUT, self.tasks().create(request.clone())).await {
-            // A task left half-deleted (its shim still registered) is not
-            // visible to `Get`: delete it and create again, once.
-            Err(RuntimeError::Other(m)) if m.contains("AlreadyExists") => {
-                tracing::warn!(container = container_id, "removing a half-deleted task");
-                self.remove_task(container_id, true).await?;
-                self.clear_cut_off(container_id).await?;
-                with_timeout(CALL_TIMEOUT, self.tasks().create(request)).await?
-            }
-            result => result?,
-        };
-        let pid = created.into_inner().pid;
-        // Before the start: a sandbox that ends at once takes no connection any more.
-        let sentry = if gvisor {
-            self.exit_codes.connect(&sentry::socket(&self.config.namespace, container_id), container_id).await
-        } else {
-            None
-        };
-        if let Err(e) = with_timeout(
-            CALL_TIMEOUT,
-            self.tasks().start(tasks::StartRequest { container_id: container_id.to_owned(), exec_id: String::new() }),
-        )
-        .await
-        {
-            drop(sentry);
-            // Without a wait for its end: a shim tells nobody of the end of what has not started.
-            let by_kernel =
-                self.own_cgroup(container_id).is_some_and(|dir| crate::cgroup::kill_all(&dir).unwrap_or(false));
-            if !by_kernel {
-                let _ = self.kill(container_id, 9).await;
-            }
-            let _ = self.remove_task(container_id, !by_kernel).await;
-            return Err(e);
-        }
-        if let Some(sentry) = sentry {
-            self.exit_codes.learn(sentry);
-        }
-        self.hold_to_spec(container_id, rules);
-        Ok(pid)
+        self.run_task(container_id, mounts, [String::new(), uri(&stdout), uri(&stderr)], gvisor, rules).await
     }
 
     async fn stop(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
