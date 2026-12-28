@@ -93,6 +93,8 @@ const BUILD_DISK_CHECK: Duration = Duration::from_secs(5);
 const BUILD_QUEUE_RETRY: Duration = Duration::from_secs(2);
 /// How long the agent waits before it brings a build's archive again to a control plane that could not take it.
 const ARTIFACTS_BACKOFF: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+/// How long a build that has failed says so only once the control plane has its archive.
+const FAILURE_HELD: Duration = Duration::from_secs(60);
 const INSPECT_RUNNING: Duration = Duration::from_secs(60);
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
 /// How often a container looks again whether the one that writes to its volume has ended.
@@ -337,6 +339,8 @@ struct Actor<R, N> {
     /// When what the build leaves behind is brought to the control plane, if that has not worked yet.
     next_artifacts: Instant,
     artifacts_backoff: Backoff,
+    /// The end of [`FAILURE_HELD`], from the first try on.
+    failure_held_until: Option<Instant>,
     next_disk_check: Instant,
     /// The network namespace was set up for the start that follows (see
     /// [`Self::start`]).
@@ -489,6 +493,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         next_build_poll: now,
         next_artifacts: now,
         artifacts_backoff: ARTIFACTS_BACKOFF,
+        failure_held_until: None,
         next_disk_check: now,
         netns_fresh: false,
         crawl: Crawl::default(),
@@ -1926,12 +1931,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             if self.inspect_due(INSPECT_RUN)
                 && let Some(code) = self.task_exit().await
             {
-                if let Some(b) = &app.build
-                    && (code == Some(0) || self.read_build(b).is_some_and(|status| status.is_done()))
-                    && !self.artifacts_are_there(b).await
-                {
-                    // It has gone well, but the control plane does not have all of it: looked at again in a moment.
-                    return;
+                if let Some(b) = &app.build {
+                    let status = self.read_build(b).unwrap_or_default();
+                    let has_gone_well = code == Some(0) || status.is_done();
+                    if (has_gone_well || status.offers_compose()) && !self.artifacts_are_there(b, &status).await {
+                        // The control plane does not have all of it: looked at again in a moment.
+                        return;
+                    }
                 }
                 let last = self.record_exit(code).await;
                 tracing::info!(instance = %self.id, exit_code = ?code, "one-off instance ended");
@@ -2011,6 +2017,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.next_disk_check = began + BUILD_DISK_CHECK;
         self.next_artifacts = began;
         self.artifacts_backoff.reset();
+        self.failure_held_until = None;
         self.build_status = None;
         self.build_verdict = None;
         // The I/O controller is not delegated everywhere; memory, processes
@@ -2066,8 +2073,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if now >= self.next_build_poll {
             self.next_build_poll = now + BUILD_POLL;
             if let Some(status) = self.read_build(b) {
-                if status.is_done() {
-                    self.artifacts_are_there(b).await;
+                if status.is_done() || status.offers_compose() {
+                    self.artifacts_are_there(b, &status).await;
                 }
                 self.build_status = Some(self.reportable(status));
             }
@@ -2089,21 +2096,40 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.build_spec().is_some_and(|b| b.brings_artifacts) && !sent
     }
 
-    /// A build is `done` once the control plane has all of it: it takes the images then.
+    /// A build is `done` once the control plane has all of it: it takes the images then. One that has failed and offers
+    /// a compose file says so once that file is there, or without it.
     fn reportable(&self, mut status: BuildReport) -> BuildReport {
-        if status.is_done() && self.owes_artifacts() {
+        if !self.owes_artifacts() {
+            return status;
+        }
+        if status.is_done() {
             status.phase = Some(BuildPhase::Pushing);
+        } else if status.offers_compose() {
+            if self.failure_held_until.is_some_and(|until| until <= Instant::now()) {
+                status.leave_out_compose();
+            } else {
+                (status.failure, status.failure_detail, status.choice) = (None, None, None);
+            }
         }
         status
     }
 
-    /// Brings what a build that went well has left behind to the control plane. `false`: that has not worked yet. A
-    /// refusal ends the build.
-    async fn artifacts_are_there(&mut self, b: &BuildSpec) -> bool {
+    /// Brings what a build has left behind to the control plane. `false`: that has not worked yet. A refusal ends a
+    /// build that has gone well. For one that has failed, why it did matters more: it goes without its archive.
+    async fn artifacts_are_there(&mut self, b: &BuildSpec, status: &BuildReport) -> bool {
         let Some(c) = self.container.clone().filter(|_| self.owes_artifacts() && self.build_verdict.is_none()) else {
             return true;
         };
-        if self.next_artifacts > Instant::now() {
+        let now = Instant::now();
+        if status.offers_compose() {
+            let until = *self.failure_held_until.get_or_insert(now + FAILURE_HELD);
+            if until <= now {
+                return true;
+            }
+            // This is not the time that the build itself has.
+            self.run_deadline = self.run_deadline.max(Some(until + FAILURE_HELD));
+        }
+        if self.next_artifacts > now {
             return false;
         }
         let refused = match build::read_artifacts(&build::spec_dir(&self.ctx.run_dir, &c.id)) {
@@ -2127,7 +2153,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             },
             Err(e) => format!("what the build left behind cannot be read: {e}"),
         };
-        self.end_build(&c.id, BuildFailure::BuildFailed, refused).await;
+        if status.offers_compose() {
+            tracing::warn!(instance = %self.id, reason = %refused, "the build offers a compose file that is left out");
+            self.failure_held_until = Some(now);
+        } else {
+            self.end_build(&c.id, BuildFailure::BuildFailed, refused).await;
+        }
         true
     }
 
@@ -2154,7 +2185,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         last: Option<LastExit>,
         code: Option<u32>,
     ) -> Option<String> {
-        let status = self.read_build(b).or_else(|| self.build_status.take());
+        let mut status = self.read_build(b).or_else(|| self.build_status.take());
+        if let Some(status) = status.as_mut().filter(|_| self.owes_artifacts()) {
+            status.leave_out_compose();
+        }
         let report = match status {
             // The control plane has all of it. What came after that is the export of the layer cache, which may fail.
             Some(status) if status.is_done() && !self.owes_artifacts() => status,
