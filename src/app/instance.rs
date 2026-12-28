@@ -1166,7 +1166,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             // With a limit of its own, `memory_bytes` is what it takes in normal use.
             0 if d.spec.resources.memory_max_bytes.is_some() => d.spec.resources.memory_bytes,
             0 => d.spec.resources.memory_bytes / 2,
-            observed => observed,
+            observed => observed.min(d.spec.resources.memory_limit()),
         }
     }
 
@@ -1677,9 +1677,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             && let Some(usage) = self.ctx.runtime.cgroup_dir(&c.id).as_deref().and_then(crate::metrics::cgroup_usage)
         {
             // What it has of files above its limit is nobody's number.
-            self.memory_bytes = usage.memory_bytes.min(d.spec.resources.memory_limit());
+            let limit = self.memory_limit(d);
+            self.memory_bytes = usage.memory_bytes.min(limit);
             self.persisted.memory_bytes = self.memory_bytes;
-            if crawl::near(usage.memory_bytes, self.memory_limit(d)) {
+            if crawl::near(usage.memory_bytes, limit) {
                 self.next_memory_look.get_or_insert(now);
             }
             if let Some((at, before)) = self.last_cpu {

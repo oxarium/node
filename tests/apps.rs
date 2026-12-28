@@ -1394,9 +1394,10 @@ async fn an_app_goes_on_with_the_limit_that_it_has_when_its_server_has_less_for_
     running(&s).await;
     holds(&cgroup, HAS, 0);
     s.desired.send_replace(Some(desired(2, &of(AFTER))));
-    until(&s, "the smaller limit", |v| v.generation == 2 && v.report.memory_bytes == AFTER).await;
+    until(&s, "the smaller limit", |v| v.generation == 2 && v.phase == Phase::Running).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(w.runtime.ends().is_empty(), "it keeps no more than it was given");
+    assert_eq!(view(&s).report.memory_bytes, HAS, "and that is what people see");
     s.task.abort();
 
     // The next agent knows it from the one before it. One of an older version wrote its limit for the kernel only.
