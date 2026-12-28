@@ -18,6 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::container_id;
+use super::door::{Door, Doors, Ended, News};
 use super::folder::Folder;
 use super::record::{End, Record, Records};
 use super::spec::SandboxSpec;
@@ -62,6 +63,7 @@ pub struct Shared<R, N> {
     pub pace: Arc<Pace>,
     /// Images come for them one after the other. No app waits for that.
     pub images: Semaphore,
+    pub doors: Arc<Doors>,
 }
 
 /// What the control plane wants of a sandbox.
@@ -113,15 +115,21 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         None => InstanceState::Running,
     };
     let ctx = &shared.ctx;
-    let container =
-        Container { id: container_id(id), folder: Folder::of(&ctx.run_dir, id), ctx: ctx.clone(), of: id.to_owned() };
+    let door = shared.doors.make(id);
+    if let Some(ended) = Ended::of(&record) {
+        door.close(ended);
+    }
+    let news = door.news();
+    let folder = Folder::of(&ctx.run_dir, id);
+    let container = Container { id: container_id(id), folder, ctx: ctx.clone(), of: id.to_owned(), door };
     let mut usage = Usage::default();
     if spec.is_none() && !record.gone {
         // Of one that was found the first report says that already.
         usage.measure(container.cgroup().as_deref(), &record, Instant::now());
     }
     let (order, wanted) = watch::channel(order);
-    let first = View { report: report(id, &record, state, &usage), gone: record.gone, over: false };
+    let first = report(id, &record, state, &usage, &container.door);
+    let first = View { report: first, gone: record.gone, over: false };
     let (says, view) = watch::channel(first);
     let actor = Actor {
         id: id.to_owned(),
@@ -134,6 +142,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         noted: None,
         looks: Looks::new(id, ctx.alarms.clone(), ctx.pressure.clone()),
         end_now: Arc::default(),
+        news,
     };
     Spawned { view, order, task: tokio::spawn(actor.run(spec)) }
 }
@@ -180,7 +189,7 @@ impl Usage {
     }
 }
 
-fn report(id: &str, record: &Record, state: InstanceState, usage: &Usage) -> InstanceReport {
+fn report(id: &str, record: &Record, state: InstanceState, usage: &Usage, door: &Door) -> InstanceReport {
     let has_address = !record.gone && !record.address.is_unspecified();
     let end = record.end.as_ref();
     InstanceReport {
@@ -196,7 +205,7 @@ fn report(id: &str, record: &Record, state: InstanceState, usage: &Usage) -> Ins
             cpu_millis: usage.cpu_millis,
             disk_bytes: usage.disk_bytes,
             disk_full: usage.disk_full || end.is_some_and(|end| end.disk_full),
-            commands: Vec::new(),
+            commands: door.commands(),
         }),
         ..InstanceReport::default()
     }
@@ -209,6 +218,8 @@ struct Container<R, N> {
     of: String,
     folder: Folder,
     ctx: Arc<AppContext<R, N>>,
+    /// Where its commands find it.
+    door: Arc<Door>,
 }
 
 impl<R: RuntimeDriver, N: NetworkDriver> Container<R, N> {
@@ -285,7 +296,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Container<R, N> {
         self: Arc<Self>,
         pace: Arc<Pace>,
         begin: Option<Begin>,
-        mut over: watch::Receiver<Instant>,
+        over: watch::Receiver<Instant>,
         there: watch::Sender<Option<Talk>>,
     ) -> End {
         let since = Instant::now();
@@ -313,13 +324,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Container<R, N> {
                 }
             }
             there.send_replace(Some(talk.clone()));
-            loop {
-                let at = *over.borrow_and_update();
-                let told = talk.life(at.saturating_duration_since(Instant::now())).await;
-                if told.is_err() || over.changed().await.is_err() {
-                    return pending().await;
-                }
-            }
+            // Each of them goes on until there is no talk any more.
+            let _ = tokio::join!(
+                says_its_time(&talk, over),
+                hears(&talk, &self.door),
+                says_what_is_known(&talk, &self.door)
+            );
+            pending().await
         };
         let end = tokio::select! {
             Broken(why) = talks => End::failed(format!("its server does not understand the program in it any more: {why}")),
@@ -327,6 +338,32 @@ impl<R: RuntimeDriver, N: NetworkDriver> Container<R, N> {
         };
         there.send_replace(None);
         self.has_ended().await.unwrap_or(end)
+    }
+}
+
+/// Says until when the sandbox may live, and again when that changes.
+async fn says_its_time(talk: &Talk, mut over: watch::Receiver<Instant>) -> Result<(), Gone> {
+    loop {
+        let at = *over.borrow_and_update();
+        talk.life(at.saturating_duration_since(Instant::now())).await?;
+        over.changed().await.map_err(|_| Gone)?;
+    }
+}
+
+/// Hears the ends of the commands that nobody waits for.
+async fn hears(talk: &Talk, door: &Door) -> Result<(), Gone> {
+    let mut news = talk.news().await?;
+    loop {
+        let (id, end) = news.next().await?;
+        door.hears(id, end).await;
+    }
+}
+
+/// Says of which of them the control plane knows.
+async fn says_what_is_known(talk: &Talk, door: &Door) -> Result<(), Gone> {
+    loop {
+        let id = door.known().await;
+        talk.told(&id).await?;
     }
 }
 
@@ -349,12 +386,27 @@ async fn first(ends: &mut JoinSet<End>) -> End {
     }
 }
 
-/// Returns when nobody wants it any more.
-async fn unwanted(mut order: watch::Receiver<Option<Order>>) -> End {
-    let is_told = order.wait_for(|order| !wants(*order)).await.is_ok();
-    if !is_told {
-        // The agent ends.
-        return pending().await;
+/// The talk with the program in it, as soon as there is one.
+async fn opens(talk: &mut watch::Receiver<Option<Talk>>) -> Talk {
+    let there = talk.wait_for(Option::is_some).await.ok().and_then(|there| there.clone());
+    match there {
+        Some(there) => there,
+        None => pending().await,
+    }
+}
+
+/// Returns when nobody wants it any more, or when the command that it was made for has ended.
+async fn unwanted(mut order: watch::Receiver<Option<Order>>, door: &Door) -> End {
+    let told = async {
+        let is_told = order.wait_for(|order| !wants(*order)).await.is_ok();
+        if !is_told {
+            // The agent ends.
+            pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        () = told => {}
+        () = door.told_to_end() => {}
     }
     End::of(SandboxEnd::Ended)
 }
@@ -376,6 +428,8 @@ struct Actor<R, N> {
     looks: Looks,
     /// The server is out of memory, and this one is to go.
     end_now: Arc<Notify>,
+    /// Commands that nobody waited for have ended, or the control plane knows of them now.
+    news: watch::Receiver<News>,
 }
 
 impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
@@ -393,19 +447,26 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.clear(end).await;
         }
         // What has become of it is said until nobody asks for it any more.
-        if self.order.wait_for(Option::is_none).await.is_err() {
-            return;
+        while self.order.borrow_and_update().is_some() {
+            tokio::select! {
+                changed = self.order.changed() => if changed.is_err() { return },
+                Ok(()) = self.news.changed() => {
+                    let state = self.view.borrow().report.state;
+                    self.say(state);
+                }
+            }
         }
         if let Err(e) = self.shared.records.remove(&self.id).await {
             tracing::warn!(instance = %self.id, error = %e, "cannot remove what is written of a sandbox");
         }
+        self.shared.doors.remove(&self.id);
         self.view.send_modify(|view| view.over = true);
         self.shared.ctx.changed.notify_one();
     }
 
     /// Says how it stands. What it uses of the server goes with the next report, everything else is worth one.
     fn say(&self, state: InstanceState) {
-        let report = report(&self.id, &self.record, state, &self.usage);
+        let report = report(&self.id, &self.record, state, &self.usage, &self.container.door);
         let gone = self.record.gone;
         let is_new = self.view.send_if_modified(|view| {
             let is_new = view.gone != gone || view.report.notable_change(&report);
@@ -434,7 +495,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     /// Between the steps of a start, which are not left half done.
     fn goes_on(&self, until: Instant) -> Result<(), End> {
-        if !wants(*self.order.borrow()) {
+        if !wants(*self.order.borrow()) || self.container.door.is_to_end() {
             Err(End::of(SandboxEnd::Ended))
         } else if Instant::now() >= until {
             Err(End::failed(TOO_LONG))
@@ -494,7 +555,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         tokio::select! {
             true = there => {}
             end = first(ends) => return Err(end),
-            end = unwanted(self.order.clone()) => return Err(end),
+            end = unwanted(self.order.clone(), &container.door) => return Err(end),
             () = sleep_until(until) => return Err(End::failed(TOO_LONG)),
         }
         // Nothing of whoever has made it runs before this is on the disk.
@@ -540,7 +601,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         };
         tokio::select! {
             come = comes => come.map_err(End::because),
-            end = unwanted(self.order.clone()) => Err(end),
+            end = unwanted(self.order.clone(), &self.container.door) => Err(end),
             () = sleep_until(until) => Err(End::failed(TOO_LONG)),
         }
     }
@@ -586,6 +647,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     /// Returns how it has ended.
     async fn watch(&mut self, mut lives: Lives) -> End {
+        let door = self.container.door.clone();
+        let mut is_open = false;
         let mut sample_at = Instant::now() + FIRST_SAMPLE;
         loop {
             let order = *self.order.borrow_and_update();
@@ -608,6 +671,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     }
                     continue;
                 }
+                talk = opens(&mut lives.talk), if !is_open => {
+                    door.open(talk);
+                    is_open = true;
+                }
+                () = door.told_to_end() => return End::of(SandboxEnd::Ended),
+                Ok(()) = self.news.changed() => self.say(InstanceState::Running),
                 end = first(&mut lives.ends) => return end,
                 () = self.looks.held_back() => {}
                 () = self.end_now.notified() => return End::failed(NO_MEMORY),
@@ -656,9 +725,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Some(order) = *self.order.borrow() {
             self.record.generation = order.generation;
         }
+        self.usage.look_at_the_disk(&self.record);
         self.record.end = Some(End { disk_full: end.disk_full || self.usage.disk_full, ..end });
         self.note();
         self.say(InstanceState::Stopping);
+        if let Some(ended) = Ended::of(&self.record) {
+            self.container.door.close(ended);
+        }
         while let Err(why) = self.remove().await {
             tracing::warn!(instance = %self.id, error = %why, "a sandbox cannot be removed yet");
             sleep(AGAIN).await;
