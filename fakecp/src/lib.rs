@@ -130,6 +130,9 @@ pub struct Node {
     /// `log_tails` of the desired state.
     #[serde(default)]
     pub log_tails: Vec<Value>,
+    /// `sandboxes.memory_bytes` of the desired state.
+    #[serde(default)]
+    pub sandboxes_memory_bytes: Option<u64>,
     pub last_report: Option<Value>,
     #[serde(with = "time::serde::rfc3339::option", default)]
     pub last_report_at: Option<OffsetDateTime>,
@@ -323,7 +326,7 @@ fn desired_doc(data: &Persisted, node: &Node) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut state = json!({
         "generation": node.generation,
         "node": { "id": node.id, "pool": node.pool, "status": if node.status == "joining" { "ready" } else { node.status.as_str() }, "labels": node.labels },
         "instances": node.instances,
@@ -337,7 +340,11 @@ fn desired_doc(data: &Persisted, node: &Node) -> Value {
         },
         "operations": node.operations,
         "log_tails": node.log_tails,
-    })
+    });
+    if let Some(bytes) = node.sandboxes_memory_bytes {
+        state["sandboxes"] = json!({ "memory_bytes": bytes });
+    }
+    state
 }
 
 /// Identity of the TLS peer (node id from its client certificate).
@@ -422,6 +429,7 @@ async fn join(State(inner): State<AppState>, body: axum::body::Bytes) -> Respons
             instances: vec![],
             operations: vec![],
             log_tails: vec![],
+            sandboxes_memory_bytes: None,
             operation_results: HashMap::new(),
             cron_runs: HashMap::new(),
             last_report: None,
@@ -940,6 +948,11 @@ impl Handle {
 
     pub fn set_log_tails(&self, node_id: &str, tails: Vec<Value>) -> Option<u64> {
         set_list(&self.inner, node_id, |n| n.log_tails = tails)
+    }
+
+    /// What all sandboxes of the node may hold together. `None`: it is not said, and none starts.
+    pub fn set_sandboxes_memory(&self, node_id: &str, bytes: Option<u64>) -> Option<u64> {
+        set_list(&self.inner, node_id, |n| n.sandboxes_memory_bytes = bytes)
     }
 
     /// Chunk records: the agent's request plus `chunk_id`, `node_id`,
