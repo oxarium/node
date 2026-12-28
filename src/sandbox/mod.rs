@@ -5,3 +5,18 @@ pub mod group;
 pub mod inside;
 pub mod spec;
 pub mod talk;
+
+/// How the id of a sandbox's container begins, and that of no other.
+pub const ID_BEGINS: &str = "s-";
+/// What it calls itself. It has no other name.
+pub const HOSTNAME: &str = "sandbox";
+/// What its container finds the agent's program as.
+pub const PROGRAM: &str = "/.oxarium/inside";
+/// An empty file that is there when a sandbox starts. gVisor puts a file system over a `/tmp` that has nothing in it, which
+/// lies in memory and has a limit of its own. The first process removes it.
+pub const KEEPS_TMP: &str = "/tmp/.oxarium-sandbox";
+
+/// The container of a sandbox. It starts once, so there is no generation in it.
+pub fn container_id(instance_id: &str) -> String {
+    format!("{ID_BEGINS}{instance_id}")
+}

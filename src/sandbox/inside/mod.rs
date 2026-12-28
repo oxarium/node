@@ -67,6 +67,7 @@ fn live() -> io::Result<()> {
     set_child_subreaper(true)?;
     // Its memory and its pipes are not for others with the same user.
     set_dumpable(false)?;
+    let _ = fs::remove_file(super::KEEPS_TMP);
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let (wire, tells) = Wire::new(Side::Inside, pipe::Sender::from_owned_fd(to)?);
         let from = Reader::new(pipe::Receiver::from_owned_fd(from)?);

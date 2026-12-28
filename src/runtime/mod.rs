@@ -54,6 +54,8 @@ pub enum WorkloadKind {
     Postgres,
     /// A container supervised by [`crate::app`] (sleep, cron, one-off).
     App,
+    /// One for code that nobody has read yet ([`crate::sandbox`]).
+    Sandbox,
 }
 
 impl WorkloadKind {
@@ -62,6 +64,7 @@ impl WorkloadKind {
             Self::Container => "container",
             Self::Postgres => "postgres",
             Self::App => "app",
+            Self::Sandbox => "sandbox",
         }
     }
 
@@ -69,6 +72,7 @@ impl WorkloadKind {
         match label {
             Some("postgres") => Self::Postgres,
             Some("app") => Self::App,
+            Some("sandbox") => Self::Sandbox,
             _ => Self::Container,
         }
     }
@@ -275,6 +279,30 @@ pub struct Created {
     pub gid: u32,
 }
 
+/// The container of a sandbox. Nothing of what its commands are given stands here: containerd would keep it.
+#[derive(Clone, Debug)]
+pub struct SandboxRequest {
+    pub instance_id: String,
+    pub image: ImageRef,
+    pub resources: crate::sandbox::spec::Resources,
+    pub address: Ipv4Addr,
+    pub netns_path: PathBuf,
+    /// As [`CreateRequest::etc_dir`].
+    pub etc_dir: PathBuf,
+}
+
+/// What its image says about whoever runs in it, and where the server has what is written there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SandboxCreated {
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+    /// The image's variables, and a `PATH` in any case.
+    pub env: Vec<(String, String)>,
+    /// The one file that has it all. It is there while the sandbox runs.
+    pub written: Option<PathBuf>,
+}
+
 /// The agent's own program at work in a container of its own. Of the server it has the network and what
 /// is mounted, and of root's rights those that other people's files take.
 #[derive(Clone, Debug)]
@@ -471,6 +499,24 @@ pub trait RuntimeDriver: Send + Sync + 'static {
 
     /// Stops and deletes the container and its writable layer. Idempotent.
     fn remove(&self, container_id: &str, timeout: Duration) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// Creates the container of a sandbox (no task). Idempotent.
+    fn create_sandbox(
+        &self,
+        _request: &SandboxRequest,
+    ) -> impl Future<Output = Result<SandboxCreated, RuntimeError>> + Send {
+        async { Err(RuntimeError::Invalid("unsupported_operation: the runtime has no sandboxes".to_owned())) }
+    }
+
+    /// Starts its task and returns the pid. These named pipes are the input, the output and the errors of the agent's
+    /// program in it, and the agent has to have its ends of them open before.
+    fn start_sandbox(
+        &self,
+        _container_id: &str,
+        _pipes: &[PathBuf; 3],
+    ) -> impl Future<Output = Result<u32, RuntimeError>> + Send {
+        async { Err(RuntimeError::Invalid("unsupported_operation: the runtime has no sandboxes".to_owned())) }
+    }
 
     /// Deletes owned images not in `keep`; returns how many were removed.
     fn gc_images(&self, keep: &HashSet<String>) -> impl Future<Output = Result<usize, RuntimeError>> + Send;

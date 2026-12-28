@@ -20,6 +20,7 @@ mod health;
 pub mod image;
 mod processes;
 mod rootfs;
+mod sandbox;
 mod sentry;
 mod shim;
 pub mod spec;
@@ -63,7 +64,7 @@ use super::{
     CreateRequest, Created, ExecOutput, ExecRequest, Helper, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE,
     LABEL_KIND, LABEL_MANAGED, LABEL_SANDBOX, LABEL_SERVICE, LABEL_SPEC_HASH, LABEL_STOP_GRACE, LABEL_STOP_SIGNAL,
     LABEL_USER, LABEL_VOLUME, LABEL_VOLUMES, MountedVolume, ObservedApp, ObservedWorkload, PullAuth, RuntimeDriver,
-    RuntimeError, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
+    RuntimeError, SandboxCreated, SandboxRequest, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
 };
 use crate::app::container::{self, Container};
 use crate::named::Named;
@@ -1210,14 +1211,18 @@ fn observed(c: &containers::Container) -> Option<ObservedWorkload> {
     let instance_id = crate::validate::parse_uuid(c.labels.get(LABEL_INSTANCE)?).ok()?;
     let generation: u64 = c.labels.get(LABEL_GENERATION)?.parse().ok()?;
     let key = WorkloadKey::new(instance_id, generation);
-    if key.container_id() != c.id {
+    let kind = WorkloadKind::from_label(c.labels.get(LABEL_KIND).map(String::as_str));
+    let id = match kind {
+        WorkloadKind::Sandbox => crate::sandbox::container_id(&key.instance_id),
+        _ => key.container_id(),
+    };
+    if id != c.id {
         return None;
     }
     let sandbox = match c.labels.get(LABEL_SANDBOX).map(String::as_str) {
         Some("gvisor") => Sandbox::Gvisor,
         _ => Sandbox::Runc,
     };
-    let kind = WorkloadKind::from_label(c.labels.get(LABEL_KIND).map(String::as_str));
     let user = c.labels.get(LABEL_USER).and_then(|u| {
         let (uid, gid) = u.split_once(':')?;
         Some((uid.parse().ok()?, gid.parse().ok()?))
@@ -1712,6 +1717,14 @@ impl RuntimeDriver for Containerd {
         Ok(content_before.saturating_sub(content_after) + snapshots_freed)
     }
 
+    async fn create_sandbox(&self, request: &SandboxRequest) -> Result<SandboxCreated, RuntimeError> {
+        self.make_sandbox(request).await
+    }
+
+    async fn start_sandbox(&self, container_id: &str, pipes: &[PathBuf; 3]) -> Result<u32, RuntimeError> {
+        self.start_made_sandbox(container_id, pipes).await
+    }
+
     async fn start_helper(&self, helper: &Helper) -> Result<(), RuntimeError> {
         let Some(runner) = &self.helpers else {
             return Err(RuntimeError::Invalid("unsupported_operation: there is no runc".to_owned()));
@@ -1849,7 +1862,7 @@ impl OomRules {
         let is_router = mounts.iter().any(|m| m.destination == crate::reconciler::identity::MOUNT_PATH)
             && !linux.namespaces.iter().any(|n| n.r#type == "network");
         let score_adj = match kind {
-            WorkloadKind::App => process.score_adj,
+            WorkloadKind::App | WorkloadKind::Sandbox => process.score_adj,
             WorkloadKind::Postgres if process.score_adj == Some(spec::OOM_SCORE_ADJ_REPEATABLE) => process.score_adj,
             WorkloadKind::Postgres => Some(spec::OOM_SCORE_ADJ_DATABASE),
             WorkloadKind::Container if is_router => Some(spec::OOM_SCORE_ADJ_ROUTER),
@@ -1985,6 +1998,9 @@ fn create_log(path: &Path) -> Result<(), RuntimeError> {
         .map_err(|e| RuntimeError::Other(format!("cannot create {}: {e}", path.display())))
 }
 
+/// How the file begins that has all that was written into the root of a sandbox.
+const FILESTORE: &str = ".gvisor.filestore.";
+
 /// With its default `overlay2=root:self`, runsc keeps the sandbox's root
 /// overlay in a filestore file inside the rootfs mount source (the snapshot's
 /// writable layer) and refuses to start if one already exists. A runsc that
@@ -1994,7 +2010,7 @@ fn create_log(path: &Path) -> Result<(), RuntimeError> {
 /// overlay upper dir is removed (a symlink planted by the workload is
 /// removed as a link, never followed).
 fn remove_stale_filestore(mounts: &[api::containerd::types::Mount], container_id: &str) {
-    let name = format!(".gvisor.filestore.{container_id}");
+    let name = format!("{FILESTORE}{container_id}");
     for mount in mounts {
         for option in &mount.options {
             let Some(upper) = option.strip_prefix("upperdir=") else { continue };
