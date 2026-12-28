@@ -268,8 +268,8 @@ pub struct VolumeUsage {
 const DISK_CLOSE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// After the apps' volumes were gone through there is a pause of at least this many times as
-/// long: measuring takes at most a fiftieth of the time, however many files there are.
-const WALK_PAUSE: u32 = 50;
+/// long: measuring takes at most a hundredth of the time, however many files there are.
+const WALK_PAUSE: u32 = 100;
 
 #[derive(Clone)]
 pub struct UsageMonitor {
