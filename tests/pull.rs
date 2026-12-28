@@ -9,6 +9,7 @@ use std::time::Duration;
 use common::FakeRuntime;
 use oxarium_node::runtime::{Fetched, Puller, RuntimeError};
 use oxarium_node::sandbox::images::{Images, Room};
+use oxarium_node::state::StateDir;
 use oxarium_node::validate::ImageRef;
 use tokio::time::{Instant, sleep};
 
@@ -58,6 +59,7 @@ struct Server {
     runtime: Arc<FakeRuntime>,
     puller: Puller<FakeRuntime>,
     images: Images,
+    _state: tempfile::TempDir,
 }
 
 /// What an image may be at most.
@@ -65,10 +67,11 @@ const MOST: Fetched = Fetched { packed: 100, unpacked: 400, files: 50 };
 
 impl Server {
     fn new(full: f64) -> Self {
+        let state = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let room = Room { disk: "/".into(), full, unpacked: MOST.unpacked, files: MOST.files };
-        let images = Images::new(room);
+        let images = Images::new(room, StateDir::open(state.path()).unwrap_or_else(|e| panic!("{e}")));
         let runtime = Arc::new(FakeRuntime::default());
-        Self { puller: Puller::new(runtime.clone()), runtime, images }
+        Self { puller: Puller::new(runtime.clone()), runtime, images, _state: state }
     }
 
     async fn load(&self, image: &ImageRef, container_id: &str) -> Result<(), RuntimeError> {

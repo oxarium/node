@@ -592,10 +592,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         };
         tokio::select! {
-            come = comes => come.map_err(End::because),
-            end = unwanted(self.order.clone(), &self.container.door) => Err(end),
-            () = sleep_until(until) => Err(End::failed(TOO_LONG)),
+            come = comes => come.map_err(End::because)?,
+            end = unwanted(self.order.clone(), &self.container.door) => return Err(end),
+            () = sleep_until(until) => return Err(End::failed(TOO_LONG)),
         }
+        images.used(&spec.image, ctx.clock.now()).await;
+        Ok(())
     }
 
     /// Goes on with one that an agent before this one has started.
