@@ -19,6 +19,7 @@
 //!   sleep/wake, one-offs, cron).
 //! - [`disks`]: backups of the apps' disks (`app-backups.md`): a program of its own in this binary.
 //! - [`exec`]: commands that a person runs in the container of an app (`exec.md`).
+//! - [`sandbox`]: containers for code that nobody has read yet (`sandboxes.md`).
 //! - [`wake`]: the wake API of sleeping databases and apps.
 //! - [`in_turn`]: the requests of a connection are served one after the other.
 //! - [`logs`]: instance output as chunks for storage and as a live tail.
@@ -47,6 +48,7 @@ pub mod postgres;
 pub mod protocol;
 pub mod reconciler;
 pub mod runtime;
+pub mod sandbox;
 pub mod secret;
 pub mod state;
 pub mod storage;
