@@ -84,6 +84,9 @@ pub struct Config {
     /// No image prefetch at or above this disk use of `disk_path`, percent
     /// (10 to 95, default 70; fleet-protocol.md "Image prefetch").
     pub prefetch_disk_percent: u8,
+    /// `disk_path` is full at this use, percent: no image comes for a sandbox, and those that were loaded ahead go. As the
+    /// control plane has it (fleet-protocol.md). (Another only for tests.)
+    pub full_disk_percent: u8,
     pub log_chunk_seconds: u64,
     /// Storage hosts (`host:port`) outside the operator's own network that
     /// chunks may be uploaded to over plain HTTP. Tests only.
@@ -146,6 +149,7 @@ impl Default for Config {
             build_dir: PathBuf::from("/var/lib/oxarium-node/builds"),
             max_builds: 2,
             prefetch_disk_percent: 70,
+            full_disk_percent: 80,
             log_chunk_seconds: 60,
             insecure_upload_hosts: Vec::new(),
             wake_memory_reserve_bytes: crate::app::pressure::DEFAULT_RESERVE_BYTES,

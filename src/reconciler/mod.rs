@@ -78,6 +78,7 @@ use crate::runtime::{
 };
 use crate::sandbox::all::Sandboxes;
 use crate::sandbox::door::Doors;
+use crate::sandbox::images::Room;
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver, UsageMonitor};
 use crate::validate::{
@@ -91,8 +92,6 @@ const CRASH_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const CRASH_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const PULL_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const IMAGE_GC_INTERVAL: Duration = Duration::from_secs(600);
-/// Above this, image GC keeps only `postgres` prefetch entries.
-const PREFETCH_KEEP_DISK_MAX: f64 = 0.80;
 const LOG_CAP_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a new generation has run when the previous one is told to stop. Until then both
 /// serve: the new one has to listen first, and the control plane hears of it while its
@@ -131,6 +130,8 @@ pub struct Settings {
     pub disk_path: PathBuf,
     /// No prefetch pull at or above this share of it (default 0.70).
     pub prefetch_disk_max: f64,
+    /// See [`crate::config::Config::full_disk_percent`].
+    pub full_disk: f64,
     /// `build` instances that run at the same time.
     pub max_builds: usize,
     /// Plain-HTTP hosts presigned uploads may go to (dev only).
@@ -535,7 +536,8 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             init_slots: Arc::new(Semaphore::new(4)),
             pressure,
         });
-        let sandboxes = Sandboxes::new(app_ctx.clone(), all)?;
+        let room = Room::new(settings.disk_path.clone(), settings.full_disk);
+        let sandboxes = Sandboxes::new(app_ctx.clone(), all, room)?;
         let identities = Identities::new(&settings.run_dir, services.issuer.clone());
         let persisted = match state.read_json_opt(&state.runtime_path()) {
             Ok(p) => p.unwrap_or_default(),
@@ -2275,7 +2277,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             keep.extend(desired.postgres.iter().map(|p| p.spec.image.as_str().to_owned()));
             keep.extend(desired.sandboxes.iter().map(|s| s.spec.image.as_str().to_owned()));
             keep.extend(self.last_postgres_image.clone());
-            keep.extend(prefetch_keep(&desired.prefetch, disk));
+            keep.extend(prefetch_keep(&desired.prefetch, disk >= self.settings.full_disk));
             if let Ok(list) = self.runtime.list().await {
                 keep.extend(list.into_iter().map(|w| w.image));
             } else {
@@ -2483,10 +2485,10 @@ pub async fn fence<R: RuntimeDriver, N: NetworkDriver>(
     if left == 0 { Ok(()) } else { Err(format!("{left} containers could not be removed")) }
 }
 
-/// Prefetched images image GC keeps: all of them under 80 % disk, above it
+/// Prefetched images image GC keeps: all of them, and on a full disk
 /// only `postgres` ones (a restore needs them; apps can pull again) and what a release waits for.
-fn prefetch_keep(list: &[crate::validate::Prefetch], disk: f64) -> Vec<String> {
-    let kept = |p: &&crate::validate::Prefetch| p.postgres || p.awaited || disk < PREFETCH_KEEP_DISK_MAX;
+fn prefetch_keep(list: &[crate::validate::Prefetch], is_full: bool) -> Vec<String> {
+    let kept = |p: &&crate::validate::Prefetch| p.postgres || p.awaited || !is_full;
     list.iter().filter(kept).map(|p| p.image.as_str().to_owned()).collect()
 }
 
@@ -2527,10 +2529,10 @@ mod tests {
             entry("registry:5000/oxarium/postgres:18.7-1", true, false),
             entry("registry:5000/acme/web:1", false, false),
         ];
-        assert_eq!(super::prefetch_keep(&list, 0.5).len(), 2);
-        let high = super::prefetch_keep(&list, 0.85);
-        assert_eq!(high, ["registry:5000/oxarium/postgres:18.7-1"], "above 80 %: only Postgres");
+        assert_eq!(super::prefetch_keep(&list, false).len(), 2);
+        let full = super::prefetch_keep(&list, true);
+        assert_eq!(full, ["registry:5000/oxarium/postgres:18.7-1"], "on a full disk: only Postgres");
         list[1].awaited = true;
-        assert_eq!(super::prefetch_keep(&list, 0.95).len(), 2, "and what a release waits for");
+        assert_eq!(super::prefetch_keep(&list, true).len(), 2, "and what a release waits for");
     }
 }
