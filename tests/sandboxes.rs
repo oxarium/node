@@ -5,6 +5,8 @@
 #[path = "sandboxes/commands.rs"]
 mod commands;
 mod common;
+#[path = "sandboxes/files.rs"]
+mod files;
 
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
