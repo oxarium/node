@@ -43,6 +43,8 @@ pub struct VolumeInfo {
     pub id: String,
     pub path: PathBuf,
     pub used_bytes: u64,
+    /// So many names were looked at to measure that. 0 where the file system knows it.
+    pub names: u64,
     pub quota_bytes: Option<u64>,
     /// Instance the volume was prepared for (from `volume.json`).
     pub instance_id: Option<String>,
@@ -93,8 +95,9 @@ pub trait StorageDriver: Send + Sync + 'static {
     fn list(&self) -> impl Future<Output = Result<Vec<VolumeInfo>, StorageError>> + Send;
 
     /// The apps' volumes, for a driver that has to go through their files to measure them: an app
-    /// can have millions of them, and the databases' quotas do not wait for that.
-    fn list_apps(&self) -> impl Future<Output = Result<Vec<VolumeInfo>, StorageError>> + Send {
+    /// can have millions of them, and the databases' quotas do not wait for that. Those that are
+    /// `known` keep what is said there.
+    fn list_apps(&self, _known: Vec<VolumeInfo>) -> impl Future<Output = Result<Vec<VolumeInfo>, StorageError>> + Send {
         async { Ok(Vec::new()) }
     }
 
@@ -232,10 +235,10 @@ impl StorageDriver for AnyStorage {
         }
     }
 
-    async fn list_apps(&self) -> Result<Vec<VolumeInfo>, StorageError> {
+    async fn list_apps(&self, known: Vec<VolumeInfo>) -> Result<Vec<VolumeInfo>, StorageError> {
         match self {
-            Self::Dir(d) => d.list_apps().await,
-            Self::Zfs(z) => z.list_apps().await,
+            Self::Dir(d) => d.list_apps(known).await,
+            Self::Zfs(z) => z.list_apps(known).await,
         }
     }
 
@@ -270,6 +273,13 @@ const DISK_CLOSE_INTERVAL: Duration = Duration::from_secs(5);
 /// After the apps' volumes were gone through there is a pause of at least this many times as
 /// long: measuring takes at most a hundredth of the time, however many files there are.
 const WALK_PAUSE: u32 = 100;
+/// A volume with so many files is not gone through every time: each of them has to be looked at,
+/// and on most servers hardly anything has changed since the last time.
+const MANY_FILES: u64 = 10_000;
+/// All are gone through again once the disk has so much more or less left than the last time.
+const MOVED: u64 = 32 << 20;
+/// And at the latest after this time: one app can have deleted as much as another has written.
+const LOOK_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone)]
 pub struct UsageMonitor {
@@ -347,9 +357,11 @@ async fn measure_apps<S: StorageDriver>(
     tx: watch::Sender<Arc<Vec<VolumeInfo>>>,
     refresh: Arc<[Notify; 2]>,
 ) {
+    let mut all = None;
     while !tx.is_closed() {
-        let began = tokio::time::Instant::now();
-        match storage.list_apps().await {
+        let (began, space) = (tokio::time::Instant::now(), storage.space().await);
+        let known = still_known(&mut all, began, space, &tx.borrow());
+        match storage.list_apps(known).await {
             Ok(list) => {
                 tx.send_if_modified(|current| {
                     let changed = **current != list;
@@ -359,13 +371,34 @@ async fn measure_apps<S: StorageDriver>(
                     changed
                 });
             }
-            Err(e) => tracing::warn!(error = %e, "cannot measure the volumes of apps"),
+            Err(e) => {
+                all = None;
+                tracing::warn!(error = %e, "cannot measure the volumes of apps");
+            }
         }
         tokio::select! {
             () = tokio::time::sleep(interval.max(began.elapsed() * WALK_PAUSE)) => {}
             () = refresh[1].notified() => {}
         }
     }
+}
+
+/// Which volumes are not gone through this time: those with many files, as long as what they had `before` is about
+/// right. `all` is when every one of them was gone through, and what the disk had left then.
+fn still_known(
+    all: &mut Option<(tokio::time::Instant, DiskSpace)>,
+    now: tokio::time::Instant,
+    space: Option<DiskSpace>,
+    before: &[VolumeInfo],
+) -> Vec<VolumeInfo> {
+    let still = all.zip(space).is_some_and(|((at, then), space)| {
+        now.duration_since(at) < LOOK_AGAIN && then.available_bytes.abs_diff(space.available_bytes) < MOVED
+    });
+    if still {
+        return before.iter().filter(|volume| volume.names >= MANY_FILES).cloned().collect();
+    }
+    *all = space.map(|space| (now, space));
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -381,6 +414,35 @@ mod tests {
         assert_eq!(disk_reserve(10 * GIB), GIB, "a small disk: at least 1 GiB");
         assert_eq!(disk_reserve(100 * GIB), 5 * GIB);
         assert_eq!(disk_reserve(1 << 40), 10 * GIB, "a large disk: at most 10 GiB");
+    }
+
+    #[test]
+    fn many_files_are_gone_through_again_when_the_disk_has_moved_and_after_an_hour() {
+        let volume = |id: &str, names: u64| VolumeInfo {
+            id: id.to_owned(),
+            path: PathBuf::from(id),
+            used_bytes: 1,
+            names,
+            quota_bytes: None,
+            instance_id: None,
+        };
+        let before = [volume("few", MANY_FILES - 1), volume("many", MANY_FILES)];
+        let (start, minute) = (tokio::time::Instant::now(), Duration::from_secs(60));
+        let mut all = None;
+        let mut known = |minutes: u32, left: u64| {
+            let known = still_known(&mut all, start + minute * minutes, Some(space(100 * GIB, left)), &before);
+            known.into_iter().map(|volume| volume.id).collect::<Vec<_>>()
+        };
+        assert!(known(0, 50 * GIB).is_empty(), "the first time");
+        assert_eq!(known(1, 50 * GIB), ["many"], "a few files are looked at every time");
+        assert_eq!(known(2, 50 * GIB - MOVED + 1), ["many"]);
+        assert!(known(3, 50 * GIB - MOVED).is_empty(), "somebody has written");
+        assert_eq!(known(4, 50 * GIB - MOVED), ["many"], "it counts from there");
+        assert!(known(5, 50 * GIB).is_empty(), "somebody has deleted");
+        assert_eq!(known(64, 50 * GIB), ["many"]);
+        assert!(known(65, 50 * GIB).is_empty(), "one can have deleted as much as another has written");
+        assert!(still_known(&mut all, start + minute * 66, None, &before).is_empty(), "nobody knows what is left");
+        assert!(all.is_none());
     }
 
     #[test]

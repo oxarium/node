@@ -2067,7 +2067,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .unwrap_or(0);
+                    .map_or(0, |used| used.bytes);
                 // The sandbox itself refuses what does not fit. What it has given up may be on the disk for a moment.
                 if used > b.disk_bytes + b.disk_bytes / 8 {
                     let detail = format!("no space left: the workspace holds more than {} bytes", b.disk_bytes);
