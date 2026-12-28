@@ -151,7 +151,7 @@ impl StatusFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::choice::App;
+    use crate::choice::{App, Listed, Offer};
 
     #[test]
     fn written_atomically_with_the_fields_of_the_contract() {
@@ -203,13 +203,30 @@ mod tests {
         assert_eq!(read()["failure"], "build_out_of_memory");
         let app =
             App { name: "api".into(), kind: "web", root: "api".into(), builder: "go", framework: None, build: None };
-        status.choice = Some(Choice { service: "web".into(), apps: vec![app] });
+        status.choice = Some(Choice { service: "web".into(), apps: vec![app], compose: None });
         file.write(&status).unwrap();
         assert_eq!(
             read()["choice"],
             serde_json::json!({
                 "service": "web", "apps": [{ "name": "api", "kind": "web", "root": "api", "builder": "go" }]
             })
+        );
+        let listed = |name: &str, image: Option<&str>| Listed {
+            name: name.into(),
+            built: image.is_none(),
+            image: image.map(str::to_owned),
+            started: true,
+        };
+        let services = vec![listed("vote", None), listed("redis", Some("redis:alpine"))];
+        let compose = Some(Box::new(Offer { file: "compose.yaml".into(), wanted: false, services }));
+        status.choice = Some(Choice { service: "web".into(), apps: Vec::new(), compose });
+        file.write(&status).unwrap();
+        assert_eq!(
+            read()["choice"],
+            serde_json::json!({ "service": "web", "apps": [], "compose": { "file": "compose.yaml", "services": [
+                { "name": "vote", "built": true, "started": true },
+                { "name": "redis", "image": "redis:alpine", "started": true }
+            ] } })
         );
         assert_eq!(
             read()["source"],
