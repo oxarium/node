@@ -5,7 +5,8 @@
 //! - its program stays with it when a release of the agent is removed from the server, and speaks with the next agent;
 //! - what it writes ends at its limit, `/tmp` included, and the agent sees from outside that it has;
 //! - one that takes more memory than it may have is held back while there is no agent, and ends with one, which says why;
-//! - it reaches the internet and nothing that is near it, and only who may reaches it.
+//! - it reaches the internet and nothing that is near it, and only who may reaches it;
+//! - what the control plane has for it runs in it, with and without somebody in front of it, and hears how it has ended.
 //!
 //! Needs what `containers.rs` needs, and a kernel that forwards to everybody; ignored by default. CI runs it as root
 //! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), one test after the other. What has to happen inside of a sandbox
@@ -23,8 +24,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use common::Client;
+use data_encoding::BASE64;
 use nix::sched::{CloneFlags, setns};
 use node::{MIB, Node, app, id, ok, program, release, tcp, visit};
 use oxarium_node::cgroup::processes;
@@ -35,6 +38,8 @@ use oxarium_node::sandbox::talk::wire::Broken;
 use oxarium_node::sandbox::talk::words::{End, How, Mode, Run};
 use oxarium_node::sandbox::talk::{Said, Stream, Talk};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::task::JoinHandle;
 
 const PYTHON: &str =
@@ -176,6 +181,38 @@ impl Talks {
         assert_eq!(end.how, How::ExitCode(0), "{words:?}: {said}");
         said
     }
+}
+
+/// A command in sandbox 1 as the control plane lists it at first.
+fn command(n: u8, words: &[&str], more: &Value) -> Value {
+    let mut params = json!({ "instance_id": id("aaaa", 1), "command": words, "env": {}, "stdin": null, "terminal": null,
+                             "timeout_s": 120, "stream": false });
+    for (name, value) in more.as_object().into_iter().flatten() {
+        params[name] = value.clone();
+    }
+    let deadline = ok((OffsetDateTime::now_utc() + Duration::from_secs(600)).format(&Rfc3339), "a time");
+    json!({ "id": id("dddd", n), "kind": "instance.exec", "params": params, "deadline": deadline })
+}
+
+/// Asks for a command, and is its client.
+async fn client(node: &Node, command: &Value) -> Client {
+    let stream = node.cp.expect_stream(command["id"].as_str().unwrap_or_default(), 0);
+    node.cp.set_operations(&node.id, vec![command.clone()]);
+    Client::joined(stream).await
+}
+
+/// What the control plane was told of a command.
+async fn told(node: &Node, n: u8) -> Value {
+    let end = || node.cp.node(&node.id)?.operation_results.get(&id("dddd", n)).cloned();
+    node.until(&format!("the end of command {n}"), 180, end).await
+}
+
+/// What a command has written that has done its work.
+async fn written(node: &Node, n: u8) -> String {
+    let end = told(node, n).await;
+    assert_eq!((&end["state"], &end["result"]["exit_code"]), (&json!("succeeded"), &json!(0)), "{end}");
+    let bytes = ok(BASE64.decode(end["result"]["stdout"].as_str().unwrap_or_default().as_bytes()), "its output");
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The processes of the server that have this in their command line.
@@ -334,6 +371,81 @@ async fn a_sandbox_that_takes_more_memory_than_it_may_have_ends_and_says_so() {
     }
     let log = common::captured_logs();
     assert!(log.contains("a sandbox is out of memory"), "nobody but the kernel has seen it");
+    close(node).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn what_the_control_plane_has_for_a_sandbox_runs_in_it() {
+    let mut node = start().await;
+    let ask = |node: &Node, commands: &[Value]| {
+        node.cp.set_operations(&node.id, commands.to_vec());
+    };
+    // The first one is there before its sandbox, and waits for that.
+    let more = json!({ "env": { "WORD": "of the command" }, "stdin": BASE64.encode(b"what it reads"),
+                       "folder": "below/it" });
+    node.set(vec![sandbox(1, 1, &json!({}))]);
+    ask(&node, &[command(1, &["sh", "-c", "id -u; pwd; echo \"$SHARED $WORD\"; cat"], &more)]);
+    assert_eq!(written(&node, 1).await, "0\n/work/below/it\nof the entry of the command\nwhat it reads");
+
+    // One that goes on without anybody, and others that find it there.
+    let serves = ["python3", "-m", "http.server", "8000", "--bind", "127.0.0.1"];
+    ask(&node, &[command(2, &serves, &json!({ "detach": true, "timeout_s": null }))]);
+    assert_eq!(told(&node, 2).await["result"], json!({ "started": true }));
+    let asks = "for i in $(seq 200); do wget -qO- http://127.0.0.1:8000/ && break; sleep 0.1; done";
+    ask(&node, &[command(3, &["sh", "-c", asks], &json!({}))]);
+    assert!(written(&node, 3).await.contains("Directory listing for /"));
+
+    // Somebody sits in front of a terminal, and somebody takes a lot.
+    let ended = |exit_code: u32| Some(json!({ "exit_code": exit_code, "problem": null, "disk_full": false }));
+    let stream = |terminal: Value| json!({ "stream": true, "timeout_s": null, "terminal": terminal });
+    let script = "stty size; for i in $(seq 600); do [ \"$(stty size)\" = '30 100' ] || break; sleep 0.1; done
+        stty size; read -r line; echo \"[$line]\"; exit 6";
+    let terminal = stream(json!({ "cols": 100, "rows": 30 }));
+    let since = Instant::now();
+    let mut one = client(&node, &command(4, &["sh", "-c", script], &terminal)).await;
+    one.sees("30 100\r\n").await;
+    println!("the first word of a command in a terminal: after {} ms", since.elapsed().as_millis());
+    one.says(json!({ "resize": { "cols": 90, "rows": 20 } })).await;
+    one.sees("20 90\r\n").await;
+    one.types("typed\n").await;
+    one.sees("[typed]").await;
+    assert_eq!(one.end().await, ended(6));
+    let since = Instant::now();
+    let all = ["dd", "if=/dev/zero", "bs=1M", "count=64"];
+    let mut one = client(&node, &command(5, &all, &stream(Value::Null))).await;
+    assert_eq!((one.end().await, one.stdout.len() as u64), (ended(0), 64 * MIB));
+    println!("64 MiB of a command: in {} ms", since.elapsed().as_millis());
+
+    // The agent goes while one runs, and the next one tells its end.
+    let slow = command(6, &["sh", "-c", "sleep 8; echo done"], &json!({}));
+    ask(&node, std::slice::from_ref(&slow));
+    let runs = || {
+        let report = node.cp.node(&node.id)?.last_report?;
+        report["operations"].as_array()?.iter().any(|one| one["id"] == slow["id"]).then_some(())
+    };
+    node.until("the control plane hears that it runs", 30, runs).await;
+    let mut again = slow.clone();
+    again["deadline"] = json!("1970-01-01T00:00:00Z");
+    ask(&node, &[again]);
+    node.restart().await;
+    assert_eq!(written(&node, 6).await, "done\n");
+
+    // What it does with a full disk and without memory is said with its end.
+    ask(&node, &[command(7, &["dd", "if=/dev/zero", "of=/work/all", "bs=1M", "count=600"], &json!({}))]);
+    let end = told(&node, 7).await;
+    assert_eq!((&end["result"]["exit_code"], &end["result"]["disk_full"]), (&json!(1), &json!(true)), "{end}");
+    let takes = ["python3", "-c", "kept = b'1' * (900 << 20)"];
+    let mut one = client(&node, &command(8, &takes, &stream(Value::Null))).await;
+    let end = one.end().await.unwrap_or_default();
+    assert_eq!((&end["exit_code"], &end["problem"]), (&Value::Null, &json!("out_of_memory")), "{end}");
+    assert_eq!(told(&node, 8).await["message"], "out_of_memory");
+    let end = over(&node, 1, 30).await;
+    assert_eq!(
+        (&end["sandbox"]["end"], &end["sandbox"]["disk_full"]),
+        (&json!("out_of_memory"), &json!(true)),
+        "{end}"
+    );
     close(node).await;
 }
 
