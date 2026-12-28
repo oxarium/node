@@ -544,6 +544,7 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
         Err(e) => tracing::error!(error = %e, "fencing could not remove every instance"),
     }
     crate::exec::output::remove_all(&config.run_dir);
+    crate::sandbox::all::remove_all(&state.sandboxes_path(), &config.run_dir);
     if let Err(e) = state.wipe_credentials() {
         tracing::error!(error = %e, "cannot wipe every credential file");
     }

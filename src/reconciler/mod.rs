@@ -30,6 +30,7 @@
 //!   the same way ([`crate::app::instance`]): sleep, wake, cron and crash
 //!   loops need one owner per instance. Plain containers (system
 //!   workloads) stay on the path above.
+//! * So are sandboxes ([`crate::sandbox::all`]), each of which starts once.
 
 pub mod addresses;
 mod ahead;
@@ -64,22 +65,23 @@ use crate::app::spec::{tcp_ports, udp_ports};
 use crate::app::stack::{Member, Names, names};
 use crate::app::{AppDesired, AppOp, Phase};
 use crate::backoff::Backoff;
-use crate::network::{AppRules, InstanceRules, NetworkDriver, PostgresIngress, RestrictedRules};
+use crate::network::{AppRules, InstanceRules, NetworkDriver, PostgresIngress, RestrictedRules, SandboxRules};
 use crate::postgres::instance::{self as pg_instance, PgContext, Spawned};
 use crate::postgres::{OpResult, PgDesired, PgOp, WakeHandle};
 use crate::protocol::types::{
     DisksReport, InstanceReport, InstanceState, OperationReport, PrefetchReport, RunReport, RunState as RunOutcome,
-    SandboxEnd, SandboxReport, VolumeReport,
+    VolumeReport,
 };
 use crate::runtime::{
     BindMount, CreateRequest, ObservedWorkload, Processes, PullAuth, Puller, RuntimeDriver, RuntimeError, TaskStatus,
     WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
+use crate::sandbox::all::Sandboxes;
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver, UsageMonitor};
 use crate::validate::{
-    ContainerSpec, DesiredInstance, DesiredState, ImageRef, Ipv4Net, NetworkConfig, NetworkMode, OperationKind,
-    RunState, ServiceIdentity,
+    ContainerSpec, DesiredInstance, DesiredSandbox, DesiredState, ImageRef, Ipv4Net, NetworkConfig, NetworkMode,
+    OperationKind, RunState, ServiceIdentity,
 };
 use crate::wake::{Registry, Target};
 
@@ -461,6 +463,7 @@ pub struct Reconciler<R, N> {
     apps: BTreeMap<String, AppEntry>,
     /// Why a desired app instance has no task yet.
     app_waiting: BTreeMap<String, String>,
+    sandboxes: Sandboxes<R, N>,
     acks_tx: mpsc::UnboundedSender<AckedRuns>,
     acks_rx: mpsc::UnboundedReceiver<AckedRuns>,
 }
@@ -482,7 +485,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         let puller = Arc::new(Puller::new(runtime.clone()));
         // The cgroup that those of all containers are in.
         let all = runtime.cgroup_dir("all").and_then(|one| one.parent().map(Path::to_owned));
-        let pressure = Pressure::new(settings.wake_memory_reserve_bytes).within(all);
+        let pressure = Pressure::new(settings.wake_memory_reserve_bytes).within(all.clone());
         // One background-work budget for the node (#38).
         let budget = crate::budget::Budget::system();
         let app_ctx = Arc::new(AppContext {
@@ -531,6 +534,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             init_slots: Arc::new(Semaphore::new(4)),
             pressure,
         });
+        let sandboxes = Sandboxes::new(app_ctx.clone(), all)?;
         let identities = Identities::new(&settings.run_dir, services.issuer.clone());
         let persisted = match state.read_json_opt(&state.runtime_path()) {
             Ok(p) => p.unwrap_or_default(),
@@ -585,6 +589,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             app_ctx,
             apps: BTreeMap::new(),
             app_waiting: BTreeMap::new(),
+            sandboxes,
             acks_tx,
             acks_rx,
         })
@@ -643,8 +648,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
                 // (coalescing bursts such as many wakes at once).
                 () = self.pg_changed.notified() => {
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    let reaped = (self.reap_postgres(), self.reap_apps());
-                    need_pass = reaped.0 || reaped.1;
+                    need_pass = [self.reap_postgres(), self.reap_apps(), self.sandboxes.reap()].contains(&true);
                     if !need_pass {
                         self.share_names();
                         self.publish();
@@ -804,6 +808,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
     pub async fn pass(&mut self) {
         let desired = self.desired.clone();
         self.apply_network(&desired).await;
+        self.sandboxes.take_over(&desired);
 
         let observed = match self.runtime.list().await {
             Ok(list) => {
@@ -824,6 +829,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         let mut by_instance: HashMap<String, Vec<ObservedWorkload>> = HashMap::new();
         let mut pg_by_instance: HashMap<String, Vec<ObservedWorkload>> = HashMap::new();
         let mut app_by_instance: HashMap<String, Vec<ObservedWorkload>> = HashMap::new();
+        let mut sandboxes = Vec::new();
         self.pg_observed_volumes.clear();
         for w in observed {
             match w.kind {
@@ -834,11 +840,12 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
                     pg_by_instance.entry(w.key.instance_id.clone()).or_default().push(w);
                 }
                 WorkloadKind::App => app_by_instance.entry(w.key.instance_id.clone()).or_default().push(w),
-                // Nobody makes any yet.
-                WorkloadKind::Sandbox => {}
+                WorkloadKind::Sandbox => sandboxes.push(w),
                 WorkloadKind::Container => by_instance.entry(w.key.instance_id.clone()).or_default().push(w),
             }
         }
+
+        self.sandboxes.remove_unknown(&desired, sandboxes);
 
         // Addresses in use (labels of every owned container, instance tasks).
         let mut used: HashMap<Ipv4Addr, &str> = by_instance
@@ -850,13 +857,22 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             .collect();
         used.extend(self.pg.iter().map(|(id, e)| (e.address, id.as_str())));
         used.extend(self.apps.iter().map(|(id, e)| (e.address, id.as_str())));
+        used.extend(self.sandboxes.addresses());
         self.addresses.observe(&used, Instant::now());
 
         // Postgres and app addresses first: the firewall rules must cover
         // them before anything starts listening.
         let new_pg = self.allocate_postgres(&desired, &mut pg_by_instance);
         let new_apps = self.allocate_apps(&desired, &mut app_by_instance);
-        let rules_ok = self.apply_rules(&desired, &new_pg, &pg_by_instance, &new_apps, &by_instance).await;
+        let new_sandboxes = self.allocate_sandboxes(&desired);
+        let rules = self.sandboxes.rules(&desired, &new_sandboxes);
+        let sandboxes_ok = self.apply_rules(&desired, &new_pg, &pg_by_instance, &new_apps, &by_instance, rules).await;
+        let mut rules_ok = sandboxes_ok;
+        if !rules_ok && !new_sandboxes.is_empty() {
+            // Nobody else waits when it is their rules that the firewall does not take.
+            let rules = self.sandboxes.rules(&desired, &[]);
+            rules_ok = self.apply_rules(&desired, &new_pg, &pg_by_instance, &new_apps, &by_instance, rules).await;
+        }
 
         // Listed instances.
         let mut listed: HashSet<&str> = HashSet::new();
@@ -879,7 +895,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         // Refused and never accepted here (a refused entry with an accepted one is carried in
         // `instances`): it starts nothing, and what runs under its id (an agent restarted without
         // the document it ran) stops only when the entry asks for it.
-        for r in &desired.rejected {
+        for r in desired.rejected.iter().filter(|r| !r.sandbox) {
             listed.insert(r.id.as_str());
             let workloads = by_instance.remove(&r.id).unwrap_or_default();
             if r.stopped {
@@ -903,6 +919,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         }
         self.converge_postgres(&desired, new_pg, pg_by_instance, rules_ok);
         self.converge_apps(&desired, new_apps, app_by_instance, rules_ok);
+        self.sandboxes.converge(&desired, new_sandboxes, sandboxes_ok).await;
         for p in &desired.postgres {
             listed.insert(p.id.as_str());
         }
@@ -1657,6 +1674,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
     async fn prune_images(&mut self, desired: &DesiredState, keep: &[String]) -> OpResult {
         let mut in_use: HashSet<String> = desired.instances.iter().map(|d| d.spec.image.as_str().to_owned()).collect();
         in_use.extend(desired.postgres.iter().map(|p| p.spec.image.as_str().to_owned()));
+        in_use.extend(desired.sandboxes.iter().map(|s| s.spec.image.as_str().to_owned()));
         match self.runtime.list().await {
             Ok(list) => in_use.extend(list.into_iter().map(|w| w.image)),
             Err(e) => return Err(format!("image_prune_failed: {e}")),
@@ -1706,6 +1724,23 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             out.push((d.id.clone(), address, observed));
         }
         out
+    }
+
+    /// Addresses for the sandboxes that are to start.
+    fn allocate_sandboxes(&mut self, desired: &DesiredState) -> Vec<(DesiredSandbox, Ipv4Addr)> {
+        let subnet = self.applied_network.as_ref().map(|n| n.instance_subnet);
+        let mut new = Vec::new();
+        for wanted in self.sandboxes.to_start(desired) {
+            let address = match subnet {
+                Some(subnet) => self.addresses.allocate(&subnet, &wanted.id).map_err(|e| e.to_string()),
+                None => Err(self.no_network()),
+            };
+            match address {
+                Ok(address) => new.push((wanted.clone(), address)),
+                Err(why) => self.sandboxes.wait(&wanted.id, why),
+            }
+        }
+        new
     }
 
     /// The names of every stack, by its id. `new`: instances that have no task yet.
@@ -1904,8 +1939,10 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         left_pg: &HashMap<String, Vec<ObservedWorkload>>,
         new_apps: &[(String, Ipv4Addr, Vec<ObservedWorkload>)],
         observed: &HashMap<String, Vec<ObservedWorkload>>,
+        sandboxes: Vec<SandboxRules>,
     ) -> bool {
         let mut rules = InstanceRules {
+            sandboxes,
             dns: self.settings.instance_dns.clone(),
             wake_port: self.settings.wake_port,
             advertise_address: match self.settings.advertise_address {
@@ -2230,6 +2267,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             let mut keep: HashSet<String> =
                 desired.instances.iter().map(|d| d.spec.image.as_str().to_owned()).collect();
             keep.extend(desired.postgres.iter().map(|p| p.spec.image.as_str().to_owned()));
+            keep.extend(desired.sandboxes.iter().map(|s| s.spec.image.as_str().to_owned()));
             keep.extend(self.last_postgres_image.clone());
             keep.extend(prefetch_keep(&desired.prefetch, disk));
             if let Ok(list) = self.runtime.list().await {
@@ -2326,21 +2364,15 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
             };
             instances.push(report);
         }
-        for s in &desired.sandboxes {
-            let mut report = Tracker::new(s.generation, 0).report(&s.id);
-            report.state = InstanceState::Failed;
-            report.message = Some("unsupported_kind".to_owned());
-            report.sandbox = Some(SandboxReport { end: Some(SandboxEnd::Failed), ..Default::default() });
-            instances.push(report);
-        }
-        for r in &desired.rejected {
+        instances.extend(self.sandboxes.reports(desired));
+        for r in desired.rejected.iter().filter(|r| !r.sandbox) {
             let mut report = Tracker::new(r.generation, 0).report(&r.id);
             report.state = InstanceState::Failed;
             report.message = Some(r.message.clone());
             instances.push(report);
         }
         // Going on with the last accepted spec: the refusal is what the control plane hears.
-        for r in &desired.carried {
+        for r in desired.carried.iter().filter(|r| !r.sandbox) {
             if let Some(report) = instances.iter_mut().find(|i| i.id == r.id) {
                 report.generation = r.generation;
                 report.state = InstanceState::Failed;
@@ -2412,7 +2444,9 @@ async fn remove_workload<R: RuntimeDriver, N: NetworkDriver>(
     settings: &Settings,
     w: &ObservedWorkload,
 ) -> bool {
-    if let Err(e) = runtime.remove(&w.container_id, settings.stop_timeout).await {
+    // Nothing in a sandbox has anything to put in order.
+    let patience = if w.kind == WorkloadKind::Sandbox { Duration::ZERO } else { settings.stop_timeout };
+    if let Err(e) = runtime.remove(&w.container_id, patience).await {
         tracing::warn!(container = %w.container_id, error = %e, "cannot remove container; will retry");
         return false;
     }
