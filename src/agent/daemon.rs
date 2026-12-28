@@ -624,6 +624,7 @@ async fn poll_loop(
                         c.desired_generation = generation;
                     });
                     let orders = std::mem::take(&mut desired.commands);
+                    desired.just_sent = true;
                     let state = Arc::new(desired);
                     desired_tx.send_replace(Some(state.clone()));
                     commands.hand_over(Fresh { state, orders });

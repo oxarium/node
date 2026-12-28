@@ -2,10 +2,10 @@
 //! plane. It is the document as it came, but for two things. What the files of apps hold
 //! (`spec.files[].content`, `spec.folders[].files[].content`) and what opens the repository of a
 //! build (`spec.source.token`, `spec.source.ssh.private_key`) is sealed with a key made from the
-//! node's own, so that a copy of this file alone does not tell it. And two kinds of operations are
-//! not in it, because they carry secrets and none begins without the control plane: those on the
-//! disks of apps (the keys to an app's backups) and the commands to run in containers (what they are
-//! given to read).
+//! node's own, so that a copy of this file alone does not tell it. And what carries secrets but
+//! begins only with the control plane is not in it: the operations on the disks of apps (the keys to
+//! an app's backups), the commands to run in containers (what they are given to read), and of a
+//! sandbox its secret variables and what its image is fetched with.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -30,6 +30,9 @@ const NOT_KEPT: [&str; 2] = ["disks.", crate::exec::order::KIND];
 const SEALED_IN: [&str; 2] = ["\"files\"", "\"clone_url\""];
 /// Of a build. They are text, while a file comes as base64.
 const SEALED_TEXTS: [&str; 2] = ["/spec/source/token", "/spec/source/ssh/private_key"];
+/// The kind of instances that never start from this file, and what of their spec is not kept.
+const SANDBOX: &str = "\"sandbox\"";
+const NOT_KEPT_OF_A_SANDBOX: [&str; 2] = ["secret_env", "image_pull"];
 
 pub struct Kept {
     state: StateDir,
@@ -97,13 +100,15 @@ fn change_files(files: Option<&mut Value>, with: &impl Fn(&str, bool) -> io::Res
 }
 
 /// The document with what is to be sealed put through `with` (`None`: as it is; `true`: it is text), and
-/// without the operations that are not kept. `None`: it has neither. Only instances that have something
-/// to seal are looked into; the rest is long, and stays as it is.
+/// without what is not kept. `None`: it has neither. Only instances that have something to seal or not to
+/// keep are looked into; the rest is long, and stays as it is.
 fn change(document: &[u8], with: impl Fn(&str, bool) -> io::Result<Option<String>>) -> io::Result<Option<Vec<u8>>> {
-    let has_sealed = |text: &str| SEALED_IN.iter().any(|name| text.contains(name));
+    // Every app has a field of this name. Here it is a value.
+    let sandbox = |text: &str| text.split(SANDBOX).skip(1).any(|after| !after.trim_start().starts_with(':'));
+    let changes = |text: &str| SEALED_IN.iter().any(|name| text.contains(name)) || sandbox(text);
     let not_kept = |text: &str| NOT_KEPT.iter().any(|kind| text.contains(&format!("\"{kind}")));
     let text = std::str::from_utf8(document).map_err(io::Error::other)?;
-    if !has_sealed(text) && !not_kept(text) {
+    if !changes(text) && !not_kept(text) {
         return Ok(None);
     }
     let top: BTreeMap<String, &RawValue> = serde_json::from_str(text)?;
@@ -131,11 +136,16 @@ fn change(document: &[u8], with: impl Fn(&str, bool) -> io::Result<Option<String
             if i > 0 {
                 out.push(b',');
             }
-            if !has_sealed(entry.get()) {
+            if !changes(entry.get()) {
                 out.extend_from_slice(entry.get().as_bytes());
                 continue;
             }
             let mut entry: Value = serde_json::from_str(entry.get())?;
+            if entry["kind"] == "sandbox"
+                && let Some(Value::Object(spec)) = entry.get_mut("spec")
+            {
+                spec.retain(|name, _| !NOT_KEPT_OF_A_SANDBOX.contains(&name.as_str()));
+            }
             change_files(entry.pointer_mut("/spec/files"), &with)?;
             let folders = entry.pointer_mut("/spec/folders").and_then(Value::as_array_mut);
             for folder in folders.into_iter().flatten() {
@@ -277,6 +287,25 @@ mod tests {
         assert!(!on_disk(&kept).contains("hunter2") && !on_disk(&kept).contains("aHVudGVyMg"));
         let read: Value = ok(serde_json::from_slice(&ok(kept.read())));
         assert_eq!(read, json!({ "generation": 7, "instances": [], "operations": [other] }));
+    }
+
+    #[test]
+    fn the_secrets_of_a_sandbox_are_not_on_disk() {
+        let dir = ok(tempfile::tempdir());
+        let kept = kept(&dir, "key");
+        let app = json!({ "id": "a", "kind": "container", "spec": { "sandbox": "gvisor", "secret_env": { "WORD": "for an app" } } });
+        let spec = json!({ "image": "alpine", "env": { "A": "b" }, "lifetime_s": 900 });
+        let mut with_secrets = spec.clone();
+        with_secrets["secret_env"] = json!({ "WORD": "hunter2" });
+        with_secrets["image_pull"] = json!({ "registry": "registry.example.com", "token": "hunter3" });
+        let state = |spec: &Value| {
+            json!({ "generation": 7, "instances": [app, { "id": "b", "kind": "sandbox", "spec": spec }],
+                    "sandboxes": { "memory_bytes": 399_507_456 } })
+        };
+        ok(kept.write(&ok(serde_json::to_vec(&state(&with_secrets)))));
+        assert!(!on_disk(&kept).contains("hunter"), "{}", on_disk(&kept));
+        // The apps go on from it, and what is left of a sandbox is one that ran already.
+        assert_eq!(ok(serde_json::from_slice::<Value>(&ok(kept.read()))), state(&spec));
     }
 
     #[test]
