@@ -264,6 +264,24 @@ pub fn oom_score_adj(request: &CreateRequest) -> i32 {
     }
 }
 
+/// What every container has mounted. `etc_dir` has its own `resolv.conf`, `hosts` and `hostname`.
+fn usual_mounts(etc_dir: &Path, shm_size: &str) -> Vec<Value> {
+    let etc = |name: &str| etc_dir.join(name).to_string_lossy().into_owned();
+    let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
+    vec![
+        json!({ "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] }),
+        json!({ "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] }),
+        json!({ "destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"] }),
+        json!({ "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", shm_size] }),
+        json!({ "destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue", "options": ["nosuid", "noexec", "nodev"] }),
+        json!({ "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] }),
+        json!({ "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"] }),
+        json!({ "destination": "/etc/resolv.conf", "type": "bind", "source": etc("resolv.conf"), "options": ro_bind }),
+        json!({ "destination": "/etc/hosts", "type": "bind", "source": etc("hosts"), "options": ro_bind }),
+        json!({ "destination": "/etc/hostname", "type": "bind", "source": etc("hostname"), "options": ro_bind }),
+    ]
+}
+
 pub fn build(
     request: &CreateRequest,
     image: &ProcessConfig,
@@ -290,8 +308,6 @@ pub fn build(
         Some(millis) => i64::try_from(u64::from(millis) * CPU_PERIOD_US / 1000).unwrap_or(i64::MAX),
         None => -1,
     };
-    let etc = |name: &str| request.etc_dir.join(name).to_string_lossy().into_owned();
-    let ro_bind = json!(["rbind", "ro", "nosuid", "nodev", "noexec"]);
     let capabilities = match &request.builder {
         _ if request.locked_down => Vec::new(),
         Some(_) => [CAPABILITIES, BUILDER_CAPABILITIES].concat(),
@@ -299,18 +315,7 @@ pub fn build(
     };
     let ambient = ambient_capabilities(request);
 
-    let mut mounts = vec![
-        json!({ "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] }),
-        json!({ "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] }),
-        json!({ "destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"] }),
-        json!({ "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", shm_size] }),
-        json!({ "destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue", "options": ["nosuid", "noexec", "nodev"] }),
-        json!({ "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] }),
-        json!({ "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"] }),
-        json!({ "destination": "/etc/resolv.conf", "type": "bind", "source": etc("resolv.conf"), "options": ro_bind }),
-        json!({ "destination": "/etc/hosts", "type": "bind", "source": etc("hosts"), "options": ro_bind }),
-        json!({ "destination": "/etc/hostname", "type": "bind", "source": etc("hostname"), "options": ro_bind }),
-    ];
+    let mut mounts = usual_mounts(&request.etc_dir, &shm_size);
     if request.locked_down {
         mounts.push(json!({ "destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "noexec", "mode=1777", "size=65536k"] }));
         mounts.push(json!({ "destination": "/run", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "noexec", "mode=755", "size=1024k"] }));
