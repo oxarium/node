@@ -116,6 +116,8 @@ impl Commands {
         // Every sandbox that was ever here has a door for as long as it is listed.
         let never_here = !comes && self.doors.get(instance_id).is_none();
         match (what, left) {
+            // Nothing is done with files yet.
+            (What::Handle(_), _) => return Err(Word::NotRunning),
             (What::Look(_), _) if never_here => return Err(Word::NotRunning),
             (What::Run(_), _) if never_here => return Err(Word::NotStarted),
             (What::Look(look), _) => {
@@ -354,7 +356,7 @@ impl Commands {
             Over::Ended { end: End { how: How::Failed(word), .. }, .. } => {
                 tracing::info!(operation = %id, end = word.as_str(), "a command has ended in a sandbox");
             }
-            Over::Started | Over::Seen { .. } => {}
+            Over::Started | Over::Done | Over::Seen { .. } => {}
         }
         self.table.end(id, over);
         self.table.close(id);

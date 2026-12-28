@@ -47,6 +47,8 @@ pub enum Over {
     Ended { end: End, disk_full: bool },
     /// The command runs, and goes on without anybody.
     Started,
+    /// That was done which is no command.
+    Done,
     /// How the command stands that was asked for. Without `how` it runs.
     Seen { how: Option<How>, cut: bool, disk_full: bool },
 }
@@ -361,13 +363,14 @@ impl Entry {
 fn report(id: &str, over: Over, folder: Option<&Folder>) -> OperationReport {
     let (how, cut, disk_full) = match over {
         Over::Ended { end, disk_full } => (Some(end.how), end.cut, disk_full),
-        Over::Started => (None, false, false),
+        Over::Started | Over::Done => (None, false, false),
         Over::Seen { how, cut, disk_full } => (how, cut, disk_full),
     };
     let (exit_code, problem) = (how.and_then(How::exit_code), how.and_then(How::problem));
     let kept = folder.and_then(|folder| folder.kept().ok());
     let mut result = match over {
         Over::Started => json!({ "started": true }),
+        Over::Done => json!({}),
         Over::Seen { .. } => json!({ "running": how.is_none(), "exit_code": exit_code, "problem": problem }),
         Over::Ended { .. } if kept.is_none() && problem.is_some() => json!({}),
         Over::Ended { .. } => json!({ "exit_code": exit_code }),
@@ -528,6 +531,7 @@ mod tests {
             ("c", Word::OutOfMemory.into(), None),
             ("d", Over::Seen { how: None, cut: true, disk_full: false }, Some(["so far", ""])),
             ("e", Over::Seen { how: Some(How::Failed(Word::TimedOut)), cut: false, disk_full: true }, None),
+            ("f", Over::Done, None),
         ];
         for (id, over, output) in cases {
             table.enter(id);
@@ -547,6 +551,7 @@ mod tests {
             ("c", "failed", Some("out_of_memory".to_owned()), json!({})),
             ("d", "succeeded", None, runs),
             ("e", "succeeded", None, seen),
+            ("f", "succeeded", None, json!({})),
         ];
         assert_eq!(told(&table), expected.map(|(id, state, word, result)| (id.to_owned(), state, word, result)));
     }
