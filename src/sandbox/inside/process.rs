@@ -61,19 +61,8 @@ fn spawn(begun: &Begun, children: &Children, run: &Run, theirs: Theirs) -> io::R
     let (hears, says) = io::pipe()?;
     let hears = pipe::Receiver::from_owned_fd(hears.into())?;
     let terminal = matches!(run.mode, Mode::Stream { terminal: Some(_) });
-    let folder = match &run.folder {
-        Some(folder) if !folder.starts_with('/') => format!("{}/{folder}", begun.of.folder),
-        Some(folder) => folder.clone(),
-        None => begun.of.folder.clone(),
-    };
-    let start = Start {
-        uid: begun.of.uid,
-        gid: begun.of.gid,
-        groups: begun.of.groups.clone(),
-        terminal,
-        folder,
-        words: run.words.clone().unwrap_or_default(),
-    };
+    let words = run.words.clone().unwrap_or_default();
+    let start = Start { user: begun.user(), terminal, folder: begun.folder(run.folder.as_deref()), words };
     let mut command = Command::new("/proc/self/exe");
     command.args(start.args(says.as_raw_fd())).current_dir("/").env_clear().env("HOME", &begun.home);
     if terminal {
