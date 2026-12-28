@@ -124,7 +124,7 @@ impl Take {
 }
 
 /// Whether a name is one of those that a pattern stands for.
-fn fits(pattern: &[u8], name: &[u8]) -> bool {
+pub fn fits(pattern: &[u8], name: &[u8]) -> bool {
     // Where the last `*` stands, and what of the name it has taken so far.
     let (mut p, mut n, mut star) = (0, 0, None);
     while n < name.len() {
