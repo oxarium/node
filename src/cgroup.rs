@@ -227,7 +227,7 @@ pub fn protect_children(parent: &Path) {
 /// This line is the only place that says it: the console and the installer hear from the agent what is left. Measured
 /// with two apps that take all there is: the console and SSH still answer within a second with 320 MiB on a server with
 /// 1 GB, and with 384 on one with 2 and one with 4. This is that and a little more.
-const SERVER_RESERVE: Reserve = Reserve { least: 320 << 20, one_of: 16, most: 1 << 30 };
+const SERVER_RESERVE: Reserve = Reserve { least: 256 << 20, one_of: 16, most: 256 << 20 };
 
 struct Reserve {
     least: u64,
