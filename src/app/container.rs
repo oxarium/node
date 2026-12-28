@@ -1,7 +1,7 @@
 //! What a container of an app from a compose file has beyond that of a service from a repository
 //! (contract: `fleet-protocol.md` "Containers of apps").
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -21,9 +21,12 @@ const MAX_TMPFS: usize = 16;
 const MAX_TMPFS_BYTES: u64 = 1 << 40;
 const MAX_GROUPS: usize = 32;
 const MAX_NAMES: usize = 32;
+/// All of a container's together, with those in its folders.
 const MAX_FILES: usize = 64;
-/// All of a container's together.
 const MAX_FILES_BYTES: usize = 512 * 1024;
+const MAX_FOLDERS: usize = 32;
+/// In all folders of a container together.
+const MAX_DIRECTORIES: usize = 1024;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_NAME_BYTES: usize = 255;
 
@@ -52,6 +55,7 @@ pub struct Tmpfs {
 /// A file that comes with the spec. What it holds is a secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
+    /// In the container, or in the folder that it belongs to.
     pub path: String,
     pub mode: u32,
     /// In base64, as it came.
@@ -63,6 +67,68 @@ impl File {
         let bytes = BASE64.decode(self.content.expose().as_bytes());
         bytes.map(Zeroizing::new).map_err(|e| std::io::Error::other(e.to_string()))
     }
+
+    fn hash_into(&self, h: &mut Sha256) {
+        for part in ["file", &self.path, &format!("{:o}", self.mode), self.content.expose()] {
+            put(h, part.as_bytes());
+        }
+    }
+}
+
+/// A folder that comes with the spec. The container finds these files in it and nothing of what its image has there,
+/// and cannot change it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub path: String,
+    /// This and what follows by the paths in the folder.
+    pub files: Vec<File>,
+    /// The directories in it, each after the one that it lies in: on the way to its files, and where something else is
+    /// mounted. Nobody can make them once it is read-only.
+    pub directories: Vec<String>,
+    /// For the same reason: empty files where a file is mounted.
+    pub places: Vec<String>,
+}
+
+impl Folder {
+    /// Finds out what has to be in it beside its files, `mounted` being where in it something else is mounted.
+    fn furnish(&mut self, mounted: &[(&str, Is)]) -> Result<(), ValidationError> {
+        let mut has = BTreeMap::new();
+        for file in &self.files {
+            if has.contains_key(&file.path) || !lay(&mut has, &file.path, Is::File) {
+                let (path, at) = (shown(&file.path), shown(&self.path));
+                return Err(invalid(format!(
+                    "folders: something else lies at {path:?} of {at:?}, or a file on the way"
+                )));
+            }
+        }
+        for (path, is) in mounted {
+            if !lay(&mut has, path, *is) {
+                let (path, at) = (shown(path), shown(&self.path));
+                return Err(invalid(format!("folders: nothing can be mounted at {path:?} of {at:?} beside its files")));
+            }
+        }
+        for (path, is) in has {
+            match is {
+                Is::Directory => self.directories.push(path),
+                Is::File if self.files.iter().any(|file| file.path == path) => {}
+                Is::File => self.places.push(path),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Is {
+    File,
+    Directory,
+}
+
+/// Lays something at `path`, with the directories on the way to it. `false`: something of another kind lies there, or a
+/// file on the way.
+fn lay(has: &mut BTreeMap<String, Is>, path: &str, is: Is) -> bool {
+    let mut there = |path: &str, is: Is| *has.entry(path.to_owned()).or_insert(is) == is;
+    path.match_indices('/').all(|(at, _)| there(&path[..at], Is::Directory)) && there(path, is)
 }
 
 /// The app that a container belongs to: its containers on this node reach each other on every
@@ -92,11 +158,12 @@ pub struct Container {
     pub stop_signal: Option<u32>,
     /// What `/dev/shm` holds at most.
     pub shm_bytes: Option<u64>,
-    /// These, the volumes and the files each by `path`, which no two of all of them share.
+    /// These, the volumes, the files and the folders each by `path`, which no two of all of them share.
     pub tmpfs: Vec<Tmpfs>,
     pub volumes: Vec<Volume>,
     /// Shared: they may be long, and the spec is copied often.
     pub files: Arc<[File]>,
+    pub folders: Arc<[Folder]>,
     pub stack: Option<Stack>,
 }
 
@@ -113,6 +180,7 @@ pub struct RawContainer {
     pub volumes: Option<Vec<RawVolume>>,
     /// Read by hand, so that no parser error can quote a content.
     pub files: Option<Value>,
+    pub folders: Option<Value>,
     pub stack: Option<RawStack>,
 }
 
@@ -127,6 +195,7 @@ impl RawContainer {
             || self.tmpfs.is_some()
             || self.volumes.is_some()
             || self.files.is_some()
+            || self.folders.is_some()
             || self.stack.is_some()
     }
 
@@ -170,37 +239,61 @@ fn shown(text: &str) -> String {
     text.chars().take(64).collect()
 }
 
-/// The path without empty components and `.`: absolute, and as it reads (no `..`).
-fn absolute(field: &str, path: &str) -> Result<String, ValidationError> {
+/// The path without empty components and `.`. `None`: it does not read as it leads (`..`), is too long or has control
+/// characters.
+fn plain(path: &str) -> Option<String> {
     let names: Vec<&str> = path.split('/').filter(|name| !matches!(*name, "" | ".")).collect();
-    let valid = path.starts_with('/')
-        && path.len() <= MAX_PATH_BYTES
+    let valid = path.len() <= MAX_PATH_BYTES
         && !path.chars().any(char::is_control)
         && names.iter().all(|name| *name != ".." && name.len() <= MAX_NAME_BYTES);
-    if !valid {
-        return Err(invalid(format!("{field}: {:?} must be an absolute path without \"..\"", shown(path))));
-    }
-    Ok(format!("/{}", names.join("/")))
+    valid.then(|| names.join("/"))
 }
 
-/// The places in the container where something is mounted.
+fn absolute(field: &str, path: &str) -> Result<String, ValidationError> {
+    let plain = plain(path).filter(|_| path.starts_with('/'));
+    let wrong = || invalid(format!("{field}: {:?} must be an absolute path without \"..\"", shown(path)));
+    plain.map(|names| format!("/{names}")).ok_or_else(wrong)
+}
+
+/// A path in a folder.
+fn relative(field: &str, path: &str) -> Result<String, ValidationError> {
+    let plain = plain(path).filter(|names| !names.is_empty() && !path.starts_with('/'));
+    let wrong = || invalid(format!("{field}: {:?} must be a path in the folder, without \"..\"", shown(path)));
+    plain.ok_or_else(wrong)
+}
+
+/// What the agent mounts in every container.
+const OWN_FILES: [&str; 3] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"];
+
+/// The places in the container where something is mounted, and what that is.
 #[derive(Default)]
-struct Places(BTreeSet<String>);
+struct Places(BTreeMap<String, Is>);
 
 impl Places {
     /// Takes the place `path`: [`absolute`], free, and none that the agent or the runtime mounts
     /// itself.
-    fn take(&mut self, field: &str, path: &str) -> Result<String, ValidationError> {
+    fn take(&mut self, field: &str, path: &str, is: Is) -> Result<String, ValidationError> {
         let place = absolute(field, path)?;
         let own = matches!(place.split('/').nth(1), None | Some("" | "proc" | "sys" | "dev"))
-            || matches!(place.as_str(), "/etc/hosts" | "/etc/hostname" | "/etc/resolv.conf");
+            || OWN_FILES.contains(&place.as_str());
         if own {
             return Err(invalid(format!("{field}: {:?} is the container's own", shown(path))));
         }
-        if !self.0.insert(place.clone()) {
+        if self.0.insert(place.clone(), is).is_some() {
             return Err(invalid(format!("{field}: something else is mounted at {:?}", shown(path))));
         }
         Ok(place)
+    }
+
+    /// What is mounted in the folder at `folder`, by the paths in it, and not in something else that is mounted there.
+    fn right_in(&self, folder: &str) -> Vec<(&str, Is)> {
+        let all = self.0.iter().map(|(path, is)| (path.as_str(), *is)).chain(OWN_FILES.map(|path| (path, Is::File)));
+        all.filter_map(|(path, is)| {
+            let mut around = path.rmatch_indices('/').map(|(at, _)| &path[..at]);
+            let nearest = around.find(|around| self.0.contains_key(*around))?;
+            (nearest == folder).then(|| (&path[folder.len() + 1..], is))
+        })
+        .collect()
     }
 }
 
@@ -244,16 +337,26 @@ fn no_more<T>(field: &str, list: Option<Vec<T>>, max: usize) -> Result<Vec<T>, V
     if list.len() > max { Err(invalid(format!("{field} has more than {max} entries"))) } else { Ok(list) }
 }
 
-/// `[{ "path", "content", "mode"? }]`. Errors tell a path, never a content.
-fn parse_files(value: &Value, places: &mut Places) -> Result<Vec<File>, ValidationError> {
-    let entries = value.as_array().ok_or_else(|| invalid("files must be a list"))?;
-    if entries.len() > MAX_FILES {
-        return Err(invalid(format!("files has more than {MAX_FILES} entries")));
-    }
-    let mut total = 0;
+/// How many files a container may still have, and how much they may hold.
+struct Room {
+    files: usize,
+    bytes: usize,
+}
+
+/// `[{ "path", "content", "mode"? }]`. Errors tell a path, never a content. `place` tells which path counts.
+fn parse_files(
+    field: &str,
+    value: &Value,
+    room: &mut Room,
+    mut place: impl FnMut(&str, &str) -> Result<String, ValidationError>,
+) -> Result<Vec<File>, ValidationError> {
+    let entries = value.as_array().ok_or_else(|| invalid(format!("{field} must be a list")))?;
+    let too_many = || invalid(format!("{field}: a container has more than {MAX_FILES} files, with those in folders"));
+    room.files = room.files.checked_sub(entries.len()).ok_or_else(too_many)?;
     let mut files = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
-        let shape = || invalid(format!("files[{i}] must be {{ \"path\", \"content\", \"mode\"? }}, all of them text"));
+        let shape =
+            || invalid(format!("{field}[{i}] must be {{ \"path\", \"content\", \"mode\"? }}, all of them text"));
         let object = entry.as_object().ok_or_else(shape)?;
         if object.keys().any(|key| !matches!(key.as_str(), "path" | "content" | "mode")) {
             return Err(shape());
@@ -263,25 +366,45 @@ fn parse_files(value: &Value, places: &mut Places) -> Result<Vec<File>, Validati
             Some(value) => value.as_str().map(Some).ok_or_else(shape),
         };
         let (Some(path), Some(content)) = (text("path")?, text("content")?) else { return Err(shape()) };
-        let path = places.take(&format!("files[{i}].path"), path)?;
+        let path = place(&format!("{field}[{i}].path"), path)?;
         let mode = match text("mode")? {
             None => 0o444,
             Some(mode) => u32::from_str_radix(mode, 8)
                 .ok()
                 .filter(|mode| *mode <= 0o777)
-                .ok_or_else(|| invalid(format!("files[{i}].mode must be octal, 0 to 0777")))?,
+                .ok_or_else(|| invalid(format!("{field}[{i}].mode must be octal, 0 to 0777")))?,
         };
         let content = Secret::new(content.to_owned());
         let file = File { path, mode, content };
-        let bytes = file.bytes().map_err(|_| invalid(format!("files[{i}].content must be base64")))?;
-        total += bytes.len();
-        if total > MAX_FILES_BYTES {
-            return Err(invalid(format!("files hold more than {} KiB together", MAX_FILES_BYTES / 1024)));
-        }
+        let bytes = file.bytes().map_err(|_| invalid(format!("{field}[{i}].content must be base64")))?;
+        let too_much = || {
+            let most = MAX_FILES_BYTES / 1024;
+            invalid(format!("{field}: the files of a container hold more than {most} KiB, with those in folders"))
+        };
+        room.bytes = room.bytes.checked_sub(bytes.len()).ok_or_else(too_much)?;
         files.push(file);
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// `[{ "path", "files" }]`, the files as above but with their paths in the folder.
+fn parse_folders(value: &Value, room: &mut Room, places: &mut Places) -> Result<Vec<Folder>, ValidationError> {
+    let entries = value.as_array().ok_or_else(|| invalid("folders must be a list"))?;
+    if entries.len() > MAX_FOLDERS {
+        return Err(invalid(format!("folders has more than {MAX_FOLDERS} entries")));
+    }
+    let mut folders = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let object = entry.as_object().filter(|object| object.len() == 2);
+        let parts = object.and_then(|object| Some((object.get("path")?.as_str()?, object.get("files")?)));
+        let (path, files) = parts.ok_or_else(|| invalid(format!("folders[{i}] must be {{ \"path\", \"files\" }}")))?;
+        let path = places.take(&format!("folders[{i}].path"), path, Is::Directory)?;
+        let files = parse_files(&format!("folders[{i}].files"), files, room, relative)?;
+        folders.push(Folder { path, files, directories: Vec::new(), places: Vec::new() });
+    }
+    folders.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(folders)
 }
 
 impl RawStack {
@@ -328,7 +451,7 @@ impl Container {
         let mut tmpfs = Vec::with_capacity(raw_tmpfs.len());
         for (i, t) in raw_tmpfs.into_iter().enumerate() {
             tmpfs.push(Tmpfs {
-                path: places.take(&format!("tmpfs[{i}].path"), &t.path)?,
+                path: places.take(&format!("tmpfs[{i}].path"), &t.path, Is::Directory)?,
                 bytes: checked(t.bytes, size, "tmpfs: bytes must be between 1 and 1 TiB")?,
             });
         }
@@ -337,12 +460,26 @@ impl Container {
         for (i, v) in raw_volumes.into_iter().enumerate() {
             volumes.push(Volume {
                 id: parse_uuid(&v.id).map_err(|e| invalid(format!("volumes[{i}].id: {e}")))?,
-                path: places.take(&format!("volumes[{i}].path"), &v.path)?,
+                path: places.take(&format!("volumes[{i}].path"), &v.path, Is::Directory)?,
                 read_only: v.read_only.unwrap_or(false),
                 copy: v.copy.unwrap_or(true),
             });
         }
-        let files = raw.files.as_ref().map(|files| parse_files(files, &mut places)).transpose()?.unwrap_or_default();
+        let mut room = Room { files: MAX_FILES, bytes: MAX_FILES_BYTES };
+        let mut files = Vec::new();
+        if let Some(raw) = &raw.files {
+            files = parse_files("files", raw, &mut room, |field, path| places.take(field, path, Is::File))?;
+        }
+        let mut folders = Vec::new();
+        if let Some(raw) = &raw.folders {
+            folders = parse_folders(raw, &mut room, &mut places)?;
+        }
+        for folder in &mut folders {
+            folder.furnish(&places.right_in(&folder.path))?;
+        }
+        if folders.iter().map(|folder| folder.directories.len()).sum::<usize>() > MAX_DIRECTORIES {
+            return Err(invalid(format!("folders have more than {MAX_DIRECTORIES} directories in them")));
+        }
         tmpfs.sort_by(|a, b| a.path.cmp(&b.path));
         volumes.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Self {
@@ -363,6 +500,7 @@ impl Container {
             tmpfs,
             volumes,
             files: files.into(),
+            folders: folders.into(),
             stack: raw.stack.map(parse_stack).transpose()?,
         })
     }
@@ -410,9 +548,14 @@ impl Container {
                 put(h, part.as_bytes());
             }
         }
-        for f in self.files.iter() {
-            for part in ["file", &f.path, &format!("{:o}", f.mode), f.content.expose()] {
-                put(h, part.as_bytes());
+        for file in self.files.iter() {
+            file.hash_into(h);
+        }
+        for folder in self.folders.iter() {
+            put(h, b"folder");
+            put(h, folder.path.as_bytes());
+            for file in &folder.files {
+                file.hash_into(h);
             }
         }
     }
@@ -494,6 +637,7 @@ mod tests {
                 ],
                 volumes: vec![],
                 files: [file("/a", 0o500, ""), file("/b", 0o444, "aGk=")].into(),
+                folders: Arc::default(),
                 stack: Some(Stack {
                     id: "env:1".to_owned(),
                     names: vec!["WP_db".to_owned(), "db".to_owned()],
@@ -550,7 +694,7 @@ mod tests {
             (json!([{ "path": "/a", "content": "QUFB".repeat(180_000) }]), "512 KiB"),
             (
                 json!((0..65).map(|i| json!({ "path": format!("/f{i}"), "content": "" })).collect::<Vec<_>>()),
-                "64 entries",
+                "64 files",
             ),
         ] {
             let e = parse_container_spec(&with("files", files)).err().map(|e| e.0).unwrap_or_default();
@@ -559,6 +703,88 @@ mod tests {
         let mut both = with("tmpfs", json!([{ "path": "/data" }]));
         both["volumes"] = json!([{ "id": ID, "path": "/data" }]);
         assert!(parse_container_spec(&both).is_err(), "one place for two");
+    }
+
+    #[test]
+    fn a_folder_has_all_that_lies_or_is_mounted_in_it() {
+        let file = |path: &str| json!({ "path": path, "content": "aGk=" });
+        let mut v = with(
+            "folders",
+            json!([
+                { "path": "/etc/nginx/", "files": [file("nginx.conf"), file("./conf.d//site.conf"), file("a/b/c")] },
+                { "path": "/etc/nginx/conf.d", "files": [file("only.conf")] },
+                { "path": "/etc", "files": [file("hosts"), file("app.conf")] },
+                { "path": "/empty", "files": [] },
+            ]),
+        );
+        v["files"] = json!([file("/etc/nginx/nginx.conf"), file("/etc/nginx/ssl/key.pem"), file("/data/seed")]);
+        v["tmpfs"] = json!([{ "path": "/etc/nginx/cache/tmp" }]);
+        v["volumes"] = json!([{ "id": ID, "path": "/data" }, { "id": ID, "path": "/empty/disk" }]);
+        let spec = parse(&v);
+        let names = |list: &[String]| list.join(" ");
+        let folders: Vec<_> = container(&spec)
+            .folders
+            .iter()
+            .map(|folder| {
+                let files: Vec<_> = folder.files.iter().map(|file| file.path.clone()).collect();
+                [folder.path.clone(), names(&files), names(&folder.directories), names(&folder.places)]
+            })
+            .collect();
+        assert_eq!(
+            folders,
+            [
+                ["/empty", "", "disk", ""],
+                // The agent's own files are mounted there too.
+                ["/etc", "app.conf hosts", "nginx", "hostname resolv.conf"],
+                ["/etc/nginx", "a/b/c conf.d/site.conf nginx.conf", "a a/b cache cache/tmp conf.d ssl", "ssl/key.pem"],
+                ["/etc/nginx/conf.d", "only.conf", "", ""],
+            ]
+            .map(|folder| folder.map(str::to_owned))
+        );
+    }
+
+    #[test]
+    fn folders_that_mean_nothing_are_refused() {
+        let file = |path: &str| json!({ "path": path, "content": "bGVhaw==" });
+        let of = |files: serde_json::Value| json!([{ "path": "/a", "files": files }]);
+        let some = |n: usize| (0..n).map(|i| file(&format!("f{i}"))).collect::<Vec<_>>();
+        for (folders, why) in [
+            (json!({ "path": "/a", "files": [] }), "must be a list"),
+            (json!([{ "path": "/a" }]), "folders[0] must be"),
+            (json!([{ "path": "/a", "files": [], "mode": "0700" }]), "folders[0] must be"),
+            (json!([{ "path": "a", "files": [] }]), "must be an absolute path"),
+            (json!([{ "path": "/", "files": [] }]), "container's own"),
+            (json!([{ "path": "/dev/x", "files": [] }]), "container's own"),
+            (json!([{ "path": "/a", "files": [] }, { "path": "/a/", "files": [] }]), "something else is mounted"),
+            (json!([{ "path": "/disk", "files": [] }]), "something else is mounted"),
+            (json!((0..33).map(|i| json!({ "path": format!("/{i}"), "files": [] })).collect::<Vec<_>>()), "32 entries"),
+            (of(json!([file("/b")])), "must be a path in the folder"),
+            (of(json!([file("b/../c")])), "must be a path in the folder"),
+            (of(json!([file(".")])), "must be a path in the folder"),
+            (of(json!([{ "path": "b", "content": "bGVhaw" }])), "folders[0].files[0].content must be base64"),
+            (of(json!([file("b"), file("./b")])), "something else lies at \"b\" of \"/a\""),
+            (of(json!([file("b"), file("b/c")])), "something else lies at \"b/c\" of \"/a\""),
+            (of(json!(some(64))), "64 files"),
+            (of(json!([{ "path": "b", "content": "QUFB".repeat(174_763) }])), "512 KiB"),
+            (of(json!([file(&"d/".repeat(511)), file(&"e/".repeat(511)), file("f/g/h/i/j/k")])), "1024 directories"),
+        ] {
+            let mut v = with("folders", folders);
+            v["files"] = json!([file("/one")]);
+            v["volumes"] = json!([{ "id": ID, "path": "/disk" }]);
+            let e = parse_container_spec(&v).err().map(|e| e.0).unwrap_or_default();
+            assert!(e.contains(why) && !e.contains("bGVhaw"), "{why}: {e}");
+        }
+        for (key, mounted) in [
+            ("volumes", json!([{ "id": ID, "path": "/a/b" }])),
+            ("tmpfs", json!([{ "path": "/a/b/c" }])),
+            ("files", json!([file("/a/d")])),
+            ("files", json!([file("/a/b/c")])),
+        ] {
+            let mut v = with("folders", of(json!([file("b"), file("d/e")])));
+            v[key] = mounted.clone();
+            let e = parse_container_spec(&v).err().map(|e| e.0).unwrap_or_default();
+            assert!(e.contains("nothing can be mounted"), "{mounted}: {e}");
+        }
     }
 
     #[test]
@@ -629,6 +855,11 @@ mod tests {
             ("files", json!([{ "path": "/data", "content": "" }])),
             ("files", json!([{ "path": "/data", "content": "aGk=" }])),
             ("files", json!([{ "path": "/data", "content": "aGk=", "mode": "0400" }])),
+            ("folders", json!([{ "path": "/data", "files": [] }])),
+            ("folders", json!([{ "path": "/data", "files": [{ "path": "a", "content": "aGk=" }] }])),
+            ("folders", json!([{ "path": "/data", "files": [{ "path": "b", "content": "aGk=" }] }])),
+            ("folders", json!([{ "path": "/data", "files": [{ "path": "b", "content": "" }] }])),
+            ("folders", json!([{ "path": "/data", "files": [{ "path": "b", "content": "", "mode": "0400" }] }])),
             ("stack", json!({ "id": "one" })),
         ] {
             let hash = run_hash(&parse(&with(key, value.clone())));

@@ -467,19 +467,34 @@ async fn files_of_the_spec_are_there_at_every_start() {
         { "path": "/etc/app.conf", "content": "a2V5ID0gMQo=", "mode": "0400" },
         { "path": "/entry.sh", "content": "IyEvYmluL3NoCg==", "mode": "0555" }
     ]);
-    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 23), 1, &spec(json!({ "files": files })));
+    let folders = json!([
+        { "path": "/etc/app", "files": [{ "path": "conf.d/own.conf", "content": "a2V5ID0gMQo=", "mode": "0440" }] }
+    ]);
+    // What is mounted in a folder has its place there.
+    let tmpfs = json!([{ "path": "/etc/app/run" }]);
+    let own = json!({ "files": files, "folders": folders, "tmpfs": tmpfs });
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 23), 1, &spec(own));
     let cid = container_id(&running(&s).await);
     let instance = w.ctx.run_dir.join("instances").join(&cid);
     let there = || {
-        let file = |n: &str| {
-            let path = instance.join("files").join(n);
+        let file = |path: &str| {
+            let path = instance.join(path);
             let mode = std::fs::metadata(&path).ok()?.permissions().mode() & 0o777;
-            Some((std::fs::read_to_string(&path).ok()?, mode))
+            // Of a directory: nothing.
+            Some((std::fs::read_to_string(&path).unwrap_or_default(), mode))
         };
-        Some([file("0")?, file("1")?])
+        let folder = ["folders/0", "folders/0/run", "folders/0/conf.d", "folders/0/conf.d/own.conf"];
+        ["files/0", "files/1"].into_iter().chain(folder).map(file).collect::<Option<Vec<_>>>()
     };
     // In the order of their paths.
-    let expected = [("#!/bin/sh\n".to_owned(), 0o555), ("key = 1\n".to_owned(), 0o400)];
+    let expected = vec![
+        ("#!/bin/sh\n".to_owned(), 0o555),
+        ("key = 1\n".to_owned(), 0o400),
+        (String::new(), 0o755),
+        (String::new(), 0o755),
+        (String::new(), 0o755),
+        ("key = 1\n".to_owned(), 0o440),
+    ];
     assert_eq!(there(), Some(expected.clone()));
 
     std::fs::remove_dir_all(&instance).unwrap_or_else(|e| panic!("{e}"));
