@@ -1240,6 +1240,8 @@ mod tests {
 
     /// Against a real server (see [`crate::postgres::testserver`]). Each is an attack or an accident.
     mod server {
+        mod realtime;
+
         use std::path::PathBuf;
         use std::process::Command;
         use std::time::Duration;
