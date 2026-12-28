@@ -428,6 +428,9 @@ impl Build<'_> {
     /// The first half: brings the source and becomes the second one. Returns only when something went wrong.
     fn fetch(&self, given: Given, started: Instant) -> Result<(), Fail> {
         let (state, source, secrets) = (self.places.state(), self.places.source(), self.places.secrets());
+        if self.spec.resources.memory_bytes > 0 {
+            self.reporter.log(&format!("{} MiB of memory for this build", self.spec.resources.memory_bytes >> 20));
+        }
         // A workspace is used once; whatever is there is not the source.
         for dir in [&state, &source, &secrets] {
             if dir.symlink_metadata().is_ok() {
