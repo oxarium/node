@@ -1,0 +1,52 @@
+# The agent's part for sandboxes on top of the next version: the tests of the agent, and whether each commit compiles by
+# itself, on one machine.
+name: try
+
+on:
+  push:
+    branches: ["try/sandboxes-files"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-sandboxes-files
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  FIRST: f3250e7fe05bbf5b93d6d8db5c2136a12b09e165
+
+jobs:
+  each:
+    name: Each commit by itself
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Tests
+        timeout-minutes: 20
+        run: cargo test --locked -p oxarium-node --no-fail-fast --lib --test inside --test sandboxes --test commands --test agent --test apps --test pull
+      - name: Each commit
+        if: ${{ !cancelled() }}
+        run: |
+          wrong=0
+          for c in $(git rev-list --reverse "$FIRST..HEAD~1"); do
+            git checkout -q "$c"
+            began=$SECONDS
+            says=0
+            cargo fmt --all --check > /dev/null || says=fmt
+            cargo clippy --locked -p oxarium-node --all-targets --message-format short > said 2>&1 || says=clippy
+            echo "== $says $(git log -1 --format='%h %s') ($((SECONDS - began)) s, $(grep -c ': warning: ' said || true) warnings)"
+            grep -E ': (error|warning)' said | sort -u | head -20 || true
+            [ "$says" = 0 ] || wrong=1
+          done
+          exit $wrong
