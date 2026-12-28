@@ -21,6 +21,7 @@ fn main() -> ExitCode {
         }
     };
     match command {
+        Command::Inside(args) => oxarium_node::sandbox::inside::main(&args),
         Command::Disks => {
             // What it says goes to the agent's log.
             let _ = oxarium_node::telemetry::init(oxarium_node::telemetry::LogFormat::Pretty, "warn,oxarium_node=info");

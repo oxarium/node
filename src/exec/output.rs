@@ -209,6 +209,11 @@ impl Pipes {
         Ok(Self { ends: [Some(stdout), stderr], lost: false })
     }
 
+    /// Two that have no names. A command that is reached through them has started.
+    pub fn of(ends: [Option<pipe::Receiver>; 2]) -> Self {
+        Self { ends, lost: false }
+    }
+
     /// For a command whose pipes cannot be opened any more.
     pub fn none() -> Self {
         Self { ends: [None, None], lost: true }
