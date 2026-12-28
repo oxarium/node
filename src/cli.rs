@@ -39,6 +39,8 @@ pub enum Command {
     },
     /// A backup, a restore or a check of an app's disks: the agent starts it, nobody else needs it.
     Disks,
+    /// The first process of a sandbox, or one of its commands before it is one: what follows is read there.
+    Inside(Vec<String>),
     Version,
     Help,
 }
@@ -58,6 +60,10 @@ impl Eq for Overrides {}
 /// `OXARIUM_NODE_JOIN_TOKEN`.
 pub fn parse(args: &[String], env_token: Option<String>) -> Result<Command, String> {
     let Some((sub, rest)) = args.split_first() else { return Ok(Command::Help) };
+    if sub == "inside" {
+        // They may be somebody's command, with flags of its own.
+        return Ok(Command::Inside(rest.to_vec()));
+    }
     let mut overrides = Overrides::default();
     let mut server = None;
     let mut token = None;
@@ -141,6 +147,8 @@ mod tests {
         assert_eq!(parse(&args(&["version"]), None), Ok(Command::Version));
         assert_eq!(parse(&args(&["disks"]), None), Ok(Command::Disks));
         assert!(parse(&args(&["disks", "all"]), None).is_err());
+        let command = args(&["start", "7", "sh", "--help", "--json=x"]);
+        assert_eq!(parse(&[args(&["inside"]), command.clone()].concat(), None), Ok(Command::Inside(command)));
         assert!(matches!(parse(&args(&["status", "--json"]), None), Ok(Command::Status { json: true, .. })));
     }
 }

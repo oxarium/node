@@ -158,6 +158,12 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
           OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
         run: cargo test --locked --test disks_agent -- --ignored --test-threads=1 --nocapture
+      # The first process of a sandbox is root there, and its commands are not (only this test binary
+      # runs under sudo).
+      - name: The commands of a sandbox as somebody else
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test --locked --test inside -- --ignored
       # The firewall on a real kernel: a restarted agent leaves its rules in place until the
       # instances' rules are known, rules that another program deletes are back at once, and what a
       # Data API instance and the instances of a stack reach, seen from inside them (network
