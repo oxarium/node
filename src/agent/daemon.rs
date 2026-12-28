@@ -50,7 +50,9 @@ use crate::metrics::UsageSampler;
 use crate::network::NetworkDriver;
 use crate::network::host::HostNetwork;
 use crate::protocol::client::LONG_POLL_WAIT_S;
-use crate::protocol::types::{CannotSandbox, Capacity, Report, ServiceCertificateResponse, WireguardReport};
+use crate::protocol::types::{
+    CannotSandbox, Capacity, InstanceReport, InstanceState, Report, ServiceCertificateResponse, WireguardReport,
+};
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
 use crate::reconciler::identity::CertificateIssuer;
 use crate::reconciler::{self, NodeStatus, Reconciler, ReportAcks, Services, Settings};
@@ -66,8 +68,8 @@ use crate::wake::Registry;
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const REPORT_DEBOUNCE: Duration = Duration::from_secs(1);
-/// Somebody waits for the end of a command. Those that end within this time are told together, and the
-/// control plane takes ten reports a second.
+/// Somebody waits for the end of a command, or for the memory that a sandbox had. Those that end within this time are told
+/// together, and the control plane takes ten reports a second.
 const END_DEBOUNCE: Duration = Duration::from_millis(100);
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const VOLUME_USAGE_INTERVAL: Duration = Duration::from_secs(60);
@@ -678,6 +680,12 @@ fn after(last: Option<Instant>, pause: Duration) -> Instant {
     last.map_or(now, |last| now.max(last + pause))
 }
 
+/// Sandboxes that have ended and of which nothing is left here: another one can have their place.
+fn over(instances: &[InstanceReport]) -> impl Iterator<Item = &str> {
+    let is_over = |state| matches!(state, InstanceState::Stopped | InstanceState::Failed);
+    instances.iter().filter(move |one| one.sandbox.is_some() && is_over(one.state)).map(|one| one.id.as_str())
+}
+
 /// What every report says of the server.
 struct Server {
     sampler: UsageSampler,
@@ -718,6 +726,8 @@ async fn report_loop<N: NetworkDriver>(
     let mut next = Instant::now();
     let mut last_attempt: Option<Instant> = None;
     let mut failing = false;
+    // Sandboxes of whose end the control plane knows.
+    let mut known: Vec<String> = Vec::new();
     loop {
         tokio::select! {
             () = tokio::time::sleep_until(next) => {}
@@ -726,7 +736,8 @@ async fn report_loop<N: NetworkDriver>(
                     return;
                 }
                 if !failing {
-                    next = next.min(after(last_attempt, REPORT_DEBOUNCE));
+                    let ends = over(&status_rx.borrow().instances).any(|id| !known.iter().any(|known| known == id));
+                    next = next.min(after(last_attempt, if ends { END_DEBOUNCE } else { REPORT_DEBOUNCE }));
                 }
                 continue;
             }
@@ -762,6 +773,7 @@ async fn report_loop<N: NetworkDriver>(
                 accepts.runs.accepted(&report.instances);
                 accepts.commands.accepted(&report.operations);
                 accepts.sandboxes.accepted(&report.instances);
+                known = over(&report.instances).map(str::to_owned).collect();
                 if !report.log_chunks.is_empty() {
                     let (store, ids) = (log_chunks.clone(), report.log_chunks);
                     let _ = tokio::task::spawn_blocking(move || store.confirmed(&ids)).await;
