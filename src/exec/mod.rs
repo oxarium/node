@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use self::journal::{Journal, Notes, Word};
-use self::order::Order;
+use self::order::{InSandbox, Order, What};
 use self::output::Folder;
 use self::run::Context;
 use self::table::{Fresh, Table};
@@ -103,10 +103,10 @@ impl Exec {
 
 /// Starts the commands of a desired state that were never seen, or tells why not.
 fn take<R: Processes>(ctx: &Arc<Context<R>>, Fresh { state, orders }: Fresh, commands: &mut JoinSet<()>) {
-    for Order { id, deadline, command } in ctx.table.unseen(orders) {
+    for Order { id, deadline, what } in ctx.table.unseen(orders) {
         let left = deadline.and_then(|deadline| Duration::try_from(deadline - OffsetDateTime::now_utc()).ok());
         let until = left.map(|left| Instant::now() + left.min(STARTS_WITHIN));
-        let refused = match (until, command) {
+        let refused = match (until, what) {
             // It was over when it came. One that an agent has told of before is listed on, with the first
             // of all times.
             (None, _) => {
@@ -120,7 +120,12 @@ fn take<R: Processes>(ctx: &Arc<Context<R>>, Fresh { state, orders }: Fresh, com
                 tracing::warn!(operation = %id, why = %why, "a command that cannot be run");
                 Word::NotStarted
             }
-            (Some(until), Ok(command)) => match runs_commands(&state, &command.instance_id) {
+            (_, Ok(What::Look(_))) => Word::NotRunning,
+            (_, Ok(What::Run(command))) if command.in_sandbox != InSandbox::default() => {
+                tracing::warn!(operation = %id, instance = %command.instance_id, "only a sandbox could run this command");
+                Word::NotStarted
+            }
+            (Some(until), Ok(What::Run(command))) => match runs_commands(&state, &command.instance_id) {
                 Err(word) => word,
                 Ok(()) if ctx.table.admit(&id, &command.instance_id) => {
                     commands.spawn(run::run(ctx.clone(), id, command, until));
