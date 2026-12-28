@@ -3,9 +3,10 @@
 //!
 //! [`all`] is what the reconciler has of them, [`instance`] looks after one, [`record`] and [`folder`] are what there is of
 //! it on the server beside its container. [`inside`] is the program that runs in it, and [`talk`] how the agent speaks with
-//! that.
+//! that. [`door`] is where its commands find it.
 
 pub mod all;
+pub mod door;
 pub mod folder;
 pub mod group;
 pub mod inside;
