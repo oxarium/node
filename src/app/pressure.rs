@@ -26,8 +26,8 @@
 //! At the limit the kernel would end one of them, and not always one that has
 //! much. A little below it holds them back, and that is the agent's time: it
 //! looks closely when they come near, and within about a second those that
-//! have been idle longest sleep, or else a build ends, or the app that is
-//! furthest above what was counted for it. The same when they stand still a
+//! have been idle longest sleep, or else a build or a sandbox ends, or the app
+//! that is furthest above what was counted for it. The same when they stand still a
 //! little further below, as one app can at its own limit ([`super::crawl`]).
 //! Until then each container keeps some of its files ([`cgroup::keep_files`]),
 //! so that those that need nothing answer as before.
@@ -78,11 +78,11 @@ struct Candidate {
     sleep_now: Arc<Notify>,
 }
 
-/// An app, a cron run or a build that runs. Nothing else is ever told to end for the others: a database is somebody's, and
-/// with a router every site of the server would go.
+/// An app, a cron run, a build or a sandbox that runs. Nothing else is ever told to end for the others: a database is
+/// somebody's, and with a router every site of the server would go.
 pub struct Running {
     pub cgroup: PathBuf,
-    /// `None` for a build: that is the first to go. What was counted for an app, in bytes.
+    /// What was counted for an app, in bytes. `None` for a build and for a sandbox: they are the first to go.
     pub counted: Option<u64>,
     /// It writes to a disk of its own. That may be a database too.
     pub has_disk: bool,
@@ -300,8 +300,8 @@ impl Pressure {
         !asleep.is_empty()
     }
 
-    /// Of those that hold at least so much themselves a build is to end, or else the app that is furthest above what was
-    /// counted for it.
+    /// Of those that hold at least so much themselves a build or a sandbox is to end, or else the app that is furthest above
+    /// what was counted for it.
     fn end_one(&self, why: &str, least: u64) {
         let running = self.running();
         let above = |one: &Running| {
@@ -313,7 +313,8 @@ impl Pressure {
         let all = running.iter().map(|(id, one)| (above(one), id, one)).filter(|((.., own), ..)| *own >= least);
         match all.max_by_key(|(above, ..)| *above) {
             Some(((above, _, own), id, one)) => {
-                tracing::warn!(instance = %id, own, above, build = one.counted.is_none(), "{why}: this one is to end");
+                let is_app = one.counted.is_some();
+                tracing::warn!(instance = %id, own, above, is_app, "{why}: this one is to end");
                 one.end_now.notify_one();
                 (one.kill)();
             }
