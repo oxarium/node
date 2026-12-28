@@ -411,6 +411,10 @@ impl NetworkDriver for HostNetwork {
         MeshStatus { public_key: self.key.public_base64(), peers_up: self.netlink.peers_up(WIREGUARD_INTERFACE).await }
     }
 
+    async fn counts_connections(&self) -> Result<bool, NetError> {
+        self.firewall.counts_connections().await
+    }
+
     async fn teardown(&self) -> Result<(), NetError> {
         // First, so that the guard of the firewall does not write it again.
         let mut applied = self.applied.lock().await;

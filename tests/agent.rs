@@ -465,6 +465,29 @@ async fn no_router_ends_when_the_containers_have_used_up_their_memory() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
+/// fleet-protocol.md "Sandboxes": a server whose kernel cannot hold one to a number of connections says so in every report.
+/// Without gVisor it can have none anyway, and one that can have them says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_says_why_it_can_have_no_sandbox() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let mut says = Vec::new();
+    for (name, runtime, no_limit) in [
+        ("old", FakeRuntime::default(), true),
+        ("new", FakeRuntime::default(), false),
+        ("without", FakeRuntime::without_gvisor(), true),
+    ] {
+        let config = node_config(&tmp.path().join(name));
+        let node = join_node(&cp, &config).await;
+        let network = FakeNetwork { no_connection_limit: std::sync::Mutex::new(no_limit), ..FakeNetwork::default() };
+        let agent = start_agent(&config, &Arc::new(runtime), &Arc::new(network));
+        let report = eventually("its report", WAIT, || cp.node(&node)?.last_report).await;
+        says.push(report.get("cannot_sandbox").cloned());
+        assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+    }
+    assert_eq!(says, [Some(json!("no_connection_limit")), None, None]);
+}
+
 /// fleet-protocol.md "Data API service": a `data` instance gets its certificate, runs locked
 /// down as a user that is not root, and its firewall rules are in place before its task first
 /// starts; they go with it. Without `egress_to` it is refused and nothing runs.
