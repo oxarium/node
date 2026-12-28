@@ -290,6 +290,11 @@ pub struct Helper {
     pub memory_bytes: u64,
 }
 
+impl Helper {
+    /// How the id of each of them begins, and that of no container.
+    pub const ID_BEGINS: &str = "disks-";
+}
+
 /// A short-lived process inside a running container (WAL-G commands of a
 /// Postgres instance). Never built from control-plane strings.
 #[derive(Clone, Debug)]

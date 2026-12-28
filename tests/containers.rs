@@ -705,7 +705,7 @@ fn things_of_others(dir: &Path) {
 
 /// What the program of an operation has of the node.
 async fn is_shut_in(node: &Node, operation: u8) {
-    let cgroup = Path::new("/sys/fs/cgroup/oxarium").join(format!("disks-{}", id("dddd", operation)));
+    let cgroup = Path::new("/sys/fs/cgroup").join(format!("oxarium-disks-{}", id("dddd", operation)));
     let read = |path: PathBuf| String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
     let of = |file: &str| read(cgroup.join(file)).trim().to_owned();
     let program = || {
@@ -723,6 +723,12 @@ async fn is_shut_in(node: &Node, operation: u8) {
     assert_eq!((read(program.join("oom_score_adj")).trim(), of("pids.max").as_str()), ("1000", "64"));
     let memory: u64 = of("memory.max").parse().unwrap_or_default();
     assert!(memory >= 128 * MIB, "{memory}");
+    // Beside the containers it is the last to get the CPUs, except while the app stands still for it.
+    assert!(["1", "100"].contains(&of("cpu.weight").as_str()), "{}", of("cpu.weight"));
+    let among_containers = std::fs::read_dir("/sys/fs/cgroup/oxarium").into_iter().flatten().flatten();
+    let names: Vec<_> = among_containers.map(|entry| entry.file_name()).collect();
+    assert!(!names.is_empty() && !names.iter().any(|name| name.to_string_lossy().starts_with("disks-")), "{names:?}");
+    node.until("its end", 60, || (!cgroup.exists()).then_some(())).await;
     for line in mounts.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
         let (at, options) = (fields[4], fields[5]);

@@ -10,18 +10,35 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
+use crate::runtime::Helper;
+
 /// The cgroups of all containers lie in this one, right below the root of all. It has their common limit
 /// ([`limit_all`]).
 pub const CONTAINERS: &str = "oxarium";
 
-/// The cgroup of a container, as its spec names it. Only this function and the next one say where it lies.
+/// The cgroup of a container or a [`Helper`], as its spec names it. Only this function and the next one say where it
+/// lies.
+///
+/// A helper's lies beside that of all containers: a backup is the server's work, and what it holds comes out of what
+/// the server keeps for itself ([`server_reserve`]). It goes through all files of an app while that one stands still
+/// for it, and the kernel counts their names as its memory. At the common limit the kernel takes the helper's own
+/// program out of memory for them, over and over, and the app stands still for nine seconds instead of one.
 pub fn path_of(id: &str) -> String {
-    format!("/{CONTAINERS}/{id}")
+    if is_helper(id) { format!("/{CONTAINERS}-{id}") } else { format!("/{CONTAINERS}/{id}") }
 }
 
 /// The same as a directory, `root` being that of the hierarchy.
 pub fn dir_of(root: &Path, id: &str) -> PathBuf {
-    root.join(CONTAINERS).join(id)
+    let among_containers = root.join(CONTAINERS).join(id);
+    // Agents before this one had their helpers there, and one of those may still be at work.
+    if is_helper(id) && !among_containers.is_dir() {
+        return root.join(path_of(id).trim_start_matches('/'));
+    }
+    among_containers
+}
+
+fn is_helper(id: &str) -> bool {
+    id.starts_with(Helper::ID_BEGINS)
 }
 
 /// The CPU limit of a starting task, lifted until `grace` after it is ready
@@ -560,6 +577,18 @@ mod tests {
         // What the settings say instead.
         let may_hold = |reserve: u64| all_may_hold(968 << 20, Some(reserve << 20)).map(|most| most >> 20);
         assert_eq!([0, 256, 900].map(may_hold), [None, Some(712), Some(484)]);
+    }
+
+    #[test]
+    fn a_helper_lies_beside_all_containers() {
+        assert_eq!(["i-1-g1", "disks-1"].map(path_of), ["/oxarium/i-1-g1", "/oxarium-disks-1"]);
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let is_at = |id: &str| dir_of(root.path(), id);
+        let below = |path: &str| root.path().join(path);
+        assert_eq!(["i-1-g1", "disks-1"].map(is_at), ["oxarium/i-1-g1", "oxarium-disks-1"].map(below));
+        // One that an agent before this one has started, and the next one.
+        std::fs::create_dir_all(below("oxarium/disks-1")).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(["disks-1", "disks-2"].map(is_at), ["oxarium/disks-1", "oxarium-disks-2"].map(below));
     }
 
     #[test]

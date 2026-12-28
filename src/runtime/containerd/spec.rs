@@ -1017,7 +1017,7 @@ mod tests {
                 memory_bytes: 512 << 20,
             },
             Path::new("/usr/local/bin/oxarium-node"),
-            "/oxarium/disks-1",
+            "/oxarium-disks-1",
         );
         assert_eq!(spec["process"]["args"], json!(["/oxarium-node", "disks"]));
         assert_eq!((&spec["process"]["noNewPrivileges"], &spec["root"]["readonly"]), (&json!(true), &json!(true)));

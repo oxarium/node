@@ -53,10 +53,10 @@ const TOUCH: Duration = Duration::from_secs(15);
 const LINE: u64 = 256 << 10;
 const RESULT: u64 = 8 << 20;
 const LOG: u64 = 64 << 10;
-/// The program's share of the CPUs while they are busy: it waits for everybody, and everybody for it
-/// while the app stands still.
+/// The program's share of the CPUs while they are busy, beside all containers together, which have 100, and the
+/// system's services, which have as much: it waits for them, and gets the same while the app stands still.
 const WAITS: u64 = 1;
-const HURRIES: u64 = 10_000;
+const HURRIES: u64 = 100;
 /// The program needs 64 MiB. The rest is what the kernel remembers of the files.
 const LEAST_MEMORY: u64 = 128 << 20;
 /// A set that had no backup for so long needs nothing beside the volumes any more.
@@ -95,7 +95,7 @@ impl Job {
 
     /// The container in which the program runs.
     pub fn helper(&self) -> String {
-        format!("disks-{}", self.id)
+        format!("{}{}", Helper::ID_BEGINS, self.id)
     }
 
     /// It reads what is stored, and nothing of this server.
