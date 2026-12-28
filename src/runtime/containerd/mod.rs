@@ -60,7 +60,7 @@ use self::sentry::ExitCodes;
 /// The kernel's start time of a live process (`None` once it is gone).
 pub(crate) use self::direct::start_time;
 use super::{
-    CreateRequest, Created, ExecOutput, ExecRequest, Helper, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE,
+    CreateRequest, Created, ExecOutput, ExecRequest, Fetched, Helper, LABEL_ADDRESS, LABEL_GENERATION, LABEL_INSTANCE,
     LABEL_KIND, LABEL_MANAGED, LABEL_SANDBOX, LABEL_SERVICE, LABEL_SPEC_HASH, LABEL_STOP_GRACE, LABEL_STOP_SIGNAL,
     LABEL_USER, LABEL_VOLUME, LABEL_VOLUMES, MountedVolume, ObservedApp, ObservedWorkload, PullAuth, RuntimeDriver,
     RuntimeError, SandboxCreated, SandboxRequest, TaskState, TaskStatus, VolumeMount, WorkloadKey, WorkloadKind,
@@ -1291,6 +1291,14 @@ impl RuntimeDriver for Containerd {
         self.transfer_image(image, auth, None).await
     }
 
+    async fn fetch(&self, image: &ImageRef, auth: Option<&PullAuth>, container_id: &str) -> Result<(), RuntimeError> {
+        self.fetch_image(image, auth, container_id).await
+    }
+
+    async fn fetched(&self, container_id: &str) -> Result<Fetched, RuntimeError> {
+        self.count_fetched(container_id).await
+    }
+
     async fn create(&self, req: &CreateRequest) -> Result<Created, RuntimeError> {
         let id = req.key.container_id();
         let config = self.resolve(req.spec.image.as_str()).await?;
@@ -1571,6 +1579,9 @@ impl RuntimeDriver for Containerd {
             Err(e) => return Err(e),
         }
         self.remove_snapshot(container_id).await?;
+        if container_id.starts_with(crate::sandbox::ID_BEGINS) {
+            self.forget_fetched(container_id).await;
+        }
         // The collector reads what is left and deletes the files.
         for log in self.log_paths(container_id) {
             let mut gone = log.clone().into_os_string();

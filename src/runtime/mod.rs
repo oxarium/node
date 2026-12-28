@@ -291,6 +291,17 @@ pub struct SandboxRequest {
     pub etc_dir: PathBuf,
 }
 
+/// What there is of an image that still comes ([`RuntimeDriver::fetched`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fetched {
+    /// The bytes of its layers.
+    pub packed: u64,
+    /// The bytes that have come out of them.
+    pub unpacked: u64,
+    /// And the files, with the folders.
+    pub files: u64,
+}
+
 /// What its image says about whoever runs in it, and where the server has what is written there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SandboxCreated {
@@ -401,6 +412,23 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     /// Pulls and unpacks the image. `auth` is used only when it is for the
     /// image's registry.
     fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// [`RuntimeDriver::pull`] for a container that is still to be made. What there is of the image until it is whole belongs
+    /// to that container: [`RuntimeDriver::fetched`] counts it, and it goes with [`RuntimeDriver::remove`]. The transfer
+    /// stops when this is dropped, and goes on where it was when somebody asks again.
+    fn fetch(
+        &self,
+        _image: &ImageRef,
+        _auth: Option<&PullAuth>,
+        _container_id: &str,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        async { Err(RuntimeError::Invalid("unsupported_operation: the runtime has no sandboxes".to_owned())) }
+    }
+
+    /// What there is by now of the image that comes for this container.
+    fn fetched(&self, _container_id: &str) -> impl Future<Output = Result<Fetched, RuntimeError>> + Send {
+        async { Err(RuntimeError::Invalid("unsupported_operation: the runtime has no sandboxes".to_owned())) }
+    }
 
     /// Creates the container (no task). Idempotent.
     fn create(&self, request: &CreateRequest) -> impl Future<Output = Result<Created, RuntimeError>> + Send;
@@ -609,7 +637,7 @@ impl<R: RuntimeDriver> Puller<R> {
                     let auth = auth.cloned();
                     tokio::spawn(async move {
                         tracing::info!(image = %image, authenticated = auth.is_some(), "pulling image");
-                        let result = this.pull(&image, auth.as_ref()).await;
+                        let result = patiently(&image, || this.runtime.pull(&image, auth.as_ref())).await;
                         this.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
                         let _ = tx.send(Some(result));
                     });
@@ -623,29 +651,34 @@ impl<R: RuntimeDriver> Puller<R> {
         }
     }
 
-    /// The same for one who may want it no longer: when this is dropped the transfer stops, and what had come of the image
-    /// goes.
-    pub async fn fetch(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
-        if self.runtime.image_ready(image).await? {
-            return Ok(());
-        }
+    /// The same for a container that is still to be made ([`RuntimeDriver::fetch`]), whoever else asks for this image, and
+    /// for one who may want it no longer.
+    pub async fn fetch(
+        &self,
+        image: &ImageRef,
+        auth: Option<&PullAuth>,
+        container_id: &str,
+    ) -> Result<(), RuntimeError> {
         tracing::info!(image = %image, authenticated = auth.is_some(), "pulling the image of a sandbox");
-        self.pull(image, auth).await
+        patiently(image, || self.runtime.fetch(image, auth, container_id)).await
     }
+}
 
-    /// One lost connection is no reason to give up a deployment: an image whose transfer broke off
-    /// is asked for again, as when the runtime is away. One that a registry refuses is not.
-    async fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
-        let begun = tokio::time::Instant::now();
-        let mut pauses = PULL_PAUSES.into_iter();
-        loop {
-            let error = match self.runtime.pull(image, auth).await {
-                Err(e) if e.passes() && begun.elapsed() < PULL_PATIENCE => e,
-                result => return result,
-            };
-            let Some(pause) = pauses.next() else { return Err(error) };
-            tracing::warn!(image = %image, error = %error, retry_s = pause.as_secs(), "the image's transfer broke off");
-            tokio::time::sleep(pause).await;
-        }
+/// One lost connection is no reason to give up a deployment: an image whose transfer broke off
+/// is asked for again, as when the runtime is away. One that a registry refuses is not.
+async fn patiently<T>(image: &ImageRef, mut transfer: impl FnMut() -> T) -> Result<(), RuntimeError>
+where
+    T: Future<Output = Result<(), RuntimeError>>,
+{
+    let begun = tokio::time::Instant::now();
+    let mut pauses = PULL_PAUSES.into_iter();
+    loop {
+        let error = match transfer().await {
+            Err(e) if e.passes() && begun.elapsed() < PULL_PATIENCE => e,
+            result => return result,
+        };
+        let Some(pause) = pauses.next() else { return Err(error) };
+        tracing::warn!(image = %image, error = %error, retry_s = pause.as_secs(), "the image's transfer broke off");
+        tokio::time::sleep(pause).await;
     }
 }

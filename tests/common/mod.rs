@@ -22,9 +22,9 @@ use nix::unistd::{Gid, Pid, getgroups};
 use oxarium_fakecp::Stream;
 use oxarium_node::network::{Connections, Flows, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
-    BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, MountedVolume, NotStarted,
-    ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError, SandboxCreated,
-    SandboxRequest, StartError, TaskState, TaskStatus, VolumeMount, Window, WorkloadKey, WorkloadKind,
+    BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Fetched, Helper, MountedVolume,
+    NotStarted, ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError,
+    SandboxCreated, SandboxRequest, StartError, TaskState, TaskStatus, VolumeMount, Window, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use serde_json::Value;
@@ -105,6 +105,10 @@ struct RuntimeState {
     pull_takes: Duration,
     /// Pulls that nobody waited for any more before they were over.
     given_up: u32,
+    /// What there is of an image while it comes for a container that is still to be made.
+    parts: HashMap<String, Fetched>,
+    /// The containers that have something of an image that is not whole.
+    fetches: BTreeMap<String, String>,
     /// `(image, registry, token)` of every authenticated pull.
     pull_auth: Vec<(String, String, String)>,
     /// Images that need this bearer token.
@@ -451,6 +455,21 @@ impl FakeRuntime {
         self.with(|s| s.given_up)
     }
 
+    /// So much there is of this image from now on while it comes.
+    pub fn has_come(&self, image: &str, part: Fetched) {
+        self.with(|s| s.parts.insert(image.to_owned(), part));
+    }
+
+    /// The containers that have something of an image that is not whole.
+    pub fn fetches(&self) -> Vec<String> {
+        self.with(|s| s.fetches.keys().cloned().collect())
+    }
+
+    /// This image is there.
+    pub fn put_image(&self, image: &str) {
+        self.with(|s| s.images.insert(image.to_owned()));
+    }
+
     /// The containers of the sandboxes whose program was started, in order.
     pub fn sandbox_starts(&self) -> Vec<String> {
         self.with(|s| s.sandbox_starts.clone())
@@ -646,6 +665,18 @@ impl RuntimeDriver for FakeRuntime {
         })
     }
 
+    async fn fetch(&self, image: &ImageRef, auth: Option<&PullAuth>, container_id: &str) -> Result<(), RuntimeError> {
+        self.with(|s| s.fetches.insert(container_id.to_owned(), image.as_str().to_owned()));
+        self.pull(image, auth).await?;
+        self.with(|s| s.fetches.remove(container_id));
+        Ok(())
+    }
+
+    async fn fetched(&self, container_id: &str) -> Result<Fetched, RuntimeError> {
+        let part = self.with(|s| s.fetches.get(container_id).and_then(|image| s.parts.get(image)).copied());
+        Ok(part.unwrap_or_default())
+    }
+
     async fn create(&self, r: &CreateRequest) -> Result<Created, RuntimeError> {
         self.with(|s| {
             s.containers.entry(r.key.container_id()).or_insert_with(|| FakeContainer {
@@ -822,6 +853,7 @@ impl RuntimeDriver for FakeRuntime {
             if let Some(c) = s.containers.remove(container_id) {
                 s.removed.insert(c.key.instance_id, (step(), timeout));
             }
+            s.fetches.remove(container_id);
             Ok(())
         })?;
         self.commands().known.retain(|(container, _), _| container != container_id);
