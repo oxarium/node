@@ -15,8 +15,9 @@
 //! Admin extras for tests: `POST /admin/service-certificates` mints a key
 //! and service certificate (a stand-in router client). The node record
 //! (`GET /admin/nodes/{id}`) keeps what a control plane keeps from
-//! reports: final operation results and the finished runs of cron
-//! instances (`cron_runs`, iteration 4).
+//! reports: final operation results, the finished runs of cron
+//! instances (`cron_runs`, iteration 4) and the ends of detached commands
+//! in sandboxes (`ended_commands`).
 //!
 //! Logs (iteration 4, module `logs`): `POST /agent/v1/logs/chunks` hands out an
 //! upload URL on the admin listener, which stands in for the bucket
@@ -150,9 +151,13 @@ pub struct Node {
     /// accepted; a run it lists again is recorded once).
     #[serde(default)]
     pub cron_runs: HashMap<String, Vec<Value>>,
+    /// The ends of detached commands accepted from the reports of sandboxes, in the order they
+    /// arrived (one that is listed again is recorded once).
+    #[serde(default)]
+    pub ended_commands: Vec<Value>,
 }
 
-/// Bound on `operation_results` per node (a test tool, but never unbounded).
+/// Bound on `operation_results` and on `ended_commands` per node (a test tool, but never unbounded).
 const MAX_OPERATION_RESULTS: usize = 10_000;
 /// Bound on `cron_runs` per instance.
 const MAX_CRON_RUNS: usize = 1_000;
@@ -170,6 +175,13 @@ fn finished_runs(report: &Value) -> Vec<(String, Value)> {
         }
     }
     out
+}
+
+/// The detached commands that have ended in the sandboxes of a report.
+fn ended_commands(report: &Value) -> Vec<Value> {
+    let instances = report.get("instances").and_then(Value::as_array).into_iter().flatten();
+    let commands = instances.filter_map(|instance| instance.pointer("/sandbox/commands")?.as_array());
+    commands.flatten().cloned().collect()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -432,6 +444,7 @@ async fn join(State(inner): State<AppState>, body: axum::body::Bytes) -> Respons
             sandboxes_memory_bytes: None,
             operation_results: HashMap::new(),
             cron_runs: HashMap::new(),
+            ended_commands: Vec::new(),
             last_report: None,
             last_report_at: None,
             reports: 0,
@@ -589,6 +602,7 @@ async fn report(State(inner): State<AppState>, Extension(peer): Extension<Peer>,
         })
         .unwrap_or_default();
     let runs = finished_runs(&body);
+    let ended = ended_commands(&body);
     logs::confirm(&inner.logs, &node.id, &body);
     let changed = inner.with(|d| {
         let Some(n) = d.nodes.iter_mut().find(|n| n.id == node.id) else { return false };
@@ -600,6 +614,11 @@ async fn report(State(inner): State<AppState>, Extension(peer): Extension<Peer>,
             let known = n.cron_runs.entry(id.clone()).or_default();
             if known.len() < MAX_CRON_RUNS && !known.contains(run) {
                 known.push(run.clone());
+            }
+        }
+        for command in &ended {
+            if n.ended_commands.len() < MAX_OPERATION_RESULTS && !n.ended_commands.contains(command) {
+                n.ended_commands.push(command.clone());
             }
         }
         n.last_report = Some(body.clone());
@@ -920,6 +939,15 @@ impl Handle {
 
     pub fn set_operations(&self, node_id: &str, operations: Vec<Value>) -> Option<u64> {
         set_list(&self.inner, node_id, |n| n.operations = operations)
+    }
+
+    /// What was told of this operation is lost, as with a report that never arrives.
+    pub fn forget_result(&self, node_id: &str, operation_id: &str) {
+        self.inner.with(|d| {
+            for node in d.nodes.iter_mut().filter(|node| node.id == node_id) {
+                node.operation_results.remove(operation_id);
+            }
+        });
     }
 
     /// A client waits for the stream of this operation from now on. Its agent reaches another

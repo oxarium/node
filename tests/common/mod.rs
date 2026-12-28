@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use nix::fcntl::OFlag;
 use nix::sys::signal::{Signal, kill, killpg};
-use nix::unistd::Pid;
+use nix::unistd::{Gid, Pid, getgroups};
 use oxarium_fakecp::Stream;
 use oxarium_node::network::{Connections, Flows, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
@@ -861,8 +861,10 @@ impl RuntimeDriver for FakeRuntime {
             s.containers.entry(id).or_insert_with(new);
         });
         let (uid, gid) = process_user();
+        // Whoever is not root cannot give them up.
+        let groups = getgroups().unwrap_or_default().into_iter().map(Gid::as_raw).collect();
         let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
-        Ok(SandboxCreated { uid, gid, groups: Vec::new(), env, written: lock(&self.written).clone() })
+        Ok(SandboxCreated { uid, gid, groups, env, written: lock(&self.written).clone() })
     }
 
     async fn start_sandbox(&self, container_id: &str, pipes: &[PathBuf; 3]) -> Result<u32, RuntimeError> {
