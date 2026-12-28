@@ -172,7 +172,8 @@ fn the_names_of_all_files_go_at_once() {
         line.and_then(|kib| kib.parse::<u64>().ok()).unwrap_or_else(|| panic!("{text}")) / 1024
     };
     let data = ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")), "a data directory");
-    for n in 0..40_000 {
+    // Whatever else runs here has names in memory too, and takes some again meanwhile.
+    for n in 0..100_000 {
         ok(std::fs::write(data.path().join(n.to_string()), ""), "a file");
     }
     ok(Command::new("sync").status(), "sync");
