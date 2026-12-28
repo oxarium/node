@@ -200,9 +200,15 @@ fn the_agents_program_stays_in_memory() {
     }
     let key = ok(WireguardKey::generate(), "a key");
     ok(std::fs::write(state.wireguard_key_path(), key.private_base64().as_bytes()), "the state");
+    // It looks for the plugins of its network before it waits.
+    ok(std::fs::create_dir(at("cni")), "a directory");
+    for plugin in ["bridge", "static", "loopback"] {
+        ok(std::fs::write(at("cni").join(plugin), ""), "a plugin");
+    }
     let mut run = Command::new(env!("CARGO_BIN_EXE_oxarium-node"));
     run.arg("run").env("OXARIUM_NODE_STATE_DIR", at("state")).env("OXARIUM_NODE_RUN_DIR", at("run"));
     run.env("OXARIUM_NODE_LOG_DIR", at("log")).env("OXARIUM_NODE_CONTAINERD_SOCKET", at("nobody.sock"));
+    run.env("OXARIUM_NODE_CNI_BIN_DIR", at("cni"));
     let agent = Agent(ok(run.spawn(), "the agent"));
     let mib = |name: &str| {
         let status = std::fs::read_to_string(format!("/proc/{}/status", agent.0.id())).unwrap_or_default();
