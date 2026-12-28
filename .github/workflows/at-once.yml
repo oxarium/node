@@ -1,0 +1,44 @@
+# How much memory a Dockerfile with several stages needs, when its steps run one after another.
+name: at-once
+
+on:
+  push:
+    branches: ["try/at-once"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.project }}, ${{ matrix.memory }}, ${{ matrix.at_once }} at once
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ["fastapi/full-stack-fastapi-template 7578e890e346fad139e34ce8900fd6b72ef7ccb1 backend/Dockerfile"]
+        memory: [784m, 1024m, 1552m, 3g]
+        at_once: [0, 1]
+    steps:
+      - run: |
+          read -r name commit file <<< "$PROJECT"
+          git init -q src && git -C src fetch -q --depth 1 "https://github.com/$name" "$commit" && git -C src checkout -q FETCH_HEAD
+          printf '[worker.oci]\n  gc = false\n' > buildkitd.toml
+          [ "$AT_ONCE" = 0 ] || printf '  max-parallelism = %s\n' "$AT_ONCE" >> buildkitd.toml
+          docker buildx create --name small --driver docker-container --buildkitd-config buildkitd.toml \
+            --driver-opt "image=moby/buildkit:v0.35.2,network=host,memory=$MEMORY,memory-swap=$MEMORY,cpuset-cpus=0-1" --bootstrap
+          id=$(docker inspect -f '{{.Id}}' buildx_buildkit_small0)
+          at=/sys/fs/cgroup/system.slice/docker-$id.scope
+          ( while sleep 1; do
+              [ -r "$at/memory.stat" ] || continue
+              awk -v t="$(date +%H:%M:%S)" '$1 == "anon" { a = $2 } $1 == "shmem" { s = $2 } END { print t, int((a + s) / 1048576) }' "$at/memory.stat"
+            done > used ) &
+          from=$(date +%s)
+          docker buildx build --builder small --progress=plain --output type=image,name=x,push=false -f "src/$file" src > log 2>&1 && ended=0 || ended=$?
+          grep -aE '^#[0-9]+ (DONE|\[)' log | tail -n 40; tail -n 60 log; sort -n -k 2 used | tail -n 3; cat used | awk 'NR % 3 == 0' | paste -sd ' '
+          echo "RESULT $MEMORY at once $AT_ONCE: exit $ended after $(( $(date +%s) - from )) s, most $(sort -n -k 2 used | tail -n 1) MiB, ended by the kernel: $(awk '$1 == "oom_kill" { print $2 }' "$at/memory.events")"
+        shell: bash
+        env:
+          PROJECT: ${{ matrix.project }}
+          MEMORY: ${{ matrix.memory }}
+          AT_ONCE: ${{ matrix.at_once }}
