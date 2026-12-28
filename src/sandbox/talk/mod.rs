@@ -189,9 +189,20 @@ impl Talk {
         }
     }
 
-    /// What a command without a stream has written of late. With `wait` when it has ended, with `end` it is told to.
-    pub async fn look(&self, id: &str, wait: bool, end: bool) -> Result<Seen, Gone> {
-        let mut call = self.ask(&Ask::Look { id: id.to_owned(), wait, end }).await?;
+    /// Returns when a command has ended, and how. With `end` it is told to. `None`: it has not run, or somebody was told of
+    /// its end before.
+    pub async fn ended(&self, id: &str, end: bool) -> Result<Option<End>, Gone> {
+        let mut call = self.ask(&Ask::Wait { id: id.to_owned(), end }).await?;
+        match answer(&self.wire, &mut call.from).await? {
+            Answer::Ended(end) => Ok(Some(end)),
+            Answer::Unknown => Ok(None),
+            _ => Err(no_answer(&self.wire)),
+        }
+    }
+
+    /// How a command stands, and what it has written of late when nobody is in front of it.
+    pub async fn look(&self, id: &str) -> Result<Seen, Gone> {
+        let mut call = self.ask(&Ask::Look { id: id.to_owned() }).await?;
         let mut kept = [Vec::new(), Vec::new()];
         let state = loop {
             let piece = call.from.next().await.ok_or(Gone)?;
@@ -437,7 +448,7 @@ mod tests {
             assert_eq!(talk.run(run()).await.err(), Some(Gone), "{what}");
             assert_eq!(ok(talks.await), Broken("what it says is no answer"), "{what}");
             // And nothing can be asked any more.
-            assert_eq!(talk.look("a", false, false).await.err(), Some(Gone), "{what}");
+            assert_eq!(talk.look("a").await.err(), Some(Gone), "{what}");
             assert_eq!(talk.told("a").await, Err(Gone), "{what}");
         }
     }
@@ -446,11 +457,11 @@ mod tests {
     async fn no_more_is_taken_of_what_is_kept_than_there_can_be() {
         let (talk, talks) =
             talk_to(|_| vec![(Kind::Stderr, vec![1; KEPT]), (Kind::Stdout, vec![2; 5]), word("\"unknown\"")]).await;
-        let seen = ok(talk.look("a", false, false).await);
+        let seen = ok(talk.look("a").await);
         assert_eq!((seen.stdout.len(), seen.stderr.len(), seen.state), (5, KEPT, State::Unknown));
         assert!(!talks.is_finished());
         let (talk, talks) = talk_to(|_| vec![(Kind::Stdout, vec![1; KEPT + 1]), word("\"unknown\"")]).await;
-        assert_eq!(talk.look("a", false, false).await.err(), Some(Gone));
+        assert_eq!(talk.look("a").await.err(), Some(Gone));
         assert_eq!(ok(talks.await), Broken("more than is kept of a command"));
     }
 

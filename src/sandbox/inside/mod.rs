@@ -145,7 +145,8 @@ impl Sandbox {
                 Ok(())
             }
             Ask::Run(run) => self.commands.run(run, call).await,
-            Ask::Look { id, wait, end } => self.commands.look(&id, wait, end, call).await,
+            Ask::Look { id } => self.commands.look(&id, call).await,
+            Ask::Wait { id, end } => self.commands.wait(&id, end, call).await,
             Ask::News => self.commands.news(call).await,
             Ask::Told { id } => {
                 self.commands.told(&id);

@@ -134,13 +134,21 @@ impl Agent {
         }
     }
 
-    /// Waits for the end of one that nobody is in front of.
-    async fn end_of(&self, id: &str) -> Seen {
-        ok(within(self.talk.look(id, true, false)).await)
+    async fn look(&self, id: &str) -> Seen {
+        ok(within(self.talk.look(id)).await)
     }
 
-    async fn state_of(&self, id: &str) -> State {
-        ok(within(self.talk.look(id, false, false)).await).state
+    /// Waits for the end of one that nobody is in front of.
+    async fn end_of(&self, id: &str) -> Seen {
+        let end = ok(within(self.talk.ended(id, false)).await);
+        let seen = self.look(id).await;
+        assert_eq!(seen.state, end.map_or(State::Unknown, State::Ended), "{id}");
+        seen
+    }
+
+    /// Ends one.
+    async fn ends(&self, id: &str) -> Option<End> {
+        ok(within(self.talk.ended(id, true)).await)
     }
 }
 
@@ -241,11 +249,16 @@ async fn what_cannot_start_has_not_run() {
     for (what, run, how) in cases {
         assert_eq!(agent.refuses(run).await, how, "{what}");
     }
-    // Of one that nobody is in front of the next agent hears it too.
-    assert_eq!(agent.refuses(command("f", &["no-such-program"], Mode::Wait)).await, How::NotFound);
+    // The next agent hears it too, whoever has asked for it. It is no news.
+    assert_eq!(agent.refuses(command("f", &["no-such-program"], Mode::Detach)).await, How::NotFound);
     agent.dies().await;
     let agent = inside.agent().await;
-    assert_eq!(agent.state_of("f").await, State::Ended(How::NotFound.into()));
+    for id in ["a", "f"] {
+        assert_eq!(agent.look(id).await.state, State::Ended(How::NotFound.into()), "{id}");
+    }
+    let mut news = ok(agent.talk.news().await);
+    agent.starts(command("g", &["true"], Mode::Detach)).await;
+    assert_eq!(ok(within(news.next()).await), ("g".to_owned(), How::ExitCode(0).into()));
 }
 
 #[tokio::test]
@@ -274,10 +287,10 @@ async fn one_that_nobody_is_in_front_of_goes_on_without_an_agent() {
     let state = State::Ended(How::ExitCode(5).into());
     assert_eq!(seen, Seen { stdout: b"one\ntwo\n".to_vec(), stderr: b"three\n".to_vec(), state });
     // It is there until somebody was told of it.
-    assert_eq!(agent.state_of("a").await, state);
+    assert_eq!(agent.look("a").await.state, state);
     ok(within(agent.talk.told("a")).await);
     for id in ["a", "never there"] {
-        assert_eq!(agent.state_of(id).await, State::Unknown, "{id}");
+        assert_eq!((agent.look(id).await.state, agent.ends(id).await), (State::Unknown, None), "{id}");
     }
 }
 
@@ -285,7 +298,7 @@ async fn one_that_nobody_is_in_front_of_goes_on_without_an_agent() {
 async fn one_with_somebody_in_front_of_it_ends_when_they_leave() {
     let inside = Inside::new();
     let mut agent = inside.agent().await;
-    let script = "trap 'echo > $OWN; exit' HUP; echo $$; while :; do sleep 0.05; done";
+    let script = "trap 'echo > $OWN; exit 9' HUP; echo $$; while :; do sleep 0.05; done";
     for its_agent_dies in [false, true] {
         let mark = format!("left-{its_agent_dies}");
         let run = Run { env: vec![variable("OWN", &mark)], ..shell(&mark, script, STREAM) };
@@ -303,8 +316,13 @@ async fn one_with_somebody_in_front_of_it_ends_when_they_leave() {
         } else {
             drop(stream);
         }
-        let mark = inside.folder().join(mark);
-        until("its last words, and its end", || mark.exists() && !is_there(&pid)).await;
+        let last_words = inside.folder().join(&mark);
+        until("its last words, and its end", || last_words.exists() && !is_there(&pid)).await;
+        // Nobody has heard them, and how it ended is known all the same.
+        let seen = agent.end_of(&mark).await;
+        let state = State::Ended(How::ExitCode(9).into());
+        assert_eq!(seen, Seen { stdout: Vec::new(), stderr: Vec::new(), state });
+        assert_eq!(agent.refuses(shell(&mark, "echo twice", STREAM)).await, How::NotStarted);
     }
 }
 
@@ -348,8 +366,7 @@ async fn who_does_not_end_by_itself_is_ended_with_all_that_came_out_of_it() {
 
     // Somebody wants the end of one, and of one with a stream the time is over.
     agent.starts(command("b", &["sleep", "60"], Mode::Detach)).await;
-    let seen = ok(within(agent.talk.look("b", false, true)).await);
-    assert_eq!(seen.state, State::Ended(How::ExitCode(143).into()));
+    assert_eq!(agent.ends("b").await, Some(How::ExitCode(143).into()));
     let run = Run { timeout_ms: Some(200), ..shell("c", "echo so far; sleep 60", STREAM) };
     let (stdout, _, end) = all_of(&mut agent.starts(run).await).await;
     assert_eq!((stdout.as_str(), end), ("so far\n", How::TimedOut.into()));
@@ -402,7 +419,7 @@ async fn eight_run_at_once() {
     }
     assert_eq!(agent.refuses(command("late", &["true"], STREAM)).await, How::TooMany);
     assert_eq!(agent.refuses(command("later", &["true"], Mode::Wait)).await, How::TooMany);
-    ok(within(agent.talk.look("0", false, true)).await);
+    agent.ends("0").await;
     let (_, _, end) = all_of(&mut agent.starts(command("last", &["true"], STREAM)).await).await;
     assert_eq!(end, How::ExitCode(0).into());
 }
@@ -419,7 +436,7 @@ async fn who_writes_without_end_leaves_the_others_their_turn() {
     let (stdout, _, _) = all_of(&mut agent.starts(command("c", &["echo", "quick"], STREAM)).await).await;
     assert_eq!(stdout, "quick\n");
     assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
-    let seen = ok(within(agent.talk.look("a", false, false)).await);
+    let seen = agent.look("a").await;
     assert_eq!((seen.stdout.len(), seen.state), (KEPT, State::Running { cut: true }));
 }
 
@@ -431,7 +448,7 @@ async fn it_ends_when_its_time_is_over_with_and_without_an_agent() {
     // It gets more.
     ok(within(agent.talk.life(Duration::from_secs(60))).await);
     sleep(Duration::from_secs(1)).await;
-    assert_eq!(agent.state_of("a").await, State::Unknown);
+    assert_eq!(agent.look("a").await.state, State::Unknown);
     ok(within(agent.talk.life(Duration::from_millis(500))).await);
     agent.dies().await;
     assert!(inside.ends().await.success());
@@ -465,6 +482,5 @@ async fn the_commands_run_as_the_user_of_the_image() {
     }
     // A signal reaches it from here all the same.
     agent.starts(command("a", &["sleep", "60"], Mode::Detach)).await;
-    let seen = ok(within(agent.talk.look("a", false, true)).await);
-    assert_eq!(seen.state, State::Ended(How::ExitCode(143).into()));
+    assert_eq!(agent.ends("a").await, Some(How::ExitCode(143).into()));
 }

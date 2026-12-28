@@ -127,41 +127,43 @@ pub trait Takes {
 }
 
 /// Lets a command work until it has ended and all that it has written is passed on. `gives`: what gives it something to
-/// read, for as long as it wants any. An error: nobody takes what it writes any more, and it has ended.
+/// read, for as long as it wants any. The second value: whether somebody took what it has written to the last.
 pub async fn work(
     process: Process,
     until: Option<Instant>,
     told: impl Future<Output = Signal>,
     (output, takes): (Pipes, &impl Takes),
     gives: impl Future<Output = ()>,
-) -> Result<How, Gone> {
+) -> (How, Result<(), Gone>) {
     let (tell, ended) = oneshot::channel();
     // Side by side: who takes slowly holds up neither its end nor the end of its time.
     let ends = async {
-        let _ = tell.send(process.ends(until, told).await);
+        let how = process.ends(until, told).await;
+        let _ = tell.send(());
+        how
     };
     let passes = async {
         takes.starts().await?;
         pass_on(output, ended, takes).await
     };
-    let works = async { tokio::join!(ends, passes).1 };
+    let works = async { tokio::join!(ends, passes) };
     let gives = async {
         gives.await;
         pending().await
     };
     tokio::select! {
-        how = works => how,
-        how = gives => how,
+        worked = works => worked,
+        worked = gives => worked,
     }
 }
 
-async fn pass_on(mut output: Pipes, mut ended: oneshot::Receiver<How>, takes: &impl Takes) -> Result<How, Gone> {
-    let how = loop {
+async fn pass_on(mut output: Pipes, mut ended: oneshot::Receiver<()>, takes: &impl Takes) -> Result<(), Gone> {
+    loop {
         tokio::select! {
-            how = &mut ended => break how.map_err(|_| Gone)?,
+            _ = &mut ended => break,
             Some((which, bytes)) = output.next(0, PIECE) => takes.take(which, &bytes).await?,
         }
-    };
+    }
     // What it has left behind, also in the hands of its children. The time that is needed to take it does not count.
     let (mut left, mut waited) = (LEFT, Duration::ZERO);
     while left > 0 && waited < REST {
@@ -171,7 +173,7 @@ async fn pass_on(mut output: Pipes, mut ended: oneshot::Receiver<How>, takes: &i
         left = left.saturating_sub(bytes.len() as u64);
         takes.take(which, &bytes).await?;
     }
-    Ok(how)
+    Ok(())
 }
 
 /// Gives a command all that it is to read.

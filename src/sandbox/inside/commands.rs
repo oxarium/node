@@ -34,7 +34,6 @@ pub struct Commands {
     news: watch::Sender<()>,
 }
 
-/// Those without anybody in front of them.
 #[derive(Default)]
 struct Table {
     running: Vec<Arc<Command>>,
@@ -61,7 +60,7 @@ struct Command {
     end: watch::Sender<Option<End>>,
 }
 
-/// The last bytes of its two outputs.
+/// The last bytes of its two outputs. Whoever is in front of a command has them already.
 #[derive(Default)]
 struct Kept {
     streams: [VecDeque<u8>; 2],
@@ -111,18 +110,26 @@ impl Commands {
 
     /// One with somebody in front of it, who may leave: then it ends.
     async fn converse(&self, mut run: Run, terminal: bool, call: Call) -> Result<(), Gone> {
+        let Some(command) = self.enter(&run) else {
+            return last(call, Answer::Ended(end(How::NotStarted, false))).await;
+        };
         let (_place, process, ours) = match self.start(&run).await {
             Ok(started) => started,
-            Err(how) => return last(call, Answer::Ended(end(how, false))).await,
+            Err(how) => return last(call, Answer::Ended(self.finish(&command, how))).await,
         };
         let Call { to, from, left, .. } = call;
-        let leaves = async {
-            left.await;
-            Signal::HUP
+        let told = async {
+            tokio::select! {
+                () = left => Signal::HUP,
+                () = command.is_wanted() => Signal::TERM,
+            }
         };
         let gives = listen(ours.input, run.stdin.take(), from, terminal);
-        let how = work(process, run.timeout_ms.map(after), leaves, (ours.output, &to), gives).await?;
-        to.say(&Answer::Ended(end(how, false))).await
+        let (how, passed) = work(process, run.timeout_ms.map(after), told, (ours.output, &to), gives).await;
+        // Whoever has left can still ask how it ended.
+        let end = self.finish(&command, how);
+        passed?;
+        to.say(&Answer::Ended(end)).await
     }
 
     /// One that goes on without anybody.
@@ -135,15 +142,14 @@ impl Commands {
             Ok(started) => started,
             Err(how) => return last(call, Answer::Ended(self.finish(&command, how))).await,
         };
-        let mut wanted = command.wanted.subscribe();
-        let is_wanted = async {
-            let _ = wanted.wait_for(|wanted| *wanted).await;
+        let told = async {
+            command.is_wanted().await;
             Signal::TERM
         };
         let works = async {
             let gives = feed(ours.input, run.stdin.take());
-            let how = work(process, run.timeout_ms.map(after), is_wanted, (ours.output, &*command), gives).await;
-            self.finish(&command, how.unwrap_or(How::ExitCode(u8::MAX)));
+            let (how, _) = work(process, run.timeout_ms.map(after), told, (ours.output, &*command), gives).await;
+            self.finish(&command, how);
         };
         // It does not wait until somebody has heard that.
         tokio::join!(last(call, Answer::Started), works).0
@@ -180,27 +186,28 @@ impl Commands {
         end
     }
 
-    pub async fn look(&self, id: &str, wait: bool, end: bool, call: Call) -> Result<(), Gone> {
+    pub async fn look(&self, id: &str, call: Call) -> Result<(), Gone> {
+        let command = self.table().find(id).cloned();
+        let Some(command) = command else { return last(call, Answer::Unknown).await };
+        let ([stdout, stderr], state) = command.look();
+        call.to.send(Kind::Stdout, &stdout).await?;
+        call.to.send(Kind::Stderr, &stderr).await?;
+        last(call, state).await
+    }
+
+    /// Says how a command has ended, when it has. With `end` it is told to.
+    pub async fn wait(&self, id: &str, end: bool, call: Call) -> Result<(), Gone> {
         let command = self.table().find(id).cloned();
         let Some(command) = command else { return last(call, Answer::Unknown).await };
         if end {
             command.wanted.send_replace(true);
         }
         let Call { to, left, .. } = call;
-        if wait || end {
-            let mut end = command.end.subscribe();
-            let ended = async {
-                let _ = end.wait_for(Option::is_some).await;
-            };
-            tokio::select! {
-                () = ended => {}
-                () = left => return Err(Gone),
-            }
-        }
-        let ([stdout, stderr], state) = command.look();
-        to.send(Kind::Stdout, &stdout).await?;
-        to.send(Kind::Stderr, &stderr).await?;
-        to.say(&state).await
+        let end = tokio::select! {
+            end = command.ends() => end,
+            () = left => None,
+        };
+        to.say(&Answer::Ended(end.ok_or(Gone)?)).await
     }
 
     /// Says the end of each detached one that nobody was told of, for as long as somebody listens.
@@ -222,7 +229,9 @@ impl Commands {
     fn untold(&self, last: u64) -> Vec<(u64, String, End)> {
         let table = self.table();
         let news = table.ended.iter().filter(|one| one.turn > last && !one.told && one.command.detached);
-        news.filter_map(|one| Some((one.turn, one.command.id.clone(), (*one.command.end.borrow())?))).collect()
+        let news = news.filter_map(|one| Some((one.turn, one.command.id.clone(), (*one.command.end.borrow())?)));
+        // Whoever has asked for one that did not start has the answer.
+        news.filter(|(.., end)| end.how.has_run()).collect()
     }
 
     /// Nothing is kept of one that somebody has waited for. What a detached one has written can still be read.
@@ -260,6 +269,17 @@ impl Table {
 impl Command {
     fn kept(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns when somebody wants it to end.
+    async fn is_wanted(&self) {
+        let _ = self.wanted.subscribe().wait_for(|wanted| *wanted).await;
+    }
+
+    /// Returns when it has ended.
+    async fn ends(&self) -> Option<End> {
+        let mut end = self.end.subscribe();
+        end.wait_for(Option::is_some).await.ok().and_then(|end| *end)
     }
 
     /// What it has written of late, and how it stands.
