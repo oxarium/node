@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::app::spec::{ImagePull, parse_image_pull, parse_secret_env};
 use crate::secret::Secret;
@@ -43,7 +43,7 @@ pub struct SandboxSpec {
     pub network: Arc<Network>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resources {
     /// The most that it takes of the processors.
     pub cpu_millis: u32,

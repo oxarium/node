@@ -101,8 +101,12 @@ impl Moment {
 
     /// How long ago it was. `None`: the server was started since.
     pub fn age(&self) -> Option<Duration> {
-        let now = Self::now().ok()?;
-        (now.boot == self.boot).then(|| Duration::from_millis(now.ms.saturating_sub(self.ms)))
+        Self::now().ok()?.after(self)
+    }
+
+    /// How long after `earlier` it is. `None`: the server was started between them.
+    pub fn after(&self, earlier: &Self) -> Option<Duration> {
+        (self.boot == earlier.boot).then(|| Duration::from_millis(self.ms.saturating_sub(earlier.ms)))
     }
 }
 
