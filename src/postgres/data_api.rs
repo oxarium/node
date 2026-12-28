@@ -52,6 +52,7 @@
 
 use std::fmt::Write as _;
 
+use super::changes;
 use super::spec::DataApiSpec;
 use super::sql::{create_role_if_missing, literal};
 
@@ -123,6 +124,7 @@ END $do$;",
         auto_rls = api.auto_rls,
     );
     out.push_str(TRIGGERS);
+    out.push_str(changes::PUBLICATION);
     out.push_str("COMMIT;\n");
     out
 }
