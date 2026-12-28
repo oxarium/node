@@ -41,6 +41,11 @@ pub enum Ask {
     News,
     /// The end of this command is known now.
     Told { id: String },
+    /// Something is wanted with files: what follows are [`Want`] and [`Found`].
+    Files {
+        /// Where their paths begin, as with [`Run::folder`].
+        folder: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

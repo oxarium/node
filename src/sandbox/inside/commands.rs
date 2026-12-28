@@ -10,7 +10,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use super::children::Children;
 use super::process::{self, Process, Takes, feed, listen, work};
 use super::stdio::Ours;
-use super::{Begun, after};
+use super::{Begun, after, files};
 use crate::sandbox::talk::KEPT;
 use crate::sandbox::talk::piece::Kind;
 use crate::sandbox::talk::wire::{Call, Gone, To};
@@ -232,6 +232,11 @@ impl Commands {
         let news = news.filter_map(|one| Some((one.turn, one.command.id.clone(), (*one.command.end.borrow())?)));
         // Whoever has asked for one that did not start has the answer.
         news.filter(|(.., end)| end.how.has_run()).collect()
+    }
+
+    /// Files are what the commands work with, and whoever does something with them is one of these processes.
+    pub async fn files(&self, folder: Option<&str>, call: Call) -> Result<(), Gone> {
+        files::serve(self.begun.get().ok_or(Gone)?, &self.children, folder, call).await
     }
 
     /// Nothing is kept of one that somebody has waited for. What a detached one has written can still be read.
