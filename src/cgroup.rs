@@ -323,6 +323,11 @@ fn part_for_each(files: u64, mut has: Vec<u64>) -> u64 {
     ROOM_FOR_FILES
 }
 
+/// What the kernel ends the processes of a cgroup at. `None` without a limit.
+pub fn memory_max(cgroup_dir: &Path) -> Option<u64> {
+    parse_limit(cgroup_dir, "memory.max")
+}
+
 /// `memory.max`, `memory.high` or `memory.min`. `None` without a limit.
 fn parse_limit(cgroup_dir: &Path, file: &str) -> Option<u64> {
     std::fs::read_to_string(cgroup_dir.join(file)).ok()?.trim().parse().ok()

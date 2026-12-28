@@ -1376,6 +1376,58 @@ async fn an_app_that_keeps_more_than_its_limit_is_ended_at_once() {
     );
 }
 
+/// An app without a limit of its own may have what its server has for apps, and that can become less while it runs: a new
+/// agent keeps more for the server. Nobody ends for that. Its next task has the smaller limit.
+#[tokio::test(start_paused = true)]
+async fn an_app_goes_on_with_the_limit_that_it_has_when_its_server_has_less_for_it() {
+    const BEFORE: u64 = 1718 << 20;
+    const HAS: u64 = 1650 << 20;
+    const AFTER: u64 = 1530 << 20;
+    let w = World::plain();
+    let of = |max: u64| {
+        spec(json!({ "resources": { "cpu_millis": 100, "memory_bytes": 33_554_432, "memory_max_bytes": max } }))
+    };
+    let (address, cgroup) = (Ipv4Addr::new(10, 96, 7, 46), w.cgroup(&format!("i-{ID}-g1")));
+    let write = |name: &str, text: String| std::fs::write(cgroup.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+    holds(&cgroup, 1 << 20, 0);
+    let s = w.start(ID, address, 1, &of(BEFORE));
+    running(&s).await;
+    holds(&cgroup, HAS, 0);
+    s.desired.send_replace(Some(desired(2, &of(AFTER))));
+    until(&s, "the smaller limit", |v| v.generation == 2 && v.report.memory_bytes == AFTER).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(w.runtime.ends().is_empty(), "it keeps no more than it was given");
+    s.task.abort();
+
+    // The next agent knows it from the one before it. One of an older version wrote its limit for the kernel only.
+    for by_an_older_one in [false, true] {
+        if by_an_older_one {
+            let file = w.state_file(ID);
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{e}"));
+            let mut state: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(state.as_object_mut().and_then(|state| state.remove("memory_limit")), Some(json!(BEFORE)));
+            std::fs::write(&file, state.to_string()).unwrap_or_else(|e| panic!("{e}"));
+            write("memory.high", "max\n".to_owned());
+            write("memory.max", format!("{BEFORE}\n"));
+        }
+        let s = w.adopt(ID, address, 2, &of(AFTER)).await;
+        running(&s).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(w.runtime.ends().is_empty(), "by an older one: {by_an_older_one}");
+        s.task.abort();
+    }
+
+    // More than it was given is too much, as always. The task after it ends at the smaller limit.
+    let s = w.adopt(ID, address, 2, &of(AFTER)).await;
+    running(&s).await;
+    for (times, keeps) in [(1, BEFORE + 4096), (2, AFTER + 4096)] {
+        holds(&cgroup, keeps, 0);
+        eventually("the end", WAIT, || Some(()).filter(|()| w.runtime.ends().len() == times)).await;
+        holds(&cgroup, 1 << 20, 0);
+        until(&s, "started again", |v| v.phase == Phase::Running && v.restarts as usize == times).await;
+    }
+}
+
 /// The pages of an app's own program are files as well. One that reads them again and again gets more room for them, and
 /// has it for as long as it is at its limit.
 #[tokio::test(start_paused = true)]

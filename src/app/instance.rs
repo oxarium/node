@@ -54,7 +54,8 @@ use super::volumes::{VolumeLocks, other_writer};
 use super::{AppDesired, AppOp, AppView, OpResult, Phase, Uses, files};
 use crate::backoff::Backoff;
 use crate::cgroup::{
-    MemoryLook, ROOM_FOR_FILES, StartBoost, hold_at, memory_look, oom_kills, own_ooms, room, set_room, tell_at,
+    MemoryLook, ROOM_FOR_FILES, StartBoost, hold_at, memory_look, memory_max, oom_kills, own_ooms, room, set_room,
+    tell_at,
 };
 use crate::network::{Flows, NetworkDriver, conntrack};
 use crate::protocol::ApiError;
@@ -218,6 +219,8 @@ struct Persisted {
     /// Memory the instance used when it was last sampled (what a wake is
     /// expected to need).
     memory_bytes: u64,
+    /// The largest memory limit that its task has been given ([`Actor::memory_limit`]).
+    memory_limit: Option<u64>,
     /// The last minute a cron run was started (or skipped) for.
     #[serde(with = "time::serde::rfc3339::option")]
     last_fired: Option<OffsetDateTime>,
@@ -881,10 +884,21 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if self.files_dirty
             && let Some(c) = self.container.clone()
         {
-            // `hosts` and the memory limit converge in place, also while the instance runs.
+            // `hosts` and a larger memory limit converge in place, also while the instance runs.
             if self.started_at.is_some() {
-                hold_at(self.ctx.runtime.cgroup_dir(&c.id).as_deref(), d.spec.resources.memory_limit());
+                let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
+                let written = self.persisted.memory_limit;
+                if written.is_none() {
+                    // An agent has started it that did not write this down. The kernel knows.
+                    self.persisted.memory_limit = cgroup.as_deref().and_then(memory_max);
+                }
+                let limit = self.memory_limit(&d);
+                hold_at(cgroup.as_deref(), limit);
                 self.next_memory_look = Some(Instant::now());
+                self.persisted.memory_limit = Some(limit);
+                if written != Some(limit) {
+                    self.save().await;
+                }
             }
             match self.write_files(&app, &c.id) {
                 Ok(changed) => {
@@ -1139,6 +1153,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
     }
 
+    /// What its task may keep. A limit that has become smaller is for the next task, and this one goes on with what it has:
+    /// an app without a limit of its own may have what its server has for apps, and when that is less one day, nobody ends
+    /// for it.
+    fn memory_limit(&self, d: &AppDesired) -> u64 {
+        d.spec.resources.memory_limit().max(self.persisted.memory_limit.unwrap_or(0))
+    }
+
     /// What a wake of this instance is expected to need.
     fn memory_need(&self, d: &AppDesired) -> u64 {
         match self.persisted.memory_bytes {
@@ -1197,8 +1218,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             Ok(pid) => {
                 let cgroup = self.ctx.runtime.cgroup_dir(&c.id);
                 self.oom_baseline = Ooms::of(cgroup.as_deref());
-                // It may have changed since the container was made.
-                hold_at(cgroup.as_deref(), d.spec.resources.memory_limit());
+                // It may have changed since the container was made, and since the task before this one began.
+                let limit = d.spec.resources.memory_limit();
+                hold_at(cgroup.as_deref(), limit);
+                let another_limit = self.persisted.memory_limit.replace(limit) != Some(limit);
                 self.next_memory_look = Some(Instant::now());
                 self.may_be_told_to_end();
                 match &app.build {
@@ -1239,7 +1262,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.set(Phase::Starting, failed_with);
                 tracing::info!(instance = %self.id, container = %c.id, pid, wake, "app instance started");
                 self.ctx.logs.system(&self.id, if wake { "woke" } else { "started" });
-                if restarted || told || ended {
+                if restarted || told || ended || another_limit {
                     self.save().await;
                 }
                 true
@@ -1654,10 +1677,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             && let Some(usage) = self.ctx.runtime.cgroup_dir(&c.id).as_deref().and_then(crate::metrics::cgroup_usage)
         {
             // What it has of files above its limit is nobody's number.
-            let limit = d.spec.resources.memory_limit();
-            self.memory_bytes = usage.memory_bytes.min(limit);
+            self.memory_bytes = usage.memory_bytes.min(d.spec.resources.memory_limit());
             self.persisted.memory_bytes = self.memory_bytes;
-            if crawl::near(usage.memory_bytes, limit) {
+            if crawl::near(usage.memory_bytes, self.memory_limit(d)) {
                 self.next_memory_look.get_or_insert(now);
             }
             if let Some((at, before)) = self.last_cpu {
@@ -1769,7 +1791,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         self.next_memory_look = None;
         let Some(dir) = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id)) else { return };
-        let limit = d.spec.resources.memory_limit();
+        let limit = self.memory_limit(d);
         let is_near = |look: &Option<MemoryLook>| look.as_ref().is_some_and(|look| crawl::near(look.current, limit));
         let mut look = memory_look(&dir);
         if !is_near(&look) && self.alarm.is_none() {
