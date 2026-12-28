@@ -253,8 +253,14 @@ impl Node {
 
     pub async fn pid(&self, n: u8) -> Option<u32> {
         let id = id("aaaa", n);
-        let list = ok(self.runtime.list().await, "list");
-        list.into_iter().find(|w| w.key.instance_id == id && w.is_running())?.task.map(|t| t.pid)
+        for listed in ok(self.runtime.list().await, "list").into_iter().filter(|w| w.key.instance_id == id) {
+            // The list does not say how a sandbox is.
+            let found = ok(self.runtime.inspect(&listed.container_id).await, "inspect");
+            if let Some(task) = found.filter(|w| w.is_running()).and_then(|w| w.task) {
+                return Some(task.pid);
+            }
+        }
+        None
     }
 
     /// Runs an operation and returns what was reported of its end.
