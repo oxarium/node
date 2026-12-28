@@ -239,6 +239,19 @@ impl BuildReport {
     pub fn is_done(&self) -> bool {
         self.phase == Some(BuildPhase::Done) && self.failure.is_none()
     }
+
+    /// It has failed, and a person can choose a compose file of the repository, which is in the archive.
+    pub fn offers_compose(&self) -> bool {
+        let choice = self.choice.as_ref().filter(|_| self.failure.is_some());
+        choice.is_some_and(|choice| !choice["compose"].is_null())
+    }
+
+    /// For a control plane that does not have the archive.
+    pub fn leave_out_compose(&mut self) {
+        if let Some(choice) = self.choice.as_mut().and_then(|choice| choice.as_object_mut()) {
+            choice.remove("compose");
+        }
+    }
 }
 
 type Object = serde_json::Map<String, serde_json::Value>;
@@ -610,7 +623,8 @@ fn read_untrusted(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// What the build has left for the control plane. It is there before the builder says `done`.
+/// What the build has left for the control plane. It is there before the builder says `done`, or that it has failed and
+/// a person can choose a compose file.
 pub fn read_artifacts(spec_dir: &Path) -> io::Result<Vec<u8>> {
     read_untrusted(&spec_dir.join(ARTIFACTS_FILE), MAX_ARTIFACTS_BYTES)
 }
