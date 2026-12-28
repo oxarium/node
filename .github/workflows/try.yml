@@ -1,0 +1,70 @@
+# The part of the agent for sandboxes, on one machine while it is being written: clippy, the tests of the agent, and what
+# needs a real cgroup and a real firewall. The whole CI runs where it is joined.
+name: try
+
+on:
+  push:
+    branches: ["try/sandboxes-agent"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-sandboxes-agent
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  agent:
+    name: The agent's part for sandboxes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked -p oxarium-node --all-targets -- -D warnings
+      - name: The agent as servers have it
+        if: ${{ !cancelled() }}
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
+          cargo build --locked --target x86_64-unknown-linux-musl --bin oxarium-node
+          sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
+      - name: Images of sandboxes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+        run: |
+          df -h "$RUNNER_TEMP"; df -i "$RUNNER_TEMP"
+          cargo test --locked --test images --no-fail-fast -- --ignored --test-threads=1 --nocapture
+      - name: Without the repair images stay
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+        run: |
+          trap 'git checkout -q src' EXIT
+          sed -i 's/if removed > 0 {/if removed > 1000 {/' src/runtime/containerd/mod.rs
+          git diff --stat
+          if cargo test --locked --test images -- --ignored --test-threads=1 --nocapture while_the_files; then
+            echo "::error::it is green without the repair too"
+            exit 1
+          fi
+      - name: containerd's log
+        if: ${{ failure() }}
+        run: sudo tail -n 100 "$RUNNER_TEMP/gvisor-runtime/containerd.log"
