@@ -93,6 +93,9 @@ impl Git {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct SpecService {
     pub name: String,
+    /// It came with the file of another version: this one has it only where its own file names it.
+    #[serde(default)]
+    pub if_listed: bool,
     pub root: Option<String>,
     pub builder: Option<String>,
     pub dockerfile: Option<String>,

@@ -128,12 +128,12 @@ fn invalid(detail: impl Into<String>) -> Fail {
 }
 
 fn merge(spec: &Spec, config: Option<&Config>) -> Result<Vec<Merged>, Fail> {
-    let mut names: Vec<&str> = spec.services.iter().map(|s| s.name.as_str()).collect();
+    let mut names: Vec<&str> = spec.services.iter().filter(|s| !s.if_listed).map(|s| s.name.as_str()).collect();
     if let Some(config) = config {
         names.extend(config.services.keys().map(String::as_str));
     }
     if names.is_empty() {
-        // No file and no service yet: the project has one service, `web`.
+        // Nobody names one: the project has one service, `web`.
         names.push("web");
     }
     names.sort_unstable();
@@ -855,6 +855,28 @@ port = 9000
             (Some("npm run compile"), Some("exec node new.js"), Some("3000"))
         );
         assert_eq!(web.missed, ["STRIPE_SECRET_KEY"], "one is there already, and one is nowhere");
+    }
+
+    #[test]
+    fn a_service_from_another_file_is_built_where_this_one_names_it() {
+        let mut spec = document();
+        spec["services"] = serde_json::json!([
+            { "name": "jobs", "if_listed": true, "root": ".", "builder": "auto", "start": null },
+            { "name": "web", "if_listed": true, "root": null, "builder": "auto", "port": 3000 },
+        ]);
+        let built = |spec: &serde_json::Value, toml: Option<&str>| -> Vec<(String, Option<String>)> {
+            let plans = plan_of(spec, toml, &[("package.json", NODE)]).1.unwrap();
+            plans.iter().map(|plan| (plan.name.clone(), arg(plan, "PORT").map(str::to_owned))).collect()
+        };
+        let service = |name: &str, port: &str| (name.to_owned(), Some(port.to_owned()));
+        assert_eq!(built(&spec, Some("[services.jobs]\nport = 4000\n")), [service("jobs", "4000")]);
+        assert_eq!(built(&spec, Some("[services.web]\n")), [service("web", "3000")]);
+        // None is named: it is the one of every project, with what somebody has set by hand.
+        assert_eq!(built(&spec, None), [service("web", "3000")]);
+        // One that a person has made is there whatever the file names.
+        spec["services"][1]["if_listed"] = false.into();
+        let both = [service("jobs", "4000"), service("web", "3000")];
+        assert_eq!(built(&spec, Some("[services.jobs]\nport = 4000\n")), both);
     }
 
     #[test]
