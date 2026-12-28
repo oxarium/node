@@ -17,8 +17,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use oxarium_node::cgroup::{
-    CommonLook, forget_names, keep_files, kill_all, limit_all, memory_look, oom_kills, own_ooms, page_cache_bytes,
-    processes, protect_children, set_memory,
+    CommonLook, forget_all_names, forget_names, keep_files, kill_all, limit_all, memory_look, oom_kills, own_ooms,
+    page_cache_bytes, processes, protect_children, set_memory,
 };
 use oxarium_node::identity::WireguardKey;
 use oxarium_node::state::StateDir;
@@ -156,6 +156,26 @@ fn the_names_of_files_go_back_when_nobody_needs_them() {
         );
         assert!(had >= 24 && (has < 8) == forgets, "{had} MiB, then {has} MiB");
     }
+}
+
+/// Where the server itself has no memory left the names of all files go, whoever has looked at them.
+#[test]
+#[ignore = "needs root, and the names of the whole machine go: CI runs it as root"]
+fn the_names_of_all_files_go_at_once() {
+    let names = || {
+        let text = ok(std::fs::read_to_string("/proc/meminfo"), "/proc/meminfo");
+        let line = text.lines().find_map(|line| line.strip_prefix("SReclaimable:")?.trim().strip_suffix(" kB"));
+        line.and_then(|kib| kib.parse::<u64>().ok()).unwrap_or_else(|| panic!("{text}")) / 1024
+    };
+    let data = ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")), "a data directory");
+    for n in 0..40_000 {
+        ok(std::fs::write(data.path().join(n.to_string()), ""), "a file");
+    }
+    ok(Command::new("sync").status(), "sync");
+    let had = names();
+    forget_all_names();
+    println!("names of files: {had} MiB, then {} MiB", names());
+    assert!(had >= names() + 24, "{had} MiB, then {} MiB", names());
 }
 
 /// An agent that has joined, and waits for containerd.

@@ -49,6 +49,21 @@ pub fn mem_available() -> Option<u64> {
     parse_meminfo(&read_small(Path::new("/proc/meminfo"))?).1
 }
 
+/// What the node can give out at once, in bytes: `MemAvailable` without the names of files (`SReclaimable`). The kernel
+/// counts these as available too, but gives them up late and in small parts, and gains little by it: a page of them is
+/// free only when everything in it has gone.
+pub fn mem_left() -> Option<u64> {
+    parse_left(&read_small(Path::new("/proc/meminfo"))?)
+}
+
+fn parse_left(meminfo: &str) -> Option<u64> {
+    let kib = |name: &str| -> Option<u64> {
+        let line = meminfo.lines().find_map(|line| line.strip_prefix(name))?;
+        line.split_whitespace().next()?.parse().ok()
+    };
+    Some(kib("MemAvailable:")?.saturating_sub(kib("SReclaimable:")?) * 1024)
+}
+
 /// `MemTotal` of the node, in bytes.
 pub fn mem_total() -> Option<u64> {
     let (total, _) = parse_meminfo(&read_small(Path::new("/proc/meminfo"))?);
@@ -202,6 +217,19 @@ mod tests {
         assert_eq!(available("MemAvailable:         0 kB\n"), Some(0));
         assert_eq!(available("MemFree:              0 kB\n"), None);
         assert_eq!(available("MemAvailable:         ? kB\n"), None);
+    }
+
+    #[test]
+    fn the_names_of_files_are_not_what_is_left() {
+        let left = |available: u64, names: u64| {
+            parse_left(&format!(
+                "MemFree: 66000 kB\nMemAvailable: {available} kB\nSlab: 9 kB\nSReclaimable: {names} kB\n"
+            ))
+        };
+        assert_eq!(left(1_600_000, 100_000), Some(1_500_000 * 1024));
+        // A server that stood still.
+        assert_eq!(left(247_000, 297_000), Some(0));
+        assert_eq!(parse_left("MemAvailable: 9 kB\n"), None);
     }
 
     #[test]

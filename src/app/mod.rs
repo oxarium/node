@@ -14,8 +14,10 @@
 //!
 //! Modules: [`spec`] (validation), [`files`] (the hosts file), [`probe`]
 //! (readiness and health probes), [`pressure`] (who sleeps first when
-//! memory is short), [`still`] (nobody writes to a volume for a moment),
-//! [`disks`] and [`dumps`] (backups of the volumes and of the databases).
+//! memory is short, and who ends when there is none), [`standstill`] (the
+//! server itself has none), [`still`] (nobody writes to a volume for a
+//! moment), [`disks`] and [`dumps`] (backups of the volumes and of the
+//! databases).
 
 pub mod alarm;
 pub mod build;
@@ -32,6 +34,7 @@ pub mod pressure;
 pub mod probe;
 pub mod spec;
 pub mod stack;
+pub mod standstill;
 pub mod still;
 pub mod volumes;
 

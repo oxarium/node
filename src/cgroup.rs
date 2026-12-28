@@ -401,6 +401,14 @@ pub fn forget_own_names() {
     }
 }
 
+/// [`forget_names`] for everybody at once, and on every kernel. All of them read again what they need again, so this is
+/// only for a server that stands still ([`crate::app::standstill`]). It goes through all names, and that takes a moment.
+pub fn forget_all_names() {
+    if let Err(e) = std::fs::write("/proc/sys/vm/drop_caches", "2") {
+        tracing::warn!(error = %e, "cannot give back the names of files");
+    }
+}
+
 /// The cgroup of the agent's unit in `/proc/self/cgroup`. Another one may be somebody else's too: of a test, or of whoever
 /// started the agent by hand.
 fn agents_unit(text: &str) -> Option<&Path> {
@@ -603,7 +611,7 @@ pub fn memory_look(cgroup_dir: &Path) -> Option<MemoryLook> {
 }
 
 /// `total=` of a line of a PSI file: `some ` or `full `.
-fn parse_stall(pressure: &str, line: &str) -> Option<u64> {
+pub fn parse_stall(pressure: &str, line: &str) -> Option<u64> {
     let line = pressure.lines().find(|l| l.starts_with(line))?;
     line.split_whitespace().find_map(|w| w.strip_prefix("total=")).and_then(|v| v.parse().ok())
 }

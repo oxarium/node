@@ -31,6 +31,9 @@
 //! little further below, as one app can at its own limit ([`super::crawl`]).
 //! Until then each container keeps some of its files ([`cgroup::keep_files`]),
 //! so that those that need nothing answer as before.
+//!
+//! The same loop looks at the server as a whole, which can have no memory left
+//! while the containers are below their limit ([`super::standstill`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -42,6 +45,7 @@ use tokio::time::Instant;
 
 use super::alarm::Alarms;
 use super::crawl::{Crawl, Finds, at_least_per_s};
+use super::standstill::{self, StandStill};
 use crate::cgroup::{self, CommonLook};
 
 /// Memory kept free beyond what the waking instance is expected to use.
@@ -67,6 +71,7 @@ const USED_UP_MIB: (u64, u64) = (64, 256);
 const HARDLY_ANY: u64 = 32 << 20;
 /// Pages a second that they read again from the disk then: about 160 MiB.
 const READ_AGAIN_PER_S: u64 = 40_000;
+const STANDS_STILL: &str = "the server has no memory left and stands still";
 
 struct Candidate {
     idle_since: Instant,
@@ -200,7 +205,7 @@ impl Pressure {
         tracing::info!(?may_hold, ?limit, "the memory of all containers together");
         let at_their_limit = Arc::new(Notify::new());
         let (mut used_up, mut crawl, mut closely) = (UsedUp::default(), Crawl::default(), false);
-        let mut kept = None::<Instant>;
+        let (mut kept, mut server) = (None::<Instant>, StandStill::default());
         loop {
             if closely {
                 tokio::time::sleep(LOOK_CLOSELY).await;
@@ -208,6 +213,17 @@ impl Pressure {
                 tokio::time::sleep(LISTEN_AFTER).await;
                 let _alarm = alarms.set(&all.join("memory.events.local"), &at_their_limit);
                 let _ = tokio::time::timeout(LOOK_EVERY - LISTEN_AFTER, at_their_limit.notified()).await;
+            }
+            match server.observe(Instant::now(), standstill::Look::now()) {
+                Some(standstill::Finds::Names) => {
+                    tracing::warn!("{STANDS_STILL}: the names of all files go");
+                    self.put_to_sleep(STANDS_STILL);
+                    let _ =
+                        tokio::time::timeout(LOOK_EVERY, tokio::task::spawn_blocking(cgroup::forget_all_names)).await;
+                    server.begin(Instant::now(), standstill::Look::now());
+                }
+                Some(standstill::Finds::NoMemory) => self.end_one(STANDS_STILL),
+                None => {}
             }
             let look = CommonLook::at(all);
             // The cgroup went with its last container, and the limit with the cgroup.
@@ -254,11 +270,24 @@ impl Pressure {
 
     /// Those that have been idle longest are to sleep (`true`), or somebody is to end.
     fn make_way(&self, why: &str) -> bool {
+        let sleeps = self.put_to_sleep(why);
+        if !sleeps {
+            self.end_one(why);
+        }
+        sleeps
+    }
+
+    /// Those that have been idle longest are to sleep. `false`: nobody is idle.
+    fn put_to_sleep(&self, why: &str) -> bool {
         let asleep: Vec<String> = (0..MAX_VICTIMS).map_while(|_| self.evict_longest_idle("")).collect();
         if !asleep.is_empty() {
             tracing::warn!(instances = ?asleep, "{why}: those that have been idle longest are to sleep");
-            return true;
         }
+        !asleep.is_empty()
+    }
+
+    /// A build is to end, or the app that is furthest above what was counted for it.
+    fn end_one(&self, why: &str) {
         let running = self.running();
         let above = |one: &Running| {
             let own = cgroup::memory_look(&one.cgroup).map_or(0, |look| look.own);
@@ -273,7 +302,6 @@ impl Pressure {
             }
             None => tracing::warn!("{why}, and no app runs"),
         }
-        false
     }
 
     /// Asks the instance that has been idle longest (other than `except`)
@@ -447,8 +475,13 @@ mod tests {
         assert!(pressure.make_way("why"));
         assert!(tokio::time::timeout(Duration::from_millis(50), sleeps.notified()).await.is_ok());
         let mut ended = Vec::new();
-        for _ in 0..6 {
-            assert!(!pressure.make_way("why"));
+        for n in 0..6 {
+            // The server itself has nothing left: that is the same.
+            if n % 2 == 0 {
+                assert!(!pressure.make_way("why"));
+            } else {
+                pressure.end_one("why");
+            }
             for (id, end_now) in &all {
                 if tokio::time::timeout(Duration::from_millis(50), end_now.notified()).await.is_ok() {
                     pressure.remove(id);

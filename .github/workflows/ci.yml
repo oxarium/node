@@ -120,10 +120,12 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test --locked --test memory -- --ignored --test-threads=1 --nocapture
-      - name: The agent's program stays in memory with the rights that its unit leaves it
+      - name: What the agent does when the server has no memory left, with the rights that its unit leaves it
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/dev/as-the-agent.sh
-        run: cargo test --locked --test memory -- --ignored --exact the_agents_program_stays_in_memory --nocapture
+        run: >-
+          cargo test --locked --test memory --
+          --ignored --test-threads=1 --nocapture --exact the_agents_program_stays_in_memory the_names_of_all_files_go_at_once
       # An image's layers as one tree, also when their names are longer than what the kernel reads
       # of a mount's options (only this test binary runs under sudo).
       - name: An image of many layers
