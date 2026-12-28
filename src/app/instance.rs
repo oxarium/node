@@ -1256,6 +1256,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.waking = wake;
                 let failed_with = self.failed_with.take().filter(|_| restarted);
                 self.set(Phase::Starting, failed_with);
+                if restarted {
+                    // Before it is written down, which takes a while on a slow disk: a command that comes meanwhile would
+                    // hear that nothing runs.
+                    self.publish();
+                }
                 tracing::info!(instance = %self.id, container = %c.id, pid, wake, "app instance started");
                 self.ctx.logs.system(&self.id, if wake { "woke" } else { "started" });
                 if restarted || told || ended || another_limit {
