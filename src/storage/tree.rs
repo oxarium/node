@@ -120,16 +120,26 @@ fn walk(root: &OwnedFd, mut visit: impl FnMut(&FileStat)) -> io::Result<bool> {
     Ok(whole)
 }
 
+/// What a tree takes on the disk, and how many names had to be looked at for that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub bytes: u64,
+    pub names: u64,
+}
+
 /// What a tree takes on the disk, down to [`MAX_DEPTH`]. A file with several names counts once.
-pub fn usage(path: &Path) -> io::Result<u64> {
+pub fn usage(path: &Path) -> io::Result<Usage> {
     let on_disk = |stat: &FileStat| {
         let names = if kind(stat) == SFlag::S_IFREG { stat.st_nlink.max(1) } else { 1 };
         u64::try_from(stat.st_blocks).unwrap_or(0).saturating_mul(512) / names
     };
     let root = open_dir(path)?;
-    let mut bytes = on_disk(&fstat(&root)?);
-    walk(&root, |stat| bytes = bytes.saturating_add(on_disk(stat)))?;
-    Ok(bytes)
+    let mut all = Usage { bytes: on_disk(&fstat(&root)?), names: 0 };
+    walk(&root, |stat| {
+        all.bytes = all.bytes.saturating_add(on_disk(stat));
+        all.names += 1;
+    })?;
+    Ok(all)
 }
 
 /// What a copy of the tree will take: the files' lengths, and a block for every name.
@@ -401,7 +411,7 @@ mod tests {
         ok(fs::create_dir(&outside));
         ok(fs::write(outside.join("kept"), "x"));
         ok(symlink(&outside, top.join("link")));
-        assert!(ok(usage(&top)) > 0);
+        assert!(ok(usage(&top)).bytes > 0);
         ok(remove_path(&top));
         assert!(!top.exists());
         assert!(outside.join("kept").exists(), "a link is deleted, not what it leads to");
@@ -426,7 +436,8 @@ mod tests {
         ok(symlink(tmp.path(), top.join("up")));
         ok(symlink(tmp.path().join("elsewhere"), top.join("file")));
         let measured = ok(usage(&top));
-        assert!((300_000..1_000_000).contains(&measured), "{measured}");
+        assert!((300_000..1_000_000).contains(&measured.bytes), "{measured:?}");
+        assert_eq!(measured.names, 10, "two directories, one file with six names, and two links");
         assert_eq!(usage(&tmp.path().join("gone")).map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
         assert!(usage(&top.join("up")).is_err(), "the top itself is no link either");
     }
