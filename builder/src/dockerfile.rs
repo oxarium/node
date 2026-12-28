@@ -2,6 +2,7 @@
 //! repository, `docker build -f apps/web/Dockerfile .`, because the app needs what lies beside it.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use crate::javascript;
@@ -76,18 +77,53 @@ impl Said {
 }
 
 /// Its instructions, each in one line.
-fn instructions(dockerfile: &str) -> Vec<String> {
+pub fn instructions(dockerfile: &str) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     let mut goes_on = false;
-    for line in dockerfile.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+    // The words that end the texts which the last instruction has below it.
+    let mut texts: VecDeque<String> = VecDeque::new();
+    for line in dockerfile.lines().map(str::trim) {
+        if let Some(end) = texts.front() {
+            if line == end {
+                texts.pop_front();
+            } else if let Some(run) = all.last_mut().filter(|last| is_run(last)) {
+                // They are its commands.
+                run.extend([" ", line]);
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         let (part, open) = line.strip_suffix('\\').map_or((line, false), |part| (part, true));
         match all.last_mut().filter(|_| goes_on) {
             Some(last) => last.extend([" ", part]),
             None => all.push(part.to_owned()),
         }
         goes_on = open;
+        if !open {
+            texts = all.last().map(|last| below(last)).unwrap_or_default();
+        }
     }
     all
+}
+
+fn is_run(instruction: &str) -> bool {
+    instruction.get(..4).is_some_and(|word| word.eq_ignore_ascii_case("run "))
+}
+
+/// The words that end the texts below an instruction: `RUN <<EOF`, `COPY <<-"END" /etc/a.conf`.
+fn below(instruction: &str) -> VecDeque<String> {
+    let takes = ["run ", "copy ", "add "];
+    if !takes.iter().any(|word| instruction.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word))) {
+        return VecDeque::new();
+    }
+    let end = |word: &str| {
+        let end = word.strip_prefix("<<")?.trim_start_matches('-').trim_matches(['"', '\'']);
+        let is_name = end.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        (is_name && end.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then(|| end.to_owned())
+    };
+    instruction.split_whitespace().filter_map(end).collect()
 }
 
 /// What `COPY` and `ADD` take out of the folder.
