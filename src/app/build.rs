@@ -54,6 +54,8 @@ const MAX_BUILD_ENV: usize = 512;
 /// Of the names that a service says it misses.
 const MAX_MISSED: usize = 256;
 const MAX_NEEDS_BYTES: usize = 16 * 1024;
+/// It may have the services of a compose file beside the apps that were found.
+const MAX_CHOICE_BYTES: usize = 64 * 1024;
 const MAX_ROOT_BYTES: usize = 255;
 const MAX_FRAMEWORK_CHARS: usize = 60;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
@@ -62,6 +64,9 @@ const MAX_URL_BYTES: usize = 8 * 1024;
 const MAX_KEY_BYTES: usize = 16 * 1024;
 const MAX_HOST_KEYS: usize = 16;
 const MAX_CA_BYTES: usize = 64 * 1024;
+/// Of the way to a compose file in its repository.
+const MAX_COMPOSE_FILE_BYTES: usize = 200;
+const MAX_COMPOSE_SETTINGS_BYTES: usize = 64 * 1024;
 /// Of the address that a service is found at.
 const MAX_ADDRESS_BYTES: usize = 300;
 /// Who shows a token when the spec names nobody: GitHub's name for the token of an app.
@@ -96,6 +101,7 @@ const FIELDS: &[&str] = &[
     "deployment_id",
     "source",
     "services",
+    "compose",
     "build_env",
     "build_env_mark",
     "build_env_unseen",
@@ -395,6 +401,20 @@ fn parse_variables(spec: &Object) -> Result<Vec<Secret>, ValidationError> {
     Ok(private)
 }
 
+/// The compose file of the repository that says what is built, in place of `services`. The builder reads it.
+fn check_compose(spec: &Object) -> Result<(), ValidationError> {
+    if !has(spec, "compose") {
+        return Ok(());
+    }
+    let compose = object(&spec["compose"], "compose", &["file", "settings"])?;
+    text(compose, "compose", "file", MAX_COMPOSE_FILE_BYTES)?;
+    let is_text = |value: &serde_json::Value| value.as_str().is_some_and(|s| s.len() <= MAX_COMPOSE_SETTINGS_BYTES);
+    if has(compose, "settings") && !is_text(&compose["settings"]) {
+        return Err(invalid("compose.settings must be a text of at most 64 KiB"));
+    }
+    Ok(())
+}
+
 /// How a build finds a server that not everybody finds: the certificates that it trusts beside the usual ones are for
 /// the builder, and the names, which lead elsewhere than the DNS says, for its hosts file.
 fn parse_hosts_and_ca(spec: &Object) -> Result<BTreeMap<String, Ipv4Addr>, ValidationError> {
@@ -455,6 +475,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
             return Err(invalid("services[].name must match ^[a-z][a-z0-9-]{0,62}$"));
         }
     }
+    check_compose(spec)?;
 
     let variables = parse_variables(spec)?;
 
@@ -648,10 +669,10 @@ pub fn read_status(spec_dir: &Path, hidden: &Hidden) -> Option<BuildReport> {
     let credentials: Vec<&str> = hidden.credentials.iter().map(Secret::expose).collect();
     let all: Vec<&str> = hidden.credentials.iter().chain(&hidden.variables).map(Secret::expose).collect();
     let enumerated = |name: &str| status.get(name).filter(|v| v.is_string()).cloned();
-    let passed_on = |value: Option<&serde_json::Value>| {
+    let passed_on = |value: Option<&serde_json::Value>, max: usize| {
         value
             .filter(|value| value.as_object().is_some_and(|value| !value.is_empty()))
-            .filter(|value| value.to_string().len() <= MAX_NEEDS_BYTES)
+            .filter(|value| value.to_string().len() <= max)
             .filter(|value| !has_one_of(&credentials, value))
             .cloned()
     };
@@ -689,7 +710,7 @@ pub fn read_status(spec_dir: &Path, hidden: &Hidden) -> Option<BuildReport> {
                             .and_then(|port| u16::try_from(port).ok())
                             .filter(|port| *port > 0),
                         start: s.get("start").and_then(|v| v.as_str()).map(|t| clean(t, 1000, &credentials)),
-                        needs: passed_on(s.get("needs")),
+                        needs: passed_on(s.get("needs"), MAX_NEEDS_BYTES),
                         build_env: s
                             .get("build_env")
                             .and_then(|v| v.as_array())
@@ -725,7 +746,7 @@ pub fn read_status(spec_dir: &Path, hidden: &Hidden) -> Option<BuildReport> {
             .and_then(|v| v.as_str())
             .map(|t| clean(t, MAX_DETAIL_CHARS, &all))
             .filter(|t| !t.is_empty()),
-        choice: passed_on(status.get("choice")),
+        choice: passed_on(status.get("choice"), MAX_CHOICE_BYTES),
     })
 }
 
@@ -926,6 +947,36 @@ pub mod tests {
         }
         for bad in [json!(["console.example.com"]), json!({ "a b": "203.0.113.7" }), json!({ "a.example.com": "a" })] {
             assert!(parse(json!(null), bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_compose_file_can_say_what_is_built() {
+        let with = |compose: serde_json::Value| {
+            let mut spec = sample();
+            (spec["services"], spec["compose"], spec["timeout_s"]) = (json!([]), compose, json!(3600));
+            parse_build_spec(&spec)
+        };
+        for good in [
+            json!({ "file": "docker-compose.yml", "settings": null }),
+            json!({ "file": "deploy/compose.yaml" }),
+            json!({ "file": "compose.yaml", "settings": "{\n  \"web\": \"vote\"\n}" }),
+        ] {
+            let build = build_of(&with(good.clone()).unwrap_or_else(|e| panic!("{good}: {e:?}")));
+            assert!(build.document.expose().contains("compose"), "the builder gets it");
+        }
+        for bad in [
+            json!("docker-compose.yml"),
+            json!({}),
+            json!({ "file": "" }),
+            json!({ "file": "a".repeat(201) }),
+            json!({ "file": "a\nb" }),
+            json!({ "file": "a", "settings": { "web": "vote" } }),
+            json!({ "file": "a", "settings": " ".repeat(65_537) }),
+            json!({ "file": "a", "managed": {} }),
+        ] {
+            let error = with(bad.clone()).err().map(|e| e.0).unwrap_or_default();
+            assert!(error.contains("compose"), "{bad}: {error}");
         }
     }
 
@@ -1191,14 +1242,20 @@ pub mod tests {
         };
         let app =
             |name: &str| json!({ "name": name, "kind": "web", "root": format!("apps/{name}"), "builder": "node" });
-        let choice = json!({ "service": "web", "apps": [app("web"), app("docs")] });
-        assert_eq!(told(choice.clone()), Some(choice));
+        let service = json!({ "name": "a".repeat(63), "image": "b".repeat(255), "built": false, "started": true });
+        let compose = json!({ "file": "deploy/compose.yaml", "services": vec![service; 60] });
+        for choice in [
+            json!({ "service": "web", "apps": [app("web"), app("docs")] }),
+            json!({ "service": "web", "apps": vec![app("web"); 20], "compose": compose }),
+        ] {
+            assert_eq!(told(choice.clone()), Some(choice));
+        }
         for nothing in [
             serde_json::Value::Null,
             json!({}),
             json!("web"),
             json!({ "service": "web", "apps": [app(PUSH_TOKEN)] }),
-            json!({ "service": "web", "apps": vec![app("web"); 1000] }),
+            json!({ "service": "web", "apps": vec![app("web"); 2000] }),
         ] {
             assert_eq!(told(nothing.clone()), None, "{nothing}");
         }
