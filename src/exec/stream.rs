@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::Console;
 use super::journal::{How, Word};
-use super::order::{Input, window};
+use super::order::{Input, is_path, window};
 use super::output::{Folder, LEFT, Pipes, QUIET, REST};
 use super::run::close_input;
 use super::table::Table;
@@ -26,8 +26,10 @@ pub const HEAD: usize = 5;
 /// As much follows at most.
 const PIECE: usize = 32 * 1024;
 const STDIN: u8 = 0;
-/// 1 and 2 are the two streams that a command writes. On this one both sides say other things, in JSON.
+/// 1 and 2 are the two streams that a command writes. On this one both sides say other things, in JSON,
 const CONTROL: u8 = 3;
+/// and on this one go the bytes of files into a sandbox and out of it. A piece without any is the end of a file.
+const FILE: u8 = 4;
 /// So many pieces wait for a command that does not read them.
 const WAITING: usize = 4;
 /// Between two tries to reach the console process that has the client.
@@ -134,7 +136,8 @@ pub async fn hear(
                 size.send_replace(Some(window));
                 continue;
             }
-            Piece::Other => continue,
+            // Files are for a command that has not started yet.
+            Piece::File { .. } | Piece::Bytes(_) | Piece::Go | Piece::Other => continue,
         };
         // A command that does not read holds up what is typed, but not the news that its client has left.
         // What comes for one that wants no more is dropped.
@@ -208,6 +211,15 @@ pub async fn send_output(to: &mut (impl AsyncWrite + Unpin), stream: usize, piec
     Ok(())
 }
 
+/// Sends the next bytes of a file, at most as many as a piece has. At its end none.
+pub async fn send_file(to: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+    let mut piece = vec![0; HEAD];
+    piece.extend_from_slice(bytes);
+    send(to, FILE, piece).await?;
+    tokio::task::yield_now().await;
+    Ok(())
+}
+
 pub async fn say(to: &mut (impl AsyncWrite + Unpin), what: &Value) -> io::Result<()> {
     let mut piece = vec![0; HEAD];
     serde_json::to_writer(&mut piece, what)?;
@@ -230,33 +242,50 @@ pub fn last(how: How) -> Value {
 
 /// What a client sends.
 #[derive(Debug, PartialEq)]
-enum Piece {
+pub enum Piece {
     Typed(Input),
     /// It types no more.
     End,
     Size(Window),
+    /// So many bytes of a file follow, and none more than that.
+    File {
+        path: String,
+        bytes: u64,
+    },
+    /// The next ones of it. None: that was all.
+    Bytes(Input),
+    /// All files are there.
+    Go,
     /// Something that this agent does not know yet.
     Other,
 }
 
 /// The next piece. An error: the client has left, or this is none of ours.
-async fn piece(from: &mut (impl AsyncRead + Unpin)) -> io::Result<Piece> {
+pub async fn piece(from: &mut (impl AsyncRead + Unpin)) -> io::Result<Piece> {
+    let not_ours = || io::Error::other("this is no piece of a stream");
     let mut head = [0; HEAD];
     from.read_exact(&mut head).await?;
     let [channel, length @ ..] = head;
     let length = usize::try_from(u32::from_be_bytes(length)).map_err(io::Error::other)?;
-    if length > PIECE || !matches!(channel, STDIN | CONTROL) {
-        return Err(io::Error::other("this is no piece of a stream"));
+    if length > PIECE || !matches!(channel, STDIN | CONTROL | FILE) {
+        return Err(not_ours());
     }
     let mut content = Input::new(vec![0; length]);
     from.read_exact(content.expose_mut()).await?;
-    if channel == STDIN {
-        return Ok(Piece::Typed(content));
+    match channel {
+        STDIN => return Ok(Piece::Typed(content)),
+        FILE => return Ok(Piece::Bytes(content)),
+        _ => {}
     }
     let said: Value = serde_json::from_slice(content.expose())?;
+    if let Some(file) = said.get("file") {
+        let path = file["path"].as_str().filter(|path| is_path(path)).ok_or_else(not_ours)?;
+        return Ok(Piece::File { path: path.to_owned(), bytes: file["bytes"].as_u64().ok_or_else(not_ours)? });
+    }
     Ok(match window(&said["resize"]) {
         Some(window) => Piece::Size(window),
         None if said["eof"] == true => Piece::End,
+        None if said["go"] == true => Piece::Go,
         None => Piece::Other,
     })
 }
@@ -301,6 +330,25 @@ mod tests {
         for wrong in [sent(0, &[7; PIECE + 1]), sent(0, b"half")[..6].to_vec(), sent(1, b"x"), sent(3, b"{"), vec![]] {
             assert!(heard(&wrong).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_client() {
+        let file = |file: Value| sent(3, json!({ "file": file }).to_string().as_bytes());
+        let piece = Piece::File { path: "in/a b.csv".to_owned(), bytes: 31 };
+        assert_eq!(ok(heard(&file(json!({ "path": "in/a b.csv", "bytes": 31 }))).await), piece);
+        assert_eq!(ok(heard(&sent(4, b"a,b")).await), Piece::Bytes(Input::new(b"a,b".to_vec())));
+        assert_eq!(ok(heard(&sent(4, b"")).await), Piece::Bytes(Input::new(Vec::new())));
+        assert_eq!(ok(heard(&sent(3, br#"{"go":true}"#)).await), Piece::Go);
+        // Whose bytes would nobody know where to put.
+        for wrong in [json!({ "path": "a\nb", "bytes": 1 }), json!({ "path": "a", "bytes": -1 }), json!({ "bytes": 1 })]
+        {
+            assert!(heard(&file(wrong)).await.is_err());
+        }
+        let mut told = Vec::new();
+        ok(send_file(&mut told, b"abc").await);
+        ok(send_file(&mut told, b"").await);
+        assert_eq!(told, [sent(4, b"abc"), sent(4, b"")].concat());
     }
 
     /// Runs `script` as the shim would, with the pipes of `folder`.
