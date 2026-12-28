@@ -856,6 +856,8 @@ impl Processes for FakeRuntime {
 pub struct FakeNetwork {
     pub applied: Mutex<Option<NetworkConfig>>,
     pub attached: Mutex<HashMap<String, Ipv4Addr>>,
+    /// Those that were attached without a way out, in order.
+    pub closed: Mutex<Vec<String>>,
     pub torn_down: Mutex<bool>,
     pub rules: Mutex<Option<InstanceRules>>,
     /// Every set of rules handed over, with its [`step`].
@@ -928,6 +930,11 @@ impl NetworkDriver for FakeNetwork {
             g.insert(container_id.to_owned(), address);
         }
         Ok(())
+    }
+
+    async fn attach_closed(&self, container_id: &str, address: Ipv4Addr) -> Result<(), NetError> {
+        self.closed.lock().map(|mut closed| closed.push(container_id.to_owned())).unwrap_or_default();
+        self.attach(container_id, address).await
     }
 
     async fn detach(&self, container_id: &str, _address: Option<Ipv4Addr>) -> Result<(), NetError> {

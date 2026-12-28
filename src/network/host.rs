@@ -31,6 +31,14 @@ pub struct HostNetwork {
     connections: Mutex<Option<(tokio::time::Instant, Arc<Connections>)>>,
 }
 
+/// Where the packets of a container go.
+#[derive(Clone, Copy)]
+enum Way {
+    Everywhere,
+    /// Only the nodes of the fleet, whose routers it answers. A connection to anywhere else fails at once.
+    Overlay,
+}
+
 #[derive(Default)]
 struct Applied {
     config: Option<NetworkConfig>,
@@ -68,6 +76,7 @@ impl Applied {
                 subnet = %policy.instance_subnet,
                 postgres = policy.rules.postgres.len(),
                 apps = policy.rules.apps.len(),
+                sandboxes = policy.rules.sandboxes.len(),
                 host_ports = policy.rules.host_ports.len(),
                 "firewall policy applied"
             );
@@ -147,13 +156,48 @@ impl HostNetwork {
         }
     }
 
-    async fn subnet_config(&self, address: Ipv4Addr) -> Result<serde_json::Value, NetError> {
+    async fn attach_to(&self, container_id: &str, address: Ipv4Addr, way: Way) -> Result<(), NetError> {
+        let path = self.netns_path(container_id);
+        let marker = self.marker(container_id);
+        if netns::is_pinned(&path) && marker.exists() {
+            return Ok(());
+        }
+        let config = self.subnet_config(address, way).await?;
+        let pin = path.clone();
+        tokio::task::spawn_blocking(move || netns::create(&pin))
+            .await
+            .map_err(|e| NetError(e.to_string()))?
+            .map_err(|e| NetError(format!("cannot create the network namespace: {e}")))?;
+        // `lo` first: a namespace made by the agent has it down.
+        let attached = match self.cni.loopback_up(container_id, &path).await {
+            Ok(()) => self.cni.exec(cni::Command::Add, container_id, Some(&path), &config).await,
+            Err(e) => Err(e),
+        };
+        match attached {
+            Ok(_) => {
+                std::fs::write(&marker, address.to_string())?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.cni.exec(cni::Command::Del, container_id, Some(&path), &config).await;
+                let pin = path.clone();
+                let _ = tokio::task::spawn_blocking(move || netns::delete(&pin)).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn subnet_config(&self, address: Ipv4Addr, way: Way) -> Result<serde_json::Value, NetError> {
         let applied = self.applied.lock().await;
         let config =
             applied.config.as_ref().ok_or_else(|| NetError("the node network is not configured yet".into()))?;
         let gateway =
             config.bridge_gateway().ok_or_else(|| NetError("instance subnet has no gateway address".into()))?;
-        Ok(cni::bridge_config(&config.instance_subnet, gateway, address, uplink_mtu()))
+        let way = match way {
+            Way::Everywhere => None,
+            Way::Overlay => Some(&config.overlay_cidr),
+        };
+        Ok(cni::bridge_config(&config.instance_subnet, gateway, address, way, uplink_mtu()))
     }
 }
 
@@ -305,41 +349,18 @@ impl NetworkDriver for HostNetwork {
     }
 
     async fn attach(&self, container_id: &str, address: Ipv4Addr) -> Result<(), NetError> {
-        let path = self.netns_path(container_id);
-        let marker = self.marker(container_id);
-        if netns::is_pinned(&path) && marker.exists() {
-            return Ok(());
-        }
-        let config = self.subnet_config(address).await?;
-        let pin = path.clone();
-        tokio::task::spawn_blocking(move || netns::create(&pin))
-            .await
-            .map_err(|e| NetError(e.to_string()))?
-            .map_err(|e| NetError(format!("cannot create the network namespace: {e}")))?;
-        // `lo` first: a namespace made by the agent has it down.
-        let attached = match self.cni.loopback_up(container_id, &path).await {
-            Ok(()) => self.cni.exec(cni::Command::Add, container_id, Some(&path), &config).await,
-            Err(e) => Err(e),
-        };
-        match attached {
-            Ok(_) => {
-                std::fs::write(&marker, address.to_string())?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self.cni.exec(cni::Command::Del, container_id, Some(&path), &config).await;
-                let pin = path.clone();
-                let _ = tokio::task::spawn_blocking(move || netns::delete(&pin)).await;
-                Err(e)
-            }
-        }
+        self.attach_to(container_id, address, Way::Everywhere).await
+    }
+
+    async fn attach_closed(&self, container_id: &str, address: Ipv4Addr) -> Result<(), NetError> {
+        self.attach_to(container_id, address, Way::Overlay).await
     }
 
     async fn detach(&self, container_id: &str, address: Option<Ipv4Addr>) -> Result<(), NetError> {
         let path = self.netns_path(container_id);
         let pinned = netns::is_pinned(&path);
         if let Some(address) = address
-            && let Ok(config) = self.subnet_config(address).await
+            && let Ok(config) = self.subnet_config(address, Way::Everywhere).await
             && let Err(e) =
                 self.cni.exec(cni::Command::Del, container_id, pinned.then_some(path.as_path()), &config).await
         {
@@ -359,7 +380,7 @@ impl NetworkDriver for HostNetwork {
         if !netns::is_pinned(&path) {
             return Err(NetError("the network namespace is not there".into()));
         }
-        let config = self.subnet_config(address).await?;
+        let config = self.subnet_config(address, Way::Everywhere).await?;
         self.cni.exec(cni::Command::Del, container_id, Some(&path), &config).await?;
         self.unmark(container_id)
     }

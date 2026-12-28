@@ -20,6 +20,7 @@ pub mod firewall;
 pub mod host;
 pub mod netns;
 mod nfnetlink;
+pub mod sandbox;
 mod tables;
 pub mod wireguard;
 
@@ -31,6 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use self::conntrack::{Connections, Flows};
+pub use self::sandbox::SandboxRules;
 use crate::validate::{EgressTarget, HostPort, Ipv4Net, NetworkConfig};
 
 pub const WIREGUARD_INTERFACE: &str = "oxarium0";
@@ -99,6 +101,8 @@ pub struct InstanceRules {
     pub host_ports: Vec<HostPort>,
     /// Instances with `egress_to`.
     pub restricted: Vec<RestrictedRules>,
+    /// One that is about to start stands here before it has its address.
+    pub sandboxes: Vec<SandboxRules>,
     /// The wake API's port on the overlay address.
     pub wake_port: Option<u16>,
     pub advertise_address: Option<Ipv4Addr>,
@@ -122,6 +126,11 @@ pub trait NetworkDriver: Send + Sync + 'static {
     /// Ensures the container's namespace exists and is attached to the
     /// instance bridge with `address`. Idempotent.
     fn attach(&self, container_id: &str, address: Ipv4Addr) -> impl Future<Output = Result<(), NetError>> + Send;
+
+    /// The same for a container that is to reach nothing: it has only the way back to the routers of the fleet, so
+    /// whatever it calls fails at once and not after a timeout.
+    fn attach_closed(&self, container_id: &str, address: Ipv4Addr)
+    -> impl Future<Output = Result<(), NetError>> + Send;
 
     /// Detaches and deletes the container's namespace. Idempotent.
     fn detach(
