@@ -125,11 +125,13 @@ pub struct Compose {
     pub settings: Option<String>,
 }
 
-/// The agent enforces the limits; the builder only sizes the source by the disk.
+/// The agent enforces the limits. The builder sizes the source by the disk, and by the memory how much runs at once.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Resources {
     #[serde(default)]
     pub disk_bytes: u64,
+    #[serde(default)]
+    pub memory_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -463,7 +465,7 @@ pub mod tests {
         assert_eq!((spec.build_env_mark.as_deref(), spec.build_env_unseen.len()), (Some("0123456789abcdef"), 1));
         assert!(spec.cache);
         assert_eq!(spec.max_image_bytes, Some(1073741824));
-        assert_eq!(spec.resources.disk_bytes, 2147483648);
+        assert_eq!((spec.resources.disk_bytes, spec.resources.memory_bytes), (2147483648, 402653184));
         assert_eq!(spec.timeout_s, 900);
         let mut secrets = spec.secrets();
         secrets.sort();

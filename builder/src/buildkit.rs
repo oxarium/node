@@ -33,6 +33,9 @@ const MAX_LINE: u64 = 8 * 1024;
 const TAIL_LINES: usize = 400;
 /// Stands in front of the reason when the disk was full.
 pub const NO_SPACE: &str = "no space left: ";
+/// With less memory the steps of a build run one after another. Two stages of a Dockerfile, a compiler in each, are
+/// too much for it then, and one after the other they take little longer.
+const ROOM_FOR_SEVERAL_STEPS: u64 = 1280 << 20;
 
 /// Where BuildKit keeps its files (all under the workspace) and where the
 /// secrets are (a tmpfs when the instance has one).
@@ -81,11 +84,12 @@ pub fn docker_config(registry: &str, username: &str, token: &Secret) -> String {
 
 /// `buildkitd.toml`. `http_registries` are spoken to without TLS (a
 /// development registry named by the image's environment, never by the spec).
-pub fn daemon_config(dirs: &Dirs, http_registries: &[String]) -> String {
+pub fn daemon_config(dirs: &Dirs, http_registries: &[String], memory_bytes: u64) -> String {
     let quote = |text: &str| serde_json::Value::from(text).to_string();
+    let at_once = if memory_bytes < ROOM_FOR_SEVERAL_STEPS { "  max-parallelism = 1\n" } else { "" };
     let mut config = format!(
         "root = {}\n[grpc]\n  address = [{}]\n[worker.oci]\n  enabled = true\n  rootless = false\n  noProcessSandbox = false\n  \
-         gc = false\n  binary = {}\n[worker.containerd]\n  enabled = false\n",
+         gc = false\n  binary = {}\n{at_once}[worker.containerd]\n  enabled = false\n",
         quote(&dirs.state.join("buildkit").to_string_lossy()),
         quote(&dirs.socket()),
         quote(RUNC)
@@ -535,7 +539,7 @@ mod tests {
 
     #[test]
     fn daemon_configuration() {
-        let config = daemon_config(&dirs(), &http_registries("regauth:5000, bad host,,registry:5000"));
+        let config = daemon_config(&dirs(), &http_registries("regauth:5000, bad host,,registry:5000"), 784 << 20);
         let parsed: toml::Table = config.parse().unwrap();
         assert_eq!(parsed["root"].as_str(), Some("/workspace/.oxarium/buildkit"));
         assert_eq!(parsed["grpc"]["address"][0].as_str(), Some("unix:///workspace/.oxarium/run/buildkitd.sock"));
@@ -543,9 +547,11 @@ mod tests {
             assert_eq!(parsed["worker"]["oci"][shared].as_bool(), Some(false), "a step has its own processes");
         }
         assert_eq!(parsed["worker"]["oci"]["binary"].as_str(), Some("/usr/local/bin/oxarium-runc"));
+        assert_eq!(parsed["worker"]["oci"]["max-parallelism"].as_integer(), Some(1), "one compiler at a time");
         assert_eq!(parsed["registry"]["regauth:5000"]["http"].as_bool(), Some(true));
         assert_eq!(parsed["registry"].as_table().unwrap().len(), 2);
-        assert!(!daemon_config(&dirs(), &[]).contains("registry"));
+        let large = daemon_config(&dirs(), &[], 1552 << 20);
+        assert!(!large.contains("registry") && !large.contains("max-parallelism"), "{large}");
     }
 
     #[test]
