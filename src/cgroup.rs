@@ -221,15 +221,20 @@ pub fn tell_at(dir: &Path, limit: u64) {
 
 fn write_limits(dir: &Path, high: u64, max: u64) {
     for (file, bytes) in [("memory.max", max), ("memory.high", high)] {
-        let (file, bytes) = (dir.join(file), bytes.to_string());
-        // The kernel makes whoever writes it wait until the app is below it: not for nothing.
-        if std::fs::read_to_string(&file).is_ok_and(|now| now.trim() == bytes) {
-            continue;
-        }
-        if let Err(e) = std::fs::write(&file, &bytes) {
-            tracing::warn!(file = %file.display(), bytes, error = %e, "cannot set the memory limit of an app");
+        if let Err(e) = write(dir, file, &bytes.to_string()) {
+            tracing::warn!(cgroup = %dir.display(), file, bytes, error = %e, "cannot set the memory limit of an app");
         }
     }
+}
+
+/// Writes a file of a cgroup unless it says that already. For a limit of the memory the kernel makes whoever writes it wait
+/// until everything in the cgroup is below it: not for nothing.
+pub fn write(dir: &Path, file: &str, value: &str) -> std::io::Result<()> {
+    let file = dir.join(file);
+    if std::fs::read_to_string(&file).is_ok_and(|now| now.trim() == value) {
+        return Ok(());
+    }
+    std::fs::write(file, value)
 }
 
 /// `memory.low` of `parent` (the agent's `/oxarium`) = exactly the sum of its
