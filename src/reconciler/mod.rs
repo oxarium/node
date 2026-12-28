@@ -437,7 +437,8 @@ pub struct Reconciler<R, N> {
     /// The instance rules last handed to the network driver.
     instance_rules: Option<InstanceRules>,
     last_network_apply: Option<Instant>,
-    last_gc: Option<Instant>,
+    /// When, and whether the disk was filling up then.
+    last_gc: Option<(Instant, bool)>,
     /// The Postgres image this node last ran: kept by image GC (see [`keep_postgres_image`]).
     last_postgres_image: Option<String>,
     /// Images that are fetched before something needs them.
@@ -2270,14 +2271,20 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
         let disk = crate::metrics::disk(&self.settings.disk_path).used;
         self.prefetch(desired, disk);
         let pulls_idle = !self.pulls.values().any(|p| p.in_flight) && !self.ahead.in_flight();
-        if pulls_idle && self.last_gc.is_none_or(|at| now.duration_since(at) >= IMAGE_GC_INTERVAL) {
-            self.last_gc = Some(now);
+        // Images that are only there in case that somebody wants them again go first when the disk fills up, and at once.
+        let fills = disk >= self.settings.prefetch_disk_max;
+        let is_due = |(at, filled): (Instant, bool)| now.duration_since(at) >= IMAGE_GC_INTERVAL || (fills && !filled);
+        if pulls_idle && self.last_gc.is_none_or(is_due) {
+            self.last_gc = Some((now, fills));
             let mut keep: HashSet<String> =
                 desired.instances.iter().map(|d| d.spec.image.as_str().to_owned()).collect();
             keep.extend(desired.postgres.iter().map(|p| p.spec.image.as_str().to_owned()));
             keep.extend(desired.sandboxes.iter().map(|s| s.spec.image.as_str().to_owned()));
             keep.extend(self.last_postgres_image.clone());
             keep.extend(prefetch_keep(&desired.prefetch, disk >= self.settings.full_disk));
+            if !fills {
+                keep.extend(self.sandboxes.kept_images().await);
+            }
             if let Ok(list) = self.runtime.list().await {
                 keep.extend(list.into_iter().map(|w| w.image));
             } else {

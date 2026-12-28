@@ -117,6 +117,9 @@ impl StateDir {
     pub fn sandboxes_path(&self) -> PathBuf {
         self.path("sandboxes")
     }
+    pub fn sandbox_images_path(&self) -> PathBuf {
+        self.path("sandbox-images.json")
+    }
     pub fn status_path(&self) -> PathBuf {
         self.path("status.json")
     }

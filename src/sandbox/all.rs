@@ -81,18 +81,24 @@ impl<R: RuntimeDriver, N: NetworkDriver> Sandboxes<R, N> {
     pub fn new(ctx: Arc<AppContext<R, N>>, containers: Option<PathBuf>, room: Room) -> io::Result<Self> {
         let records = Records::new(ctx.state.clone());
         let left = records.load()?;
+        let images = Images::new(room, ctx.state.clone());
         let doors = Arc::new(Doors::default());
         for id in left.keys() {
             // Whoever comes before the first pass sees that it was here.
             doors.make(id);
         }
-        let shared = Shared { ctx, records, pace: Arc::new(Pace::default()), images: Images::new(room), doors };
+        let shared = Shared { ctx, records, pace: Arc::new(Pace::default()), images, doors };
         Ok(Self { shared: Arc::new(shared), containers, left, all: BTreeMap::new(), waits: BTreeMap::new() })
     }
 
     /// Where their commands find them.
     pub fn doors(&self) -> Arc<Doors> {
         self.shared.doors.clone()
+    }
+
+    /// The images that stay for the next ones.
+    pub async fn kept_images(&self) -> Vec<String> {
+        self.shared.images.kept(self.shared.ctx.clock.now()).await
     }
 
     /// Goes on with what the agents before this one have left, also while containerd is away.
