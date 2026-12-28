@@ -73,12 +73,15 @@ struct Candidate {
     sleep_now: Arc<Notify>,
 }
 
-/// An app, a cron run or a build that runs.
-struct Running {
-    cgroup: PathBuf,
+/// An app, a cron run or a build that runs. Nothing else is ever told to end for the others: a database is somebody's, and
+/// with a router every site of the server would go.
+pub struct Running {
+    pub cgroup: PathBuf,
     /// `None` for a build: that is the first to go. What was counted for an app, in bytes.
-    counted: Option<u64>,
-    end_now: Arc<Notify>,
+    pub counted: Option<u64>,
+    /// It writes to a disk of its own. That may be a database too.
+    pub has_disk: bool,
+    pub end_now: Arc<Notify>,
 }
 
 /// Whether the memory of all containers together is used up, look by look: hardly anything is left below their limit, that
@@ -156,9 +159,9 @@ impl Pressure {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Something runs, and may be told to end. `counted`: the memory that was counted for an app, `None` for a build.
-    pub fn set_running(&self, id: &str, cgroup: PathBuf, counted: Option<u64>, end_now: &Arc<Notify>) {
-        self.running().insert(id.to_owned(), Running { cgroup, counted, end_now: end_now.clone() });
+    /// Something runs, and may be told to end.
+    pub fn set_running(&self, id: &str, one: Running) {
+        self.running().insert(id.to_owned(), one);
     }
 
     /// Registers (`Some`) or withdraws (`None`) an instance as idle.
@@ -259,11 +262,12 @@ impl Pressure {
         let running = self.running();
         let above = |one: &Running| {
             let own = cgroup::memory_look(&one.cgroup).map_or(0, |look| look.own);
-            // Whoever has less than was counted for it goes last, and the largest of them first.
-            one.counted.map_or((u64::MAX, own), |counted| (own.saturating_sub(counted), own))
+            let above = one.counted.map_or(u64::MAX, |counted| own.saturating_sub(counted));
+            // Whoever has less than was counted for it goes last: those with a disk after the others, and the largest first.
+            (above, !one.has_disk, own)
         };
         match running.iter().map(|(id, one)| (above(one), id, one)).max_by_key(|(above, ..)| *above) {
-            Some(((above, own), id, one)) => {
+            Some(((above, _, own), id, one)) => {
                 tracing::warn!(instance = %id, own, above, build = one.counted.is_none(), "{why}: this one is to end");
                 one.end_now.notify_one();
             }
@@ -418,7 +422,7 @@ mod tests {
     async fn who_has_taken_more_than_was_counted_for_it_ends_before_the_others() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let pressure = Pressure::new(0);
-        let run = |id: &str, counted: Option<u64>, own: u64| {
+        let run = |id: &str, counted: Option<u64>, own: u64, has_disk: bool| {
             let cgroup = dir.path().join(id);
             std::fs::create_dir(&cgroup).unwrap_or_else(|e| panic!("{e}"));
             let files =
@@ -427,14 +431,15 @@ mod tests {
                 std::fs::write(cgroup.join(file), text).unwrap_or_else(|e| panic!("{e}"));
             }
             let end_now = Arc::new(Notify::new());
-            pressure.set_running(id, cgroup, counted, &end_now);
+            pressure.set_running(id, Running { cgroup, counted, has_disk, end_now: end_now.clone() });
             (id.to_owned(), end_now)
         };
         let all = [
-            run("small", Some(50), 10),
-            run("large", Some(4_000), 3_000),
-            run("leaks", Some(100), 900),
-            run("build", None, 20),
+            run("small", Some(50), 10, false),
+            run("large", Some(4_000), 3_000, false),
+            run("database", Some(4_000), 3_500, true),
+            run("leaks", Some(100), 900, true),
+            run("build", None, 20, false),
         ];
         let sleeps = Arc::new(Notify::new());
         pressure.set_idle("small", Some(Instant::now()), &sleeps);
@@ -442,7 +447,7 @@ mod tests {
         assert!(pressure.make_way("why"));
         assert!(tokio::time::timeout(Duration::from_millis(50), sleeps.notified()).await.is_ok());
         let mut ended = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             assert!(!pressure.make_way("why"));
             for (id, end_now) in &all {
                 if tokio::time::timeout(Duration::from_millis(50), end_now.notified()).await.is_ok() {
@@ -451,7 +456,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ended, ["build", "leaks", "large", "small"]);
+        assert_eq!(ended, ["build", "leaks", "large", "small", "database"]);
     }
 
     #[test]

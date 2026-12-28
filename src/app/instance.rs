@@ -46,7 +46,7 @@ use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
 use super::crawl::{self, Crawl, Finds};
 use super::cron::minute_of;
 use super::idle::IdleTracker;
-use super::pressure::Pressure;
+use super::pressure::{Pressure, Running};
 use super::probe::{self, Target};
 use super::spec::{AppSpec, CronSpec, Restart, run_hash, run_hash_matches, tcp_ports};
 use super::stack::Names;
@@ -1776,9 +1776,12 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// It runs: it can be the one that has to go when all containers
     /// together have no more memory ([`super::pressure`]).
     fn may_be_told_to_end(&self) {
-        if let Some(cgroup) = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id)) {
-            let counted = self.desired.as_ref().map_or(0, |d| d.spec.resources.memory_bytes);
-            self.ctx.pressure.set_running(&self.id, cgroup, (!self.is_build()).then_some(counted), &self.end_now);
+        let cgroup = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id));
+        if let (Some(cgroup), Some(d)) = (cgroup, &self.desired) {
+            let counted = (!self.is_build()).then_some(d.spec.resources.memory_bytes);
+            let has_disk = d.spec.app.as_ref().is_some_and(|app| app.container.writes());
+            let one = Running { cgroup, counted, has_disk, end_now: self.end_now.clone() };
+            self.ctx.pressure.set_running(&self.id, one);
         }
     }
 
