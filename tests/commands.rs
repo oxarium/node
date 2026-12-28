@@ -401,8 +401,11 @@ async fn a_command_ends_with_its_time_and_not_with_its_children() {
 async fn a_command_ends_with_its_container() {
     let mut world = World::new().await;
     let container = world.container(APP).await;
-    world.ask(&[shell(1, "echo begun; exec sleep 60", json!({}))]);
-    world.told_to_run(1).await;
+    let begun = world.file("begun");
+    world.ask(&[shell(1, &format!("echo begun; touch {}; exec sleep 60", begun.display()), json!({}))]);
+    // Told to run is one that is only about to start, too.
+    world.noted_to_run(1).await;
+    eventually("command 1 has begun", WAIT, || begun.exists().then_some(())).await;
     world.runtime.crash(&container, 137);
     let ended = (Value::Null, "begun\n".to_owned(), String::new(), json!(false));
     assert_eq!((world.word(1).await.as_str(), result(&world.end(1).await)), ("container_ended", ended));
