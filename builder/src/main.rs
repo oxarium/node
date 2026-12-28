@@ -43,6 +43,7 @@ mod python;
 mod reason;
 mod redact;
 mod rust;
+mod script;
 mod spec;
 mod status;
 
