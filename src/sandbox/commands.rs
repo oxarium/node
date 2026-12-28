@@ -24,7 +24,7 @@ use super::talk::{Said, State, Stream, Talk, ToCommand};
 use crate::exec::Console;
 use crate::exec::journal::{End, How, Word};
 use crate::exec::order::{Command, Handle, InSandbox, Input, Look, What};
-use crate::exec::stream::{self, HEAD, hear, say, send_output};
+use crate::exec::stream::{self, hear, say, send_written};
 use crate::exec::table::{Among, Over, Table};
 use crate::protocol::client::Line;
 use crate::protocol::types::SandboxEnd;
@@ -96,7 +96,7 @@ impl From<words::End> for Over {
     }
 }
 
-/// Of a command that has run until its sandbox ended.
+/// Of a command that has run until its sandbox ended: what it had written last is gone with that.
 impl From<Ended> for Over {
     fn from(ended: Ended) -> Self {
         let word = match ended.how {
@@ -104,7 +104,7 @@ impl From<Ended> for Over {
             SandboxEnd::TooManyProcesses => Word::TooManyProcesses,
             _ => Word::ContainerEnded,
         };
-        Self::Ended { end: End { how: How::Failed(word), cut: false }, disk_full: ended.disk_full }
+        Self::Ended { end: End { how: How::Failed(word), cut: true }, disk_full: ended.disk_full }
     }
 }
 
@@ -199,7 +199,12 @@ impl Commands {
             let there = self.reach(id, &command.instance_id, Instant::now() + COMES_WITHIN).await;
             let outcome = match &there {
                 Ok(there) if asked.detach => self.has_begun(id, there).await,
-                Ok(there) => self.follow(id, there, !command.stream, Word::NotStarted).await,
+                Ok(there) => {
+                    if asked.takes_files {
+                        end(id, there).await;
+                    }
+                    self.follow(id, there, !command.stream, Word::NotStarted).await
+                }
                 Err(NotThere::Ended(ended)) if !ended.has_lived => Outcome::of(Word::NotStarted),
                 Err(NotThere::Late) if self.doors.get(&command.instance_id).is_none() => Outcome::of(Word::NotStarted),
                 Err(_) => Outcome::of(Word::UnknownEnd),
@@ -322,9 +327,9 @@ impl Commands {
         let Command { instance_id, words, env, stdin, timeout_s, terminal, in_sandbox, .. } = command;
         let InSandbox { folder, detach, takes_files, collect, .. } = in_sandbox;
         let mode = match line {
-            Some(_) => Mode::Stream { terminal: terminal.map(size) },
+            Some(_) if !takes_files => Mode::Stream { terminal: terminal.map(size) },
             None if detach => Mode::Detach,
-            None => Mode::Wait,
+            _ => Mode::Wait,
         };
         if let Some(line) = line.as_mut().filter(|_| takes_files) {
             let brought = tokio::select! {
@@ -353,7 +358,13 @@ impl Commands {
             }
             return self.follow(id, there, true, Word::UnknownEnd).await;
         };
-        match converse(line, command, terminal).await {
+        let said = if takes_files {
+            drop(command);
+            self.attend(id, there, line).await
+        } else {
+            converse(line, command, terminal).await
+        };
+        match said {
             Ok(Some(end)) if collect.is_empty() => Outcome::of(end),
             Ok(Some(end)) => {
                 let files_truncated = tokio::select! {
@@ -362,9 +373,46 @@ impl Commands {
                 };
                 Outcome { files_truncated, ..Outcome::of(end) }
             }
-            // Its client has left, and it hears that.
-            Ok(None) => self.follow(id, there, false, Word::UnknownEnd).await,
+            // Its client has left. Only one that has somebody in front of it hears that by itself.
+            Ok(None) => {
+                if takes_files {
+                    end(id, there).await;
+                }
+                self.follow(id, there, false, Word::UnknownEnd).await
+            }
             Err(Gone) => Outcome { files_truncated: !collect.is_empty(), ..Outcome::of(there.door.ended().await) },
+        }
+    }
+
+    /// Stays with a command whose client wants to hear of it when it is over, and gives that what it has written last. Until
+    /// then all of it stays in the sandbox: one that prints without end costs nobody else anything. `None`: the client has
+    /// left.
+    async fn attend(&self, id: &str, there: &There, line: &mut Line) -> Result<Option<words::End>, Gone> {
+        let Line { io, other_side, .. } = line;
+        let tells = async {
+            if say(io, &json!({ "started": {} })).await.is_err() {
+                return Ok(None);
+            }
+            let Some(end) = there.talk.ended(id, false).await? else { return Ok(None) };
+            let looks = async {
+                let turn = there.door.output.lock().await;
+                let room = self.outputs.acquire().await.ok()?;
+                Some((turn, room, there.talk.look(id).await.ok()?))
+            };
+            // Without an answer it is lost, and whoever reads the end sees that.
+            let Ok(Some((_turn, _room, seen))) = timeout(ANSWERS_WITHIN, looks).await else {
+                return Ok(Some(words::End { cut: true, ..end }));
+            };
+            let gives = async {
+                send_written(io, 0, &seen.stdout).await?;
+                send_written(io, 1, &seen.stderr).await
+            };
+            let given = timeout(ANSWERS_WITHIN, gives).await.is_ok_and(|given| given.is_ok());
+            Ok(given.then_some(if let State::Ended(end) = seen.state { end } else { end }))
+        };
+        tokio::select! {
+            told = tells => told,
+            () = other_side.leaves() => Ok(None),
         }
     }
 
@@ -466,6 +514,11 @@ impl Commands {
     }
 }
 
+/// Ends a command that nobody is in front of and nobody waits for any more: politely, and with force 5 s later.
+async fn end(id: &str, there: &There) {
+    let _ = there.talk.ended(id, true).await;
+}
+
 /// Lets a command and the client in front of it talk, until all is said. `None`: the client has left.
 async fn converse(line: &mut Line, mut command: Stream, terminal: Option<Window>) -> Result<Option<words::End>, Gone> {
     let Line { io, other_side, .. } = line;
@@ -488,9 +541,7 @@ async fn converse(line: &mut Line, mut command: Stream, terminal: Option<Window>
                 Ok(Said::Ended(end)) => return Ok(Some(end)),
                 Err(Gone) => return Err(Gone),
             };
-            let mut piece = vec![0; HEAD];
-            piece.extend_from_slice(&bytes);
-            if send_output(&mut to, which, piece).await.is_err() {
+            if send_written(&mut to, which, &bytes).await.is_err() {
                 return Ok(None);
             }
         }
@@ -534,15 +585,16 @@ fn size(window: Window) -> Size {
 
 /// The last word to a client.
 fn last(Outcome { over, files_truncated, file, .. }: &Outcome<'_>) -> Value {
-    let (how, disk_full) = match over {
-        Over::Ended { end, disk_full } => (Some(end.how), *disk_full),
-        Over::Done => (None, false),
+    let (how, cut, disk_full) = match over {
+        Over::Ended { end, disk_full } => (Some(end.how), end.cut, *disk_full),
+        Over::Done => (None, false, false),
         // Of these there is no client.
-        Over::Started | Over::Seen { .. } => (Some(How::Failed(Word::UnknownEnd)), false),
+        Over::Started | Over::Seen { .. } => (Some(How::Failed(Word::UnknownEnd)), false, false),
     };
     let mut ended = json!({
         "exit_code": how.and_then(How::exit_code),
         "problem": how.and_then(How::problem),
+        "truncated": cut,
         "disk_full": disk_full,
         "files_truncated": files_truncated,
     });

@@ -14,12 +14,22 @@ const LISTENS: &str = "trap 'exit 5' HUP; echo begun; for i in $(seq 1200); do s
 
 /// The last word to the client of a command that has ended by itself.
 pub fn ended(exit_code: u32) -> Option<Value> {
-    Some(json!({ "exit_code": exit_code, "problem": null, "disk_full": false, "files_truncated": false }))
+    last_word(json!(exit_code), Value::Null)
 }
 
 /// To that of one that has not.
 pub fn problem(word: &str) -> Option<Value> {
-    Some(json!({ "exit_code": null, "problem": word, "disk_full": false, "files_truncated": false }))
+    last_word(Value::Null, json!(word))
+}
+
+fn last_word(exit_code: Value, problem: Value) -> Option<Value> {
+    let nothing_is_missing = json!({ "truncated": false, "disk_full": false, "files_truncated": false });
+    Some(with(nothing_is_missing, json!({ "exit_code": exit_code, "problem": problem })))
+}
+
+/// To one that did not get all that the command has written.
+fn cut(end: Option<Value>) -> Option<Value> {
+    end.map(|end| with(end, json!({ "truncated": true })))
 }
 
 impl World {
@@ -331,6 +341,50 @@ async fn a_client_that_reads_slowly_gets_all_of_a_sandbox() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_takes_files_says_at_its_end_what_it_has_written_last() {
+    const INPUT: &str = "what-one-command-reads";
+    let mut world = World::with_running(1).await;
+    let takes = |n: u8, script: &str, more: Value| streamed(n, script, with(json!({ "takes_files": true }), more));
+    let input = json!({ "stdin": BASE64.encode(INPUT.as_bytes()) });
+    let order = takes(1, &world.script(1, "cat; seq 1 20000; echo of it >&2; exit 4"), input);
+    let mut client = world.client(&order).await;
+    client.says(json!({ "go": true })).await;
+    world.has("1").await;
+    let comes = tokio::time::timeout(Duration::from_millis(500), client.sees("begun")).await;
+    assert!(comes.is_err(), "it has not ended yet");
+    assert_eq!(client.told, [json!({ "started": {} })]);
+    world.make("go");
+    assert_eq!(client.end().await, cut(ended(4)));
+    let all = format!("begun\n{INPUT}{}", (1..=20_000).map(|n| format!("{n}\n")).collect::<String>());
+    assert!(client.stdout == all.as_bytes()[all.len() - 64 * 1024..], "{} bytes", client.stdout.len());
+    assert_eq!(client.stderr, b"of it\n");
+    assert_eq!(answer(&world.end(1).await), json!({ "exit_code": 4 }));
+    world.keeps(&[INPUT]);
+
+    // Nobody wants to hear of it any more when its client has gone, or the agent that was in front of it.
+    let listens = |n: u8| {
+        let began = world.file(&n.to_string());
+        let waits = "for i in $(seq 1200); do sleep 0.05; done 2> /dev/null";
+        takes(n, &format!("trap 'exit 6' TERM; echo ran >> {}; {waits}", began.display()), json!({}))
+    };
+    let (second, third) = (listens(2), listens(3));
+    for (n, order) in [(2, &second), (3, &third)] {
+        let mut client = world.client(order).await;
+        client.says(json!({ "go": true })).await;
+        world.has(&n.to_string()).await;
+        if n == 3 {
+            world.stop().await;
+            assert_eq!(client.end().await, None);
+            world.ask(&[listed_again(order)]);
+            world.start();
+        }
+        drop(client);
+        assert_eq!((n, answer(&world.end(n).await)), (n, json!({ "exit_code": 6 })));
+        assert_eq!(ok(fs::read_to_string(world.file(&n.to_string())), "what it wrote"), "ran\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_in_a_sandbox_ends_with_its_client_and_never_begins_without_it() {
     let world = World::with_running(1).await;
     let mut client = world.client(&streamed(1, LISTENS, json!({}))).await;
@@ -496,7 +550,7 @@ async fn a_command_says_how_its_sandbox_has_ended() {
     let mut client = world.client(&streamed(4, LISTENS, json!({ "instance_id": id(4) }))).await;
     client.sees("begun\n").await;
     world.list(vec![stopped(world.entry(4, 2, json!({}))), world.entry(5, 1, json!({}))]);
-    assert_eq!(client.end().await, problem("container_ended"));
+    assert_eq!(client.end().await, cut(problem("container_ended")));
     assert_eq!(world.word(4).await, "container_ended");
 
     // While no agent is there nobody can say what was before: that it ended, or that its sandbox did.
