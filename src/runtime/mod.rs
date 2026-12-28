@@ -128,6 +128,11 @@ pub struct TaskState {
     pub exited_at: Option<OffsetDateTime>,
 }
 
+impl TaskState {
+    /// Nobody has said how it is.
+    pub const UNKNOWN: Self = Self { pid: 0, status: TaskStatus::Unknown, exited_at: None };
+}
+
 /// A container the driver found (and owns).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObservedWorkload {
@@ -403,7 +408,9 @@ pub trait RuntimeDriver: Send + Sync + 'static {
     fn sandbox_available(&self, sandbox: Sandbox) -> bool;
 
     /// Every container this agent owns, with its task state (adoption after
-    /// an agent restart starts here).
+    /// an agent restart starts here). It does not say it of a sandbox ([`TaskState::UNKNOWN`]):
+    /// what somebody runs there can keep it from an answer, for which everybody would wait.
+    /// [`RuntimeDriver::inspect`] says it.
     fn list(&self) -> impl Future<Output = Result<Vec<ObservedWorkload>, RuntimeError>> + Send;
 
     /// Whether the image is present and unpacked.

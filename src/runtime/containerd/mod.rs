@@ -819,6 +819,18 @@ impl Containerd {
         }
     }
 
+    /// The same for one in a list.
+    async fn listed_task(&self, listed: &ObservedWorkload) -> Result<Option<TaskState>, RuntimeError> {
+        if listed.kind == WorkloadKind::Sandbox {
+            return Ok(Some(TaskState::UNKNOWN));
+        }
+        match self.task(&listed.container_id).await {
+            // containerd answers, and only what it has to ask about this one does not.
+            Err(RuntimeError::Unavailable(why)) if why != TIMED_OUT => Ok(Some(TaskState::UNKNOWN)),
+            told => told,
+        }
+    }
+
     /// As the shim tells it, with the exit code of a sandbox that it has come too late for.
     async fn state_of(&self, container_id: &str, process: &api::containerd::v1::types::Process) -> TaskState {
         let mut state = task_state(process);
@@ -1248,18 +1260,11 @@ impl RuntimeDriver for Containerd {
             Ok((ours, found))
         };
         let (mut listed, found) = with_timeout(CALL_TIMEOUT, listed).await?;
-        let processes =
-            with_timeout(CALL_TIMEOUT, self.tasks().list(tasks::ListTasksRequest { filter: String::new() }))
-                .await?
-                .into_inner()
-                .tasks;
-        let states = processes.iter().map(|p| async move { (p.id.clone(), self.state_of(&p.id, p).await) });
-        let mut by_id: HashMap<String, TaskState> = futures_util::future::join_all(states).await.into_iter().collect();
-        if let Some(direct) = &self.direct {
-            by_id.extend(direct.list().await?);
-        }
-        for w in &mut listed {
-            w.task = by_id.get(w.container_id.as_str()).cloned();
+        // All at once, and each by itself: for a list of tasks containerd asks one shim after the other, with two seconds
+        // for each, and a few that do not answer would hold up everything that goes on here.
+        let tasks = futures_util::future::join_all(listed.iter().map(|w| self.listed_task(w))).await;
+        for (w, task) in listed.iter_mut().zip(tasks) {
+            w.task = task?;
         }
         if first {
             self.place(found).await;
@@ -2127,9 +2132,14 @@ mod tests {
         ended: Option<Option<u32>>,
         /// They have a task that was never started, and whose end nobody notes.
         created: bool,
+        /// How the tasks of these containers are. Whoever asks for an unknown one waits, as for a shim that does not answer.
+        states: HashMap<String, ProcStatus>,
         /// The tasks that were deleted.
         deleted: Mutex<Vec<String>>,
     }
+
+    /// containerd waits two seconds for a shim.
+    const SILENCE: Duration = Duration::from_millis(200);
 
     fn in_a_stack(joins: bool) -> Container {
         let stack = container::Stack { id: "one".to_owned(), names: vec![], joins };
@@ -2232,6 +2242,15 @@ mod tests {
                     let mut process = self.ended.map(|_| just_ended(id.clone(), -62_135_596_800));
                     if self.created {
                         let status = ProcStatus::Created.into();
+                        process = Some(api::containerd::v1::types::Process {
+                            id: id.clone(),
+                            pid: 42,
+                            status,
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(status) = self.states.get(&id) {
+                        let status = (*status).into();
                         process =
                             Some(api::containerd::v1::types::Process { id, pid: 42, status, ..Default::default() });
                     }
@@ -2241,11 +2260,6 @@ mod tests {
                     let id = tasks::DeleteTaskRequest::decode(asked).unwrap().container_id;
                     self.deleted.lock().unwrap().push(id);
                     vec![vec![]]
-                }
-                "/containerd.services.tasks.v1.Tasks/List" => {
-                    let ended = self.containers.iter().filter(|_| self.ended.is_some());
-                    let tasks = ended.map(|c| just_ended(c.id.clone(), 1_798_000_000)).collect();
-                    vec![tasks::ListTasksResponse { tasks }.encode_to_vec()]
                 }
                 "/containerd.services.tasks.v1.Tasks/Wait" => {
                     let exited_at = Some(prost_types::Timestamp { seconds: 1_798_000_000, nanos: 0 });
@@ -2270,6 +2284,12 @@ mod tests {
                             let asked = request.into_body().collect().await?.to_bytes();
                             if call.ends_with("Tasks/Wait") && (fake.created || fake.ended == Some(None)) {
                                 std::future::pending::<()>().await;
+                            }
+                            if call.ends_with("Tasks/Get") {
+                                let id = tasks::GetRequest::decode(&asked[5..]).unwrap().container_id;
+                                if fake.states.get(&id) == Some(&ProcStatus::Unknown) {
+                                    tokio::time::sleep(SILENCE).await;
+                                }
                             }
                             let messages = fake.answer(&call, &asked[5..]).into_iter().map(|message| {
                                 let mut frame = vec![0];
@@ -2332,6 +2352,47 @@ mod tests {
         let containerd = Arc::new(Fake { containers: all, ..Default::default() }).serve(dir.path());
         let listed: Vec<WorkloadKey> = containerd.list().await.unwrap().into_iter().map(|w| w.key).collect();
         assert_eq!(listed, keys);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn nobody_waits_for_all_that_say_nothing_and_no_sandbox_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut containers, mut states) = (Vec::new(), HashMap::new());
+        for n in 10..60 {
+            let key = WorkloadKey::new(format!("0193aaaa-bbbb-7ccc-8ddd-eeeeeeeeee{n}"), 1);
+            let (kind, id, status) = match n {
+                10 => (WorkloadKind::App, key.container_id(), ProcStatus::Running),
+                11..40 => (WorkloadKind::App, key.container_id(), ProcStatus::Unknown),
+                _ => {
+                    let id = crate::sandbox::container_id(&key.instance_id);
+                    (WorkloadKind::Sandbox, id, ProcStatus::Running)
+                }
+            };
+            states.insert(id.clone(), status);
+            let labels = [
+                (LABEL_MANAGED, "true"),
+                (LABEL_INSTANCE, key.instance_id.as_str()),
+                (LABEL_GENERATION, "1"),
+                (LABEL_KIND, kind.as_str()),
+            ];
+            let labels = labels.map(|(name, value)| (name.to_owned(), value.to_owned()));
+            containers.push(containers::Container { id, labels: HashMap::from(labels), ..Default::default() });
+        }
+        let containerd = Arc::new(Fake { containers, states, ..Default::default() }).serve(dir.path());
+        let began = std::time::Instant::now();
+        let listed = containerd.list().await.unwrap();
+        assert!(began.elapsed() < SILENCE * 10, "{:?}", began.elapsed());
+        let of = |kind: WorkloadKind, runs: Option<bool>| {
+            listed.iter().filter(|w| w.kind == kind && w.runs() == runs && w.may_run()).count()
+        };
+        assert_eq!((of(WorkloadKind::App, Some(true)), of(WorkloadKind::App, None)), (1, 29));
+        assert_eq!(of(WorkloadKind::Sandbox, None), 20);
+        let one = listed.last().unwrap();
+        assert_eq!(
+            containerd.task(&one.container_id).await.unwrap().map(|task| task.status),
+            Some(TaskStatus::Running)
+        );
     }
 
     #[tokio::test]

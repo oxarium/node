@@ -347,7 +347,8 @@ impl Direct {
         err.contains("does not exist") || err.contains("not exist")
     }
 
-    /// The task of `id`, `None` if runc has none.
+    /// The task of `id`, `None` if runc has none. A running one is watched from then on, also when an agent before this one
+    /// has started it.
     pub async fn state(&self, id: &str) -> Result<Option<TaskState>, RuntimeError> {
         let Some(record) = read_record(&self.root.join(id).join("state.json"))? else {
             self.forget(id);
@@ -356,25 +357,6 @@ impl Direct {
         let task = task_state(&record, start_time);
         self.track(id, &task);
         Ok(Some(task))
-    }
-
-    /// Every task runc knows, by container id; running ones are watched
-    /// (adoption after an agent restart).
-    pub async fn list(&self) -> Result<HashMap<String, TaskState>, RuntimeError> {
-        if !self.root.exists() {
-            return Ok(HashMap::new());
-        }
-        let mut tasks = HashMap::new();
-        for entry in fs::read_dir(&self.root).map_err(|e| other("runc state directory", e))? {
-            let entry = entry.map_err(|e| other("runc state directory", e))?;
-            let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
-            // A container being created or deleted right now may have no record.
-            let Some(record) = read_record(&entry.path().join("state.json"))? else { continue };
-            let task = task_state(&record, start_time);
-            self.track(&id, &task);
-            tasks.insert(id, task);
-        }
-        Ok(tasks)
     }
 
     fn track(&self, id: &str, task: &TaskState) {
