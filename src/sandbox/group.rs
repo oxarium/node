@@ -5,11 +5,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::spec::Weights;
-use crate::cgroup::{ROOM_FOR_FILES, ROOM_FOR_WRITERS, hand_down, memory_held, write};
+use crate::cgroup::{ROOM_FOR_FILES, ROOM_FOR_WRITERS, SANDBOXES, hand_down, memory_held, write};
 
 /// Among the cgroups of the other containers, in `all`.
 pub fn dir(all: &Path) -> PathBuf {
-    all.join("sandboxes")
+    all.join(SANDBOXES)
 }
 
 /// Makes the cgroup in `all`, that of all containers, or brings it to these numbers. Nothing may start in it before: it

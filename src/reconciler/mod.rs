@@ -834,6 +834,8 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
                     pg_by_instance.entry(w.key.instance_id.clone()).or_default().push(w);
                 }
                 WorkloadKind::App => app_by_instance.entry(w.key.instance_id.clone()).or_default().push(w),
+                // Nobody makes any yet.
+                WorkloadKind::Sandbox => {}
                 WorkloadKind::Container => by_instance.entry(w.key.instance_id.clone()).or_default().push(w),
             }
         }
