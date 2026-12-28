@@ -684,6 +684,10 @@ mod tests {
         let large = "a".repeat(600 * 1024);
         let php = [("Dockerfile", "FROM php:8.4\nWORKDIR /app"), ("index.php", "<?php"), ("large.php", &*large)];
         assert_eq!(one(many, &php), "Dockerfile, without /app, NoCode");
+        // Only the build knows where the code goes: into the folder that the file lies over.
+        let served = many.replace("php -S 0.0.0.0:80", "gunicorn shop:app");
+        let elsewhere = [("Dockerfile", "FROM our/base\nCOPY . $APP_HOME"), ("shop.py", "app = 1"), php[2]];
+        assert_eq!(one(&served, &elsewhere), "Dockerfile, without /app");
         assert_eq!(one("    build: ./web\n", &[]), "web/Dockerfile, NoDockerfile");
         assert_eq!(
             one("    build: { context: ., target: gone }\n", &[("Dockerfile", copied)]),
