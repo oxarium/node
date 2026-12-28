@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::future::pending;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
 use super::record::Record;
 use super::talk::Talk;
@@ -50,6 +50,26 @@ pub struct Door {
     news: watch::Sender<News>,
     /// What its commands have written comes out of it one after the other.
     pub output: tokio::sync::Mutex<()>,
+    /// Who does something with a file in it.
+    pub files: Places,
+}
+
+/// So many files of one sandbox go in or out at once.
+const FILES: usize = 4;
+
+pub struct Places(Semaphore);
+
+impl Default for Places {
+    fn default() -> Self {
+        Self(Semaphore::new(FILES))
+    }
+}
+
+impl Places {
+    /// Returns when there is one.
+    pub async fn wait(&self) -> Option<SemaphorePermit<'_>> {
+        self.0.acquire().await.ok()
+    }
 }
 
 /// The commands that have gone on without anybody and have ended, as the program in the sandbox says.
