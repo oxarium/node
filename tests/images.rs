@@ -305,9 +305,9 @@ async fn an_image_that_takes_too_much_is_given_up_and_leaves_nothing() {
     assert_eq!(server.load(server.disk().used - 0.01, PLENTY, &zeros).await, given_up("disk_full"));
     server.leaves(&before).await;
 
-    // One that is there before anybody has looked at it.
+    // One that is there before anybody has looked at it. It weighs a little more than a million bytes.
     let quick = server.registry.image("quick", self::files(2_000));
-    for most in [Fetched { files: 1_000, ..PLENTY }, Fetched { packed: MIB, ..PLENTY }] {
+    for most in [Fetched { files: 1_000, ..PLENTY }, Fetched { packed: 1_000_000, ..PLENTY }] {
         let began = Instant::now();
         assert_eq!(server.load(1.0, most, &quick).await, given_up("image_too_large"));
         println!("  given up after {} ms", began.elapsed().as_millis());
