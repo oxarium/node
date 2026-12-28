@@ -85,7 +85,7 @@ impl Package {
         first_number(self.version(name)?)
     }
 
-    fn script(&self, name: &str) -> Option<&str> {
+    pub fn script(&self, name: &str) -> Option<&str> {
         self.scripts.get(name).map(String::as_str)
     }
 
