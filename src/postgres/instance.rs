@@ -37,7 +37,7 @@ use tokio::time::Instant;
 use super::files::{self, Layout};
 use super::spec::{BackupMode, InitSpec, PostgresSpec};
 use super::wire::{PgConn, PgError};
-use super::{OpResult, PgDesired, PgOp, PgView, Phase, apps, changes, data_api, sql, verify, walg};
+use super::{OpResult, PgDesired, PgOp, PgView, Phase, apps, changes, data_api, messages, sql, verify, walg};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
@@ -1796,19 +1796,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// A failure is tried again with backoff. At a start it leaves the API off (both logins
     /// `NOLOGIN`): a restore may have brought back old grants. On a change while the API serves,
     /// everything stays as it was and the report keeps `on` with the error: a long migration that
-    /// holds a lock must not take a serving API down. Realtime's part comes after it, by itself: what
-    /// fails there leaves the API as it is, too.
+    /// holds a lock must not take a serving API down. Realtime's parts come after it, each by itself:
+    /// what fails there leaves the API as it is, too.
     async fn converge_data_api(&mut self, d: &PgDesired, at_start: bool, force: bool) {
         if d.spec.verifying() {
             return;
         }
         let script = d.spec.data_api.as_ref().map(data_api::on);
-        let realtime =
-            if d.spec.data_api.as_ref().is_some_and(|api| api.realtime) { changes::ON } else { changes::OFF };
+        let realtime = d.spec.data_api.as_ref().is_some_and(|api| api.realtime);
         let mut h = Sha256::new();
         h.update(b"data-api-v1\0");
         h.update(script.as_deref().unwrap_or("off").as_bytes());
-        h.update(realtime.as_bytes());
+        h.update(if script.is_some() { messages::ON.as_bytes() } else { b"" });
+        h.update(if realtime { changes::ON } else { changes::OFF }.as_bytes());
         let hash = data_encoding::HEXLOWER.encode(&h.finalize()[..16]);
         if !force && self.persisted.data_api_hash.as_deref() == Some(hash.as_str()) {
             return;
@@ -1864,15 +1864,38 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             }
         };
         let mut done = state != "failed";
-        if done && let Err(e) = m.query(realtime, SQL_TIMEOUT).await {
+        if state == "on" {
+            let failed = match m.query_one(messages::OURS, SQL_TIMEOUT).await {
+                Ok(Some(ours)) if ours == "t" => m.query(messages::ON, SQL_TIMEOUT).await.err(),
+                Ok(_) => {
+                    if realtime {
+                        error = Some(messages::TAKEN.to_owned());
+                    }
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            if let Some(e) = failed {
+                let code = e.code().map(str::to_owned);
+                let _ = m.query("ROLLBACK", SQL_TIMEOUT).await;
+                tracing::warn!(instance = %self.id, sqlstate = ?code, "data api: messages could not be set up; trying again");
+                error = Some(messages::failure_sentence(code.as_deref()));
+                done = false;
+            }
+        }
+        if state != "failed"
+            && let Err(e) = m.query(if realtime { changes::ON } else { changes::OFF }, SQL_TIMEOUT).await
+        {
             let code = e.code().map(str::to_owned);
             let _ = m.query("ROLLBACK", SQL_TIMEOUT).await;
             tracing::warn!(instance = %self.id, sqlstate = ?code, "data api: changes of tables could not be set up; trying again");
-            self.data_api_failed();
             if state == "on" {
                 error = Some(changes::failure_sentence(code.as_deref()));
             }
             done = false;
+        }
+        if state != "failed" && !done {
+            self.data_api_failed();
         }
         m.close().await;
         tracing::info!(instance = %self.id, state, "data api converged");

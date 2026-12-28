@@ -1240,6 +1240,7 @@ mod tests {
 
     /// Against a real server (see [`crate::postgres::testserver`]). Each is an attack or an accident.
     mod server {
+        mod messages;
         mod realtime;
 
         use std::path::PathBuf;
@@ -1321,6 +1322,8 @@ mod tests {
                 if r.is_err() {
                     c.query("ROLLBACK", T).await.unwrap();
                     c.query(NOLOGIN, T).await.unwrap();
+                } else if c.query_one(crate::postgres::messages::OURS, T).await.unwrap().as_deref() == Some("t") {
+                    ok(&mut c, crate::postgres::messages::ON).await;
                 }
                 r
             }
