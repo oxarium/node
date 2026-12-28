@@ -1054,6 +1054,8 @@ pub struct RejectedInstance {
     pub message: String,
     /// Its entry asks for `desired_state: stopped`: followed whatever the rest says.
     pub stopped: bool,
+    /// It is one of kind `sandbox`, and reported as such.
+    pub sandbox: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1139,6 +1141,8 @@ pub struct NodeInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesiredState {
     pub generation: u64,
+    /// It has just come from the control plane. One that was kept on disk starts no sandbox.
+    pub just_sent: bool,
     pub node: NodeInfo,
     pub instances: Vec<DesiredInstance>,
     pub postgres: Vec<DesiredPostgres>,
@@ -1214,6 +1218,7 @@ impl DesiredState {
     pub fn empty() -> Self {
         Self {
             generation: 0,
+            just_sent: false,
             node: NodeInfo::default(),
             instances: vec![],
             postgres: vec![],
@@ -1277,6 +1282,7 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
                         generation: instance.generation,
                         message: format!("invalid_spec: volume is already used by instance {}", other.id),
                         stopped: instance.desired == RunState::Stopped,
+                        sandbox: false,
                     });
                 } else {
                     postgres.push(instance);
@@ -1337,6 +1343,7 @@ pub fn parse_desired_state(body: &[u8], own_wg_public_key: Option<[u8; 32]>) -> 
 
     Ok(DesiredState {
         generation: raw.generation,
+        just_sent: false,
         node,
         instances,
         postgres,
@@ -1442,8 +1449,10 @@ fn parse_instance(value: &serde_json::Value) -> Result<Parsed, ValidationError> 
         .and_then(|v| v.as_u64())
         .ok_or_else(|| invalid(format!("instance {id}: no generation")))?;
     let stopped = value.get("desired_state").and_then(|v| v.as_str()) == Some("stopped");
-    let reject =
-        |message: String| Ok(Parsed::Rejected(RejectedInstance { id: id.clone(), generation, message, stopped }));
+    let sandbox = value.get("kind").and_then(|v| v.as_str()) == Some("sandbox");
+    let reject = |message: String| {
+        Ok(Parsed::Rejected(RejectedInstance { id: id.clone(), generation, message, stopped, sandbox }))
+    };
 
     let workload_id = match value.get("workload_id").and_then(|v| v.as_str()) {
         Some(w) => match parse_uuid(w) {
@@ -2078,7 +2087,7 @@ mod tests {
         assert_eq!((sandbox.spec.folder.as_str(), sandbox.spec.lifetime_s), ("/work", 900));
         assert!(state.instances.is_empty(), "it is no app");
         let [refused] = state.rejected.as_slice() else { panic!("{:?}", state.rejected) };
-        assert!(refused.id == bad && refused.message.starts_with("invalid_spec: "), "{refused:?}");
+        assert!(refused.id == bad && refused.sandbox && refused.message.starts_with("invalid_spec: "), "{refused:?}");
 
         // One that runs goes on with what was accepted, as any other.
         let next = documents(2, "work", json!({ "memory_bytes": 1 }));
