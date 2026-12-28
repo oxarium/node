@@ -25,15 +25,18 @@ pub enum Ask {
     /// Answered with [`Answer::Started`] or [`Answer::Ended`]. Nothing starts when whoever has asked for it is gone. So what
     /// one agent has asked for either is known when the next one has greeted, or it never runs.
     Run(Run),
-    /// What a command has written of late, then [`Answer::Running`], [`Answer::Ended`] or [`Answer::Unknown`].
-    Look {
+    /// What a command has written of late, unless somebody was in front of it, then [`Answer::Running`], [`Answer::Ended`] or
+    /// [`Answer::Unknown`].
+    Look { id: String },
+    /// Answered when it has ended, with the last two of these words. What it has written is not among that: whoever asks may
+    /// have no room for it yet.
+    Wait {
         id: String,
-        /// Answered when it has ended.
-        wait: bool,
-        /// It is to end: SIGTERM, and SIGKILL after five seconds. Answered when it has.
+        /// It is to end: SIGTERM, and SIGKILL after five seconds.
         end: bool,
     },
-    /// Each detached command that has ended and of which nobody was told, those before this word too ([`Answer::Over`]).
+    /// Each detached command that has run and ended and of which nobody was told, those before this word too
+    /// ([`Answer::Over`]).
     News,
     /// The end of this command is known now.
     Told { id: String },
@@ -142,6 +145,12 @@ pub enum How {
     TooMany,
 }
 
+impl How {
+    pub fn has_run(self) -> bool {
+        matches!(self, Self::ExitCode(_) | Self::TimedOut)
+    }
+}
+
 impl From<How> for End {
     fn from(how: How) -> Self {
         Self { how, disk_full: false, cut: false }
@@ -237,10 +246,8 @@ mod tests {
                 } }),
             ),
             (Ask::Life { left_ms: 5 }, json!({ "life": { "left_ms": 5 } })),
-            (
-                Ask::Look { id: "a".to_owned(), wait: true, end: false },
-                json!({ "look": { "id": "a", "wait": true, "end": false } }),
-            ),
+            (Ask::Look { id: "a".to_owned() }, json!({ "look": { "id": "a" } })),
+            (Ask::Wait { id: "a".to_owned(), end: true }, json!({ "wait": { "id": "a", "end": true } })),
             (Ask::News, json!("news")),
             (Ask::Told { id: "a".to_owned() }, json!({ "told": { "id": "a" } })),
         ];
