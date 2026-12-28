@@ -1,5 +1,5 @@
 //! The commands of sandboxes: `instance.exec` of an instance of the kind `sandbox`, and `sandbox.command`, which asks after
-//! one that goes on without anybody.
+//! one that goes on without anybody. And `sandbox.file`, for whoever wants something with a file ([`super::files`]).
 //!
 //! The program in a sandbox starts each command once, by the id of its order, and keeps what becomes of it until the
 //! control plane knows that. So nothing is written down here, and the agent after this one asks there. Somebody in there may
@@ -11,18 +11,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::split;
+use tokio::io::{AsyncRead, AsyncWrite, split};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::door::{Door, Doors, Ended};
+use super::files::{self, Not};
 use super::talk::wire::Gone;
-use super::talk::words::{self, Mode, Run, Size};
+use super::talk::words::{self, Mode, Run, Size, Why};
 use super::talk::{Said, State, Stream, Talk, ToCommand};
 use crate::exec::Console;
 use crate::exec::journal::{End, How, Word};
-use crate::exec::order::{Command, Input, Look, What};
+use crate::exec::order::{Command, Handle, InSandbox, Input, Look, What};
 use crate::exec::stream::{self, HEAD, hear, say, send_output};
 use crate::exec::table::{Among, Over, Table};
 use crate::protocol::client::Line;
@@ -38,12 +39,17 @@ const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
 const OUTPUTS: usize = 8;
 /// So many pieces wait here for a command that does not read them, beside those that are on their way to it.
 const WAITING: usize = 1;
+/// So many files go into all sandboxes or come out of them at once, beside those of commands. The others wait.
+const FILES: usize = 32;
+/// Each has its place for so long at most: 100 MiB with 1 Mbit/s.
+const FILE_WITHIN: Duration = Duration::from_secs(900);
 
 pub struct Commands {
     doors: Arc<Doors>,
     table: Arc<Table>,
     console: Console,
     outputs: Semaphore,
+    files: Semaphore,
 }
 
 /// A sandbox that lives.
@@ -63,11 +69,23 @@ enum NotThere {
 struct Outcome<'a> {
     over: Over,
     room: Option<SemaphorePermit<'a>>,
+    /// Some of the files that its client wanted have not come.
+    files_truncated: bool,
+    /// For want of this file it has not started.
+    file: Option<(String, Word)>,
 }
 
 impl Outcome<'_> {
     fn of(over: impl Into<Over>) -> Self {
-        Self { over: over.into(), room: None }
+        Self { over: over.into(), room: None, files_truncated: false, file: None }
+    }
+
+    /// Of a command that does not start because a file for it is not there.
+    fn without(not: Not, path: Option<String>) -> Self {
+        let why = if let Not::Possible(why) = not { Some(why) } else { None };
+        let (word, disk_full) = (How::Failed(Word::NotStarted), why == Some(Why::DiskFull));
+        let over = Over::Ended { end: End { how: word, cut: false }, disk_full };
+        Self { file: path.zip(why.map(Word::from)), ..Self::of(over) }
     }
 }
 
@@ -92,7 +110,7 @@ impl From<Ended> for Over {
 
 impl Commands {
     pub fn new(doors: Arc<Doors>, table: Arc<Table>, console: Console) -> Self {
-        Self { doors, table, console, outputs: Semaphore::new(OUTPUTS) }
+        Self { doors, table, console, outputs: Semaphore::new(OUTPUTS), files: Semaphore::new(FILES) }
     }
 
     /// Whether this instance is a sandbox.
@@ -116,13 +134,20 @@ impl Commands {
         // Every sandbox that was ever here has a door for as long as it is listed.
         let never_here = !comes && self.doors.get(instance_id).is_none();
         match (what, left) {
-            // Nothing is done with files yet.
-            (What::Handle(_), _) => return Err(Word::NotRunning),
-            (What::Look(_), _) if never_here => return Err(Word::NotRunning),
+            // Whoever had its bytes, or took them, has gone with the agent that it was handed to.
+            (What::Handle(_), None) => return Err(Word::UnknownEnd),
+            (What::Look(_) | What::Handle(_), _) if never_here => return Err(Word::NotRunning),
             (What::Run(_), _) if never_here => return Err(Word::NotStarted),
             (What::Look(look), _) => {
                 self.table.enter(&id);
                 tasks.spawn(async move { all.answer(&id, &look).await });
+            }
+            (What::Handle(handle), Some(left)) => {
+                if !self.table.admit(&id, &handle.instance_id, Among::Files) {
+                    return Err(Word::TooMany);
+                }
+                let until = Instant::now() + left.min(COMES_WITHIN);
+                tasks.spawn(async move { all.handle(&id, &handle, until).await });
             }
             (What::Run(command), Some(left)) => {
                 if !self.table.admit(&id, &command.instance_id, Among::Sandboxes) {
@@ -147,10 +172,10 @@ impl Commands {
             let mut line = None;
             let there = self.meet(id, &command, &mut line, until).await;
             let outcome = match &there {
-                Ok(there) => self.start(id, command, there, line.as_mut()).await,
+                Ok(there) => self.start(id, command, there, line.as_mut(), until).await,
                 Err(_) => Outcome::of(Word::NotStarted),
             };
-            let last = last(&outcome.over);
+            let last = last(&outcome);
             let told = async {
                 if let Some(line) = line {
                     stream::close(line, &last).await;
@@ -199,6 +224,52 @@ impl Commands {
         self.table.told_soon(id, work).await;
     }
 
+    /// Does something with a file, for the client that has its bytes or takes them.
+    async fn handle(&self, id: &str, handle: &Handle, until: Instant) {
+        let _open = self.table.holds_open(id);
+        let work = async {
+            let Some(mut line) = stream::open(&self.console, &self.table, id, until).await else {
+                return self.tell(id, Outcome::of(Word::NotStarted), None).await;
+            };
+            let over = tokio::select! {
+                over = self.handled(id, handle, &mut line.io, until) => over,
+                () = line.other_side.leaves() => Word::UnknownEnd.into(),
+            };
+            let outcome = Outcome::of(over);
+            let last = last(&outcome);
+            tokio::join!(stream::close(line, &last), self.tell(id, outcome, None));
+        };
+        self.table.told_soon(id, work).await;
+    }
+
+    async fn handled(
+        &self,
+        id: &str,
+        handle: &Handle,
+        line: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        until: Instant,
+    ) -> Over {
+        let Ok(there) = self.reach(id, &handle.instance_id, until).await else { return Word::NotRunning.into() };
+        // Whoever waits for a place in one sandbox takes none from the others.
+        let places = async { Some((there.door.files.wait().await?, self.files.acquire().await.ok()?)) };
+        let Ok(Some(_places)) = timeout_at(until, places).await else { return Word::TooMany.into() };
+        let done = tokio::select! {
+            done = files::handle(&there.talk, handle, line) => done,
+            // Nobody would hear of it before the client sends more.
+            _ = there.door.ended() => return Word::NotRunning.into(),
+            () = sleep(FILE_WITHIN) => Err(Not::Wanted),
+        };
+        match done {
+            Ok(()) => Over::Done,
+            Err(Not::Possible(why)) => {
+                let end = End { how: How::Failed(why.into()), cut: false };
+                Over::Ended { end, disk_full: why == Why::DiskFull }
+            }
+            Err(Not::Known) if there.talk.is_over() => Word::NotRunning.into(),
+            Err(Not::Known | Not::Wanted) => Word::UnknownEnd.into(),
+        }
+    }
+
     /// Waits for the client of a command with a stream, and then for the sandbox, as long as the client does.
     async fn meet(
         &self,
@@ -238,16 +309,36 @@ impl Commands {
         }
     }
 
-    /// Asks for a command and stays with it, until its end or until it goes on without anybody.
-    async fn start(&self, id: &str, command: Command, there: &There, line: Option<&mut Line>) -> Outcome<'_> {
+    /// Asks for a command and stays with it, until its end or until it goes on without anybody. `until`: when it has to have
+    /// all of its files.
+    async fn start(
+        &self,
+        id: &str,
+        command: Command,
+        there: &There,
+        mut line: Option<&mut Line>,
+        until: Instant,
+    ) -> Outcome<'_> {
         let Command { instance_id, words, env, stdin, timeout_s, terminal, in_sandbox, .. } = command;
+        let InSandbox { folder, detach, takes_files, collect, .. } = in_sandbox;
         let mode = match line {
             Some(_) => Mode::Stream { terminal: terminal.map(size) },
-            None if in_sandbox.detach => Mode::Detach,
+            None if detach => Mode::Detach,
             None => Mode::Wait,
         };
+        if let Some(line) = line.as_mut().filter(|_| takes_files) {
+            let brought = tokio::select! {
+                brought = files::bring(&there.talk, folder.clone(), &mut line.io) => brought,
+                () = sleep_until(until) => Err((Not::Wanted, None)),
+                // Nobody would hear of it before its client sends more.
+                _ = there.door.ended() => Err((Not::Known, None)),
+            };
+            if let Err((not, path)) = brought {
+                return Outcome::without(not, path);
+            }
+        }
         let timeout_ms = timeout_s.map(|seconds| u64::from(seconds) * 1000);
-        let run = Run { id: id.to_owned(), words, env, folder: in_sandbox.folder, stdin, timeout_ms, mode };
+        let run = Run { id: id.to_owned(), words, env, folder: folder.clone(), stdin, timeout_ms, mode };
         let command = match there.talk.run(run).await {
             Ok(Ok(command)) => command,
             Ok(Err(end)) => return Outcome::of(end),
@@ -263,10 +354,17 @@ impl Commands {
             return self.follow(id, there, true, Word::UnknownEnd).await;
         };
         match converse(line, command, terminal).await {
-            Ok(Some(end)) => Outcome::of(end),
+            Ok(Some(end)) if collect.is_empty() => Outcome::of(end),
+            Ok(Some(end)) => {
+                let files_truncated = tokio::select! {
+                    more = files::collect(&there.talk, folder, collect, &mut line.io) => more,
+                    () = line.other_side.leaves() => true,
+                };
+                Outcome { files_truncated, ..Outcome::of(end) }
+            }
             // Its client has left, and it hears that.
             Ok(None) => self.follow(id, there, false, Word::UnknownEnd).await,
-            Err(Gone) => Outcome::of(there.door.ended().await),
+            Err(Gone) => Outcome { files_truncated: !collect.is_empty(), ..Outcome::of(there.door.ended().await) },
         }
     }
 
@@ -282,7 +380,7 @@ impl Commands {
             return Outcome::of(end);
         }
         match self.fetch(id, id, there).await {
-            Some((State::Ended(end), room)) => Outcome { over: end.into(), room },
+            Some((State::Ended(end), room)) => Outcome { room, ..Outcome::of(end) },
             // Its output is lost then, and the control plane says so.
             _ => Outcome::of(end),
         }
@@ -314,7 +412,7 @@ impl Commands {
             State::Ended(end) => Over::Seen { how: Some(end.how.into()), cut: end.cut, disk_full: end.disk_full },
             State::Unknown => return Outcome::of(Word::NotFound),
         };
-        Outcome { over, room }
+        Outcome { room, ..Outcome::of(over) }
     }
 
     /// Brings what the command `of` has written out of its sandbox, into the folder of the order `id`, and how it stands.
@@ -348,13 +446,13 @@ impl Commands {
 
     /// Tells the control plane what has become of an order, and then the program in the sandbox that this is known.
     async fn tell(&self, id: &str, outcome: Outcome<'_>, there: Option<There>) {
-        let Outcome { over, room } = outcome;
+        let Outcome { over, room, .. } = outcome;
         match over {
             Over::Ended { end: End { how: How::ExitCode(exit_code), .. }, .. } => {
                 tracing::info!(operation = %id, exit_code, "a command has ended in a sandbox");
             }
             Over::Ended { end: End { how: How::Failed(word), .. }, .. } => {
-                tracing::info!(operation = %id, end = word.as_str(), "a command has ended in a sandbox");
+                tracing::info!(operation = %id, end = word.as_str(), "an order for a sandbox has ended");
             }
             Over::Started | Over::Done | Over::Seen { .. } => {}
         }
@@ -435,9 +533,21 @@ fn size(window: Window) -> Size {
 }
 
 /// The last word to a client.
-fn last(over: &Over) -> Value {
-    let Over::Ended { end, disk_full } = over else { return stream::last(How::Failed(Word::UnknownEnd)) };
-    let mut last = stream::last(end.how);
-    last["ended"]["disk_full"] = json!(disk_full);
-    last
+fn last(Outcome { over, files_truncated, file, .. }: &Outcome<'_>) -> Value {
+    let (how, disk_full) = match over {
+        Over::Ended { end, disk_full } => (Some(end.how), *disk_full),
+        Over::Done => (None, false),
+        // Of these there is no client.
+        Over::Started | Over::Seen { .. } => (Some(How::Failed(Word::UnknownEnd)), false),
+    };
+    let mut ended = json!({
+        "exit_code": how.and_then(How::exit_code),
+        "problem": how.and_then(How::problem),
+        "disk_full": disk_full,
+        "files_truncated": files_truncated,
+    });
+    if let Some((path, problem)) = file {
+        ended["file"] = json!({ "path": path, "problem": problem });
+    }
+    json!({ "ended": ended })
 }
