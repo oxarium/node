@@ -9,7 +9,7 @@ use std::time::Duration;
 use data_encoding::BASE64;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use super::journal::{End, How, Word};
 use super::order::Order;
@@ -25,6 +25,8 @@ const MAX_OPEN: usize = 32;
 const ROOM: usize = 2 * KEPT;
 /// An older desired state may still list one that this agent has told the end of.
 const REMEMBERED: Duration = Duration::from_secs(600);
+/// By then the control plane is told that a command runs. Nobody waits for that word as for the end.
+const TOLD: Duration = Duration::from_secs(1);
 
 /// A desired state that has just come, and the commands in it.
 pub struct Fresh {
@@ -160,6 +162,22 @@ impl Table {
         }
     }
 
+    /// Closes it when what this returns is dropped, whatever has happened until then.
+    pub fn holds_open<'a>(&'a self, id: &'a str) -> Open<'a> {
+        Open(self, id)
+    }
+
+    /// Does the `work` for a command. When that takes a while the control plane hears meanwhile that it runs.
+    pub async fn told_soon(&self, id: &str, work: impl Future<Output = ()>) {
+        tokio::pin!(work);
+        if timeout(TOLD, work.as_mut()).await.is_err() {
+            if !self.has_ended(id) {
+                self.tell();
+            }
+            work.await;
+        }
+    }
+
     /// Those whose end was told a while ago. They are not known any more.
     pub fn forget_old(&self) -> Vec<String> {
         let mut state = self.state();
@@ -227,6 +245,19 @@ impl Table {
         if more {
             self.tell();
         }
+    }
+}
+
+/// The entry of a command that somebody looks after. When the agent itself ends, the next one goes on with the command:
+/// nothing is told then.
+pub struct Open<'a>(&'a Table, &'a str);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.end(self.1, End { how: How::Failed(Word::UnknownEnd), cut: false });
+        }
+        self.0.close(self.1);
     }
 }
 
