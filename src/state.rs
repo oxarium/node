@@ -13,6 +13,7 @@
 //! | `operations.json` | 0600 | operation ids already run (at-most-once) |
 //! | `commands.json` | 0600 | ids of the commands in containers, and how far each is ([`crate::exec`]) |
 //! | `runtime.json` | 0600 | per-instance restart counters |
+//! | `sandboxes/<id>.json` | 0600 | what has become of each sandbox ([`crate::sandbox::record`]) |
 //! | `addresses.json` | 0600 | the instances' addresses, those left a moment ago too |
 //! | `status.json` | 0600 | last report, for `oxarium-node status` |
 //!
@@ -113,6 +114,9 @@ impl StateDir {
     pub fn addresses_path(&self) -> PathBuf {
         self.path("addresses.json")
     }
+    pub fn sandboxes_path(&self) -> PathBuf {
+        self.path("sandboxes")
+    }
     pub fn status_path(&self) -> PathBuf {
         self.path("status.json")
     }
@@ -155,6 +159,15 @@ impl StateDir {
     pub fn write_json<T: Serialize>(&self, path: &Path, value: &T) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
         write_atomic(path, &bytes)
+    }
+
+    /// Makes a folder in this one, unless it is there. It is on the disk when this returns.
+    pub fn make_folder(&self, path: &Path) -> io::Result<()> {
+        if path.is_dir() {
+            return Ok(());
+        }
+        fs::DirBuilder::new().recursive(true).mode(DIR_MODE).create(path)?;
+        sync_dir(&self.root)
     }
 
     /// Removes every credential and cached state ("fencing" after
