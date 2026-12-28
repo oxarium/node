@@ -10,6 +10,20 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
+/// The cgroups of all containers lie in this one, right below the root of all. It has their common limit
+/// ([`limit_all`]).
+pub const CONTAINERS: &str = "oxarium";
+
+/// The cgroup of a container, as its spec names it. Only this function and the next one say where it lies.
+pub fn path_of(id: &str) -> String {
+    format!("/{CONTAINERS}/{id}")
+}
+
+/// The same as a directory, `root` being that of the hierarchy.
+pub fn dir_of(root: &Path, id: &str) -> PathBuf {
+    root.join(CONTAINERS).join(id)
+}
+
 /// The CPU limit of a starting task, lifted until `grace` after it is ready
 /// ([`StartBoost::settle`]) and for `max` at most. Works on the cgroup v2
 /// file directly: the container keeps the limit of its specification, which

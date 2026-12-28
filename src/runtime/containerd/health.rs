@@ -84,7 +84,7 @@ impl Runsc {
             program,
             root: sentry::sandboxes(namespace),
             dir: run_dir.join("health"),
-            cgroup: cgroup_root.join("oxarium").join("health"),
+            cgroup: crate::cgroup::dir_of(cgroup_root, "health"),
             known: Mutex::default(),
             turns: Named::default(),
         };

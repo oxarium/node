@@ -544,15 +544,14 @@ impl Containerd {
         Ok((container.and_then(|c| c.runtime).map(|r| r.name), kind, direct_spec, rules))
     }
 
-    /// The cgroup of a container's task, if it has one of its own below the
-    /// agent's: `<cgroup root>/oxarium/<id>`, as `create` names it. Never a
-    /// path outside it: the id is one path component, and the directory is
-    /// no link to elsewhere.
+    /// The cgroup of a container's task, if it has one of its own where
+    /// `create` puts it ([`crate::cgroup::dir_of`]). Never a path elsewhere:
+    /// the id is one path component, and the directory is no link.
     fn own_cgroup(&self, container_id: &str) -> Option<PathBuf> {
         if container_id.is_empty() || container_id.contains('/') || container_id.starts_with('.') {
             return None;
         }
-        let dir = self.config.cgroup_root.join("oxarium").join(container_id);
+        let dir = crate::cgroup::dir_of(&self.config.cgroup_root, container_id);
         std::fs::symlink_metadata(&dir).ok().filter(std::fs::Metadata::is_dir).map(|_| dir)
     }
 
@@ -930,7 +929,7 @@ impl Containerd {
     async fn remove_task(&self, container_id: &str, told: bool) -> Result<(), RuntimeError> {
         let removed = self.drop_task(container_id, told).await;
         // Its cgroup went with it: the workloads' guarantee is the sum of those left.
-        crate::cgroup::protect_children(&self.config.cgroup_root.join("oxarium"));
+        crate::cgroup::protect_children(&self.config.cgroup_root.join(crate::cgroup::CONTAINERS));
         removed
     }
 
@@ -1284,8 +1283,7 @@ impl RuntimeDriver for Containerd {
         self.create_lease(&lease).await?;
         let result = async {
             let user = self.user_and_volumes(req, &process, &chain_id, &lease, &id).await?;
-            let cgroups_path = format!("/oxarium/{id}");
-            let mut spec = spec::build(req, &process, &user, &cgroups_path)?;
+            let mut spec = spec::build(req, &process, &user, &crate::cgroup::path_of(&id))?;
 
             match with_timeout(
                 CALL_TIMEOUT,
@@ -1426,7 +1424,7 @@ impl RuntimeDriver for Containerd {
                 tmp.renew(container_id).map_err(|e| RuntimeError::Other(format!("the folder of its /tmp: {e}")))?;
             }
             // runsc would take it for its own if it made it, and could not remove it while others are in it.
-            let _ = std::fs::create_dir_all(self.config.cgroup_root.join("oxarium"));
+            let _ = std::fs::create_dir_all(self.config.cgroup_root.join(crate::cgroup::CONTAINERS));
         }
         // Plain paths of existing regular files: both shims append to each
         // one separately. The runc shim's `file://` scheme would send both
@@ -1723,7 +1721,7 @@ impl RuntimeDriver for Containerd {
         let Some(runner) = &self.helpers else {
             return Err(RuntimeError::Invalid("unsupported_operation: there is no runc".to_owned()));
         };
-        let spec = spec::helper(helper, &self.config.program, &format!("/oxarium/{}", helper.id));
+        let spec = spec::helper(helper, &self.config.program, &crate::cgroup::path_of(&helper.id));
         let streams = Streams { stdin: Some(&helper.input), stdout: &helper.output, stderr: &helper.errors };
         runner.start(&helper.id, spec.to_string().as_bytes(), None, streams).await.map(|_| ())
     }
@@ -1741,7 +1739,7 @@ impl RuntimeDriver for Containerd {
     }
 
     fn cgroup_dir(&self, container_id: &str) -> Option<PathBuf> {
-        Some(self.config.cgroup_root.join("oxarium").join(container_id))
+        Some(crate::cgroup::dir_of(&self.config.cgroup_root, container_id))
     }
 
     fn watch_exits(&self) -> Option<mpsc::Receiver<()>> {
@@ -1917,7 +1915,7 @@ fn hold_oom_rules(container_id: String, dir: PathBuf, rules: OomRules) {
         }
     }
     let Some(score) = rules.score_adj else { return };
-    let own = format!("/oxarium/{container_id}");
+    let own = crate::cgroup::path_of(&container_id);
     tokio::spawn(async move {
         let mut seen = HashSet::new();
         let mut set = 0usize;

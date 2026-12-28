@@ -283,7 +283,7 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         )));
     }
     // An agent that ended while an app stood still for its backup has left it so.
-    let_go_on(&Path::new(CGROUP_ROOT).join("oxarium"));
+    let_go_on(&Path::new(CGROUP_ROOT).join(crate::cgroup::CONTAINERS));
     prepare_dirs(&config)?;
     let wg_text = state.read_limited(&state.wireguard_key_path(), 4096).map_err(state_err("WireGuard key"))?;
     let wg = WireguardKey::from_base64(String::from_utf8_lossy(&wg_text).trim())
