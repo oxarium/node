@@ -2,9 +2,9 @@
 //! a node agent as an instance of kind `build` (`fleet-protocol.md`, "Build
 //! instances"). It reads `/run/oxarium/build/spec.json`, fetches the
 //! source into `/workspace`, plans every service (spec, `oxarium.toml`,
-//! detection), builds and pushes each with BuildKit, keeps
-//! `status.json` current, uploads the artefact archive and exits 0 when
-//! every service succeeded.
+//! detection, or a compose file), builds and pushes each with BuildKit,
+//! keeps `status.json` current, uploads the artefact archive and exits 0
+//! when every service succeeded.
 //!
 //! The source is untrusted: nothing from it or from the spec is run through
 //! a shell by this program, its paths are resolved inside the checkout, and
@@ -22,6 +22,7 @@ mod artifact;
 mod buildkit;
 mod choice;
 mod command;
+mod compose;
 mod config;
 mod detect;
 mod developing;
@@ -52,6 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use choice::Choice;
 use redact::Redactor;
 use serde::{Deserialize, Serialize};
 use spec::{Source, Spec};
@@ -197,6 +199,7 @@ fn main() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     std::process::exit(match arguments.as_slice() {
         [word, directory] if word == "plan" => show(&places, Path::new(directory)),
+        [word, directory, file] if word == "plan" => show_compose(Path::new(directory), &file.to_string_lossy()),
         [word] if word == "why" => why(),
         [word] if word == "port" => port(),
         [word] if word == SOURCE_IS_THERE => run(&places, true),
@@ -234,24 +237,43 @@ fn port() -> i32 {
 fn show(places: &Places, directory: &Path) -> i32 {
     let plans = || -> Result<Vec<plan::ServicePlan>, String> {
         let checkout = paths::Checkout::open(directory)?;
-        let file = checkout.read(checkout.root(), config::FILE, config::MAX_BYTES)?;
-        let file = file.map(String::from_utf8).transpose().map_err(|_| format!("{} is not UTF-8", config::FILE))?;
-        let config = file.as_deref().map(config::parse).transpose()?;
-        // Nothing is fetched or pushed: these stand where a build has its own.
-        let spec = spec::parse(
-            br#"{ "deployment_id": "plan", "timeout_s": 60, "static_base": "registry.invalid/static:1",
-                "source": null, "addresses": { "*": "https://app.example.com" },
-                "push": { "registry": "registry.invalid", "repository_prefix": "registry.invalid/plan",
-                          "username": "plan", "token": "plan" } }"#,
-        )?;
-        plan::plan(&spec, config.as_ref(), &checkout, &places.templates).map_err(|fail| {
+        let (found, _) = from_code(&nothing_to_push()?, &checkout, &places.templates);
+        found.map_err(|fail| {
             if let Some(choice) = &fail.choice {
                 println!("{}", serde_json::json!({ "choice": choice }));
             }
             fail.detail
         })
     };
-    match plans() {
+    shown(plans())
+}
+
+/// `oxarium-build plan <directory> <file>`: the same out of a compose file, and what is made of the services in it.
+fn show_compose(directory: &Path, file: &str) -> i32 {
+    let plans = || -> Result<Vec<plan::ServicePlan>, String> {
+        let (checkout, spec) = (paths::Checkout::open(directory)?, nothing_to_push()?);
+        let mut app = compose::App::read(&spec, &checkout, file)?;
+        let texts = std::env::temp_dir().join(format!("oxarium-build-{}", std::process::id()));
+        let plans = app.plans(&spec, &checkout, &texts);
+        let _ = std::fs::remove_dir_all(&texts);
+        println!("{}", app.to_json());
+        plans.map_err(|fail| fail.detail)
+    };
+    shown(plans())
+}
+
+/// A spec where nothing is fetched or pushed: its values stand where a build has its own.
+fn nothing_to_push() -> Result<Spec, String> {
+    spec::parse(
+        br#"{ "deployment_id": "plan", "timeout_s": 60, "static_base": "registry.invalid/static:1",
+            "source": null, "addresses": { "*": "https://app.example.com" },
+            "push": { "registry": "registry.invalid", "repository_prefix": "registry.invalid/plan",
+                      "username": "plan", "token": "plan" } }"#,
+    )
+}
+
+fn shown(plans: Result<Vec<plan::ServicePlan>, String>) -> i32 {
+    match plans {
         Ok(plans) => {
             for plan in &plans {
                 println!("{}", plan.to_json());
@@ -262,6 +284,48 @@ fn show(places: &Places, directory: &Path) -> i32 {
             eprintln!("oxarium-build: {detail}");
             1
         }
+    }
+}
+
+/// What is built out of a repository whose code says it, or its `oxarium.toml`, and what of it the control plane gets.
+fn from_code(
+    spec: &Spec,
+    checkout: &paths::Checkout,
+    templates: &Path,
+) -> (Result<Vec<plan::ServicePlan>, Fail>, Option<artifact::SourceFiles>) {
+    let read = || -> Result<_, String> {
+        let text = checkout.read(checkout.root(), config::FILE, config::MAX_BYTES);
+        let text = text.map_err(|e| format!("{}: {e}", config::FILE))?.map(String::from_utf8).transpose();
+        let text = text.map_err(|_| format!("{} is not UTF-8", config::FILE))?;
+        let config = text.as_deref().map(config::parse).transpose()?;
+        Ok((text, config))
+    };
+    let invalid = |detail: String| Fail::new(Failure::ConfigInvalid, detail);
+    let (text, config) = match read() {
+        Ok(read) => read,
+        Err(detail) => return (Err(invalid(detail)), None),
+    };
+    // Nobody has said yet what runs here.
+    let is_open = spec.services.is_empty() && config.as_ref().is_none_or(|config| config.services.is_empty());
+    if is_open && let Some(app) = compose::App::made_for_oxarium(spec, checkout) {
+        let detail = format!("{} says what runs here", app.file());
+        let choice = Choice { service: "web".to_owned(), apps: Vec::new(), compose: Some(app.offer(true).into()) };
+        let fail = Fail { choice: Some(choice), ..Fail::new(Failure::DetectionFailed, detail) };
+        return (Err(fail), Some(app.archive()));
+    }
+    match plan::plan(spec, config.as_ref(), checkout, templates) {
+        Ok(plans) => match artifact::collect(checkout, text.as_deref(), config.as_ref()) {
+            Ok(files) => (Ok(plans), Some(files)),
+            Err(detail) => (Err(invalid(detail)), None),
+        },
+        Err(why) if is_open && matches!(why.failure, Failure::DetectionFailed | Failure::StartCommandRequired) => {
+            let apps = why.choice.as_ref().map_or(0, |choice| choice.apps.len());
+            let Some(app) = compose::App::in_place_of(spec, checkout, apps) else { return (Err(why), None) };
+            let choice = why.choice.unwrap_or(Choice { service: "web".to_owned(), apps: Vec::new(), compose: None });
+            let choice = Choice { compose: Some(app.offer(false).into()), ..choice };
+            (Err(Fail { choice: Some(choice), ..why }), Some(app.archive()))
+        }
+        Err(why) => (Err(why), None),
     }
 }
 
@@ -387,15 +451,14 @@ impl Build<'_> {
 
         self.reporter.update(|s| s.phase = Phase::Detecting);
         let checkout = paths::Checkout::open(&self.places.source()).map_err(|e| self.internal("the source", e))?;
-        let invalid = |detail: String| Fail::new(Failure::ConfigInvalid, detail);
-        let config_text = checkout
-            .read(checkout.root(), config::FILE, config::MAX_BYTES)
-            .map_err(|e| invalid(format!("{}: {e}", config::FILE)))?
-            .map(|bytes| String::from_utf8(bytes).map_err(|_| invalid(format!("{} is not UTF-8", config::FILE))))
-            .transpose()?;
-        let config = config_text.as_deref().map(config::parse).transpose().map_err(invalid)?;
-        let plans = plan::plan(spec, config.as_ref(), &checkout, &self.places.templates)?;
-        self.files = Some(artifact::collect(&checkout, config_text.as_deref(), config.as_ref()).map_err(invalid)?);
+        let (plans, mut app) = match &spec.compose {
+            Some(compose) => self.compose(compose, &checkout).map(|(plans, app)| (plans, Some(app)))?,
+            None => {
+                let (plans, files) = from_code(spec, &checkout, &self.places.templates);
+                self.files = files;
+                (plans?, None)
+            }
+        };
         for plan in &plans {
             self.reporter.log(&format!(
                 "service {}: {}builder {}, runtime {}, start {}",
@@ -451,7 +514,13 @@ impl Build<'_> {
                 .map_err(|e| self.classify(0, false, format!("BuildKit: {e}")))?,
         );
         for plan in &plans {
-            self.service(plan, &dirs)?;
+            let configuration = self.service(plan, &dirs)?;
+            if let Some(app) = &mut app {
+                app.is_built(&plan.name, configuration.as_ref());
+            }
+        }
+        if let Some(app) = &app {
+            self.files = Some(app.archive());
         }
 
         // The final block is what the archive holds; it is written once the upload is through.
@@ -467,6 +536,25 @@ impl Build<'_> {
             }
         }
         Ok(())
+    }
+
+    /// What is built for the services of a compose file. The control plane gets what it reads the file with also when
+    /// something is wrong with it, and tells the person all of it.
+    fn compose(
+        &mut self,
+        given: &spec::Compose,
+        checkout: &paths::Checkout,
+    ) -> Result<(Vec<plan::ServicePlan>, compose::App), Fail> {
+        let invalid = |detail: String| Fail::new(Failure::ConfigInvalid, detail);
+        let file = given.file.clone().or_else(|| compose::find(checkout));
+        let file = file.ok_or_else(|| invalid("the repository has no compose file at its top".to_owned()))?;
+        let mut app = compose::App::read(self.spec, checkout, &file).map_err(invalid)?;
+        let plans = app.plans(self.spec, checkout, &self.places.state().join("compose"));
+        self.files = Some(app.archive());
+        for line in app.says() {
+            self.reporter.log(line);
+        }
+        Ok((plans?, app))
     }
 
     /// Exports the layer cache of a service after the build is reported done
@@ -685,5 +773,44 @@ impl Build<'_> {
             daemon.stop(Duration::from_secs(5));
         }
         let _ = std::fs::remove_dir_all(self.places.secrets());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_failed_build_leaves_is_there_before_anybody_reads_that_it_has_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let places = Places {
+            build_dir: tmp.path().join("build"),
+            workspace: tmp.path().join("workspace"),
+            templates: tmp.path().join("templates"),
+            http_registries: Vec::new(),
+        };
+        for dir in [places.source(), places.secrets(), places.state()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let file = "services:\n  panel:\n    build: .\n    privileged: true\n";
+        std::fs::write(places.source().join("compose.yaml"), file).unwrap();
+        let mut spec = spec::tests::document();
+        for (name, value) in [
+            ("source", serde_json::Value::Null),
+            ("services", serde_json::json!([])),
+            ("compose", serde_json::json!({ "file": "compose.yaml" })),
+            ("artifacts_url", serde_json::Value::Null),
+        ] {
+            spec[name] = value;
+        }
+        let given = Given { spec: spec.to_string(), ..Given::default() };
+        std::fs::write(places.secrets().join("given.json"), serde_json::to_vec(&given).unwrap()).unwrap();
+
+        assert_eq!(run(&places, true), Failure::ConfigInvalid.exit_code());
+        let status: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(places.build_dir.join("status.json")).unwrap()).unwrap();
+        assert_eq!(status["failure"], "config_invalid", "{status}");
+        let written = |name: &str| std::fs::metadata(places.build_dir.join(name)).unwrap().modified().unwrap();
+        assert!(written(ARTIFACTS) <= written("status.json"));
     }
 }

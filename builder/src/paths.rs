@@ -169,6 +169,35 @@ impl Checkout {
         self.list(base).into_iter().filter(|(_, is_dir)| !is_dir).map(|(name, _)| name).collect()
     }
 
+    /// All files under `base` by their paths from there, hidden ones too, but none of Git's own. A link counts where
+    /// it leads to a file of the checkout. `None`: there are more than `max`.
+    pub fn all(&self, base: &Path, max: usize) -> Option<Vec<String>> {
+        let (mut found, mut open, mut looked_into) = (Vec::new(), vec![String::new()], 0);
+        while let Some(folder) = open.pop() {
+            looked_into += 1;
+            if looked_into > MAX_ENTRIES {
+                return None;
+            }
+            let here = std::fs::read_dir(base.join(&folder)).into_iter().flatten().flatten();
+            for entry in here.filter(|_| base.starts_with(&self.root)) {
+                let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type()) else { continue };
+                let path = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+                if kind.is_dir() {
+                    if entry.file_name() != ".git" {
+                        open.push(path);
+                    }
+                } else if self.has_file(base, &path) {
+                    found.push(path);
+                }
+                if found.len() > max || open.len() > MAX_ENTRIES {
+                    return None;
+                }
+            }
+        }
+        found.sort_unstable();
+        Some(found)
+    }
+
     /// Files under `base` whose names end so, by their paths from there: at
     /// most `max`, the nearest first, three directories deep.
     pub fn files(&self, base: &Path, end: &str, max: usize) -> Vec<String> {
@@ -299,5 +328,9 @@ mod tests {
         }
         assert!(checkout.resolve(&outside, "dir").is_err());
         assert!(checkout.has_file(&web, "package.json"));
+        let all = |base: &Path, max| checkout.all(base, max);
+        assert_eq!(all(&root, 10).unwrap(), ["apps/inside", "apps/web/package.json"]);
+        assert_eq!((all(&root, 2).map(|all| all.len()), all(&root, 1)), (Some(2), None));
+        assert_eq!(all(&outside, 10).unwrap(), Vec::<String>::new());
     }
 }
