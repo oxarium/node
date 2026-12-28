@@ -7,6 +7,7 @@
 //! - a step of a build finds nothing that opens the repository or the registry: in no file, no variable and no process;
 //! - a build goes on while the agent restarts, and what it leaves behind arrives;
 //! - what a project says in `oxarium.toml` is in its images and in what the control plane gets, and no secret is;
+//! - a compose file of a repository says which images there are, and is read as somebody means it who develops with it;
 //! - a service of a project keeps its disk: what its image has there is in it at first, the versions write to it one
 //!   after the other, and nobody else stands still for its backup;
 //! - a build finds a server that has made its certificates itself, and to which no DNS leads;
@@ -487,6 +488,109 @@ async fn what_a_project_says_in_its_file_is_in_its_images_and_no_secret_is() {
     assert!(images.is_dir(), "{} has the images", images.display());
     assert_eq!(holds(&secrets, &[&images]), "");
     node.keeps_to_itself(&secrets, &secrets[..1]);
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs what containers.rs needs, Docker with the images of builds, git and sshd: CI runs it as root"]
+async fn a_compose_file_says_which_images_there_are() {
+    const ANSWER: &str = "nobody-else-knows-it-5d11";
+    let internet = Internet::start();
+    let busybox = internet.busybox();
+    let repository = Repository::new();
+    // Its author develops in `web`, with the folder over that of the image.
+    repository.write(
+        "docker-compose.yml",
+        r#"services:
+  web:
+    build: { context: ./web, target: dev }
+    volumes: ["./web:/www"]
+    ports: ["8080:8080"]
+  api:
+    build: { context: ./api, args: { SAYS: "of an argument" } }
+    environment: ["KEY=${API_KEY:?}"]
+    ports: ["9000:9000"]
+  jobs:
+    build: { context: ./api, args: { SAYS: "of an argument" } }
+    command: sleep 1000
+  cache:
+    image: redis:8-alpine
+    volumes: ["./cache.conf:/etc/cache.conf:ro"]
+"#,
+    );
+    repository.write(
+        "web/Dockerfile",
+        &format!(
+            "FROM {busybox} AS base\nWORKDIR /www\nFROM base AS dev\nCMD [\"sh\", \"-c\", \"exit 1\"]\n\
+             FROM base\nCOPY . .\nEXPOSE 8080\nCMD [\"httpd\", \"-f\", \"-p\", \"8080\"]\n"
+        ),
+    );
+    repository.write("web/index.html", "as it was built");
+    repository.write(
+        "api/Dockerfile",
+        &format!(
+            "FROM {busybox}\nARG SAYS\nRUN mkdir /www && echo \"$SAYS\" > /www/index.html\nVOLUME /kept\nEXPOSE 9000\n\
+             CMD [\"httpd\", \"-f\", \"-p\", \"9000\", \"-h\", \"/www\"]\n"
+        ),
+    );
+    repository.write("cache.conf", "maxmemory 64mb\n");
+    repository.commit("Several services");
+    repository.push("main");
+    let https = Https::on(Internet::listen(443), &repository);
+    let builder = internet.builder(&https);
+    let node = Node::with_registry().await;
+    let source = json!({ "type": "git", "clone_url": https.url("/open/app.git") });
+    let gathered = |n: u8| -> Value {
+        let archive = internet.dir.path().join("compose.tar.zst");
+        ok(std::fs::write(&archive, node.cp.artifacts(&id("dddd", n)).unwrap_or_default()), "the archive");
+        let file = answer_of(Command::new("tar").arg("-xOf").arg(&archive).arg("compose.json"));
+        ok(serde_json::from_str(&file), "compose.json")
+    };
+
+    // Nobody has said what runs here: one of its apps, or all that the file lists.
+    node.set(vec![build(1, &builder, &source, &json!({}))]);
+    let report = node.built(1).await;
+    assert_eq!(report["failure"], "detection_failed", "{report}");
+    let apps = report["choice"]["apps"].as_array().into_iter().flatten().map(|app| app["name"].clone());
+    assert_eq!(apps.collect::<Vec<_>>(), ["api", "web"]);
+    let offer = &report["choice"]["compose"];
+    assert_eq!(offer["file"], "docker-compose.yml", "{report}");
+    let listed = json!([
+        { "name": "web", "built": true, "started": true },
+        { "name": "api", "built": true, "started": true },
+        { "name": "jobs", "built": true, "started": true },
+        { "name": "cache", "image": "redis:8-alpine", "started": true }
+    ]);
+    assert_eq!(offer["services"], listed);
+    assert_eq!(gathered(1)["file"], "docker-compose.yml");
+
+    // Somebody chose the file, and has not answered what it asks.
+    let chosen = json!({ "compose": { "file": "docker-compose.yml" } });
+    node.set(vec![build(2, &builder, &source, &chosen)]);
+    let report = node.built(2).await;
+    assert_eq!(report["failure"], "config_invalid", "{report}");
+    assert_eq!(report["failure_detail"], "docker-compose.yml needs a value for API_KEY");
+
+    let mut answered = chosen;
+    answered["build_env"] = json!({ "API_KEY": ANSWER });
+    node.set(vec![build(3, &builder, &source, &answered)]);
+    let report = node.built(3).await;
+    let said = node.said(3).await;
+    assert_eq!((&report["phase"], &report["failure"]), (&json!("done"), &Value::Null));
+    let images = report["services"].as_array().into_iter().flatten().map(|made| (&made["name"], &made["port"]));
+    assert_eq!(images.collect::<Vec<_>>(), [(&json!("web"), &json!(8080)), (&json!("api"), &json!(9000))]);
+    // What the control plane reads the file with once more.
+    let all = gathered(3);
+    let builds = &all["builds"];
+    assert_eq!((&builds["web"]["stage"], &builds["web"]["left_out"]), (&json!(""), &json!(["/www"])), "{builds}");
+    assert_eq!((&builds["api"]["image"], &builds["jobs"]["image"]), (&json!("api"), &json!("api")));
+    let config = &builds["jobs"]["config"];
+    assert_eq!((&config["volumes"], &config["ports"]), (&json!(["/kept"]), &json!([9000])), "{builds}");
+    assert_eq!(all["files"]["cache.conf"]["text"], "maxmemory 64mb\n");
+    none_of(&[ANSWER.to_owned()], &format!("{all}{said}"));
+
+    assert_eq!(node.page(4, &Node::image(&report, "web"), 8080).await, "as it was built");
+    assert_eq!(node.page(5, &Node::image(&report, "api"), 9000).await.trim(), "of an argument");
     node.end().await;
 }
 
