@@ -50,4 +50,5 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# The reader of compose files is a crate of the control plane.
+allow-git = ["https://github.com/oxarium/backend"]

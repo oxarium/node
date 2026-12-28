@@ -113,11 +113,22 @@ pub struct Push {
     pub token: Secret,
 }
 
-/// The agent enforces the limits; the builder only sizes the source by the disk.
+/// A compose file of the repository, which says what runs in place of services.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Compose {
+    /// Its path from the top. `None`: the one that lies there.
+    pub file: Option<String>,
+    /// The text of an `oxarium.json`, in place of the one beside the file.
+    pub settings: Option<String>,
+}
+
+/// The agent enforces the limits. The builder sizes the source by the disk, and by the memory how much runs at once.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Resources {
     #[serde(default)]
     pub disk_bytes: u64,
+    #[serde(default)]
+    pub memory_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -127,6 +138,7 @@ pub struct Spec {
     pub source: Option<Source>,
     #[serde(default)]
     pub services: Vec<SpecService>,
+    pub compose: Option<Compose>,
     /// The variables of the project that its builds see.
     #[serde(default)]
     pub build_env: BTreeMap<String, Secret>,
@@ -325,6 +337,14 @@ fn check(spec: &Spec) -> Result<(), String> {
     if spec.services.len() > MAX_SERVICES {
         return Err(format!("spec: more than {MAX_SERVICES} services"));
     }
+    if let Some(compose) = &spec.compose {
+        if !spec.services.is_empty() {
+            return Err("spec: a compose file says itself which services there are".into());
+        }
+        if compose.file.as_ref().is_some_and(|file| !paths::is_contained(file)) {
+            return Err("spec: compose.file must be a relative path inside the repository".into());
+        }
+    }
     for (i, service) in spec.services.iter().enumerate() {
         if !paths::is_service_name(&service.name) {
             return Err(format!("spec: services[{i}].name is not a service name"));
@@ -442,7 +462,7 @@ pub mod tests {
         assert_eq!((spec.build_env_mark.as_deref(), spec.build_env_unseen.len()), (Some("0123456789abcdef"), 1));
         assert!(spec.cache);
         assert_eq!(spec.max_image_bytes, Some(1073741824));
-        assert_eq!(spec.resources.disk_bytes, 2147483648);
+        assert_eq!((spec.resources.disk_bytes, spec.resources.memory_bytes), (2147483648, 402653184));
         assert_eq!(spec.timeout_s, 900);
         let mut secrets = spec.secrets();
         secrets.sort();
