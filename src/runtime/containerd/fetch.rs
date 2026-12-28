@@ -15,8 +15,8 @@ use tonic::Code;
 
 use super::api::containerd::services::transfer::v1 as transfer;
 use super::api::containerd::types::transfer::{ImageStore, OciRegistry, UnpackConfiguration};
-use super::{CALL_TIMEOUT, Containerd, TIMED_OUT, content, leases, request, snapshots, status, with_timeout};
-use crate::runtime::{Fetched, LABEL_MANAGED, PullAuth, RuntimeError};
+use super::{CALL_TIMEOUT, Containerd, TIMED_OUT, content, images, leases, request, snapshots, status, with_timeout};
+use crate::runtime::{Fetched, IMAGE_TOO_LARGE, LABEL_MANAGED, PullAuth, RuntimeError};
 use crate::validate::ImageRef;
 
 const PULL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -73,10 +73,21 @@ impl Containerd {
         image: &ImageRef,
         auth: Option<&PullAuth>,
         container_id: &str,
+        most: Fetched,
     ) -> Result<(), RuntimeError> {
         let lease = lease_of(container_id);
         self.create_lease(&lease).await?;
         self.transfer_image(image, auth, Some(&lease)).await?;
+        // It may have come before anybody has counted it.
+        let has = self.count_fetched(container_id).await?;
+        if has.exceeds(&most) {
+            tracing::warn!(container = container_id, ?has, ?most, "an image is too large");
+            let unwanted = images::DeleteImageRequest { name: image.as_str().to_owned(), sync: false, target: None };
+            if let Err(e) = with_timeout(CALL_TIMEOUT, self.images().delete(unwanted)).await {
+                tracing::warn!(container = container_id, error = %e, "it stays until the next images are removed");
+            }
+            return Err(RuntimeError::Invalid(IMAGE_TOO_LARGE.to_owned()));
+        }
         // From here on it all belongs to the image.
         self.delete_lease(&lease).await;
         Ok(())
