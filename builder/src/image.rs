@@ -153,6 +153,8 @@ type Variables = BTreeMap<String, String>;
 struct Stage {
     /// In small letters. Empty: it has none.
     name: String,
+    /// The image from elsewhere that it is made of, in small letters. Empty: only the build knows it.
+    on: String,
     /// The stage that it begins with. `None`: an image from elsewhere.
     begins_with: Option<usize>,
     copies_from: BTreeSet<usize>,
@@ -250,6 +252,11 @@ impl Dockerfile {
         is_for_developing(self.name(stage))
     }
 
+    /// The image from elsewhere that it is made of, in small letters. Empty: only the build knows it.
+    pub fn on(&self, stage: usize) -> &str {
+        self.stages.get(stage).map(|stage| stage.on.as_str()).unwrap_or_default()
+    }
+
     /// Where its commands start, as far as that is known.
     pub fn folder(&self, stage: usize) -> Option<&str> {
         self.stages.get(stage)?.folder.as_deref()
@@ -337,6 +344,7 @@ impl Stage {
         let is_bare = below || BARE.contains(&last);
         let own = FOLDERS.iter().find(|(name, _)| *name == last).map(|(_, folder)| *folder);
         Self {
+            on: image.to_ascii_lowercase(),
             folder: own.or(is_bare.then_some("/")).map(str::to_owned),
             ports: server.map(|(_, _, port)| *port).into_iter().collect(),
             by_itself: server.is_some() || tag.contains("fpm") || !(is_bare || image.is_empty()),
