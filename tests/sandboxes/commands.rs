@@ -12,9 +12,19 @@ use crate::common::Client;
 /// Ends with 5 when it is told that its client has left, and after a while in any case.
 const LISTENS: &str = "trap 'exit 5' HUP; echo begun; for i in $(seq 1200); do sleep 0.05; done";
 
+/// The last word to the client of a command that has ended by itself.
+pub fn ended(exit_code: u32) -> Option<Value> {
+    Some(json!({ "exit_code": exit_code, "problem": null, "disk_full": false, "files_truncated": false }))
+}
+
+/// To that of one that has not.
+pub fn problem(word: &str) -> Option<Value> {
+    Some(json!({ "exit_code": null, "problem": word, "disk_full": false, "files_truncated": false }))
+}
+
 impl World {
     /// With sandboxes that run, from the first one on.
-    async fn with_running(sandboxes: u8) -> Self {
+    pub async fn with_running(sandboxes: u8) -> Self {
         let world = Self::new().await;
         world.list((1..=sandboxes).map(|n| world.entry(n, 1, json!({}))).collect());
         for n in 1..=sandboxes {
@@ -24,25 +34,25 @@ impl World {
     }
 
     /// The control plane lists these orders from now on.
-    fn ask(&self, orders: &[Value]) {
+    pub fn ask(&self, orders: &[Value]) {
         self.cp().set_operations(&self.node, orders.to_vec());
     }
 
     /// Asks for a command, and is its client.
-    async fn client(&self, order: &Value) -> Client {
+    pub async fn client(&self, order: &Value) -> Client {
         let stream = self.cp().expect_stream(order["id"].as_str().unwrap_or_default(), 0);
         self.ask(std::slice::from_ref(order));
         Client::joined(stream).await
     }
 
     /// The first end that the control plane was told.
-    async fn end(&self, n: u8) -> Value {
+    pub async fn end(&self, n: u8) -> Value {
         let found = || self.cp().node(&self.node)?.operation_results.get(&order_id(n)).cloned();
         eventually(&format!("the end of order {n}"), WAIT, found).await
     }
 
     /// The word for one that has failed.
-    async fn word(&self, n: u8) -> String {
+    pub async fn word(&self, n: u8) -> String {
         let end = self.end(n).await;
         assert_eq!(end["state"], "failed", "{end}");
         end["message"].as_str().unwrap_or_default().to_owned()
@@ -70,7 +80,7 @@ impl World {
         panic!("it never comes");
     }
 
-    fn file(&self, name: &str) -> PathBuf {
+    pub fn file(&self, name: &str) -> PathBuf {
         self.temp.path().join(name)
     }
 
@@ -95,12 +105,12 @@ impl World {
     }
 }
 
-fn order_id(n: u8) -> String {
+pub fn order_id(n: u8) -> String {
     format!("0193dddd-0000-7000-8000-0000000000{n:02}")
 }
 
 /// `value` with the fields of `more`, some of them in the place of its own.
-fn with(mut value: Value, more: Value) -> Value {
+pub fn with(mut value: Value, more: Value) -> Value {
     for (name, field) in more.as_object().into_iter().flatten() {
         value[name] = field.clone();
     }
@@ -108,20 +118,20 @@ fn with(mut value: Value, more: Value) -> Value {
 }
 
 /// An order as the control plane lists it at first.
-fn order(n: u8, kind: &str, params: Value) -> Value {
+pub fn order(n: u8, kind: &str, params: Value) -> Value {
     let deadline = (OffsetDateTime::now_utc() + Duration::from_secs(600)).format(&Rfc3339);
     json!({ "id": order_id(n), "kind": kind, "params": params, "deadline": ok(deadline, "a time") })
 }
 
 /// A command in sandbox 1.
-fn run(n: u8, script: &str, more: Value) -> Value {
+pub fn run(n: u8, script: &str, more: Value) -> Value {
     let params = json!({ "instance_id": id(1), "command": ["sh", "-c", script], "env": {}, "stdin": null,
                          "terminal": null, "timeout_s": 60, "stream": false });
     order(n, "instance.exec", with(params, more))
 }
 
 /// One with a client in front of it.
-fn streamed(n: u8, script: &str, more: Value) -> Value {
+pub fn streamed(n: u8, script: &str, more: Value) -> Value {
     run(n, script, with(json!({ "timeout_s": null, "stream": true }), more))
 }
 
@@ -135,7 +145,7 @@ fn look_in(sandbox: u8, n: u8, command: u8, what: &str) -> Value {
 }
 
 /// The same once the control plane has handed it out: without its secrets, and too late for a start.
-fn listed_again(order: &Value) -> Value {
+pub fn listed_again(order: &Value) -> Value {
     let mut again = order.clone();
     if again["kind"] == "instance.exec" {
         again["params"] = with(again["params"].clone(), json!({ "env": {}, "stdin": null }));
@@ -145,7 +155,7 @@ fn listed_again(order: &Value) -> Value {
 }
 
 /// What an order that has succeeded was answered with, and what a command has written as text.
-fn answer(end: &Value) -> Value {
+pub fn answer(end: &Value) -> Value {
     assert_eq!((&end["state"], &end["message"]), (&json!("succeeded"), &Value::Null), "{end}");
     let mut answer = end["result"].clone();
     for name in ["stdout", "stderr"] {
@@ -256,7 +266,6 @@ async fn a_client_and_a_command_in_a_sandbox_hear_each_other() {
     const TYPED: &str = "typed-by-somebody";
     const VALUE: &str = "a-word-for-this-command";
     let world = World::with_running(1).await;
-    let ended = |exit_code: u32| Some(json!({ "exit_code": exit_code, "problem": null, "disk_full": false }));
     let script = "read -r line; echo \"got $line\"; echo \"$WORD\" >&2; cat; exit 3";
     let mut client = world.client(&streamed(1, script, json!({ "env": { "WORD": VALUE } }))).await;
     client.types(&format!("{TYPED}\n")).await;
@@ -287,8 +296,7 @@ async fn a_client_and_a_command_in_a_sandbox_hear_each_other() {
     assert_eq!((client.end().await, client.stderr.is_empty()), (ended(6), true));
 
     let mut client = world.client(&streamed(3, "", json!({ "command": ["no-such-program"] }))).await;
-    let not_found = json!({ "exit_code": null, "problem": "not_found", "disk_full": false });
-    assert_eq!((client.end().await, client.told.len()), (Some(not_found), 1));
+    assert_eq!((client.end().await, client.told.len()), (problem("not_found"), 1));
     assert_eq!(world.word(3).await, "not_found");
 }
 
@@ -296,7 +304,6 @@ async fn a_client_and_a_command_in_a_sandbox_hear_each_other() {
 async fn a_client_that_reads_slowly_gets_all_of_a_sandbox() {
     let world = World::with_running(1).await;
     let numbers = |to: u32| (1..=to).map(|n| format!("{n}\n")).collect::<String>().into_bytes();
-    let ended = Some(json!({ "exit_code": 0, "problem": null, "disk_full": false }));
     let mut client = world.client(&streamed(1, "seq 1 3000000; echo end >&2", json!({}))).await;
     client.sees("1\n").await;
     sleep(Duration::from_secs(2)).await;
@@ -304,7 +311,7 @@ async fn a_client_that_reads_slowly_gets_all_of_a_sandbox() {
     // It holds up nobody else.
     world.ask(&[streamed(1, "", json!({})), run(2, "echo quick", json!({}))]);
     assert_eq!(answer(&world.end(2).await), done(0, "quick\n", ""));
-    assert_eq!(client.end().await, ended);
+    assert_eq!(client.end().await, ended(0));
     assert!(client.stdout == numbers(3_000_000), "{} bytes", client.stdout.len());
     assert_eq!(client.stderr, b"end\n");
 
@@ -315,7 +322,7 @@ async fn a_client_that_reads_slowly_gets_all_of_a_sandbox() {
         client.send(0, part).await;
     }
     client.says(json!({ "eof": true })).await;
-    assert_eq!(client.end().await, ended);
+    assert_eq!(client.end().await, ended(0));
     let sum = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&all));
     assert_eq!(String::from_utf8_lossy(&client.stdout), format!("{sum}  -\n"));
 }
@@ -342,7 +349,7 @@ async fn a_command_in_a_sandbox_ends_with_its_client_and_never_begins_without_it
     assert!(world.container(2).is_none());
     world.make("go");
     *lock(&world.network.refuses_sandboxes) = false;
-    assert_eq!(stays.end().await, Some(json!({ "exit_code": 0, "problem": null, "disk_full": false })));
+    assert_eq!(stays.end().await, ended(0));
     assert_eq!(String::from_utf8_lossy(&stays.stdout), "begun\ngot early\n");
     assert!(!world.file("2").exists(), "it ran for nobody");
 }
@@ -486,8 +493,7 @@ async fn a_command_says_how_its_sandbox_has_ended() {
     let mut client = world.client(&streamed(4, LISTENS, json!({ "instance_id": id(4) }))).await;
     client.sees("begun\n").await;
     world.list(vec![stopped(world.entry(4, 2, json!({}))), world.entry(5, 1, json!({}))]);
-    let ended = json!({ "exit_code": null, "problem": "container_ended", "disk_full": false });
-    assert_eq!(client.end().await, Some(ended));
+    assert_eq!(client.end().await, problem("container_ended"));
     assert_eq!(world.word(4).await, "container_ended");
 
     // While no agent is there nobody can say what was before: that it ended, or that its sandbox did.
