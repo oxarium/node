@@ -40,12 +40,13 @@ use tokio::sync::{
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::alarm::{Alarm, Alarms};
+use super::alarm::Alarms;
 use super::build::{self, ArtifactSink, BuildFailure, BuildPhase, BuildReport, BuildSpec};
 use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
-use super::crawl::{self, Crawl, Finds};
+use super::crawl::{self, Finds};
 use super::cron::minute_of;
 use super::idle::IdleTracker;
+use super::looks::Looks;
 use super::pressure::{Pressure, Running, is_told};
 use super::probe::{self, Target};
 use super::spec::{AppSpec, CronSpec, Restart, run_hash, run_hash_matches, tcp_ports};
@@ -53,10 +54,7 @@ use super::stack::Names;
 use super::volumes::{VolumeLocks, other_writer};
 use super::{AppDesired, AppOp, AppView, OpResult, Phase, Uses, files};
 use crate::backoff::Backoff;
-use crate::cgroup::{
-    MemoryLook, ROOM_FOR_FILES, StartBoost, hold_at, memory_look, memory_max, oom_kills, own_ooms, room, set_room,
-    tell_at,
-};
+use crate::cgroup::{StartBoost, hold_at, memory_max, oom_kills, own_ooms};
 use crate::network::{Flows, NetworkDriver, conntrack};
 use crate::protocol::ApiError;
 use crate::protocol::types::{AppReport, InstanceState, LastExit, RunReport, RunState as RunOutcome};
@@ -345,13 +343,8 @@ struct Actor<R, N> {
     /// The network namespace was set up for the start that follows (see
     /// [`Self::start`]).
     netns_fresh: bool,
-    /// Whether it is out of memory ([`crawl`]): the looks at it, and when the
-    /// next one is due (only while the task is near its memory limit).
-    crawl: Crawl,
-    next_memory_look: Option<Instant>,
-    /// Set while the task is not near its limit: who is told, and until when.
-    held_back: Arc<Notify>,
-    alarm: Option<Alarm>,
+    /// Whether it is out of memory ([`crawl`]).
+    looks: Looks,
     /// The agent ended the task for memory: its exit is then an OOM.
     ended_for: Option<Limit>,
 }
@@ -425,6 +418,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
     let now = Instant::now();
     let crash = CrashTracker::restore(persisted.failures.clone(), ctx.clock.now().unix_timestamp());
     let actor = Actor {
+        looks: Looks::new(&id, ctx.alarms.clone(), ctx.pressure.clone()),
         id,
         exits: ctx.exits.clone(),
         resting: ctx.volume_locks.resting(),
@@ -496,10 +490,6 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         failure_held_until: None,
         next_disk_check: now,
         netns_fresh: false,
-        crawl: Crawl::default(),
-        next_memory_look: None,
-        held_back: Arc::new(Notify::new()),
-        alarm: None,
         ended_for: None,
     };
     let task = tokio::spawn(actor.run(observed));
@@ -600,10 +590,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     }
                 }
                 () = self.sleep_now.notified() => self.sleep_requested = true,
-                () = self.held_back.notified() => {
-                    self.alarm = None;
-                    self.next_memory_look = Some(Instant::now());
-                }
+                () = self.looks.held_back() => {}
                 () = self.end_now.notified() => self.told_to_end = true,
                 Some(answer) = self.checks.join_next() => {
                     let (waited, answer) = answer.unwrap_or_else(|e| (Duration::ZERO, Err(e.to_string())));
@@ -623,7 +610,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if let Some(r) = self.retry_at {
             at = at.min(r);
         }
-        if let Some(look) = self.next_memory_look
+        if let Some(look) = self.looks.next
             && matches!(self.phase, Phase::Starting | Phase::Running)
         {
             at = at.min(look);
@@ -813,7 +800,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 self.running_since = Some(now);
                 self.idle = IdleTracker::new(now);
                 self.next_sample = now + Duration::from_secs(1);
-                self.next_memory_look = Some(now);
+                self.looks.next = Some(now);
                 self.last_inspect = now;
                 // It may have been on its way still. Its command knows, and is asked at once.
                 if let Some(health) = self.health_command() {
@@ -907,7 +894,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 let limit = self.memory_limit(&d);
                 hold_at(cgroup.as_deref(), limit);
-                self.next_memory_look = Some(Instant::now());
+                self.looks.next = Some(Instant::now());
                 self.persisted.memory_limit = Some(limit);
                 if written != Some(limit) {
                     self.save().await;
@@ -1009,9 +996,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.build_permit = None;
         self.build_busy = None;
         self.run_deadline = None;
-        self.next_memory_look = None;
-        self.alarm = None;
-        self.crawl.reset();
+        self.looks.stop();
         self.told_to_end = false;
         self.end_now = Arc::default();
         self.ctx.pressure.remove(&self.id);
@@ -1235,7 +1220,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 let limit = d.spec.resources.memory_limit();
                 hold_at(cgroup.as_deref(), limit);
                 let another_limit = self.persisted.memory_limit.replace(limit) != Some(limit);
-                self.next_memory_look = Some(Instant::now());
+                self.looks.next = Some(Instant::now());
                 self.may_be_told_to_end();
                 match &app.build {
                     // A build keeps its CPU limit from the first moment.
@@ -1700,7 +1685,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             self.memory_bytes = usage.memory_bytes.min(limit);
             self.persisted.memory_bytes = self.memory_bytes;
             if crawl::near(usage.memory_bytes, limit) {
-                self.next_memory_look.get_or_insert(now);
+                self.looks.next.get_or_insert(now);
             }
             if let Some((at, before)) = self.last_cpu {
                 let wall = now.duration_since(at).as_micros().max(1) as u64;
@@ -1813,34 +1798,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// out of memory without the kernel's word ([`crawl`]).
     async fn mind_memory(&mut self, d: &AppDesired, kind: Kind) {
         let now = Instant::now();
-        if self.next_memory_look.is_none_or(|at| at > now) {
+        if !self.looks.due(now) {
             return;
         }
-        self.next_memory_look = None;
         let Some(dir) = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id)) else { return };
-        let limit = self.memory_limit(d);
-        let is_near = |look: &Option<MemoryLook>| look.as_ref().is_some_and(|look| crawl::near(look.current, limit));
-        let mut look = memory_look(&dir);
-        if !is_near(&look) && self.alarm.is_none() {
-            // Back to the usual samples, unless the kernel tells before the next one. What it took just now it does not tell.
-            self.alarm = self.ctx.alarms.set(&dir.join("memory.events"), &self.held_back);
-            look = memory_look(&dir);
-        }
-        self.next_memory_look = if is_near(&look) {
-            hold_at(Some(&dir), limit);
-            Some(now + crawl::CHECK_EVERY)
-        } else {
-            // Room is there for as long as it is used. Without an alarm nobody would give it back in time.
-            if look.is_some() && self.alarm.is_some() {
-                tell_at(&dir, limit);
-            } else if look.is_some() {
-                set_room(&dir, limit, ROOM_FOR_FILES);
-            }
-            // A service has samples, and those ask for the next one.
-            (kind != Kind::Service).then_some(now + self.ctx.sample_interval)
-        };
-        match self.crawl.observe(now, look, limit) {
-            Some(Finds::NeedsRoom) => self.give_room(&dir, limit),
+        // A service has samples, and those ask for the next one.
+        let usual = (kind != Kind::Service).then_some(self.ctx.sample_interval);
+        match self.looks.look(now, &dir, self.memory_limit(d), usual) {
             Some(Finds::Above) => self.end_out_of_memory(Limit::Own, "it keeps more than its limit").await,
             // One that runs once may take its time, and a build has limits of its own.
             Some(Finds::Crawls) if kind == Kind::OneOff => {}
@@ -1848,17 +1812,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 let why = "at its limit for 10 s, and waiting for memory at least half of that";
                 self.end_out_of_memory(Limit::Own, why).await;
             }
-            None => {}
+            Some(Finds::NeedsRoom) | None => {}
         }
-    }
-
-    /// It reads the files that it uses again and again: more room for them, when the server has it.
-    fn give_room(&mut self, dir: &Path, limit: u64) {
-        let has = room(dir, limit);
-        let Some(more) = crawl::more_room(has, self.ctx.pressure.available()) else { return };
-        tracing::info!(instance = %self.id, mib = more >> 20, "app instance needs more room for its files above its limit");
-        set_room(dir, limit, more);
-        self.crawl.has_more_room(more - has);
     }
 
     /// Every process is ended at once, and the exit then recorded as an OOM and
@@ -1869,16 +1824,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         let Some(c) = self.container.clone() else { return };
         tracing::warn!(instance = %self.id, "app instance is out of memory: {why}; ending it");
-        self.crawl.reset();
+        self.looks.stop();
         match self.ctx.runtime.end_now(&c.id).await {
             Ok(()) => {
                 self.ended_for = Some(limit);
-                self.next_memory_look = None;
                 self.check_task = true;
             }
             Err(e) => {
                 tracing::warn!(instance = %self.id, error = %e, "cannot end the instance that is out of memory");
-                self.next_memory_look = Some(Instant::now() + crawl::CHECK_EVERY);
+                self.looks.next = Some(Instant::now() + crawl::CHECK_EVERY);
             }
         }
     }
