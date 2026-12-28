@@ -345,3 +345,25 @@ async fn an_image_that_is_there_belongs_to_no_container() {
     assert_eq!(ok(server.runtime.gc_images(&HashSet::new()).await, "the images"), 1);
     server.leaves(&before).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root and containerd: CI runs it as root"]
+async fn an_image_goes_also_while_the_files_of_another_are_removed() {
+    let server = Server::new();
+    let before = (server.all(), server.disk());
+    let (long, other) = (server.registry.image("a", files(60_000)), server.registry.image("b", files(10_000)));
+    for image in [&long, &other] {
+        assert_eq!(server.load(1.0, PLENTY, image).await, Ok(()));
+    }
+    let (full, began) = (server.disk().free_files, Instant::now());
+    let wanted = HashSet::from([other.as_str().to_owned()]);
+    assert_eq!(ok(server.runtime.gc_images(&wanted).await, "the first one"), 1);
+    while server.disk().free_files < full + 1000 {
+        assert!(began.elapsed() < Duration::from_secs(30), "its files stay");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    println!("  its files go after {} ms", began.elapsed().as_millis());
+    assert_eq!(ok(server.runtime.gc_images(&HashSet::new()).await, "the other one"), 1);
+    println!("  {} of them have gone by then", server.disk().free_files.saturating_sub(full));
+    server.leaves(&before).await;
+}
