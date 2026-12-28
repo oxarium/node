@@ -94,6 +94,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// its caller and can leave the shim and bundle behind (the task is gone
 /// from `Get` but `Create` reports it as existing).
 const DELETE_TIMEOUT: Duration = Duration::from_secs(180);
+/// A lease that has nothing. containerd cleans up when it goes.
+const CLEAN_UP: &str = "oxarium-clean-up";
 /// How long the runtime may take to note that a container has ended, usually some milliseconds.
 const KILL_NOTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a task has to be gone after SIGKILL.
@@ -1621,6 +1623,14 @@ impl RuntimeDriver for Containerd {
                 }
                 Err(e) => tracing::warn!(image = %image.name, error = %e, "cannot remove unused image"),
             }
+        }
+        // What goes while containerd removes the files of something else stays on the disk, until somebody changes
+        // anything again. Whoever waits for it to clean up has its turn after that.
+        if removed > 0 {
+            let _ = self.create_lease(CLEAN_UP).await;
+            let mut client = self.leases();
+            let wanted = leases::DeleteRequest { id: CLEAN_UP.to_owned(), sync: true };
+            tokio::spawn(async move { with_timeout(DELETE_TIMEOUT, client.delete(wanted)).await });
         }
         Ok(removed)
     }
