@@ -372,7 +372,7 @@ impl To {
         self.piece(Kind::Word, last).await
     }
 
-    async fn piece(&self, kind: Kind, content: &[u8]) -> Result<(), Gone> {
+    pub(super) async fn piece(&self, kind: Kind, content: &[u8]) -> Result<(), Gone> {
         let cost = u32::try_from(cost(content)).map_err(|_| Gone)?;
         let room = self.room.acquire_many(cost).await.map_err(|_| Gone)?;
         self.wire.write(self.key, kind, content).await?;
