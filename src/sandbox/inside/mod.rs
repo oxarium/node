@@ -10,6 +10,7 @@ mod process;
 mod session;
 mod start;
 mod stdio;
+mod walk;
 
 use std::fs::{self, File};
 use std::io::{self, Read};
