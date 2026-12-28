@@ -297,7 +297,14 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
 
     /// The snapshot to stop with, or why containerd must keep running.
     async fn snapshot(&self) -> Result<Snapshot, String> {
-        let workloads = self.listed().await.map_err(|e| e.to_string())?;
+        let mut workloads = self.listed().await.map_err(|e| e.to_string())?;
+        // The list does not say how a sandbox is.
+        let sandboxes = workloads.iter_mut().filter(|w| w.kind == WorkloadKind::Sandbox).map(|w| async move {
+            let seen = self.inner.inspect(&w.container_id).await?;
+            w.task = seen.and_then(|seen| seen.task);
+            Ok::<_, RuntimeError>(())
+        });
+        futures_util::future::try_join_all(sandboxes).await.map_err(|e| e.to_string())?;
         let mut inits = Vec::new();
         let mut files = Vec::new();
         for w in &workloads {
@@ -901,7 +908,8 @@ mod tests {
             self.lists.fetch_add(1, Ordering::SeqCst);
             let mut all = vec![self.workload()];
             for &(id, kind) in lock(&self.beside).iter() {
-                all.push(ObservedWorkload { container_id: id.into(), kind, task: None, ..self.workload() });
+                let task = (kind == WorkloadKind::Sandbox).then_some(TaskState::UNKNOWN);
+                all.push(ObservedWorkload { container_id: id.into(), kind, task, ..self.workload() });
             }
             Ok(all)
         }
@@ -1100,6 +1108,23 @@ mod tests {
         assert_eq!(crate::cgroup::oom_kills(&cgroup), Some(1));
         assert_eq!(s.fake.lists.load(Ordering::SeqCst), lists);
         assert_eq!(s.idle.counts(), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn it_stops_beside_a_sandbox_and_knows_how_that_is() {
+        let s = setup(Duration::ZERO);
+        *lock(&s.fake.beside) = vec![(OTHER, WorkloadKind::Sandbox)];
+        s.holds(OTHER, 1 << 20);
+        let events = s.fake.cgroups.join(OTHER).join("cgroup.events");
+        std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap_or_else(|e| panic!("{e}"));
+        let list = s.idle.list().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(list.iter().map(ObservedWorkload::runs).collect::<Vec<_>>(), [Some(true), None]);
+        until("stopped", || s.idle.counts().1 == 1).await;
+        let known = s.idle.inspect(OTHER).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((known.map(|w| w.is_running()), s.idle.counts().0), (Some(true), 0));
+        // And its end starts containerd as that of an app does.
+        std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap_or_else(|e| panic!("{e}"));
+        until("started", || s.idle.counts().0 == 1).await;
     }
 
     #[tokio::test]
