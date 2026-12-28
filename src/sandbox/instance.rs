@@ -586,7 +586,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                     Ok(true) => return Ok(()),
                     Ok(false) => {
                         let _turn = shared.images.acquire().await;
-                        shared.ctx.puller.fetch(&spec.image, auth.as_ref()).await
+                        shared.ctx.puller.fetch(&spec.image, auth.as_ref(), &self.container.id).await
                     }
                     Err(e) => Err(e),
                 };

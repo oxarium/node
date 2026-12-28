@@ -1,4 +1,10 @@
 //! How an image comes to containerd: through its Transfer service, which fetches and unpacks it in one call.
+//!
+//! One that comes for a container which is still to be made ([`RuntimeDriver::fetch`]) has a lease of its own. Whatever is
+//! made on the way belongs to that, so it can be counted while it comes, and all of it goes with the lease however far it
+//! was.
+//!
+//! [`RuntimeDriver::fetch`]: crate::runtime::RuntimeDriver::fetch
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -9,11 +15,16 @@ use tonic::Code;
 
 use super::api::containerd::services::transfer::v1 as transfer;
 use super::api::containerd::types::transfer::{ImageStore, OciRegistry, UnpackConfiguration};
-use super::{Containerd, TIMED_OUT, request, status};
-use crate::runtime::{LABEL_MANAGED, PullAuth, RuntimeError};
+use super::{CALL_TIMEOUT, Containerd, TIMED_OUT, content, leases, request, snapshots, status, with_timeout};
+use crate::runtime::{Fetched, LABEL_MANAGED, PullAuth, RuntimeError};
 use crate::validate::ImageRef;
 
 const PULL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
+/// The lease of a container for its image.
+fn lease_of(container_id: &str) -> String {
+    format!("oxarium-fetch-{container_id}")
+}
 
 impl Containerd {
     /// With a `lease` all that is made on the way belongs to that.
@@ -56,6 +67,71 @@ impl Containerd {
             e => RuntimeError::Image(said(&e.to_string())),
         })
     }
+
+    pub(super) async fn fetch_image(
+        &self,
+        image: &ImageRef,
+        auth: Option<&PullAuth>,
+        container_id: &str,
+    ) -> Result<(), RuntimeError> {
+        let lease = lease_of(container_id);
+        self.create_lease(&lease).await?;
+        self.transfer_image(image, auth, Some(&lease)).await?;
+        // From here on it all belongs to the image.
+        self.delete_lease(&lease).await;
+        Ok(())
+    }
+
+    /// Lets go of what has come for a container of an image that is not there.
+    pub(super) async fn forget_fetched(&self, container_id: &str) {
+        self.delete_lease(&lease_of(container_id)).await;
+    }
+
+    pub(super) async fn count_fetched(&self, container_id: &str) -> Result<Fetched, RuntimeError> {
+        let wanted = leases::ListResourcesRequest { id: lease_of(container_id) };
+        let listed = with_timeout(CALL_TIMEOUT, self.leases().list_resources(wanted)).await?.into_inner().resources;
+        let mut fetched = Fetched::default();
+        for leases::Resource { id, r#type: kind } in listed {
+            let counted = match kind.split_once('/') {
+                None if kind == "content" => self.count_blob(id, &mut fetched).await,
+                None if kind == "ingests" => self.count_part(id, &mut fetched).await,
+                Some(("snapshots", _)) => self.count_snapshot(id, &mut fetched).await,
+                _ => Ok(()),
+            };
+            match counted {
+                // It has become something else since it was listed: a part a layer, or a layer files.
+                Ok(()) | Err(RuntimeError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(fetched)
+    }
+
+    async fn count_blob(&self, digest: String, fetched: &mut Fetched) -> Result<(), RuntimeError> {
+        let info = with_timeout(CALL_TIMEOUT, self.content().info(content::InfoRequest { digest })).await?;
+        fetched.packed += info.into_inner().info.map_or(0, |info| positive(info.size));
+        Ok(())
+    }
+
+    /// Of a layer that still comes.
+    async fn count_part(&self, r#ref: String, fetched: &mut Fetched) -> Result<(), RuntimeError> {
+        let status = with_timeout(CALL_TIMEOUT, self.content().status(content::StatusRequest { r#ref })).await?;
+        fetched.packed += status.into_inner().status.map_or(0, |status| positive(status.offset));
+        Ok(())
+    }
+
+    /// What has come out of a layer. containerd looks at each file of one that is still being unpacked.
+    async fn count_snapshot(&self, key: String, fetched: &mut Fetched) -> Result<(), RuntimeError> {
+        let wanted = snapshots::UsageRequest { snapshotter: self.config.snapshotter.clone(), key };
+        let usage = with_timeout(CALL_TIMEOUT, self.snapshots().usage(wanted)).await?.into_inner();
+        fetched.unpacked += positive(usage.size);
+        fetched.files += positive(usage.inodes);
+        Ok(())
+    }
+}
+
+fn positive(number: i64) -> u64 {
+    u64::try_from(number).unwrap_or(0)
 }
 
 /// Whether a transfer failed on its way, and not by what the registry said. containerd has one code

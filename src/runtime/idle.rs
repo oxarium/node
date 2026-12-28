@@ -40,9 +40,9 @@ use tokio::time::Instant;
 
 use super::containerd::start_time;
 use super::{
-    CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, NotStarted, ObservedWorkload, ProcessId,
-    Processes, PullAuth, RuntimeDriver, RuntimeError, SandboxCreated, SandboxRequest, StartError, TaskStatus, Window,
-    WorkloadKind,
+    CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Fetched, Helper, NotStarted, ObservedWorkload,
+    ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError, SandboxCreated, SandboxRequest, StartError,
+    TaskStatus, Window, WorkloadKind,
 };
 use crate::inotify::Changes;
 use crate::validate::{ImageRef, Sandbox};
@@ -559,6 +559,16 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
     async fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
         let _busy = self.change().await?;
         self.inner.pull(image, auth).await
+    }
+
+    async fn fetch(&self, image: &ImageRef, auth: Option<&PullAuth>, container_id: &str) -> Result<(), RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.fetch(image, auth, container_id).await
+    }
+
+    async fn fetched(&self, container_id: &str) -> Result<Fetched, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.fetched(container_id).await
     }
 
     async fn create(&self, request: &CreateRequest) -> Result<Created, RuntimeError> {
