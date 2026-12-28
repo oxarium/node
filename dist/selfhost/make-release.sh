@@ -6,12 +6,14 @@
 #   make-release.sh --version 0.1.0 --out DIR --backend BIN --node BIN --dashboard DIR \
 #       --router-image REF@sha256:… --http-router-image REF@sha256:… --postgres-image REF@sha256:… \
 #       [--data-image REF@sha256:…] [--builder-image REF@sha256:… --static-image REF@sha256:…] \
-#       [--containerd BIN] [--analytics BIN] [--tar]
+#       [--sandbox-image REF@sha256:…] [--containerd BIN] [--analytics BIN] [--tar]
 #   --data-image: oxa-data (backend release workflow, job data), the service behind the projects'
 #   /rest/v1. Without it a server of this release has no Data API to switch on.
 #   --builder-image, --static-image: what builds projects from Git, and what serves the pages of
 #   those that are files only (images/builder and images/static). Without the two a server of this
 #   release builds nothing itself.
+#   --sandbox-image: what a sandbox is made of when nobody names an image (images/sandbox). Without
+#   it each of them has to name one.
 #   --containerd: the daemon from dist/containerd/build.sh (the release workflow's containerd
 #   artifact; containerd.LICENSE and containerd.NOTICE next to it). oxarium-install puts it over
 #   the upstream one.
@@ -20,7 +22,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" data="" builder="" static="" containerd="" analytics="" tar=false
+version="" out="" backend="" node="" dashboard="" router="" http_router="" postgres="" data="" builder="" static="" sandbox="" containerd="" analytics="" tar=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="$2" ;;
@@ -34,6 +36,7 @@ while [ $# -gt 0 ]; do
     --data-image) data="$2" ;;
     --builder-image) builder="$2" ;;
     --static-image) static="$2" ;;
+    --sandbox-image) sandbox="$2" ;;
     --containerd) containerd="$2" ;;
     --analytics) analytics="$2" ;;
     --tar) tar=true; shift; continue ;;
@@ -46,7 +49,8 @@ for v in version out backend node dashboard router http_router postgres; do
 done
 [ -n "$builder" ] && [ -n "$static" ] || [ -z "$builder$static" ] ||
   { echo "make-release.sh: --builder-image and --static-image go together" >&2; exit 2; }
-for ref in "$router" "$http_router" "$postgres" ${data:+"$data"} ${builder:+"$builder" "$static"}; do
+for ref in "$router" "$http_router" "$postgres" ${data:+"$data"} ${builder:+"$builder" "$static"} \
+  ${sandbox:+"$sandbox"}; do
   [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "make-release.sh: images are pinned by digest: $ref" >&2; exit 2; }
 done
 [ -f "$dashboard/index.html" ] || { echo "make-release.sh: $dashboard has no index.html" >&2; exit 2; }
@@ -78,8 +82,9 @@ for f in oxarium-backend.service oxarium-api.socket oxarium-agent.socket oxarium
 done
 install -m 0644 "$here/../oxarium-node.service" "$out/selfhost/oxarium-node.service"
 jq -n --arg v "$version" --arg r "$router" --arg h "$http_router" --arg p "$postgres" --arg d "$data" \
-  --arg b "$builder" --arg s "$static" \
-  '{version: $v, images: ({router: $r, http_router: $h, postgres: $p, data: $d, builder: $b, static: $s} | del(.[] | select(. == "")))}' \
+  --arg b "$builder" --arg s "$static" --arg x "$sandbox" \
+  '{version: $v, images: ({router: $r, http_router: $h, postgres: $p, data: $d, builder: $b, static: $s, sandbox: $x}
+    | del(.[] | select(. == "")))}' \
   > "$out/manifest.json"
 if $tar; then
   name="oxarium-$version-linux-amd64"

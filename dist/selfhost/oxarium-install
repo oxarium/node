@@ -287,9 +287,9 @@ ROUTER_IMAGE=$(jq -er .images.router "$m")
 HTTP_ROUTER_IMAGE=$(jq -er .images.http_router "$m")
 POSTGRES_IMAGE=$(jq -er .images.postgres "$m")
 EOF
-  # The Data API's service, what builds projects from Git, and what serves their files. A release from
-  # before them has no such images.
-  jq -r '.images | {DATA_IMAGE: .data, BUILDER_IMAGE: .builder, STATIC_BASE_IMAGE: .static}
+  # The Data API's service, what builds projects from Git, what serves their files, and what a sandbox is
+  # made of when nobody names an image. A release from before them has no such images.
+  jq -r '.images | {DATA_IMAGE: .data, BUILDER_IMAGE: .builder, STATIC_BASE_IMAGE: .static, SANDBOX_IMAGE: .sandbox}
     | to_entries[] | select(.value) | "\(.key)=\(.value)"' "$m"
 }
 write_release_env() { # version
