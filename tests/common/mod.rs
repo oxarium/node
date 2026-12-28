@@ -864,6 +864,8 @@ pub struct FakeNetwork {
     pub detached: Mutex<Vec<String>>,
     /// Connections by (address, port); `None` = cannot be counted.
     pub connections: Mutex<Option<Connections>>,
+    /// The kernel cannot hold an instance to a number of them.
+    pub no_connection_limit: Mutex<bool>,
 }
 
 impl FakeNetwork {
@@ -964,6 +966,10 @@ impl NetworkDriver for FakeNetwork {
 
     async fn status(&self) -> MeshStatus {
         MeshStatus { public_key: "fake".into(), peers_up: 0 }
+    }
+
+    async fn counts_connections(&self) -> Result<bool, NetError> {
+        Ok(!self.no_connection_limit.lock().is_ok_and(|no| *no))
     }
 
     async fn teardown(&self) -> Result<(), NetError> {

@@ -50,7 +50,7 @@ use crate::metrics::UsageSampler;
 use crate::network::NetworkDriver;
 use crate::network::host::HostNetwork;
 use crate::protocol::client::LONG_POLL_WAIT_S;
-use crate::protocol::types::{Capacity, Report, ServiceCertificateResponse, WireguardReport};
+use crate::protocol::types::{CannotSandbox, Capacity, Report, ServiceCertificateResponse, WireguardReport};
 use crate::protocol::{ApiError, ControlPlane, ServerUrl};
 use crate::reconciler::identity::CertificateIssuer;
 use crate::reconciler::{self, NodeStatus, Reconciler, ReportAcks, Services, Settings};
@@ -60,7 +60,7 @@ use crate::runtime::{Processes, RuntimeDriver};
 use crate::state::{NodeRecord, StateDir};
 use crate::storage::{AnyStorage, UsageMonitor, dir::DirStorage, zfs};
 use crate::tls::NodeCertResolver;
-use crate::validate::{self, DesiredState};
+use crate::validate::{self, DesiredState, Sandbox};
 use crate::wake::Registry;
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -487,7 +487,11 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
     // to. The host of a virtual machine may take some of its memory back for a while, and that makes no other server of
     // it. One that was made larger or smaller has been started again, and this agent with it.
     let capacity = crate::metrics::capacity(&config.disk_path, config.server_reserve_bytes);
-    let sampler = UsageSampler::new(config.disk_path.clone(), pressure.clone());
+    let machine = Server {
+        sampler: UsageSampler::new(config.disk_path.clone(), pressure.clone()),
+        capacity: capacity.clone(),
+        gvisor: runtime.sandbox_available(Sandbox::Gvisor),
+    };
     let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
         tokio::spawn(pressure.watch(capacity.workload_memory_bytes, alarms)),
@@ -497,7 +501,7 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
             shared.clone(),
             status_rx.clone(),
             network.clone(),
-            (sampler, capacity),
+            machine,
             Accepts { runs: acks, commands },
             log_store,
         )),
@@ -664,14 +668,41 @@ fn after(last: Option<Instant>, pause: Duration) -> Instant {
     last.map_or(now, |last| now.max(last + pause))
 }
 
+/// What every report says of the server.
+struct Server {
+    sampler: UsageSampler,
+    capacity: Capacity,
+    gvisor: bool,
+}
+
+/// How long a kernel may take to say so. After that the reports say nothing, and the first sandbox finds out.
+const SAYS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Why this server can have no sandbox though gVisor is there.
+async fn cannot_sandbox<N: NetworkDriver>(network: &N) -> Option<CannotSandbox> {
+    match tokio::time::timeout(SAYS_WITHIN, network.counts_connections()).await {
+        Ok(Ok(counts)) => (!counts).then_some(CannotSandbox::NoConnectionLimit),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "cannot find out whether this kernel counts connections");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("this kernel did not say in time whether it counts connections");
+            None
+        }
+    }
+}
+
 async fn report_loop<N: NetworkDriver>(
     shared: Arc<Shared>,
     mut status_rx: watch::Receiver<NodeStatus>,
     network: Arc<N>,
-    (mut sampler, capacity): (UsageSampler, Capacity),
+    Server { mut sampler, capacity, gvisor }: Server,
     accepts: Accepts,
     log_chunks: ChunkStore,
 ) {
+    // Once: a kernel stays what it is for as long as the server runs.
+    let cannot_sandbox = if gvisor { cannot_sandbox(network.as_ref()).await } else { None };
     let mut interval = DEFAULT_REPORT_INTERVAL;
     let mut backoff = Backoff::control_plane();
     let mut next = Instant::now();
@@ -702,6 +733,7 @@ async fn report_loop<N: NetworkDriver>(
             observed_generation: status.observed_generation,
             agent_version: crate::AGENT_VERSION.to_owned(),
             capacity: capacity.clone(),
+            cannot_sandbox,
             usage: sampler.sample(),
             instances: status.instances,
             operations: status.operations.into_iter().chain(accepts.commands.reports()).collect(),
@@ -712,7 +744,6 @@ async fn report_loop<N: NetworkDriver>(
             // Uploaded chunks are confirmed here; they leave the node when
             // this report is accepted.
             log_chunks: log_chunks.uploaded(MAX_CONFIRMED_CHUNKS),
-            cannot_sandbox: None,
         };
         last_attempt = Some(Instant::now());
         match shared.client().report(&report).await {

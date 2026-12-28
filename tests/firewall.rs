@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Write as _};
 use std::net::Ipv4Addr;
 use std::process::{Child, Command, Stdio};
 
-use oxarium_node::network::firewall::{Policy, ruleset};
+use oxarium_node::network::firewall::{Firewall, Policy, ruleset};
 use oxarium_node::network::{AppRules, InstanceRules, RestrictedRules};
 use oxarium_node::validate::{EgressTarget, HostInterface, HostPort, Ipv4Net};
 
@@ -477,4 +477,14 @@ fn a_build_reaches_the_sites_of_its_own_server_and_nothing_else_of_the_fleet() {
     wrong.extend(expect(&lab, DATA, &[("10.96.7.20", "tcp:10.96.7.21:8080", false, "a build from an app")]));
     wrong.extend(expect(&lab, PEER, &[("10.90.0.3", "tcp:10.96.7.21:8080", false, "a build from another node")]));
     assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy));
+}
+
+/// Before it takes a sandbox the agent asks the kernel whether that can be held to a number of connections.
+#[tokio::test]
+#[ignore = "needs root and nft: CI runs it as root"]
+async fn a_kernel_says_whether_it_counts_connections_and_keeps_nothing_of_the_question() {
+    assert!(ok(Firewall::new("/usr/sbin/nft").counts_connections().await, "the question"), "this kernel does");
+    let tables = ok(Command::new("nft").args(["list", "tables"]).output(), "nft list tables");
+    assert!(tables.status.success(), "{}", String::from_utf8_lossy(&tables.stderr));
+    assert!(!String::from_utf8_lossy(&tables.stdout).contains("question"), "nothing is left of it");
 }

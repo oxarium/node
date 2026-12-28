@@ -452,6 +452,25 @@ table bridge {TABLE} {{
     )
 }
 
+/// The two limits of a sandbox's connections (contract "Sandboxes"), in a table that nobody has.
+const QUESTION: &str = "table inet oxarium_question {
+	set rates {
+		type ipv4_addr
+		size 1
+		flags dynamic
+	}
+	set counts {
+		type ipv4_addr
+		size 1
+		flags dynamic
+	}
+	chain question {
+		ct state new add @rates { ip saddr limit rate over 1/second burst 1 packets } counter drop
+		ct state new add @counts { ip saddr ct count over 1 } counter drop
+	}
+}
+";
+
 #[derive(Clone, Debug)]
 pub struct Firewall {
     nft: PathBuf,
@@ -463,9 +482,16 @@ impl Firewall {
     }
 
     async fn run(&self, stdin: &str) -> Result<(), NetError> {
+        match self.refusal(&["-f", "-"], stdin).await? {
+            None => Ok(()),
+            Some(why) => Err(NetError(format!("nft failed: {why}"))),
+        }
+    }
+
+    /// What `nft` says when it does not take the rules.
+    async fn refusal(&self, args: &[&str], stdin: &str) -> Result<Option<String>, NetError> {
         let mut child = tokio::process::Command::new(&self.nft)
-            .arg("-f")
-            .arg("-")
+            .args(args)
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -473,21 +499,29 @@ impl Firewall {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| NetError(format!("cannot run {}: {e}", self.nft.display())))?;
-        if let Some(mut input) = child.stdin.take() {
-            input.write_all(stdin.as_bytes()).await.map_err(|e| NetError(format!("nft stdin: {e}")))?;
+        if let Some(mut input) = child.stdin.take()
+            && let Err(e) = input.write_all(stdin.as_bytes()).await
+            // It has ended already, and says why.
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(NetError(format!("nft stdin: {e}")));
         }
         let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
             .await
             .map_err(|_| NetError("nft timed out".to_owned()))?
             .map_err(|e| NetError(format!("nft: {e}")))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(NetError(format!(
-                "nft failed: {}",
-                String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(2048)]).trim()
-            )))
+        let said = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(2048)]);
+        Ok((!output.status.success()).then(|| said.trim().to_owned()))
+    }
+
+    /// Whether this kernel can hold an address to a number of connections: what counts them is a module of its own, which
+    /// not every kernel has. It looks at the rules as at any others, and keeps nothing of them (`--check`).
+    pub async fn counts_connections(&self) -> Result<bool, NetError> {
+        let refusal = self.refusal(&["--check", "-f", "-"], QUESTION).await?;
+        if let Some(why) = &refusal {
+            tracing::warn!(%why, "this kernel does not count the connections of an address");
         }
+        Ok(refusal.is_none())
     }
 
     pub async fn apply(&self, policy: &Policy) -> Result<(), NetError> {
@@ -879,6 +913,16 @@ mod tests {
         assert!(!text.contains("app:"));
         assert!(text.contains("chain host_ports {\n\t}"));
         assert!(text.contains("ether type ip6 counter drop"));
+    }
+
+    #[tokio::test]
+    async fn only_nft_itself_says_that_connections_are_not_counted() {
+        let asked = |nft: &str| {
+            let firewall = Firewall::new(nft);
+            async move { firewall.counts_connections().await.ok() }
+        };
+        assert_eq!([asked("/bin/true").await, asked("/bin/false").await], [Some(true), Some(false)]);
+        assert_eq!(asked("/no/nft").await, None, "nobody was asked");
     }
 
     /// Prints the rulesets of the tests (checked with `nft -c` by `dev/check-nft.sh`).

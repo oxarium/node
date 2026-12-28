@@ -145,6 +145,9 @@ pub trait NetworkDriver: Send + Sync + 'static {
     /// agent's own probes ([`probe_socket`]) are not counted.
     fn connections(&self, max_age: Duration) -> impl Future<Output = Result<Arc<Connections>, NetError>> + Send;
 
+    /// Whether an instance can be held to a number of connections here. The question changes nothing.
+    fn counts_connections(&self) -> impl Future<Output = Result<bool, NetError>> + Send;
+
     /// Removes the mesh interface and firewall table (fencing).
     fn teardown(&self) -> impl Future<Output = Result<(), NetError>> + Send;
 }
