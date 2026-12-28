@@ -14,6 +14,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::image::ProcessConfig;
+use crate::app::files::{content_path, folder_path};
 use crate::runtime::{
     BindMount, CreateRequest, ExecProcess, ExecRequest, Helper, RuntimeError, VolumeMount, Window, WorkloadNetwork,
 };
@@ -346,17 +347,19 @@ pub fn build(
         options.extend(t.bytes.map(|bytes| format!("size={bytes}")));
         mounts.push(json!({ "destination": t.path, "type": "tmpfs", "source": "tmpfs", "options": options }));
     }
-    let files = own.map(|c| &*c.files).unwrap_or_default();
-    for (n, file) in files.iter().enumerate() {
+    let (files, folders) = own.map(|c| (&*c.files, &*c.folders)).unwrap_or_default();
+    let files_from = files.iter().enumerate().map(|(n, file)| (&file.path, content_path(&request.etc_dir, n)));
+    let folders_from = folders.iter().enumerate().map(|(n, folder)| (&folder.path, folder_path(&request.etc_dir, n)));
+    for (destination, source) in files_from.chain(folders_from) {
         mounts.push(json!({
-            "destination": file.path,
+            "destination": destination,
             "type": "bind",
-            "source": crate::app::files::content_path(&request.etc_dir, n).to_string_lossy(),
+            "source": source.to_string_lossy(),
             // One of them may be the program itself.
             "options": ["rbind", "nosuid", "nodev", "ro"]
         }));
     }
-    if !(request.volumes.is_empty() && tmpfs.is_empty() && files.is_empty()) {
+    if !(request.volumes.is_empty() && tmpfs.is_empty() && files.is_empty() && folders.is_empty()) {
         // One that lies in another one comes after it.
         mounts.sort_by(|a, b| a["destination"].as_str().cmp(&b["destination"].as_str()));
     }
@@ -874,11 +877,18 @@ mod tests {
         // What else an app's container brings.
         let mut own = request.clone();
         let tmpfs = |path: &str, bytes| crate::app::container::Tmpfs { path: path.into(), bytes };
+        let folder = |path: &str| crate::app::container::Folder {
+            path: path.into(),
+            files: vec![],
+            directories: vec![],
+            places: vec![],
+        };
         own.spec.app = Some(crate::app::spec::AppSpec {
             container: crate::app::container::Container {
                 working_dir: Some("/srv".into()),
                 shm_bytes: Some(1 << 30),
                 tmpfs: vec![tmpfs("/run", Some(4096)), tmpfs("/tmp", None)],
+                folders: [folder("/etc"), folder("/srv/conf.d")].into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -894,6 +904,11 @@ mod tests {
         assert_eq!(options("/dev/shm"), json!(["nosuid", "noexec", "nodev", "mode=1777", "size=1073741824"]));
         assert_eq!(options("/run"), json!(["nosuid", "nodev", "mode=1777", "size=4096"]));
         assert_eq!(options("/tmp"), json!(["nosuid", "nodev", "mode=1777"]));
+        assert_eq!(options("/srv/conf.d"), json!(["rbind", "nosuid", "nodev", "ro"]));
+        let at = |path: &str| mounts.iter().position(|m| m["destination"] == path).unwrap_or_else(|| panic!("{path}"));
+        let source = |path: &str| mounts[at(path)]["source"].as_str().unwrap_or_default().to_owned();
+        assert!(source("/etc").ends_with("/folders/0") && source("/srv/conf.d").ends_with("/folders/1"));
+        assert!(at("/etc") < at("/etc/hosts"), "the agent's own files lie in it");
 
         // Locked down (Postgres): no capabilities, read-only root, volume mount.
         let mut pg = request;

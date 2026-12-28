@@ -791,17 +791,17 @@ fn valid_http_path(path: &str) -> bool {
 
 /// Secret-bearing members of a container spec: a parser error must never
 /// quote them, so they are taken out before the typed parse.
-const SECRET_MEMBERS: [&str; 3] = ["image_pull", "secret_env", "files"];
+const SECRET_MEMBERS: [&str; 4] = ["image_pull", "secret_env", "files", "folders"];
 
 pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, ValidationError> {
     let mut plain = value.clone();
-    let mut secret_members = [None, None, None];
+    let mut secret_members = [None, None, None, None];
     if let Some(object) = plain.as_object_mut() {
         for (slot, name) in secret_members.iter_mut().zip(SECRET_MEMBERS) {
             *slot = object.remove(name).filter(|v| !v.is_null());
         }
     }
-    let [image_pull, secret_env, files] = secret_members;
+    let [image_pull, secret_env, files, folders] = secret_members;
     let mut raw: RawContainerSpec = serde_json::from_value(plain).map_err(|e| invalid(format!("spec: {e}")))?;
     raw.image_pull = image_pull;
     raw.secret_env = secret_env;
@@ -964,6 +964,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
             tmpfs: raw.tmpfs,
             volumes: raw.volumes,
             files,
+            folders,
             stack: raw.stack,
         },
     };
