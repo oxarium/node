@@ -1,6 +1,7 @@
 //! The spec of a `sandbox` instance, checked. No error quotes a value of a secret field.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -39,7 +40,7 @@ pub struct SandboxSpec {
     pub weights: Weights,
     /// From the moment that it runs.
     pub lifetime_s: u32,
-    pub network: Network,
+    pub network: Arc<Network>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,7 +189,7 @@ pub fn parse_sandbox_spec(value: &serde_json::Value) -> Result<SandboxSpec, Vali
         resources,
         weights: raw.weights,
         lifetime_s: small("lifetime_s", raw.lifetime_s, 1, MAX_LIFETIME_S)?,
-        network,
+        network: Arc::new(network),
     })
 }
 

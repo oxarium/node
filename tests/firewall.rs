@@ -4,7 +4,9 @@
 //! nodes reach it, and only it reaches the DB router's `data` listener (contract "Data API
 //! service"). And the instances of a stack reach each other on every port, and no other
 //! instance reaches them (contract "Containers of a compose file"). And a build reaches the sites
-//! of its own server at their public address, like anybody, and nothing else of the fleet.
+//! of its own server at their public address, like anybody, and nothing else of the fleet. And a
+//! sandbox reaches the internet by TCP and the node's DNS servers, or nothing at all, and only so
+//! many of its connections are open at once (contract "Sandboxes").
 //!
 //! The node, its instances, another node and the internet are network namespaces wired as the
 //! agent wires them (bridge `oxarium-br0`, overlay interface `oxarium0`); the ruleset is the
@@ -17,9 +19,11 @@ use std::fmt::Display;
 use std::io::{BufRead, BufReader, Write as _};
 use std::net::Ipv4Addr;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 
 use oxarium_node::network::firewall::{Firewall, Policy, ruleset};
-use oxarium_node::network::{AppRules, InstanceRules, RestrictedRules};
+use oxarium_node::network::{AppRules, InstanceRules, RestrictedRules, SandboxRules};
+use oxarium_node::sandbox::spec::Network;
 use oxarium_node::validate::{EgressTarget, HostInterface, HostPort, Ipv4Net};
 
 const NODE: &str = "oxafw-node";
@@ -238,6 +242,21 @@ threads = [threading.Thread(target=check, args=(i, a, out)) for i, a in enumerat
 for t in threads: t.start()
 for t in threads: t.join()
 for r in out: print(r)
+"#;
+
+/// Opens connections to `address:port` until one more is not answered within a second, says how many there are, and holds
+/// them until its input ends.
+const HOLDER: &str = r#"
+import socket, sys
+address, port = sys.argv[1].split(":")
+held = []
+while len(held) < 100:
+    try:
+        held.append(socket.create_connection((address, int(port)), timeout=1))
+    except OSError:
+        break
+print(len(held), flush=True)
+sys.stdin.read()
 "#;
 
 fn policy() -> Policy {
@@ -487,4 +506,136 @@ async fn a_kernel_says_whether_it_counts_connections_and_keeps_nothing_of_the_qu
     let tables = ok(Command::new("nft").args(["list", "tables"]).output(), "nft list tables");
     assert!(tables.status.success(), "{}", String::from_utf8_lossy(&tables.stderr));
     assert!(!String::from_utf8_lossy(&tables.stdout).contains("question"), "nothing is left of it");
+}
+
+/// The namespace `DATA` has a sandbox in it, and `OTHER` an ordinary instance.
+fn with_sandbox(network: Network) -> Policy {
+    let address = Ipv4Addr::new(10, 96, 7, 20);
+    let mut policy = policy();
+    policy.rules.restricted.clear();
+    policy.rules.sandboxes = vec![SandboxRules { address, network: Arc::new(network) }];
+    policy
+}
+
+fn sandbox_network() -> Network {
+    Network {
+        internet: true,
+        closed: vec![net("203.0.113.64/26")],
+        ingress_from: vec![net("10.90.0.3/32")],
+        connections: 512,
+        connections_per_s: 100,
+    }
+}
+
+#[test]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+fn a_sandbox_reaches_the_internet_and_nothing_near_it() {
+    let mut lab = Lab::build();
+    // A server of the fleet at its public address, mail, and something that is no DNS server.
+    ip(INET, "addr add 203.0.113.77/24 dev eth0");
+    lab.listen(INET, &["tcp:203.0.113.77:443", "tcp:203.0.113.2:25", "udp:203.0.113.2:443"]);
+    let s = "10.96.7.20";
+    let from_it = |internet: bool, dns: bool| {
+        [
+            (s, "tcp:203.0.113.2:443", internet, "the internet"),
+            (s, "udp:10.96.7.1:53", dns, "the node's DNS server"),
+            (s, "tcp:10.96.7.1:53", dns, "the same over TCP"),
+            (s, "udp:203.0.113.2:53", false, "another DNS server"),
+            (s, "udp:203.0.113.2:443", false, "UDP"),
+            (s, "tcp:203.0.113.2:25", false, "mail"),
+            (s, "tcp:203.0.113.77:443", false, "a server of this fleet at its public address"),
+            (s, "tcp:203.0.113.1:7432", false, "this node at its public address"),
+            (s, "tcp:10.90.0.7:5432", false, "this node's DB router"),
+            (s, "tcp:10.96.7.1:9480", false, "a node port on every address"),
+            (s, "tcp:10.96.7.21:8080", false, "another instance of this node"),
+            (s, "tcp:10.96.8.5:8080", false, "an instance of another node"),
+            (s, "tcp:10.90.0.1:8443", false, "the control plane"),
+        ]
+    };
+    let policy = with_sandbox(sandbox_network());
+    load(&policy);
+    let mut wrong = expect(&lab, DATA, &from_it(true, true));
+    wrong.extend(expect(&lab, OTHER, &[("10.96.7.21", "tcp:10.96.7.20:8080", false, "another instance of the node")]));
+    wrong.extend(expect(
+        &lab,
+        OTHER,
+        &[("10.96.7.21", "tcp:203.0.113.2:443", true, "an instance beside it, as before")],
+    ));
+    let router = [
+        ("10.90.0.3", "tcp:10.96.7.20:8080", true, "a router on another node"),
+        ("10.96.8.5", "tcp:10.96.7.20:8080", false, "another node's instance"),
+    ];
+    wrong.extend(expect(&lab, PEER, &router));
+    let node = |open| [("10.96.7.1", "tcp:10.96.7.20:8080", open, "the node itself")];
+    wrong.extend(expect(&lab, NODE, &node(false)));
+    assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy));
+
+    // A router on this node, and no way out.
+    let policy =
+        with_sandbox(Network { internet: false, ingress_from: vec![net("10.90.0.7/32")], ..sandbox_network() });
+    load(&policy);
+    let mut wrong = expect(&lab, DATA, &from_it(false, false));
+    wrong.extend(expect(&lab, NODE, &node(true)));
+    let others = router.map(|(from, to, _, what)| (from, to, false, what));
+    wrong.extend(expect(&lab, PEER, &others));
+    assert!(wrong.is_empty(), "\n{}\n\nruleset:\n{}", wrong.join("\n"), ruleset(&policy));
+}
+
+/// How many connections a program in the sandbox gets to open at once, and the program, which holds them.
+fn held(to: &str) -> (usize, Child) {
+    let mut holder = ok(
+        Command::new("ip")
+            .args(["netns", "exec", DATA, "python3", "-I", "-c", HOLDER, to])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn(),
+        "holder",
+    );
+    let mut line = String::new();
+    if let Some(out) = holder.stdout.take() {
+        ok(BufReader::new(out).read_line(&mut line), "holder");
+    }
+    (ok(line.trim().parse(), &line), holder)
+}
+
+fn end(mut holder: Child) {
+    drop(holder.stdin.take());
+    ok(holder.wait(), "holder");
+}
+
+#[test]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+fn a_sandbox_has_so_many_connections_and_no_more() {
+    let _lab = Lab::build();
+    let (web, few) = ("203.0.113.2:443", Network { connections: 7, ..sandbox_network() });
+    let mut policy = with_sandbox(few);
+    load(&policy);
+    let (count, holder) = held(web);
+    assert_eq!(count, 7, "\n{}", ruleset(&policy));
+    // An instance comes, and the rules are written anew. Those that it has count all the same.
+    policy.rules.host_ports.push(HostPort { port: 81, interface: HostInterface::Overlay, allow_from: vec![] });
+    load(&policy);
+    let (more, another) = held(web);
+    assert_eq!(more, 0, "it began to count at 0 again");
+    end(another);
+    // Its DNS questions have a number of their own.
+    let (questions, asker) = held("10.96.7.1:53");
+    assert_eq!(questions, 14);
+    end(asker);
+    end(holder);
+    let (again, holder) = held(web);
+    assert_eq!(again, 7, "what is closed counts no more");
+    end(holder);
+}
+
+#[test]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+fn a_sandbox_opens_only_so_many_connections_in_a_second() {
+    let lab = Lab::build();
+    let policy = with_sandbox(Network { connections_per_s: 3, ..sandbox_network() });
+    load(&policy);
+    let checks = [("10.96.7.20", "tcp:203.0.113.2:443"); 40];
+    let open = lab.probe(DATA, &checks).iter().filter(|result| *result == "open").count();
+    // 6 at once, and in the second and a half that each of them waits, 3 more in each second.
+    assert!((6..=13).contains(&open), "{open} of 40\n{}", ruleset(&policy));
 }

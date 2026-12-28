@@ -51,6 +51,7 @@
 //! * with a local object storage (`local_storage_port`, self-host `--local-s3`), its port on
 //!   the bridge gateway is open to the node's postgres instances only (WAL-G of their backups
 //!   and WAL archive) and closed on every interface but `lo` and the bridge;
+//! * what a sandbox reaches, and who reaches it, comes before all that ([`super::sandbox`]);
 //! * connections opened from sockets carrying the agent's probe mark get
 //!   that mark as their conntrack mark, so the idle rule can tell the
 //!   agent's own health probes from clients ([`super::conntrack`]).
@@ -69,7 +70,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 use super::conntrack::PROBE_MARK;
-use super::{BRIDGE_INTERFACE, InstanceRules, NetError, WIREGUARD_INTERFACE};
+use super::{BRIDGE_INTERFACE, InstanceRules, NetError, WIREGUARD_INTERFACE, sandbox};
 use crate::validate::{HostInterface, Ipv4Net};
 
 pub const TABLE: &str = "oxarium_node";
@@ -190,12 +191,12 @@ fn restricted_rules(p: &Policy) -> (String, String, String) {
     (forward, input, bridge)
 }
 
-fn set(nets: &[Ipv4Net]) -> String {
+pub(super) fn set(nets: &[Ipv4Net]) -> String {
     let items: Vec<String> = nets.iter().map(ToString::to_string).collect();
     format!("{{ {} }}", items.join(", "))
 }
 
-fn addresses(list: impl IntoIterator<Item = Ipv4Addr>) -> String {
+pub(super) fn addresses(list: impl IntoIterator<Item = Ipv4Addr>) -> String {
     let items: Vec<String> = list.into_iter().map(|a| a.to_string()).collect();
     format!("{{ {} }}", items.join(", "))
 }
@@ -365,6 +366,10 @@ pub fn ruleset(p: &Policy) -> String {
     let (restricted_forward, restricted_input, restricted_bridge) = restricted_rules(p);
     let data_input = data_listener_rules(p);
     let storage_input = storage_rules(p);
+    let sandboxes = sandbox::rules(p);
+    let (sandbox_sets, sandbox_output) = (sandboxes.sets, sandboxes.output);
+    let (sandbox_forward, sandbox_input, sandbox_bridge) = (sandboxes.forward, sandboxes.input, sandboxes.bridge);
+    let limits = sandbox::limits(p);
 
     // The node's own ports.
     let mut input = String::new();
@@ -411,11 +416,11 @@ pub fn ruleset(p: &Policy) -> String {
 delete table inet {TABLE}
 table bridge {TABLE}
 delete table bridge {TABLE}
-table inet {TABLE} {{
-	chain forward {{
+{limits}table inet {TABLE} {{
+{sandbox_sets}	chain forward {{
 		type filter hook forward priority filter; policy accept;
 		ct state established,related accept
-{restricted_forward}		ip saddr {subnet} ip daddr 169.254.0.0/16 counter drop comment \"instances may not reach link-local / metadata\"
+{sandbox_forward}{restricted_forward}		ip saddr {subnet} ip daddr 169.254.0.0/16 counter drop comment \"instances may not reach link-local / metadata\"
 {app_forward}		ip saddr {subnet} ip daddr {overlay} counter drop comment \"instances may not open connections to nodes\"
 {pg_forward}		ip daddr {subnet} iifname {{ \"{wg}\", \"{br}\" }} ip saddr {fleet} accept
 		ip daddr {subnet} counter drop comment \"default deny into instances\"
@@ -425,7 +430,7 @@ table inet {TABLE} {{
 	chain input {{
 		type filter hook input priority filter; policy accept;
 		ct state established,related accept
-{data_input}{restricted_input}{storage_input}{app_input}		jump host_ports
+{sandbox_input}{data_input}{restricted_input}{storage_input}{app_input}		jump host_ports
 {wake}		iifname \"{br}\" ip protocol icmp accept
 		iifname \"{br}\" counter drop comment \"instances may not open connections to the node\"
 		iifname \"{wg}\" ip protocol icmp accept
@@ -433,7 +438,7 @@ table inet {TABLE} {{
 	}}
 	chain output {{
 		type filter hook output priority filter; policy accept;
-		meta mark {PROBE_MARK:#x} ct mark set meta mark
+{sandbox_output}		meta mark {PROBE_MARK:#x} ct mark set meta mark
 	}}
 	chain postrouting {{
 		type nat hook postrouting priority srcnat; policy accept;
@@ -444,7 +449,7 @@ table bridge {TABLE} {{
 	chain forward {{
 		type filter hook forward priority filter; policy accept;
 		ether type ip6 counter drop comment \"no IPv6 between instances\"
-{restricted_bridge}{app_bridge}{pg_bridge}	}}
+{sandbox_bridge}{restricted_bridge}{app_bridge}{pg_bridge}	}}
 }}
 "
     )
@@ -527,10 +532,8 @@ impl Firewall {
     }
 
     pub async fn remove(&self) -> Result<(), NetError> {
-        self.run(&format!(
-            "table inet {TABLE}\ndelete table inet {TABLE}\ntable bridge {TABLE}\ndelete table bridge {TABLE}\n"
-        ))
-        .await
+        let tables = [format!("inet {TABLE}"), format!("bridge {TABLE}"), format!("inet {}", sandbox::LIMITS)];
+        self.run(&tables.map(|table| format!("table {table}\ndelete table {table}\n")).concat()).await
     }
 }
 
@@ -779,9 +782,8 @@ mod tests {
                 allow_from: vec![net("10.96.0.0/12")],
             }],
             dns: vec![Ipv4Addr::new(10, 90, 0, 53)],
-            restricted: vec![],
             wake_port: Some(8491),
-            advertise_address: None,
+            ..Default::default()
         })
     }
 

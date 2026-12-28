@@ -38,9 +38,17 @@ impl Command {
     }
 }
 
-/// Bridge network configuration for one container address. `mtu`: the largest packet the way out
-/// of the server takes, when that is less than usual (`host::uplink_mtu`).
-pub fn bridge_config(subnet: &Ipv4Net, gateway: Ipv4Addr, address: Ipv4Addr, mtu: Option<u32>) -> serde_json::Value {
+/// Bridge network configuration for one container address. `only`: the one network that it reaches
+/// beside its own; `None`: all of them. `mtu`: the largest packet the way out of the server takes,
+/// when that is less than usual (`host::uplink_mtu`).
+pub fn bridge_config(
+    subnet: &Ipv4Net,
+    gateway: Ipv4Addr,
+    address: Ipv4Addr,
+    only: Option<&Ipv4Net>,
+    mtu: Option<u32>,
+) -> serde_json::Value {
+    let destination = only.map_or("0.0.0.0/0".to_owned(), Ipv4Net::to_string);
     let mut config = json!({
         "cniVersion": "1.0.0",
         "name": NETWORK_NAME,
@@ -54,7 +62,7 @@ pub fn bridge_config(subnet: &Ipv4Net, gateway: Ipv4Addr, address: Ipv4Addr, mtu
         "ipam": {
             "type": "static",
             "addresses": [ { "address": format!("{address}/{}", subnet.prefix()), "gateway": gateway.to_string() } ],
-            "routes": [ { "dst": "0.0.0.0/0", "gw": gateway.to_string() } ]
+            "routes": [ { "dst": destination, "gw": gateway.to_string() } ]
         }
     });
     if let (Some(mtu), Some(config)) = (mtu, config.as_object_mut()) {
@@ -155,7 +163,8 @@ mod tests {
     #[test]
     fn bridge_config_uses_static_ipam_without_masquerade() {
         let subnet: Ipv4Net = "10.96.7.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
-        let config = |mtu| bridge_config(&subnet, Ipv4Addr::new(10, 96, 7, 1), Ipv4Addr::new(10, 96, 7, 9), mtu);
+        let (gateway, address) = (Ipv4Addr::new(10, 96, 7, 1), Ipv4Addr::new(10, 96, 7, 9));
+        let config = |mtu| bridge_config(&subnet, gateway, address, None, mtu);
         let cfg = config(None);
         assert_eq!(cfg.pointer("/bridge"), Some(&json!("oxarium-br0")));
         assert_eq!(cfg.pointer("/ipMasq"), Some(&json!(false)));
@@ -163,6 +172,9 @@ mod tests {
         assert_eq!(cfg.pointer("/ipam/addresses/0/address"), Some(&json!("10.96.7.9/24")));
         assert_eq!(cfg.pointer("/mtu"), None, "the plugin's own (1500)");
         assert_eq!(config(Some(1450)).pointer("/mtu"), Some(&json!(1450)));
+        assert_eq!(cfg.pointer("/ipam/routes"), Some(&json!([{ "dst": "0.0.0.0/0", "gw": "10.96.7.1" }])));
+        let closed = bridge_config(&subnet, gateway, address, Some(&subnet), None);
+        assert_eq!(closed.pointer("/ipam/routes"), Some(&json!([{ "dst": "10.96.7.0/24", "gw": "10.96.7.1" }])));
     }
 
     /// The plugin is run with the interface name and configuration it is
