@@ -222,7 +222,7 @@ impl Pressure {
                         tokio::time::timeout(LOOK_EVERY, tokio::task::spawn_blocking(cgroup::forget_all_names)).await;
                     server.begin(Instant::now(), standstill::Look::now());
                 }
-                Some(standstill::Finds::NoMemory) => self.end_one(STANDS_STILL),
+                Some(standstill::Finds::NoMemory) => self.end_one(STANDS_STILL, standstill::HELPS),
                 None => {}
             }
             let look = CommonLook::at(all);
@@ -272,7 +272,7 @@ impl Pressure {
     fn make_way(&self, why: &str) -> bool {
         let sleeps = self.put_to_sleep(why);
         if !sleeps {
-            self.end_one(why);
+            self.end_one(why, 0);
         }
         sleeps
     }
@@ -286,8 +286,9 @@ impl Pressure {
         !asleep.is_empty()
     }
 
-    /// A build is to end, or the app that is furthest above what was counted for it.
-    fn end_one(&self, why: &str) {
+    /// Of those that hold at least so much themselves a build is to end, or else the app that is furthest above what was
+    /// counted for it.
+    fn end_one(&self, why: &str, least: u64) {
         let running = self.running();
         let above = |one: &Running| {
             let own = cgroup::memory_look(&one.cgroup).map_or(0, |look| look.own);
@@ -295,12 +296,14 @@ impl Pressure {
             // Whoever has less than was counted for it goes last: those with a disk after the others, and the largest first.
             (above, !one.has_disk, own)
         };
-        match running.iter().map(|(id, one)| (above(one), id, one)).max_by_key(|(above, ..)| *above) {
+        let all = running.iter().map(|(id, one)| (above(one), id, one)).filter(|((.., own), ..)| *own >= least);
+        match all.max_by_key(|(above, ..)| *above) {
             Some(((above, _, own), id, one)) => {
                 tracing::warn!(instance = %id, own, above, build = one.counted.is_none(), "{why}: this one is to end");
                 one.end_now.notify_one();
             }
-            None => tracing::warn!("{why}, and no app runs"),
+            None if running.is_empty() => tracing::warn!("{why}, and no app runs"),
+            None => tracing::warn!("{why}, and no app holds so much that its end would help"),
         }
     }
 
@@ -474,19 +477,32 @@ mod tests {
         // Sleep costs nobody anything.
         assert!(pressure.make_way("why"));
         assert!(tokio::time::timeout(Duration::from_millis(50), sleeps.notified()).await.is_ok());
-        let mut ended = Vec::new();
-        for n in 0..6 {
-            // The server itself has nothing left: that is the same.
-            if n % 2 == 0 {
-                assert!(!pressure.make_way("why"));
-            } else {
-                pressure.end_one("why");
-            }
+        let told = async || {
+            let mut told = Vec::new();
             for (id, end_now) in &all {
                 if tokio::time::timeout(Duration::from_millis(50), end_now.notified()).await.is_ok() {
-                    pressure.remove(id);
-                    ended.push(id.as_str());
+                    told.push(id.as_str());
                 }
+            }
+            told
+        };
+        // The server itself has nothing left: the same, but nobody who holds too little to help it.
+        for (least, who) in [
+            (10, Some("build")),
+            (100, Some("leaks")),
+            (1_000, Some("large")),
+            (3_100, Some("database")),
+            (3_501, None),
+        ] {
+            pressure.end_one("why", least);
+            assert_eq!(told().await, Vec::from_iter(who), "{least}");
+        }
+        let mut ended = Vec::new();
+        for _ in 0..6 {
+            assert!(!pressure.make_way("why"));
+            for id in told().await {
+                pressure.remove(id);
+                ended.push(id);
             }
         }
         assert_eq!(ended, ["build", "leaks", "large", "small", "database"]);

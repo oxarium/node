@@ -14,6 +14,8 @@
 //!
 //! What costs nobody anything goes first: the names of all files, and those that have been idle longest sleep. When it
 //! stands still again soon after, somebody has to end: the one that has to when all containers have used up their memory.
+//! But nobody who holds too little to help ([`HELPS`]). When all are like that the memory is with a program beside Oxarium,
+//! and that one is not the agent's to end.
 
 use std::time::Duration;
 
@@ -26,6 +28,9 @@ use crate::metrics::mem_left;
 const SPAN: Duration = Duration::from_secs(4);
 /// With less than this nobody has room for the pages of its program.
 const HARDLY_ANY: u64 = 32 << 20;
+/// Who holds less than this itself is soon back with as much as before, and the server has stood still all the while. Twice
+/// what programs need for their pages.
+pub const HELPS: u64 = 2 * HARDLY_ANY;
 /// For so long the names of files are not worth asking for a second time.
 const GIVEN_BACK: Duration = Duration::from_secs(60);
 
