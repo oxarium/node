@@ -398,6 +398,70 @@ async fn system_workload_gets_a_service_identity_renewed_and_its_host_ports() {
     assert_eq!(stop_agent(agent).await, Exit::Shutdown);
 }
 
+/// When all containers of a server together have used up their memory, an app ends for it, also one that has less than was
+/// counted for it. The routers are containers as well, and without them no site of the server answers: nobody chooses them,
+/// also when only they are left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_router_ends_when_the_containers_have_used_up_their_memory() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cp = control_plane(&tmp.path().join("cp.json"), 0, Duration::from_secs(3600)).await;
+    let config = node_config(&tmp.path().join("n"));
+    let node = join_node(&cp, &config).await;
+    let (runtime, network) = (Arc::new(FakeRuntime::default()), Arc::new(FakeNetwork::default()));
+    let all = tmp.path().join("cgroup");
+    *runtime.cgroup_root.lock().unwrap_or_else(|e| panic!("{e}")) = Some(all.clone());
+    let agent = start_agent(&config, &runtime, &network);
+
+    let router = |n: u8, identity: &str| {
+        let mut router = instance(&format!("0193eeee-0000-7000-8000-00000000001{n}"), 1);
+        router["spec"]["identity"] = json!(identity);
+        router["spec"]["network"] = json!("host");
+        router["spec"]["ports"] = json!([]);
+        router
+    };
+    let routers = vec![router(1, "http-router"), router(2, "db-router")];
+    const APP: &str = "0193eeee-0000-7000-8000-000000000013";
+    let mut app = instance(APP, 1);
+    app["spec"]["restart"] = json!("always");
+    cp.set_instances(&node, [routers.clone(), vec![app]].concat());
+    eventually("all three run", WAIT, || (runtime.running().len() == 3).then_some(())).await;
+
+    // The app keeps 8 of its 32 MiB, and each router more than that. All but 12 MiB of what they may have together is used,
+    // and somebody waits for memory most of the time.
+    let write = |file: PathBuf, text: String| std::fs::write(&file, text).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+    let keeps = |dir: &Path, bytes: u64| {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
+        write(dir.join("memory.stat"), format!("anon {bytes}\n"));
+        write(dir.join("memory.current"), bytes.to_string());
+    };
+    for c in runtime.running() {
+        keeps(&all.join(c.key.container_id()), if c.address.is_some() { 8 << 20 } else { 30 << 20 });
+    }
+    let limit = eventually("their limit", WAIT, || {
+        std::fs::read_to_string(all.join("memory.high")).ok()?.trim().parse::<u64>().ok()
+    })
+    .await;
+    keeps(&all, limit - (12 << 20));
+    let began = Instant::now();
+    let wait = tokio::spawn(async move {
+        loop {
+            let waited = began.elapsed().as_micros() * 9 / 10;
+            write(all.join("memory.pressure"), format!("some avg10=90.00 avg60=0.00 avg300=0.00 total={waited}\n"));
+            write(all.join("memory.events.local"), format!("high {waited}\n"));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    eventually("somebody ends", WAIT, || (!runtime.ends().is_empty()).then_some(())).await;
+    cp.set_instances(&node, routers);
+    eventually("only the routers are left", WAIT, || (runtime.containers().len() == 2).then_some(())).await;
+    let nobody = || common::captured_logs().contains("have used up their memory, and no app runs").then_some(());
+    eventually("nobody is left to end", WAIT, nobody).await;
+    wait.abort();
+    assert!(runtime.ends().iter().all(|ended| ended.contains(APP)), "{:?}", runtime.ends());
+    assert_eq!(runtime.running().iter().map(|c| c.starts).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(stop_agent(agent).await, Exit::Shutdown);
+}
+
 /// fleet-protocol.md "Data API service": a `data` instance gets its certificate, runs locked
 /// down as a user that is not root, and its firewall rules are in place before its task first
 /// starts; they go with it. Without `egress_to` it is refused and nothing runs.
