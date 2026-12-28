@@ -1265,6 +1265,16 @@ pub struct Hears {
     pub stderr: Vec<u8>,
     /// What the agent has said beside that.
     pub told: Vec<Value>,
+    pub files: Vec<Came>,
+}
+
+/// A file that has come out of a sandbox, or what is in a folder.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Came {
+    pub said: Value,
+    pub bytes: Vec<u8>,
+    /// Its end has come too.
+    pub whole: bool,
 }
 
 /// What a client sends.
@@ -1288,7 +1298,7 @@ impl Client {
         let stream = tokio::time::timeout(CLIENT_WAITS, stream).await;
         let Ok(Ok(stream)) = stream else { panic!("the agent does not come") };
         let (from, to) = tokio::io::split(stream);
-        let hears = Hears { from, stdout: Vec::new(), stderr: Vec::new(), told: Vec::new() };
+        let hears = Hears { from, stdout: Vec::new(), stderr: Vec::new(), told: Vec::new(), files: Vec::new() };
         Self { hears, types: Types(to) }
     }
 
@@ -1307,6 +1317,14 @@ impl Client {
 
     pub async fn says(&mut self, what: Value) {
         self.send(3, what.to_string().as_bytes()).await;
+    }
+
+    /// Has a file for a sandbox.
+    pub async fn brings(&mut self, path: &str, bytes: &[u8]) {
+        self.says(serde_json::json!({ "file": { "path": path, "bytes": bytes.len() } })).await;
+        for part in bytes.chunks(32 * 1024).chain([&[][..]]) {
+            self.send(4, part).await;
+        }
     }
 }
 
@@ -1331,7 +1349,8 @@ impl Hears {
         self.from.read_exact(&mut head).await.ok()?;
         let [channel, length @ ..] = head;
         let length = u32::from_be_bytes(length);
-        assert!((1..=32 * 1024).contains(&length), "a piece of {length} bytes on channel {channel}");
+        let least = if channel == 4 { 0 } else { 1 };
+        assert!((least..=32 * 1024).contains(&length), "a piece of {length} bytes on channel {channel}");
         let mut content = vec![0; length as usize];
         self.from.read_exact(&mut content).await.ok()?;
         Some((channel, content))
@@ -1343,9 +1362,22 @@ impl Hears {
         match piece.unwrap_or_else(|_| panic!("nothing comes any more after {}", self.last())) {
             Some((1, content)) => self.stdout.extend(content),
             Some((2, content)) => self.stderr.extend(content),
+            Some((4, content)) => {
+                let file = self.files.last_mut().filter(|file| !file.whole);
+                let file = file.unwrap_or_else(|| panic!("{} bytes of no file", content.len()));
+                file.whole = content.is_empty();
+                file.bytes.extend(content);
+            }
             Some((channel, content)) => {
                 assert_eq!(channel, 3);
-                self.told.push(serde_json::from_slice(&content).unwrap_or_else(|e| panic!("{e}")));
+                let said: Value = serde_json::from_slice(&content).unwrap_or_else(|e| panic!("{e}"));
+                if said.get("file").is_some() || said.get("folder").is_some() {
+                    assert!(self.files.last().is_none_or(|file| file.whole), "the one before it has no end: {said}");
+                    let whole = !said["file"]["left_out"].is_null();
+                    self.files.push(Came { said, bytes: Vec::new(), whole });
+                } else {
+                    self.told.push(said);
+                }
             }
             None => return false,
         }
