@@ -4,19 +4,21 @@
 //! `OXARIUM_INSIDE_BEFORE`: another program in its place, that of the release before. A sandbox keeps the one that it was
 //! started with when the agent of its server is updated.
 
+use std::fs;
 use std::future::Future;
 use std::io::{PipeReader, PipeWriter, Write, pipe as anonymous};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nix::unistd::{Gid, getgid, getgroups, getuid};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{Gid, Pid, getgid, getgroups, getuid};
 use oxarium_node::exec::order::Input;
-use oxarium_node::sandbox::talk::wire::Broken;
-use oxarium_node::sandbox::talk::words::{Begin, End, How, Mode, Run, Size};
-use oxarium_node::sandbox::talk::{KEPT, Said, Seen, State, Stream, Talk};
+use oxarium_node::sandbox::talk::wire::{Broken, Gone};
+use oxarium_node::sandbox::talk::words::{Begin, Collect, End, Found, How, Mode, Run, Size, Want, Why};
+use oxarium_node::sandbox::talk::{Comes, Files, KEPT, Said, Seen, State, Stream, Talk};
 use oxarium_node::secret::Secret;
 use tokio::net::unix::pipe;
 use tokio::task::JoinHandle;
@@ -92,6 +94,18 @@ impl Inside {
         agent
     }
 
+    /// Whoever does something with files in it now.
+    fn helper(&self) -> Option<Pid> {
+        let folder = self.folder().display().to_string();
+        fs::read_dir("/proc").into_iter().flatten().flatten().find_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let line = fs::read(entry.path().join("cmdline")).ok()?;
+            let mut words = line.split(|byte| *byte == 0);
+            let is_one = words.any(|word| word == b"files") && words.any(|word| word == folder.as_bytes());
+            is_one.then(|| Pid::from_raw(pid))
+        })
+    }
+
     async fn ends(&mut self) -> ExitStatus {
         let since = Instant::now();
         loop {
@@ -136,6 +150,10 @@ impl Agent {
 
     async fn look(&self, id: &str) -> Seen {
         ok(within(self.talk.look(id)).await)
+    }
+
+    async fn files(&self, folder: Option<&str>) -> Files {
+        ok(within(self.talk.files(folder.map(str::to_owned))).await)
     }
 
     /// Waits for the end of one that nobody is in front of.
@@ -191,6 +209,52 @@ async fn shown_until(stream: &mut Stream, last: &str) -> String {
         }
     }
 }
+
+async fn put(files: &mut Files, path: &str, bytes: &[u8]) -> Result<(), Why> {
+    ok(within(files.want(&Want::Put { path: path.to_owned() })).await);
+    let mut given = Ok(());
+    for part in bytes.chunks(32 * 1024) {
+        given = ok(within(files.give(part)).await);
+        if given.is_err() {
+            break;
+        }
+    }
+    ok(within(files.want(&Want::Whole)).await);
+    // What cannot be done is said once.
+    if given.is_err() { given } else { ok(within(files.done()).await) }
+}
+
+/// All that is said to it, with the bytes behind the word that they belong to.
+async fn wants(files: &mut Files, want: Want) -> Vec<(Found, Vec<u8>)> {
+    ok(within(files.want(&want)).await);
+    let mut all: Vec<(Found, Vec<u8>)> = Vec::new();
+    loop {
+        match ok(within(files.next()).await) {
+            Comes::Bytes(bytes) => all.last_mut().unwrap_or_else(|| panic!("bytes of nothing")).1.extend(bytes),
+            Comes::Found(found) => {
+                let is_last = matches!(found, Found::Done { .. } | Found::Not(_));
+                all.push((found, Vec::new()));
+                if is_last {
+                    return all;
+                }
+            }
+        }
+    }
+}
+
+fn get(path: &str) -> Want {
+    Want::Get { path: path.to_owned(), bytes: 1 << 20, entries: 10 }
+}
+
+fn delete(path: &str) -> Want {
+    Want::Delete { path: path.to_owned() }
+}
+
+fn said(found: Found) -> (Found, Vec<u8>) {
+    (found, Vec::new())
+}
+
+const DONE: Found = Found::Done { more: false };
 
 fn is_there(pid: &str) -> bool {
     Path::new("/proc").join(pid.trim()).exists()
@@ -441,6 +505,56 @@ async fn who_writes_without_end_leaves_the_others_their_turn() {
 }
 
 #[tokio::test]
+async fn files_go_in_and_come_out_as_the_commands_see_them() {
+    let inside = Inside::new();
+    let agent = inside.agent().await;
+    let all = "0123456789abcde\n".repeat(64 * 1024).into_bytes();
+    let mut below = agent.files(Some("below")).await;
+    assert_eq!(put(&mut below, "in/a file", &all).await, Ok(()));
+    assert_eq!(put(&mut below, "in", &all).await, Err(Why::NotAFile));
+    assert_eq!(put(&mut below, "in/empty", b"").await, Ok(()));
+    let script = "ls below/in; wc -c < 'below/in/a file'; mkdir out; echo made > out/made; echo kept > .hidden";
+    let (stdout, _, _) = all_of(&mut agent.starts(shell("a", script, STREAM)).await).await;
+    assert_eq!(stdout, "a file\nempty\n1048576\n");
+
+    let file = |path: &str, bytes: u64, left_out| Found::File { path: path.to_owned(), bytes, left_out };
+    let came = wants(&mut below, get("in/a file")).await;
+    assert!(came == [(file("in/a file", 1 << 20, false), all), said(DONE)], "{:?}", came[0].0);
+    // Somebody else, who begins where the commands do.
+    let mut files = agent.files(None).await;
+    let collect = Collect { patterns: vec!["**".to_owned()], files: 10, each: 100, together: 100 };
+    let made = (file("out/made", 5, false), b"made\n".to_vec());
+    assert_eq!(
+        wants(&mut files, Want::Collect(collect)).await,
+        [said(file("below/in/a file", 1 << 20, true)), said(file("below/in/empty", 0, false)), made, said(DONE)]
+    );
+    assert_eq!(wants(&mut files, delete("below")).await, [said(DONE)]);
+    assert_eq!(wants(&mut files, get("below/in/empty")).await, [said(Found::Not(Why::NotFound))]);
+    let list = wants(&mut files, get(".")).await;
+    let entry = |found: &Found| if let Found::Entry(entry) = found { Some(entry.name.clone()) } else { None };
+    assert_eq!(list.iter().filter_map(|(found, _)| entry(found)).collect::<Vec<_>>(), [".hidden", "out"]);
+}
+
+#[tokio::test]
+async fn a_command_that_ends_or_stops_who_handles_files_harms_nobody_else() {
+    let inside = Inside::new();
+    let agent = inside.agent().await;
+    let helper = || inside.helper().unwrap_or_else(|| panic!("nobody is there"));
+    let mut files = agent.files(None).await;
+    assert_eq!(put(&mut files, "file", b"as it was").await, Ok(()));
+    ok(kill(helper(), Signal::SIGKILL));
+    assert_eq!(within(files.next()).await, Err(Gone));
+    // One that is stopped does not go by itself when nobody wants anything of it any more.
+    let mut files = agent.files(None).await;
+    assert_eq!(put(&mut files, "file", b"new").await, Ok(()));
+    ok(kill(helper(), Signal::SIGSTOP));
+    drop(files);
+    until("it has ended", || inside.helper().is_none()).await;
+    let (stdout, _, _) = all_of(&mut agent.starts(shell("a", "cat file", STREAM)).await).await;
+    assert_eq!(stdout, "new");
+}
+
+#[tokio::test]
 async fn it_ends_when_its_time_is_over_with_and_without_an_agent() {
     let mut inside = Inside::new();
     let agent = inside.agent().await;
@@ -465,7 +579,7 @@ async fn what_is_no_piece_ends_it() {
 #[ignore = "needs root: the commands run as somebody else"]
 async fn the_commands_run_as_the_user_of_the_image() {
     let inside = Inside::new();
-    ok(std::fs::set_permissions(inside.dir.path(), PermissionsExt::from_mode(0o755)));
+    ok(fs::set_permissions(inside.dir.path(), PermissionsExt::from_mode(0o755)));
     let agent = inside.agent_with(Begin { uid: 1234, gid: 1235, groups: vec![1236, 1237], ..inside.begin() }).await;
     let script =
         "id -u; id -g; id -G; echo $HOME; touch here && echo writes; echo again > /dev/stdout; echo err > /dev/stderr
@@ -479,6 +593,19 @@ async fn the_commands_run_as_the_user_of_the_image() {
         let wanted = if terminal.is_some() { (shown, "") } else { (format!("{all}no pipes\n"), "err\n") };
         assert_eq!((stdout, stderr.as_str()), wanted);
         assert_eq!(end, How::ExitCode(0).into());
+    }
+    // And whoever does something with files is that user too.
+    let mut files = agent.files(None).await;
+    assert_eq!(put(&mut files, "of it", b"x").await, Ok(()));
+    let of = ok(fs::metadata(inside.folder().join("of it")));
+    assert_eq!((of.uid(), of.gid(), of.mode() & 0o777), (1234, 1235, 0o644));
+    let other = inside.dir.path().join("of root");
+    ok(fs::write(&other, "not for everybody"));
+    ok(fs::set_permissions(&other, PermissionsExt::from_mode(0o600)));
+    let other = other.display().to_string();
+    assert_eq!(put(&mut files, &other, b"x").await, Err(Why::NotAllowed));
+    for want in [get(&other), delete(&other)] {
+        assert_eq!(wants(&mut files, want).await, [said(Found::Not(Why::NotAllowed))]);
     }
     // A signal reaches it from here all the same.
     agent.starts(command("a", &["sleep", "60"], Mode::Detach)).await;
