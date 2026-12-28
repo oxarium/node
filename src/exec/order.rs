@@ -1,5 +1,5 @@
-//! `instance.exec` as the control plane sends it. What it says is checked here once more, and
-//! no error repeats a word of the command, a value of `env` or a byte of `stdin`.
+//! `instance.exec` as the control plane sends it, and what it asks of the commands in a sandbox beside that. What it says is
+//! checked here once more, and no error repeats a word of the command, a value of `env` or a byte of `stdin`.
 
 use std::fmt;
 
@@ -14,24 +14,43 @@ use crate::secret::Secret;
 use crate::validate::{ValidationError, check_env_key, parse_uuid};
 
 pub const KIND: &str = "instance.exec";
+/// A question about a command in a sandbox.
+const ABOUT: &str = "sandbox.command";
 
-pub const DEFAULT_TIMEOUT_S: u32 = 60;
+const DEFAULT_TIMEOUT_S: u32 = 60;
 const MAX_TIMEOUT_S: u64 = 3600;
 const MAX_WORDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
-const MAX_ENV: usize = 16;
+const MAX_ENV: usize = 64;
 /// The console takes 32 KiB of values.
 const MAX_ENV_BYTES: usize = 64 * 1024;
 const MAX_STDIN_BYTES: usize = 64 * 1024;
+const MAX_FOLDER_BYTES: usize = 1024;
 
-/// One `instance.exec` of a desired state.
+/// One of the `operations` of a desired state that are about commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Order {
     pub id: String,
     /// `None`: it has none that can be read, and is taken for over.
     pub deadline: Option<OffsetDateTime>,
     /// `Err`: what is wrong with it, for the agent's own log.
-    pub command: Result<Command, String>,
+    pub what: Result<What, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum What {
+    Run(Command),
+    Look(Look),
+}
+
+/// How does a command stand that goes on in a sandbox without anybody, and what has it written of late?
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub instance_id: String,
+    /// The order that has started it.
+    pub command_id: String,
+    /// It is to end first.
+    pub end: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,12 +61,24 @@ pub struct Command {
     /// Variables beside those of the container, or in their place.
     pub env: Vec<(String, Secret)>,
     pub stdin: Option<Input>,
-    /// Not for one with a stream.
-    pub timeout_s: u32,
+    /// `None`: as long as its client stays, or its sandbox lives.
+    pub timeout_s: Option<u32>,
     /// Its input and output go through a connection of their own.
     pub stream: bool,
     /// Only with a stream: the terminal that it runs in.
     pub terminal: Option<Window>,
+    pub in_sandbox: InSandbox,
+}
+
+/// What only a command in a sandbox can be asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InSandbox {
+    /// Where it begins, when that is not the sandbox's own folder.
+    pub folder: Option<String>,
+    /// It goes on without anybody, and nobody waits for its end.
+    pub detach: bool,
+    /// The sandbox ends with it, whatever becomes of it.
+    pub then_end: bool,
 }
 
 /// What a command reads. It never prints, and is zeroed when dropped.
@@ -76,7 +107,7 @@ impl fmt::Debug for Input {
 
 /// Whether an entry of `operations` is one.
 pub fn is_order(operation: &Value) -> bool {
-    operation.get("kind").and_then(Value::as_str) == Some(KIND)
+    matches!(operation.get("kind").and_then(Value::as_str), Some(KIND | ABOUT))
 }
 
 /// Fails only for one without a usable id: nobody could be told of that.
@@ -85,17 +116,44 @@ pub fn parse(operation: &Value) -> Result<Order, ValidationError> {
     let id = parse_uuid(id.ok_or_else(|| ValidationError("a command without id".to_owned()))?)?;
     let deadline = operation.get("deadline").and_then(Value::as_str).filter(|text| text.len() <= 40);
     let deadline = deadline.and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok());
-    let command = command(operation.get("params").unwrap_or(&Value::Null));
-    Ok(Order { id, deadline, command })
+    let params = operation.get("params").unwrap_or(&Value::Null);
+    let is_question = operation.get("kind").and_then(Value::as_str) == Some(ABOUT);
+    let what = if is_question { look(params).map(What::Look) } else { command(params).map(What::Run) };
+    Ok(Order { id, deadline, what })
+}
+
+fn wrong<T>(field: &str, rule: &str) -> Result<T, String> {
+    Err(format!("params.{field} must {rule}"))
+}
+
+/// One that is null is one that is not there.
+fn field<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
+    params.get(name).filter(|value| !value.is_null())
+}
+
+fn uuid(params: &Value, name: &str) -> Result<String, String> {
+    match field(params, name).and_then(Value::as_str).and_then(|id| parse_uuid(id).ok()) {
+        Some(id) => Ok(id),
+        None => wrong(name, "be a UUID"),
+    }
+}
+
+fn look(params: &Value) -> Result<Look, String> {
+    let end = match params.get("do").and_then(Value::as_str) {
+        Some("look") => false,
+        Some("end") => true,
+        _ => return wrong("do", "be look or end"),
+    };
+    Ok(Look { instance_id: uuid(params, "instance_id")?, command_id: uuid(params, "command_id")?, end })
 }
 
 fn command(params: &Value) -> Result<Command, String> {
-    let wrong = |field: &str, rule: &str| Err(format!("params.{field} must {rule}"));
-    // One that is null is one that is not there.
-    let field = |name: &str| params.get(name).filter(|value| !value.is_null());
-    let Some(instance_id) = field("instance_id").and_then(Value::as_str).and_then(|id| parse_uuid(id).ok()) else {
-        return wrong("instance_id", "be a UUID");
+    let field = |name: &str| field(params, name);
+    let flag = |name: &str| match field(name) {
+        None => Ok(false),
+        Some(value) => value.as_bool().map_or_else(|| wrong(name, "be true or false"), Ok),
     };
+    let instance_id = uuid(params, "instance_id")?;
     let words = match field("command") {
         None => None,
         Some(list) => match words(list) {
@@ -107,7 +165,7 @@ fn command(params: &Value) -> Result<Command, String> {
         None => Vec::new(),
         Some(map) => match env(map) {
             Some(env) => env,
-            None => return wrong("env", "be up to 16 names of variables with their text, 64 KiB together"),
+            None => return wrong("env", "be up to 64 names of variables with their text, 64 KiB together"),
         },
     };
     let stdin = match field("stdin") {
@@ -118,19 +176,20 @@ fn command(params: &Value) -> Result<Command, String> {
         },
     };
     let timeout_s = match field("timeout_s") {
-        None => DEFAULT_TIMEOUT_S,
+        None => None,
         Some(value) => match value.as_u64().filter(|s| (1..=MAX_TIMEOUT_S).contains(s)) {
-            Some(seconds) => seconds as u32,
+            Some(seconds) => Some(seconds as u32),
             None => return wrong("timeout_s", "be between 1 and 3600"),
         },
     };
-    let stream = match field("stream") {
-        None => false,
-        Some(value) => match value.as_bool() {
-            Some(stream) => stream,
-            None => return wrong("stream", "be true or false"),
+    let folder = match field("folder") {
+        None => None,
+        Some(folder) => match folder.as_str().filter(|folder| is_path(folder)) {
+            Some(folder) => Some(folder.to_owned()),
+            None => return wrong("folder", "be a path of at most 1024 bytes without control characters"),
         },
     };
+    let (stream, detach, then_end) = (flag("stream")?, flag("detach")?, flag("then_end")?);
     let terminal = match field("terminal") {
         None => None,
         Some(size) => match window(size) {
@@ -145,7 +204,23 @@ fn command(params: &Value) -> Result<Command, String> {
     if stdin.is_some() && stream {
         return wrong("stdin", "be null with a stream");
     }
-    Ok(Command { instance_id, words, env, stdin, timeout_s, stream, terminal })
+    // Nobody waits for the end of a detached one, neither its client nor whoever would end the sandbox then.
+    if detach && (stream || then_end) {
+        return wrong("detach", "be false with a stream and with then_end");
+    }
+    // This agent hands no files on.
+    for name in ["takes_files", "collect"] {
+        if field(name).is_some_and(|value| *value != Value::Bool(false) && *value != Value::Array(Vec::new())) {
+            return wrong(name, "be left out");
+        }
+    }
+    let timeout_s = timeout_s.or((!stream && !detach).then_some(DEFAULT_TIMEOUT_S));
+    let in_sandbox = InSandbox { folder, detach, then_end };
+    Ok(Command { instance_id, words, env, stdin, timeout_s, stream, terminal, in_sandbox })
+}
+
+fn is_path(text: &str) -> bool {
+    (1..=MAX_FOLDER_BYTES).contains(&text.len()) && !text.contains(char::is_control)
 }
 
 /// The size of a terminal, as the control plane writes it.
@@ -187,35 +262,44 @@ mod tests {
     const ID: &str = "0193aaaa-0000-7000-8000-000000000001";
     const APP: &str = "0193bbbb-0000-7000-8000-000000000002";
 
-    fn order(params: &Value) -> Order {
-        let operation = json!({ "id": ID, "kind": KIND, "params": params, "deadline": "2026-12-26T20:00:30Z" });
+    fn order(kind: &str, params: &Value) -> Order {
+        let operation = json!({ "id": ID, "kind": kind, "params": params, "deadline": "2026-12-26T20:00:30Z" });
         assert!(is_order(&operation));
         parse(&operation).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    fn refused(name: &str, value: Value) -> String {
+    fn command(params: &Value) -> Result<Command, String> {
+        order(KIND, params).what.map(|what| match what {
+            What::Run(command) => command,
+            What::Look(look) => panic!("{look:?}"),
+        })
+    }
+
+    fn with(name: &str, value: Value) -> Result<Command, String> {
         let mut params = json!({ "instance_id": APP, "command": ["id"] });
         params[name] = value;
-        match order(&params).command {
-            Err(why) => why,
-            Ok(command) => panic!("{command:?}"),
-        }
+        command(&params)
+    }
+
+    fn refused(name: &str, value: Value) -> String {
+        with(name, value).err().unwrap_or_else(|| panic!("{name} is taken"))
     }
 
     #[test]
     fn an_order_as_the_console_sends_it() {
-        let whole = order(&json!({
+        let whole = json!({
             "instance_id": APP, "command": ["php", "occ", ""], "env": { "OC_PASS": "hunter2-value", "a.b": "" },
             "stdin": BASE64.encode(b"line\n"), "terminal": null, "timeout_s": 5, "stream": false
-        }));
-        assert_eq!(whole.deadline.map(OffsetDateTime::unix_timestamp), Some(1_798_315_230));
-        let command = whole.command.unwrap_or_else(|e| panic!("{e}"));
+        });
+        assert_eq!(order(KIND, &whole).deadline.map(OffsetDateTime::unix_timestamp), Some(1_798_315_230));
+        let command = command(&whole).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(command.instance_id, APP);
         assert_eq!(command.words.as_deref(), Some(&["php".to_owned(), "occ".to_owned(), String::new()][..]));
         let env: Vec<(&str, &str)> = command.env.iter().map(|(name, value)| (name.as_str(), value.expose())).collect();
         assert_eq!(env, [("OC_PASS", "hunter2-value"), ("a.b", "")]);
         assert_eq!(command.stdin.as_ref().map(Input::expose), Some(&b"line\n"[..]));
-        assert_eq!((command.timeout_s, command.stream), (5, false));
+        assert_eq!((command.timeout_s, command.stream), (Some(5), false));
+        assert_eq!(command.in_sandbox, InSandbox::default());
         // Nothing of what is secret prints.
         let printed = format!("{command:?}");
         assert!(!printed.contains("hunter2") && !printed.contains("108, 105"), "{printed}");
@@ -223,13 +307,64 @@ mod tests {
 
     #[test]
     fn what_is_null_is_not_there() {
-        let blank = json!({
+        let mut blank = json!({
             "instance_id": APP, "command": null, "env": null, "stdin": null, "terminal": null, "timeout_s": null,
-            "stream": true
+            "folder": null, "detach": null, "then_end": null, "takes_files": null, "collect": null, "stream": true
         });
-        let command = order(&blank).command.unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!((command.words, command.env.len(), command.stdin), (None, 0, None));
-        assert_eq!((command.timeout_s, command.stream, command.terminal), (DEFAULT_TIMEOUT_S, true, None));
+        let found = command(&blank).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((found.words, found.env.len(), found.stdin), (None, 0, None));
+        assert_eq!((found.timeout_s, found.stream, found.terminal), (None, true, None));
+        assert_eq!(found.in_sandbox, InSandbox::default());
+        // Without a client there is a time by which it ends.
+        blank["stream"] = Value::Null;
+        assert_eq!(command(&blank).map(|command| (command.timeout_s, command.stream)), Ok((Some(60), false)));
+    }
+
+    #[test]
+    fn what_only_a_sandbox_knows_of_a_command() {
+        let of = |more: Value| {
+            let mut params = json!({ "instance_id": APP, "command": ["id"] });
+            if let (Some(params), Some(more)) = (params.as_object_mut(), more.as_object()) {
+                params.extend(more.clone());
+            }
+            command(&params).map(|command| (command.timeout_s, command.in_sandbox))
+        };
+        let folder = Some("src/web app".to_owned());
+        let expected = InSandbox { folder, detach: false, then_end: true };
+        assert_eq!(of(json!({ "folder": "src/web app", "then_end": true, "stream": true })), Ok((None, expected)));
+        let detached = InSandbox { detach: true, ..InSandbox::default() };
+        assert_eq!(of(json!({ "detach": true })), Ok((None, detached.clone())), "until the end of the sandbox");
+        assert_eq!(of(json!({ "detach": true, "timeout_s": 7 })), Ok((Some(7), detached)));
+        for with in ["stream", "then_end"] {
+            assert!(of(json!({ "detach": true, with: true })).is_err_and(|why| why.starts_with("params.detach must")));
+        }
+        for wrong in [json!(""), json!("a\nb"), json!("\u{9b}"), json!("x".repeat(MAX_FOLDER_BYTES + 1)), json!(7)] {
+            assert!(refused("folder", wrong).starts_with("params.folder must"));
+        }
+        for name in ["detach", "then_end"] {
+            assert!(refused(name, json!("yes")).starts_with(&format!("params.{name} must")));
+        }
+        for (name, nothing, some) in
+            [("takes_files", json!(false), json!(true)), ("collect", json!([]), json!(["out/*.png"]))]
+        {
+            assert!(with(name, nothing).is_ok() && refused(name, some).starts_with(&format!("params.{name} must")));
+        }
+    }
+
+    #[test]
+    fn a_question_about_a_command() {
+        let of = |asks: &str| {
+            let params = json!({ "instance_id": APP, "command_id": ID, "do": asks });
+            order(ABOUT, &params).what
+        };
+        let look = |end| What::Look(Look { instance_id: APP.to_owned(), command_id: ID.to_owned(), end });
+        assert_eq!((of("look"), of("end")), (Ok(look(false)), Ok(look(true))));
+        assert!(of("kill").is_err_and(|why| why.starts_with("params.do must")));
+        for name in ["instance_id", "command_id"] {
+            let mut params = json!({ "instance_id": APP, "command_id": ID, "do": "look" });
+            params[name] = json!("../x");
+            assert!(order(ABOUT, &params).what.is_err_and(|why| why == format!("params.{name} must be a UUID")));
+        }
     }
 
     #[test]
@@ -239,7 +374,7 @@ mod tests {
             if let (Some(params), Some(more)) = (params.as_object_mut(), more.as_object()) {
                 params.extend(more.clone());
             }
-            order(&params).command.map(|command| command.terminal)
+            command(&params).map(|command| command.terminal)
         };
         assert_eq!(of(json!({ "stream": true })), Ok(Some(Window { cols: 120, rows: 40 })));
         assert!(of(json!({ "stream": false })).is_err_and(|why| why.starts_with("params.terminal must")));
@@ -274,6 +409,8 @@ mod tests {
             let why = refused("stdin", wrong);
             assert!(why.starts_with("params.stdin must") && !why.contains("hunter2"), "{why}");
         }
+        let many: serde_json::Map<String, Value> = (0..=MAX_ENV).map(|n| (format!("A{n}"), json!(""))).collect();
+        assert!(refused("env", many.into()).starts_with("params.env must be up to 64 "));
         for wrong in [json!(0), json!(3601), json!(-1), json!("60")] {
             assert!(refused("timeout_s", wrong).starts_with("params.timeout_s"));
         }
