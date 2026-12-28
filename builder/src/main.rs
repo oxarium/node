@@ -29,6 +29,7 @@ mod fetch;
 mod git;
 mod go;
 mod http;
+mod image;
 mod javascript;
 mod needs;
 mod paths;
