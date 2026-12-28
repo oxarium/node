@@ -172,24 +172,23 @@ impl Reporter {
         println!("oxarium-build: {}", self.redactor.line(text));
     }
 
-    /// Records the failure. Returns the final status.
-    fn fail(&self, fail: &Fail) -> Status {
+    /// Prints the failure. Returns the status that says so, which nobody can read yet.
+    fn failed(&self, fail: &Fail) -> Status {
         let detail = self.redactor.detail(&fail.detail);
         eprintln!(
             "oxarium-build: {}: {detail}",
             serde_json::to_value(fail.failure).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
         );
-        self.update(|status| {
-            status.failure = Some(fail.failure);
-            status.failure_detail = Some(detail);
-            status.choice = fail.choice.clone();
-            for service in &mut status.services {
-                if service.state == "building" {
-                    service.state = "failed";
-                }
+        let mut status = self.lock().clone();
+        status.failure = Some(fail.failure);
+        status.failure_detail = Some(detail);
+        status.choice = fail.choice.clone();
+        for service in &mut status.services {
+            if service.state == "building" {
+                service.state = "failed";
             }
-        });
-        self.lock().clone()
+        }
+        status
     }
 }
 
@@ -280,7 +279,8 @@ fn run(places: &Places, source_is_there: bool) -> i32 {
         Ok(read) => read,
         Err(detail) => {
             let reporter = Reporter { status: Mutex::default(), file, redactor: Redactor::default() };
-            reporter.fail(&Fail::new(failure, detail));
+            let failed = reporter.failed(&Fail::new(failure, detail));
+            reporter.update(|status| *status = failed);
             return failure.exit_code();
         }
     };
@@ -297,9 +297,12 @@ fn run(places: &Places, source_is_there: bool) -> i32 {
     let code = match &outcome {
         Ok(()) => 0,
         Err(fail) => {
-            let status = reporter.fail(fail);
-            // Best effort: the control plane also gets the failure in the instance report.
-            let _ = build.upload(&status);
+            let failed = reporter.failed(fail);
+            // It comes first: who reads of the failure takes what the build has left at once, or goes on without it.
+            if let Err(e) = build.upload(&failed) {
+                reporter.log(&format!("the artefact archive: {e}"));
+            }
+            reporter.update(|status| *status = failed);
             fail.failure.exit_code()
         }
     };
