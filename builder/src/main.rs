@@ -23,6 +23,7 @@ mod choice;
 mod command;
 mod config;
 mod detect;
+mod developing;
 mod disk;
 mod dockerfile;
 mod fetch;
