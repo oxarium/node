@@ -18,14 +18,18 @@ use tokio::net::unix::pipe;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use self::piece::{HEAD, Kind, Reader, put};
+use self::piece::{HEAD, Kind, Piece, Reader, put};
 use self::wire::{Broken, Call, Gone, Pieces, Side, To, Wire};
-use self::words::{Answer, Ask, Begin, End, How, More, OLDEST, Run, Size, VERSION};
+use self::words::{Answer, Ask, Begin, End, Found, How, More, OLDEST, Run, Size, VERSION, Want, Why};
 
 /// The program in a sandbox is there within milliseconds, on a server that is busy too.
 const ANSWERS: Duration = Duration::from_secs(10);
 /// So much of each stream of a command is kept in the sandbox.
 pub const KEPT: usize = 64 * 1024;
+/// So long one waits for whoever does things with files there, until something moves,
+const MOVES: Duration = Duration::from_secs(60);
+/// and so long all in all.
+const ENDS: Duration = Duration::from_secs(600);
 const PAUSE: Duration = Duration::from_millis(8);
 const BURST: u32 = 64;
 
@@ -124,6 +128,11 @@ pub enum State {
 }
 
 impl Talk {
+    /// Whether nobody is there any more.
+    pub fn is_over(&self) -> bool {
+        self.wire.is_closed()
+    }
+
     /// Greets the program in a sandbox. What an agent before this one had asked it for, and what that one had not read of
     /// the answers, is over then. The second value says what has ended the talk. There is one only while it is polled, and
     /// when it is dropped everybody who waits for an answer hears that there will be none.
@@ -237,6 +246,11 @@ impl Talk {
     pub async fn told(&self, id: &str) -> Result<(), Gone> {
         self.tell(&Ask::Told { id: id.to_owned() }).await
     }
+
+    /// Somebody who does things with files as the user of the commands does. `folder`: where paths begin.
+    pub async fn files(&self, folder: Option<String>) -> Result<Files, Gone> {
+        Ok(Files { call: self.ask(&Ask::Files { folder }).await?, left: 0, time: ENDS })
+    }
 }
 
 struct Closes(Arc<Wire>);
@@ -344,6 +358,74 @@ impl ToCommand {
     }
 }
 
+/// Does one thing with files after the other. Whoever answers has no more rights in the sandbox than a command, and a command
+/// can end or stop it. So nothing that goes wrong here ends the talk, but only this.
+pub struct Files {
+    call: Call,
+    /// So much may come of the file that was said last.
+    left: u64,
+    /// So long it may be waited for.
+    time: Duration,
+}
+
+/// What comes of files.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Comes {
+    Found(Found),
+    /// Of the file that was found last, and never more than it was said to have.
+    Bytes(Vec<u8>),
+}
+
+/// Does what it takes as long as something moves, and there is `time`.
+async fn within<T>(time: &mut Duration, work: impl Future<Output = Result<T, Gone>>) -> Result<T, Gone> {
+    let since = Instant::now();
+    let done = timeout(MOVES.min(*time), work).await;
+    *time = time.saturating_sub(since.elapsed());
+    done.unwrap_or(Err(Gone))
+}
+
+impl Files {
+    pub async fn want(&mut self, want: &Want) -> Result<(), Gone> {
+        within(&mut self.time, self.call.to.say(want)).await
+    }
+
+    /// What is said next. No byte is lost when this is dropped.
+    pub async fn next(&mut self) -> Result<Comes, Gone> {
+        let comes = async { self.call.from.next().await.ok_or(Gone) };
+        let Piece { kind, content, .. } = within(&mut self.time, comes).await?;
+        if kind == Kind::File && !content.is_empty() {
+            self.left = self.left.checked_sub(content.len() as u64).ok_or(Gone)?;
+            return Ok(Comes::Bytes(content));
+        }
+        let found = if kind == Kind::Word { serde_json::from_slice(&content).ok() } else { None };
+        let found = found.ok_or(Gone)?;
+        self.left = if let Found::File { bytes, left_out: false, .. } = &found { *bytes } else { 0 };
+        Ok(Comes::Found(found))
+    }
+
+    /// What has become of what was wanted last, when that is all that is to be said of it.
+    pub async fn done(&mut self) -> Result<Result<(), Why>, Gone> {
+        match self.next().await? {
+            Comes::Found(Found::Done { .. }) => Ok(Ok(())),
+            Comes::Found(Found::Not(why)) => Ok(Err(why)),
+            _ => Err(Gone),
+        }
+    }
+
+    /// Gives the next bytes of a file that is put there. `Ok(Err(…))`: it cannot be done, and no more of it is wanted.
+    pub async fn give(&mut self, bytes: &[u8]) -> Result<Result<(), Why>, Gone> {
+        let (to, since) = (self.call.to.clone(), Instant::now());
+        let given = tokio::select! {
+            biased;
+            // Before all of it was given it can only be that. It also ends when nothing moves.
+            done = self.done() => done?.map_or_else(|why| Ok(Err(why)), |()| Err(Gone)),
+            given = to.send(Kind::File, bytes) => given.map(Ok),
+        };
+        self.time = self.time.saturating_sub(since.elapsed());
+        given
+    }
+}
+
 /// The ends of detached commands.
 pub struct News {
     wire: Arc<Wire>,
@@ -361,7 +443,7 @@ impl News {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::words::Mode;
     use super::*;
 
@@ -376,7 +458,7 @@ mod tests {
     }
 
     /// What somebody inside answers a call with.
-    type Says = fn(&Call) -> Vec<(Kind, Vec<u8>)>;
+    pub(crate) type Says = fn(&Call) -> Vec<(Kind, Vec<u8>)>;
 
     /// Somebody inside who answers the greeting with `version`, and each first word with what `says` makes of it.
     async fn stranger(to: pipe::Sender, from: pipe::Receiver, version: u32, says: Says) {
@@ -390,7 +472,12 @@ mod tests {
             } else if let Ok(Some(call)) = wire.take(piece) {
                 tokio::spawn(async move {
                     for (kind, content) in says(&call) {
-                        let _ = call.to.send(kind, &content).await;
+                        // Of nothing `send` makes no piece.
+                        let _ = if content.is_empty() {
+                            call.to.piece(kind, &content).await
+                        } else {
+                            call.to.send(kind, &content).await
+                        };
                     }
                     call.left.await;
                 });
@@ -398,14 +485,14 @@ mod tests {
         }
     }
 
-    async fn talk_to(says: Says) -> (Talk, tokio::task::JoinHandle<Broken>) {
+    pub(crate) async fn talk_to(says: Says) -> (Talk, tokio::task::JoinHandle<Broken>) {
         let ((to, from), (to_agent, at_inside)) = pipes();
         tokio::spawn(stranger(to_agent, at_inside, VERSION, says));
         let (talk, talks) = ok(Talk::open(to, from, Arc::default()).await);
         (talk, tokio::spawn(talks))
     }
 
-    fn word(text: &str) -> (Kind, Vec<u8>) {
+    pub(crate) fn word(text: &str) -> (Kind, Vec<u8>) {
         (Kind::Word, text.as_bytes().to_vec())
     }
 
@@ -485,6 +572,57 @@ mod tests {
         let end = End::from(How::NotFound);
         let (talk, _talks) = talk_to(|_| vec![word("{\"ended\":{\"how\":\"not_found\"}}")]).await;
         assert_eq!(ok(talk.run(run()).await).err(), Some(end));
+    }
+
+    #[tokio::test]
+    async fn what_is_wrong_with_files_ends_only_that() {
+        let (talk, talks) = talk_to(|_| {
+            let three = || word("{\"file\":{\"path\":\"a\",\"bytes\":3,\"left_out\":false}}");
+            vec![three(), (Kind::File, vec![1; 2]), (Kind::File, vec![1]), three(), (Kind::File, vec![1; 4])]
+        })
+        .await;
+        let mut files = ok(talk.files(None).await);
+        let found = || Ok(Comes::Found(Found::File { path: "a".to_owned(), bytes: 3, left_out: false }));
+        assert_eq!(files.next().await, found());
+        assert_eq!(files.next().await, Ok(Comes::Bytes(vec![1; 2])));
+        assert_eq!(files.next().await, Ok(Comes::Bytes(vec![1])));
+        assert_eq!((files.next().await, files.next().await), (found(), Err(Gone)), "more than it has said");
+        let says: [Says; 4] = [
+            |_| vec![(Kind::File, vec![1])],
+            |_| vec![(Kind::File, vec![])],
+            |_| vec![(Kind::Stdout, vec![1])],
+            |_| vec![word("\"unknown\"")],
+        ];
+        for says in says {
+            let (talk, talks) = talk_to(says).await;
+            assert_eq!(ok(talk.files(None).await).next().await, Err(Gone));
+            assert!(!talk.is_over() && !talks.is_finished());
+        }
+        assert!(!talk.is_over() && !talks.is_finished());
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_ever_for_a_file() {
+        let (talk, talks) = talk_to(|_| Vec::new()).await;
+        let mut files = ok(talk.files(None).await);
+        tokio::time::pause();
+        let since = Instant::now();
+        assert_eq!(files.next().await, Err(Gone));
+        assert!((MOVES..2 * MOVES).contains(&since.elapsed()), "{:?}", since.elapsed());
+        // Whoever moves only now and then has no more time than the others.
+        let (mut time, since) = (Duration::from_secs(90), Instant::now());
+        assert_eq!(
+            within(&mut time, async {
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                Ok(1)
+            })
+            .await,
+            Ok(1)
+        );
+        assert_eq!(within(&mut time, std::future::pending::<Result<(), Gone>>()).await, Err(Gone));
+        assert!((90..92).contains(&since.elapsed().as_secs()) && time < Duration::from_secs(1), "{time:?}");
+        tokio::time::resume();
+        assert!(!talk.is_over() && !talks.is_finished());
     }
 
     #[tokio::test]
