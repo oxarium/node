@@ -115,8 +115,13 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
     let ctx = &shared.ctx;
     let container =
         Container { id: container_id(id), folder: Folder::of(&ctx.run_dir, id), ctx: ctx.clone(), of: id.to_owned() };
+    let mut usage = Usage::default();
+    if spec.is_none() && !record.gone {
+        // Of one that was found the first report says that already.
+        usage.measure(container.cgroup().as_deref(), &record, Instant::now());
+    }
     let (order, wanted) = watch::channel(order);
-    let first = View { report: report(id, &record, state, &Usage::default()), gone: record.gone, over: false };
+    let first = View { report: report(id, &record, state, &usage), gone: record.gone, over: false };
     let (says, view) = watch::channel(first);
     let actor = Actor {
         id: id.to_owned(),
@@ -124,7 +129,7 @@ pub fn spawn<R: RuntimeDriver, N: NetworkDriver>(
         shared: shared.clone(),
         order: wanted,
         view: says,
-        usage: Usage::default(),
+        usage,
         record,
         noted: None,
         looks: Looks::new(id, ctx.alarms.clone(), ctx.pressure.clone()),
@@ -153,6 +158,26 @@ struct Usage {
     cpu: Option<(Instant, u64)>,
     disk_bytes: u64,
     disk_full: bool,
+}
+
+impl Usage {
+    fn measure(&mut self, cgroup: Option<&Path>, record: &Record, now: Instant) {
+        if let Some(used) = cgroup.and_then(crate::metrics::cgroup_usage) {
+            self.memory_bytes = used.memory_bytes.min(record.resources.memory_bytes);
+            if let Some((at, before)) = self.cpu.replace((now, used.cpu_usage_usec)) {
+                let wall = u64::try_from(now.duration_since(at).as_micros()).unwrap_or(u64::MAX).max(1);
+                let used = used.cpu_usage_usec.saturating_sub(before);
+                self.cpu_millis = u32::try_from(used.saturating_mul(1000) / wall).unwrap_or(u32::MAX);
+            }
+        }
+        self.look_at_the_disk(record);
+    }
+
+    fn look_at_the_disk(&mut self, record: &Record) {
+        let Some(file) = record.written.as_deref().and_then(|file| fs::symlink_metadata(file).ok()) else { return };
+        self.disk_bytes = file.blocks().saturating_mul(512);
+        self.disk_full = self.disk_bytes.saturating_add(HARDLY_ANY) >= record.resources.disk_bytes;
+    }
 }
 
 fn report(id: &str, record: &Record, state: InstanceState, usage: &Usage) -> InstanceReport {
@@ -616,28 +641,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     }
 
     fn sample(&mut self, now: Instant) {
-        if let Some(used) = self.container.cgroup().as_deref().and_then(crate::metrics::cgroup_usage) {
-            let limit = self.record.resources.memory_bytes;
-            self.usage.memory_bytes = used.memory_bytes.min(limit);
-            if crawl::near(used.memory_bytes, limit) {
-                self.looks.next.get_or_insert(now);
-            }
-            if let Some((at, before)) = self.usage.cpu.replace((now, used.cpu_usage_usec)) {
-                let wall = u64::try_from(now.duration_since(at).as_micros()).unwrap_or(u64::MAX).max(1);
-                let used = used.cpu_usage_usec.saturating_sub(before);
-                self.usage.cpu_millis = u32::try_from(used.saturating_mul(1000) / wall).unwrap_or(u32::MAX);
-            }
+        self.usage.measure(self.container.cgroup().as_deref(), &self.record, now);
+        if crawl::near(self.usage.memory_bytes, self.record.resources.memory_bytes) {
+            self.looks.next.get_or_insert(now);
         }
-        self.look_at_the_disk();
         self.say(InstanceState::Running);
-    }
-
-    fn look_at_the_disk(&mut self) {
-        let Some(file) = self.record.written.as_deref().and_then(|file| fs::symlink_metadata(file).ok()) else {
-            return;
-        };
-        self.usage.disk_bytes = file.blocks().saturating_mul(512);
-        self.usage.disk_full = self.usage.disk_bytes.saturating_add(HARDLY_ANY) >= self.record.resources.disk_bytes;
     }
 
     /// It has ended, whether something of it still runs or not. Returns when nothing is left of it.
@@ -676,7 +684,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             tracing::debug!(instance = %self.id, error = %e, "a sandbox has no network that could be closed");
         }
         ctx.runtime.end_now(&container.id).await.map_err(|e| format!("its processes: {e}"))?;
-        self.look_at_the_disk();
+        self.usage.look_at_the_disk(&self.record);
         if let Some(end) = &mut self.record.end {
             end.disk_full |= self.usage.disk_full;
         }
