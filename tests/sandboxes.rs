@@ -20,7 +20,7 @@ use oxarium_node::agent::daemon::run_with;
 use oxarium_node::agent::join::{JoinArgs, join};
 use oxarium_node::config::Config;
 use oxarium_node::identity::WireguardKey;
-use oxarium_node::runtime::WorkloadKind;
+use oxarium_node::runtime::{Fetched, WorkloadKind};
 use oxarium_node::state::StateDir;
 use oxarium_node::validate::Sandbox;
 use serde_json::{Value, json};
@@ -122,6 +122,9 @@ impl World {
             storage_dir: server.join("volumes"),
             build_dir: server.join("builds"),
             wake_port: 0,
+            // Whatever disk this machine has.
+            prefetch_disk_percent: 101,
+            full_disk_percent: 101,
             ..Config::default()
         };
         let url = format!("https://127.0.0.1:{}", cp.agent_addr.port());
@@ -589,6 +592,62 @@ async fn a_sandbox_without_its_image_ends_and_takes_the_transfer_with_it() {
     world.list(vec![world.entry(3, 1, json!({}))]);
     world.is(3, "running").await;
     assert_eq!(world.runtime.sandbox_starts(), [name(3)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_image_that_is_too_large_is_given_up_and_nothing_stays_of_it() {
+    let mut world = World::new().await;
+    world.runtime.has_come(IMAGE, Fetched { packed: 1001, ..Fetched::default() });
+    world.runtime.pulls_take(Duration::from_secs(600));
+    world.list(vec![world.entry(1, 1, json!({ "image_max_bytes": 1000 }))]);
+    let why = |failed: &Value| {
+        assert_eq!((&failed["sandbox"]["end"], &failed["started_at"]), (&json!("failed"), &Value::Null), "{failed}");
+        failed["message"].clone()
+    };
+    assert_eq!(why(&world.is(1, "failed").await), "image_too_large");
+    assert_eq!((world.runtime.given_up(), world.runtime.fetches().len()), (1, 0));
+
+    // None comes to a full disk, and one that is there does what it always does.
+    world.config.full_disk_percent = 0;
+    world.restart().await;
+    world.list(vec![world.entry(2, 1, json!({}))]);
+    assert_eq!(why(&world.is(2, "failed").await), "disk_full");
+    assert_eq!((world.runtime.given_up(), world.runtime.pulls()), (1, 0));
+    world.runtime.put_image(IMAGE);
+    world.list(vec![world.entry(3, 1, json!({}))]);
+    world.is(3, "running").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_image_stays_for_a_week_unless_the_disk_fills_up() {
+    let mut world = World::new().await;
+    world.list(vec![world.entry(1, 1, json!({}))]);
+    world.is(1, "running").await;
+    world.list(vec![]);
+    world.is_forgotten(1).await;
+    world.stop().await;
+
+    let image = |name: &str| format!("registry.example.com/{name}@sha256:{}", "c".repeat(64));
+    let (of_last_week, of_the_one_before) = (image("last-week"), image("before"));
+    let file = world.config.state_dir.join("sandbox-images.json");
+    let mut uses: Value = ok(serde_json::from_slice(&ok(fs::read(&file), "the uses")), "the uses");
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    assert!(uses[IMAGE].as_i64().is_some_and(|at| (now - 60..=now).contains(&at)), "{uses}");
+    uses[&of_last_week] = json!(now - 6 * 86_400);
+    uses[&of_the_one_before] = json!(now - 8 * 86_400);
+    ok(fs::write(&file, uses.to_string()), "the uses");
+    for image in [&of_last_week, &of_the_one_before] {
+        world.runtime.put_image(image);
+    }
+    world.start();
+    let has = |image: &str| world.runtime.images().contains(image);
+    eventually("the oldest one goes", WAIT, || (!has(&of_the_one_before)).then_some(())).await;
+    assert!(has(&of_last_week) && has(IMAGE), "{:?}", world.runtime.images());
+
+    world.stop().await;
+    world.config.prefetch_disk_percent = 0;
+    world.start();
+    eventually("all go", WAIT, || world.runtime.images().is_empty().then_some(())).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

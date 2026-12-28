@@ -192,7 +192,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
-        run: cargo test --locked --test gvisor --test containers --test sandboxes_gvisor --no-run
+        run: cargo test --locked --test gvisor --test containers --test sandboxes_gvisor --test images --no-run
       - name: containerd and gVisor
         run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
       - name: gVisor tests
@@ -241,6 +241,12 @@ jobs:
           # The runner's Docker lets nothing through but its own.
           sudo iptables -P FORWARD ACCEPT
           cargo test --locked --test sandboxes_gvisor -- --ignored --test-threads=1 --nocapture
+      - name: Images of sandboxes
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+        run: cargo test --locked --test images -- --ignored --test-threads=1 --nocapture
       - name: containerd's log
         if: ${{ failure() }}
         run: sudo tail -n 200 "$RUNNER_TEMP/gvisor-runtime/containerd.log"
