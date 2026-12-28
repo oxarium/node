@@ -1,0 +1,20 @@
+#!/bin/sh
+# BuildKit's runc, which deletes the container of a step only when nothing of the step runs any more.
+#
+# What a step leaves running (the build server of .NET, the daemon of Gradle) is killed when the step ends, and needs a
+# moment for that. runc waits as long as the kernel says that the cgroup is busy. gVisor says instead that it is not
+# empty: runc gives up at once, and a step that has done its work has failed.
+case " $* " in
+  *" delete "*) ;;
+  *) exec buildkit-runc "$@" ;;
+esac
+for _ in $(seq 100); do
+  said=$(buildkit-runc "$@" 2>&1) && exit 0
+  status=$?
+  case $said in
+    *"unable to remove container's cgroup"*) sleep 0.2 ;;
+    *) break ;;
+  esac
+done
+printf '%s\n' "$said" >&2
+exit "$status"

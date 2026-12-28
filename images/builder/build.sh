@@ -32,7 +32,7 @@ else
   docker run --rm -v oxarium-nodes-build-target:/target -v "$context:/out" rust:1.100.1-alpine \
     sh -c "cp /target/release/oxarium-build /out/ && chown $(id -u):$(id -g) /out/oxarium-build"
 fi
-cp -r "$here/templates" "$here/Dockerfile" "$context/"
+cp -r "$here/templates" "$here/Dockerfile" "$here/oxarium-runc" "$context/"
 cp "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$context/"
 docker build -q --pull=false --build-arg HTTP_REGISTRIES="${HTTP_REGISTRIES:-}" -t "$LOCAL" "$context" >/dev/null
 

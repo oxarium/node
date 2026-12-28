@@ -25,6 +25,8 @@ use crate::spec::Secret;
 /// same as the CLI's local builds).
 pub const BUILD_ENV_SECRET: &str = "oxarium_build_env";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Runs the steps: BuildKit's runc, which waits here for the end of what a step has left running.
+const RUNC: &str = "/usr/local/bin/oxarium-runc";
 /// Longest piece of output handled as one line.
 const MAX_LINE: u64 = 8 * 1024;
 /// What is wrong often stands far above the end: below it come stacks, hints and the other errors.
@@ -83,9 +85,10 @@ pub fn daemon_config(dirs: &Dirs, http_registries: &[String]) -> String {
     let quote = |text: &str| serde_json::Value::from(text).to_string();
     let mut config = format!(
         "root = {}\n[grpc]\n  address = [{}]\n[worker.oci]\n  enabled = true\n  rootless = false\n  noProcessSandbox = false\n  \
-         gc = false\n[worker.containerd]\n  enabled = false\n",
+         gc = false\n  binary = {}\n[worker.containerd]\n  enabled = false\n",
         quote(&dirs.state.join("buildkit").to_string_lossy()),
-        quote(&dirs.socket())
+        quote(&dirs.socket()),
+        quote(RUNC)
     );
     for host in http_registries {
         config.push_str(&format!("[registry.{}]\n  http = true\n", quote(host)));
@@ -537,6 +540,7 @@ mod tests {
         for shared in ["rootless", "noProcessSandbox"] {
             assert_eq!(parsed["worker"]["oci"][shared].as_bool(), Some(false), "a step has its own processes");
         }
+        assert_eq!(parsed["worker"]["oci"]["binary"].as_str(), Some("/usr/local/bin/oxarium-runc"));
         assert_eq!(parsed["registry"]["regauth:5000"]["http"].as_bool(), Some(true));
         assert_eq!(parsed["registry"].as_table().unwrap().len(), 2);
         assert!(!daemon_config(&dirs(), &[]).contains("registry"));

@@ -10,6 +10,7 @@
 //! - a service of a project keeps its disk: what its image has there is in it at first, the versions write to it one
 //!   after the other, and nobody else stands still for its backup;
 //! - a build finds a server that has made its certificates itself, and to which no DNS leads;
+//! - a step of a build may leave programs running;
 //! - a build that needs more memory or more time than it has says so.
 //!
 //! Needs what `containers.rs` needs, and Docker with `oxarium-builder:1` and `oxarium-static:1` (`images/*/build.sh`),
@@ -628,6 +629,30 @@ async fn a_server_with_certificates_of_its_own_is_found() {
     let report = node.built(2).await;
     let why = report["failure_detail"].as_str().unwrap_or_default();
     assert!(why.starts_with(&format!("the certificate of {NAME} is none that can be trusted")), "{report}");
+    node.end().await;
+}
+
+/// Leaves programs running that need a moment for their end: each is in the middle of a long read.
+const LEAVES: &str = "dd if=/dev/zero of=/large bs=1M count=500 2> /dev/null; \
+    { while :; do dd if=/large of=/dev/null bs=500M count=1; done; } > /dev/null 2>&1 & sleep 3; rm /large";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs what containers.rs needs, Docker with the images of builds, git and sshd: CI runs it as root"]
+async fn a_step_may_leave_programs_running() {
+    let internet = Internet::start();
+    let repository = Repository::new();
+    let steps = [1, 2, 3].map(|n| format!("RUN {LEAVES}; echo {n} > /step-{n}\n")).concat();
+    repository.write("Dockerfile", &format!("FROM {}\n{steps}CMD [\"true\"]\n", internet.busybox()));
+    repository.commit("Programs that stay");
+    repository.push("main");
+    let https = Https::on(Internet::listen(443), &repository);
+    let builder = internet.builder(&https);
+    let node = Node::with_registry().await;
+    let source = json!({ "type": "git", "clone_url": https.url("/open/app.git"), "branch": "main" });
+    node.set(vec![build(1, &builder, &source, &json!({}))]);
+    let report = node.built(1).await;
+    node.said(1).await;
+    assert_eq!((&report["phase"], &report["failure"]), (&json!("done"), &Value::Null), "{report}");
     node.end().await;
 }
 

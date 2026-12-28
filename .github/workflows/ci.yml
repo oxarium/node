@@ -52,7 +52,7 @@ jobs:
           dist/selfhost/test-storage-root.sh dist/selfhost/test-own-storage.sh dist/selfhost/test-upgrade.sh
           dist/selfhost/test-upgrade-asked.sh
           dist/selfhost/test-platform-backup.sh dist/selfhost/test-memory.sh dist/selfhost/test-sign-in.sh
-          dev/ci-gvisor-runtime.sh dev/as-the-agent.sh
+          dev/ci-gvisor-runtime.sh dev/as-the-agent.sh images/builder/oxarium-runc
       - name: The storage's root secret follows backend.env
         run: sudo dist/selfhost/test-storage-root.sh
       - name: Which servers keep their backups themselves
