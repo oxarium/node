@@ -5,7 +5,7 @@
 //!
 //! And all containers have one limit together ("All containers of a server have one limit
 //! together"): the kernel ends an app for it, not a database, and it holds for those that run.
-//! So have the sandboxes among them, with a share of the processors for all of them ("Sandboxes").
+//! So have the sandboxes among them, with half of the processors and a speed of the disk for all of them ("Sandboxes").
 //!
 //! And whoever only looks at files gives their names back, and the agent keeps its own program.
 //!
@@ -22,7 +22,7 @@ use oxarium_node::cgroup::{
     page_cache_bytes, processes, protect_children, set_memory,
 };
 use oxarium_node::identity::WireguardKey;
-use oxarium_node::sandbox::group;
+use oxarium_node::sandbox::group::{self, Group};
 use oxarium_node::sandbox::spec::Weights;
 use oxarium_node::state::StateDir;
 
@@ -312,7 +312,9 @@ fn all_sandboxes_have_one_limit_and_one_share_together() {
     let (all, one) = (group::dir(&root), group::dir(&root).join("one"));
     let _tree = Tree { root: root.clone(), children: vec![one.clone(), all.clone()] };
     ok(std::fs::create_dir(&root), "the cgroup of all containers");
-    let set = |mib: u64| ok(group::set(&root, mib * MIB, Weights { cpu: 10, io: 10 }), "the cgroup of all sandboxes");
+    let data = ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")), "a data directory");
+    let group = Group::new(root.clone(), data.path().to_owned());
+    let set = |mib: u64| ok(group.set(mib * MIB, Weights { cpu: 10, io: 10 }), "the cgroup of all sandboxes");
     let limits = || ["memory.high", "memory.max"].map(|file| read_u64(&all.join(file)) / MIB);
     // Nobody has had a limit in it: the kernel hands none down before it is asked to.
     set(300);
@@ -320,6 +322,24 @@ fn all_sandboxes_have_one_limit_and_one_share_together() {
     println!("io.weight: {:?}", std::fs::read_to_string(all.join("io.weight")));
 
     ok(std::fs::create_dir(&one), "a sandbox's cgroup");
+    let processors = |dir: &Path| ok(std::fs::read_to_string(dir.join("cpuset.cpus.effective")), "its processors");
+    let (everybodys, theirs) = (processors(&root), processors(&all));
+    println!("of the processors {} theirs are {}", everybodys.trim(), theirs.trim());
+    assert_ne!(everybodys, theirs, "the others have some that no sandbox is on");
+    let on_these = format!("grep -qP '^Cpus_allowed_list:\\t{}$' /proc/self/status", theirs.trim());
+    assert!(run_in(&one, &on_these), "a sandbox runs on other ones");
+    let write = |dir: &Path| {
+        let began = Instant::now();
+        let file = data.path().join("written");
+        assert!(run_in(
+            dir,
+            &format!("dd if=/dev/zero of={} bs=1M count=300 oflag=direct status=none", file.display())
+        ));
+        began.elapsed()
+    };
+    let (before, others) = (write(&one), write(&root.join("..")));
+    println!("300 MiB to the disk: {before:?} as a sandbox, {others:?} as somebody else");
+    assert!(before > Duration::from_millis(2500), "{before:?}: others can still use the disk");
     let mut runs = start_in(&one, 700, &holds(200));
     until("it holds its memory", || own(&all) >= Some(200 * MIB));
     set(100);

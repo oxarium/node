@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::door::Doors;
-use super::group;
+use super::group::Group;
 use super::images::{Images, Room};
 use super::instance::{Order, Shared, Spawned, spawn};
 use super::record::{Record, Records};
@@ -24,8 +24,8 @@ use crate::validate::{DesiredSandbox, DesiredState, RunState};
 
 pub struct Sandboxes<R, N> {
     shared: Arc<Shared<R, N>>,
-    /// The cgroup that those of all containers are in.
-    containers: Option<PathBuf>,
+    /// What holds them together.
+    group: Option<Group>,
     /// What the agents before this one have written, until the first pass.
     left: BTreeMap<String, Record>,
     all: BTreeMap<String, One>,
@@ -81,6 +81,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Sandboxes<R, N> {
     pub fn new(ctx: Arc<AppContext<R, N>>, containers: Option<PathBuf>, room: Room) -> io::Result<Self> {
         let records = Records::new(ctx.state.clone());
         let left = records.load()?;
+        let group = containers.map(|all| Group::new(all, room.disk.clone()));
         let images = Images::new(room, ctx.state.clone());
         let doors = Arc::new(Doors::default());
         for id in left.keys() {
@@ -88,7 +89,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Sandboxes<R, N> {
             doors.make(id);
         }
         let shared = Shared { ctx, records, pace: Arc::new(Pace::default()), images, doors };
-        Ok(Self { shared: Arc::new(shared), containers, left, all: BTreeMap::new(), waits: BTreeMap::new() })
+        Ok(Self { shared: Arc::new(shared), group, left, all: BTreeMap::new(), waits: BTreeMap::new() })
     }
 
     /// Where their commands find them.
@@ -210,9 +211,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Sandboxes<R, N> {
     /// The limit and the share of all of them. No sandbox starts without.
     async fn hold_together(&self, desired: &DesiredState) -> Result<(), String> {
         let weights = desired.sandboxes.first().map(|entry| entry.spec.weights);
-        let known = (self.containers.clone(), desired.sandboxes_memory_bytes, weights);
-        let (Some(all), Some(bytes), Some(weights)) = known else { return Ok(()) };
-        let set = tokio::task::spawn_blocking(move || group::set(&all, bytes, weights)).await;
+        let known = (self.group.clone(), desired.sandboxes_memory_bytes, weights);
+        let (Some(group), Some(bytes), Some(weights)) = known else { return Ok(()) };
+        let set = tokio::task::spawn_blocking(move || group.set(bytes, weights)).await;
         set.map_err(|e| e.to_string())?.map_err(|e| format!("the sandboxes cannot be held to their memory: {e}"))
     }
 
