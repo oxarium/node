@@ -2,7 +2,7 @@
 //! pipe takes all of it or nothing. So whoever ends in the middle of its work leaves no half of one behind.
 
 use std::fmt;
-use std::io;
+use std::io::{self, BufRead};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -81,6 +81,27 @@ pub fn put(to: &mut Vec<u8>, number: u32, kind: Kind, content: &[u8]) {
     to.extend_from_slice(content);
 }
 
+/// What a head says: the number, the kind, and how much follows.
+fn head(bytes: [u8; HEAD]) -> io::Result<(u32, Kind, usize)> {
+    let [n0, n1, n2, n3, kind, l0, l1, l2] = bytes;
+    let length = u32::from_be_bytes([0, l0, l1, l2]) as usize;
+    let kind = Kind::of(kind).filter(|_| length <= MOST).ok_or(io::ErrorKind::InvalidData)?;
+    Ok((u32::from_be_bytes([n0, n1, n2, n3]), kind, length))
+}
+
+/// Waits for the next piece and does nothing else meanwhile. `None`: nobody writes any more.
+pub fn read(from: &mut impl BufRead) -> io::Result<Option<Piece>> {
+    if from.fill_buf()?.is_empty() {
+        return Ok(None);
+    }
+    let mut bytes = [0; HEAD];
+    from.read_exact(&mut bytes)?;
+    let (number, kind, length) = head(bytes)?;
+    let mut content = vec![0; length];
+    from.read_exact(&mut content)?;
+    Ok(Some(Piece { number, kind, content }))
+}
+
 /// Reads one piece after the other. Nothing is lost when a call is dropped before it has one.
 pub struct Reader<R> {
     from: R,
@@ -124,12 +145,10 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 
     fn take(&mut self) -> io::Result<Option<Piece>> {
         let here = &self.buffer[self.start..self.end];
-        let Some((head, rest)) = here.split_first_chunk::<HEAD>() else { return Ok(None) };
-        let [n0, n1, n2, n3, kind, l0, l1, l2] = *head;
-        let length = u32::from_be_bytes([0, l0, l1, l2]) as usize;
-        let kind = Kind::of(kind).filter(|_| length <= MOST).ok_or(io::ErrorKind::InvalidData)?;
+        let Some((bytes, rest)) = here.split_first_chunk::<HEAD>() else { return Ok(None) };
+        let (number, kind, length) = head(*bytes)?;
         let Some(content) = rest.get(..length) else { return Ok(None) };
-        let piece = Piece { number: u32::from_be_bytes([n0, n1, n2, n3]), kind, content: content.to_vec() };
+        let piece = Piece { number, kind, content: content.to_vec() };
         self.start += HEAD + length;
         Ok(Some(piece))
     }
@@ -190,6 +209,11 @@ mod tests {
             }
             assert_eq!(ok(reader.next().await), None);
         }
+        let mut waits = all.as_slice();
+        for (number, kind, content) in pieces {
+            assert_eq!(ok(read(&mut waits)), Some(Piece { number, kind, content }));
+        }
+        assert_eq!(ok(read(&mut waits)), None);
     }
 
     #[tokio::test]
@@ -201,7 +225,7 @@ mod tests {
             ("half a head", vec![0, 0, 0]),
             ("less than it says", vec![0, 0, 0, 1, 1, 0, 0, 5, 1, 2]),
         ] {
-            assert!(reader(&all, 1 << 20).next().await.is_err(), "{what}");
+            assert!(reader(&all, 1 << 20).next().await.is_err() && read(&mut all.as_slice()).is_err(), "{what}");
         }
     }
 

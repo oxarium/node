@@ -100,6 +100,97 @@ pub enum More {
     Size(Size),
 }
 
+/// What the agent wants with files, one after the other. Each has an answer, and the last word of that is [`Found::Done`] or
+/// [`Found::Not`].
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Want {
+    /// Its bytes follow, and then [`Self::Whole`]. Until that the file is as it was, or not there. That it cannot be done may
+    /// be said before.
+    Put {
+        path: String,
+    },
+    Whole,
+    /// Answered with [`Found::File`] and its bytes, or with [`Found::Folder`] and what is in it.
+    Get {
+        path: String,
+        /// A larger one is not wanted.
+        bytes: u64,
+        /// Of a folder so much, the first ones by their names.
+        entries: usize,
+    },
+    /// Also a folder with all that is in it. It is done when nothing is there.
+    Delete {
+        path: String,
+    },
+    /// Answered with [`Found::File`] for each one, with its bytes unless there is no room for them.
+    Collect(Collect),
+}
+
+/// The files that these patterns name, in the order of their names.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Collect {
+    pub patterns: Vec<String>,
+    /// So many at most.
+    pub files: usize,
+    /// So large at most, and so much together.
+    pub each: u64,
+    pub together: u64,
+}
+
+/// What the program in a sandbox says about files. None of this has to be true either.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Found {
+    /// Its bytes follow until the next word, never more than it says.
+    File {
+        path: String,
+        bytes: u64,
+        /// None follow: it is too large.
+        left_out: bool,
+    },
+    Folder,
+    Entry(Entry),
+    Done {
+        /// This was not all.
+        more: bool,
+    },
+    Not(Why),
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub kind: Is,
+    pub bytes: u64,
+    /// Since 1970.
+    pub modified_s: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Is {
+    File,
+    Folder,
+    Link,
+    Other,
+}
+
+/// Why something was not done with a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    NotFound,
+    /// It is a folder or a device.
+    NotAFile,
+    /// The user of the commands may not.
+    NotAllowed,
+    TooLarge,
+    DiskFull,
+    /// It did not work, and nobody has a word for it.
+    Failed,
+}
+
 /// What the program in a sandbox says. Somebody else in there may be stronger than it, so none of this has to be true.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
