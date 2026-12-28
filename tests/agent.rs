@@ -1237,11 +1237,12 @@ async fn files_of_an_app_are_sealed_on_disk_and_come_back_offline() {
     let id = "0193ffff-0000-7000-8000-000000000201";
     let encoded = data_encoding::BASE64.encode(CONTENT.as_bytes());
     let files = json!([{ "path": "/etc/app.conf", "content": encoded, "mode": "0400" }]);
+    let folders = json!([{ "path": "/etc/app", "files": [{ "path": "own.conf", "content": encoded }] }]);
     let refused = json!([{ "path": "/etc/app.conf", "content": "leaktest-in-a-file, not base64" }]);
     cp.set_instances(
         &node,
         vec![
-            app_instance(id, 1, json!({ "files": files })),
+            app_instance(id, 1, json!({ "files": files, "folders": folders })),
             app_instance("0193ffff-0000-7000-8000-000000000202", 1, json!({ "files": refused })),
         ],
     );
