@@ -9,10 +9,9 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
-
 use super::door::Doors;
 use super::group;
+use super::images::{Images, Room};
 use super::instance::{Order, Shared, Spawned, spawn};
 use super::record::{Record, Records};
 use super::spec::Network;
@@ -79,7 +78,7 @@ fn closed() -> Network {
 
 impl<R: RuntimeDriver, N: NetworkDriver> Sandboxes<R, N> {
     /// `containers`: the cgroup of all containers. Without it nobody holds the sandboxes together, as where there are none.
-    pub fn new(ctx: Arc<AppContext<R, N>>, containers: Option<PathBuf>) -> io::Result<Self> {
+    pub fn new(ctx: Arc<AppContext<R, N>>, containers: Option<PathBuf>, room: Room) -> io::Result<Self> {
         let records = Records::new(ctx.state.clone());
         let left = records.load()?;
         let doors = Arc::new(Doors::default());
@@ -87,7 +86,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Sandboxes<R, N> {
             // Whoever comes before the first pass sees that it was here.
             doors.make(id);
         }
-        let shared = Shared { ctx, records, pace: Arc::new(Pace::default()), images: Semaphore::new(1), doors };
+        let shared = Shared { ctx, records, pace: Arc::new(Pace::default()), images: Images::new(room), doors };
         Ok(Self { shared: Arc::new(shared), containers, left, all: BTreeMap::new(), waits: BTreeMap::new() })
     }
 

@@ -609,6 +609,11 @@ impl<R: RuntimeDriver> Puller<R> {
         Self { runtime, inflight: Mutex::new(HashMap::new()) }
     }
 
+    /// Where the images come to.
+    pub fn runtime(&self) -> &R {
+        &self.runtime
+    }
+
     /// Ensures the image is present, pulling it (once per credential) if
     /// needed. An image that is already on the node needs no credential.
     pub async fn ensure(self: &Arc<Self>, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
