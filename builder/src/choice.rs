@@ -1,4 +1,4 @@
-//! A folder that holds several apps: which of them run, a person says.
+//! A folder that holds several apps, or a compose file beside them: which of them run, a person says.
 
 use std::collections::BTreeSet;
 
@@ -11,6 +11,33 @@ use crate::detect::{Builder, Found};
 pub struct Choice {
     pub service: String,
     pub apps: Vec<App>,
+    /// What can run in place of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose: Option<Box<Offer>>,
+}
+
+/// A compose file of the repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Offer {
+    /// Its path from the top.
+    pub file: String,
+    /// The repository says itself that it runs on Oxarium: nobody has to be asked.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wanted: bool,
+    pub services: Vec<Listed>,
+}
+
+/// One of its services, for a list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Listed {
+    pub name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub built: bool,
+    /// The image of others that it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// It starts by itself.
+    pub started: bool,
 }
 
 /// One of the apps, as a service of its own would be set up.
