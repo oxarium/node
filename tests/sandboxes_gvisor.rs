@@ -6,7 +6,8 @@
 //! - what it writes ends at its limit, `/tmp` included, and the agent sees from outside that it has;
 //! - one that takes more memory than it may have is held back while there is no agent, and ends with one, which says why;
 //! - it reaches the internet and nothing that is near it, and only who may reaches it;
-//! - what the control plane has for it runs in it, with and without somebody in front of it, and hears how it has ended.
+//! - what the control plane has for it runs in it, with and without somebody in front of it, and hears how it has ended;
+//! - files go into it and come out of it, the largest one as well as many small ones.
 //!
 //! Needs what `containers.rs` needs, and a kernel that forwards to everybody; ignored by default. CI runs it as root
 //! (`.github/workflows/ci.yml`, "gVisor on a real kernel"), one test after the other. What has to happen inside of a sandbox
@@ -192,6 +193,19 @@ fn command(n: u8, words: &[&str], more: &Value) -> Value {
     }
     let deadline = ok((OffsetDateTime::now_utc() + Duration::from_secs(600)).format(&Rfc3339), "a time");
     json!({ "id": id("dddd", n), "kind": "instance.exec", "params": params, "deadline": deadline })
+}
+
+/// Something with a file in sandbox 1.
+fn file(n: u8, what: &str, path: &str) -> Value {
+    let mut order = command(n, &[], &json!({}));
+    order["kind"] = json!("sandbox.file");
+    order["params"] = json!({ "instance_id": id("aaaa", 1), "do": what, "path": path });
+    order
+}
+
+/// The last word to the client of a command that has ended by itself, or of what was done with a file.
+fn ended(exit_code: Option<u32>) -> Value {
+    json!({ "exit_code": exit_code, "problem": null, "disk_full": false, "files_truncated": false })
 }
 
 /// Asks for a command, and is its client.
@@ -397,7 +411,6 @@ async fn what_the_control_plane_has_for_a_sandbox_runs_in_it() {
     assert!(written(&node, 3).await.contains("Directory listing for /"));
 
     // Somebody sits in front of a terminal, and somebody takes a lot.
-    let ended = |exit_code: u32| Some(json!({ "exit_code": exit_code, "problem": null, "disk_full": false }));
     let stream = |terminal: Value| json!({ "stream": true, "timeout_s": null, "terminal": terminal });
     let script = "stty size; for i in $(seq 600); do [ \"$(stty size)\" = '30 100' ] || break; sleep 0.1; done
         stty size; read -r line; echo \"[$line]\"; exit 6";
@@ -410,11 +423,11 @@ async fn what_the_control_plane_has_for_a_sandbox_runs_in_it() {
     one.sees("20 90\r\n").await;
     one.types("typed\n").await;
     one.sees("[typed]").await;
-    assert_eq!(one.end().await, ended(6));
+    assert_eq!(one.end().await, Some(ended(Some(6))));
     let since = Instant::now();
     let all = ["dd", "if=/dev/zero", "bs=1M", "count=64"];
     let mut one = client(&node, &command(5, &all, &stream(Value::Null))).await;
-    assert_eq!((one.end().await, one.stdout.len() as u64), (ended(0), 64 * MIB));
+    assert_eq!((one.end().await, one.stdout.len() as u64), (Some(ended(Some(0))), 64 * MIB));
     println!("64 MiB of a command: in {} ms", since.elapsed().as_millis());
 
     // The agent goes while one runs, and the next one tells its end.
@@ -446,6 +459,79 @@ async fn what_the_control_plane_has_for_a_sandbox_runs_in_it() {
         (&json!("out_of_memory"), &json!(true)),
         "{end}"
     );
+    close(node).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn files_go_into_a_sandbox_and_come_out_of_it() {
+    let node = start().await;
+    node.set(vec![sandbox(1, 1, &json!({}))]);
+    node.running(1, 1, 180).await;
+    // As large as one may be, and then there is no room for half of it any more.
+    let block: Vec<u8> = (0..MIB).map(|n| ((n * 2_654_435_761) >> 16) as u8).collect();
+    let all = block.repeat(100);
+    let since = Instant::now();
+    let mut one = client(&node, &file(1, "put", "in/all.bin")).await;
+    one.brings("in/all.bin", &all).await;
+    assert_eq!(one.end().await, Some(ended(None)));
+    println!("100 MiB into a sandbox: in {} ms", since.elapsed().as_millis());
+    let since = Instant::now();
+    let mut one = client(&node, &file(2, "get", "in/all.bin")).await;
+    assert_eq!(one.end().await, Some(ended(None)));
+    println!("100 MiB out of a sandbox: in {} ms", since.elapsed().as_millis());
+    assert!(one.files.len() == 1 && one.files[0].bytes == all, "it is another one");
+    let mut one = client(&node, &file(3, "put", "in/more.bin")).await;
+    one.brings("in/more.bin", &all[..40 << 20]).await;
+    let full = json!({ "exit_code": null, "problem": "disk_full", "disk_full": true, "files_truncated": false });
+    assert_eq!(one.end().await, Some(full));
+
+    // Of that one nothing is left. A command finds its files, and gives those that it has made.
+    let main = "import os, shutil
+os.makedirs('out/deep')
+shutil.copy('in.csv', 'out/deep/copy.csv')
+os.mkfifo('out/pipe')
+os.symlink('/etc/passwd', 'out/link')
+print(os.listdir('in'), oct(os.stat('main.py').st_mode))";
+    let stream = |more: Value| {
+        let mut all = json!({ "stream": true, "timeout_s": null });
+        for (name, value) in more.as_object().into_iter().flatten() {
+            all[name] = value.clone();
+        }
+        all
+    };
+    let more = stream(json!({ "takes_files": true, "collect": ["out/**", "/dev/*"] }));
+    let since = Instant::now();
+    let mut one = client(&node, &command(4, &["python3", "main.py"], &more)).await;
+    one.brings("main.py", main.as_bytes()).await;
+    one.brings("in.csv", b"a,b\n1,2\n").await;
+    one.says(json!({ "go": true })).await;
+    assert_eq!(one.end().await, Some(ended(Some(0))), "{}", String::from_utf8_lossy(&one.stderr));
+    println!("two files in, a command and one file out: in {} ms", since.elapsed().as_millis());
+    assert_eq!(String::from_utf8_lossy(&one.stdout), "['all.bin'] 0o100644\n");
+    let said: Vec<_> = one.files.iter().map(|file| (&file.said["file"]["path"], file.bytes.as_slice())).collect();
+    assert_eq!(said, [(&json!("out/deep/copy.csv"), &b"a,b\n1,2\n"[..])]);
+
+    // More of them than anybody wants.
+    let makes = "import os
+os.mkdir('many')
+for n in range(20000):
+    open(f'many/{n:05}', 'w').close()";
+    let mut one = client(&node, &command(5, &["python3", "-c", makes], &stream(json!({})))).await;
+    assert_eq!(one.end().await, Some(ended(Some(0))));
+    let since = Instant::now();
+    let mut one = client(&node, &command(6, &["true"], &stream(json!({ "collect": ["**"] })))).await;
+    let end = one.end().await.unwrap_or_default();
+    println!("100 of 20,000 files out of a sandbox: in {} ms", since.elapsed().as_millis());
+    assert_eq!((one.files.len(), &end["files_truncated"], &end["exit_code"]), (100, &json!(true), &json!(0)));
+    let mut one = client(&node, &file(7, "get", "many")).await;
+    assert_eq!(one.end().await, Some(ended(None)));
+    let list: Value = ok(serde_json::from_slice(&one.files[0].bytes), "a list");
+    assert_eq!((list["entries"].as_array().map(Vec::len), &list["truncated"]), (Some(1000), &json!(true)));
+    let since = Instant::now();
+    let mut one = client(&node, &file(8, "delete", "many")).await;
+    assert_eq!(one.end().await, Some(ended(None)));
+    println!("20,000 files deleted: in {} ms", since.elapsed().as_millis());
     close(node).await;
 }
 
