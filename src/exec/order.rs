@@ -16,6 +16,8 @@ use crate::validate::{ValidationError, check_env_key, parse_uuid};
 pub const KIND: &str = "instance.exec";
 /// A question about a command in a sandbox.
 const ABOUT: &str = "sandbox.command";
+/// Something that is wanted with a file in one.
+const FILE: &str = "sandbox.file";
 
 const DEFAULT_TIMEOUT_S: u32 = 60;
 const MAX_TIMEOUT_S: u64 = 3600;
@@ -25,7 +27,9 @@ const MAX_ENV: usize = 64;
 /// The console takes 32 KiB of values.
 const MAX_ENV_BYTES: usize = 64 * 1024;
 const MAX_STDIN_BYTES: usize = 64 * 1024;
-const MAX_FOLDER_BYTES: usize = 1024;
+/// No path in a sandbox is longer.
+pub const MAX_PATH_BYTES: usize = 1024;
+const MAX_PATTERNS: usize = 16;
 
 /// One of the `operations` of a desired state that are about commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +45,7 @@ pub struct Order {
 pub enum What {
     Run(Command),
     Look(Look),
+    Handle(Handle),
 }
 
 impl What {
@@ -48,8 +53,31 @@ impl What {
         match self {
             Self::Run(command) => &command.instance_id,
             Self::Look(look) => &look.instance_id,
+            Self::Handle(handle) => &handle.instance_id,
         }
     }
+}
+
+/// Something with a file in a sandbox, or with a folder. The bytes go through a stream.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Handle {
+    pub instance_id: String,
+    pub does: Does,
+    pub path: String,
+}
+
+impl fmt::Debug for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} in {}", self.does, self.instance_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Does {
+    Put,
+    /// Also what is in a folder.
+    Get,
+    Delete,
 }
 
 /// How does a command stand that goes on in a sandbox without anybody, and what has it written of late?
@@ -88,6 +116,10 @@ pub struct InSandbox {
     pub detach: bool,
     /// The sandbox ends with it, whatever becomes of it.
     pub then_end: bool,
+    /// Its client has files for it, and it starts when they are all there.
+    pub takes_files: bool,
+    /// Its client gets the files that these name after its end.
+    pub collect: Vec<String>,
 }
 
 /// What a command reads. It never prints, and is zeroed when dropped.
@@ -116,7 +148,7 @@ impl fmt::Debug for Input {
 
 /// Whether an entry of `operations` is one.
 pub fn is_order(operation: &Value) -> bool {
-    matches!(operation.get("kind").and_then(Value::as_str), Some(KIND | ABOUT))
+    matches!(operation.get("kind").and_then(Value::as_str), Some(KIND | ABOUT | FILE))
 }
 
 /// Fails only for one without a usable id: nobody could be told of that.
@@ -126,8 +158,11 @@ pub fn parse(operation: &Value) -> Result<Order, ValidationError> {
     let deadline = operation.get("deadline").and_then(Value::as_str).filter(|text| text.len() <= 40);
     let deadline = deadline.and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok());
     let params = operation.get("params").unwrap_or(&Value::Null);
-    let is_question = operation.get("kind").and_then(Value::as_str) == Some(ABOUT);
-    let what = if is_question { look(params).map(What::Look) } else { command(params).map(What::Run) };
+    let what = match operation.get("kind").and_then(Value::as_str) {
+        Some(ABOUT) => look(params).map(What::Look),
+        Some(FILE) => handle(params).map(What::Handle),
+        _ => command(params).map(What::Run),
+    };
     Ok(Order { id, deadline, what })
 }
 
@@ -154,6 +189,24 @@ fn look(params: &Value) -> Result<Look, String> {
         _ => return wrong("do", "be look or end"),
     };
     Ok(Look { instance_id: uuid(params, "instance_id")?, command_id: uuid(params, "command_id")?, end })
+}
+
+fn handle(params: &Value) -> Result<Handle, String> {
+    let does = match params.get("do").and_then(Value::as_str) {
+        Some("put") => Does::Put,
+        // Whoever asks does not know which of the two is there.
+        Some("get" | "list") => Does::Get,
+        Some("delete") => Does::Delete,
+        _ => return wrong("do", "be put, get, list or delete"),
+    };
+    Ok(Handle { instance_id: uuid(params, "instance_id")?, does, path: path(params, "path")? })
+}
+
+fn path(params: &Value, name: &str) -> Result<String, String> {
+    match params.get(name).and_then(Value::as_str).filter(|path| is_path(path)) {
+        Some(path) => Ok(path.to_owned()),
+        None => wrong(name, "be a path of at most 1024 bytes without control characters"),
+    }
 }
 
 fn command(params: &Value) -> Result<Command, String> {
@@ -191,14 +244,12 @@ fn command(params: &Value) -> Result<Command, String> {
             None => return wrong("timeout_s", "be between 1 and 3600"),
         },
     };
-    let folder = match field("folder") {
-        None => None,
-        Some(folder) => match folder.as_str().filter(|folder| is_path(folder)) {
-            Some(folder) => Some(folder.to_owned()),
-            None => return wrong("folder", "be a path of at most 1024 bytes without control characters"),
-        },
-    };
+    let folder = field("folder").map(|_| path(params, "folder")).transpose()?;
     let (stream, detach, then_end) = (flag("stream")?, flag("detach")?, flag("then_end")?);
+    let (takes_files, collect) = (flag("takes_files")?, field("collect").map_or_else(|| Some(Vec::new()), patterns));
+    let Some(collect) = collect else {
+        return wrong("collect", "be up to 16 patterns of at most 1024 bytes without control characters");
+    };
     let terminal = match field("terminal") {
         None => None,
         Some(size) => match window(size) {
@@ -217,19 +268,24 @@ fn command(params: &Value) -> Result<Command, String> {
     if detach && (stream || then_end) {
         return wrong("detach", "be false with a stream and with then_end");
     }
-    // This agent hands no files on.
-    for name in ["takes_files", "collect"] {
-        if field(name).is_some_and(|value| *value != Value::Bool(false) && *value != Value::Array(Vec::new())) {
-            return wrong(name, "be left out");
+    for (name, is_asked) in [("takes_files", takes_files), ("collect", !collect.is_empty())] {
+        if is_asked && !stream {
+            return wrong(name, "come with a stream");
         }
     }
     let timeout_s = timeout_s.or((!stream && !detach).then_some(DEFAULT_TIMEOUT_S));
-    let in_sandbox = InSandbox { folder, detach, then_end };
+    let in_sandbox = InSandbox { folder, detach, then_end, takes_files, collect };
     Ok(Command { instance_id, words, env, stdin, timeout_s, stream, terminal, in_sandbox })
 }
 
-fn is_path(text: &str) -> bool {
-    (1..=MAX_FOLDER_BYTES).contains(&text.len()) && !text.contains(char::is_control)
+/// Whether nobody mistakes it for anything else. That holds for what is asked and for what comes out of a sandbox.
+pub fn is_path(text: &str) -> bool {
+    (1..=MAX_PATH_BYTES).contains(&text.len()) && !text.contains(char::is_control)
+}
+
+fn patterns(list: &Value) -> Option<Vec<String>> {
+    let list = list.as_array().filter(|list| list.len() <= MAX_PATTERNS)?;
+    list.iter().map(|one| one.as_str().filter(|one| is_path(one)).map(str::to_owned)).collect()
 }
 
 /// The size of a terminal, as the control plane writes it.
@@ -280,7 +336,7 @@ mod tests {
     fn command(params: &Value) -> Result<Command, String> {
         order(KIND, params).what.map(|what| match what {
             What::Run(command) => command,
-            What::Look(look) => panic!("{look:?}"),
+            other => panic!("{other:?}"),
         })
     }
 
@@ -339,7 +395,7 @@ mod tests {
             command(&params).map(|command| (command.timeout_s, command.in_sandbox))
         };
         let folder = Some("src/web app".to_owned());
-        let expected = InSandbox { folder, detach: false, then_end: true };
+        let expected = InSandbox { folder, then_end: true, ..InSandbox::default() };
         assert_eq!(of(json!({ "folder": "src/web app", "then_end": true, "stream": true })), Ok((None, expected)));
         let detached = InSandbox { detach: true, ..InSandbox::default() };
         assert_eq!(of(json!({ "detach": true })), Ok((None, detached.clone())), "until the end of the sandbox");
@@ -347,17 +403,39 @@ mod tests {
         for with in ["stream", "then_end"] {
             assert!(of(json!({ "detach": true, with: true })).is_err_and(|why| why.starts_with("params.detach must")));
         }
-        for wrong in [json!(""), json!("a\nb"), json!("\u{9b}"), json!("x".repeat(MAX_FOLDER_BYTES + 1)), json!(7)] {
+        for wrong in [json!(""), json!("a\nb"), json!("\u{9b}"), json!("x".repeat(MAX_PATH_BYTES + 1)), json!(7)] {
             assert!(refused("folder", wrong).starts_with("params.folder must"));
         }
-        for name in ["detach", "then_end"] {
+        for name in ["detach", "then_end", "takes_files", "collect"] {
             assert!(refused(name, json!("yes")).starts_with(&format!("params.{name} must")));
         }
+        // Files need somebody who has them, or takes them.
+        let collect = vec!["out/*.png".to_owned()];
+        let files = InSandbox { takes_files: true, collect: collect.clone(), ..InSandbox::default() };
+        assert_eq!(of(json!({ "stream": true, "takes_files": true, "collect": collect })), Ok((None, files)));
         for (name, nothing, some) in
-            [("takes_files", json!(false), json!(true)), ("collect", json!([]), json!(["out/*.png"]))]
+            [("takes_files", json!(false), json!(true)), ("collect", json!([]), json!(collect))]
         {
-            assert!(with(name, nothing).is_ok() && refused(name, some).starts_with(&format!("params.{name} must")));
+            assert!(with(name, nothing).is_ok());
+            assert_eq!(refused(name, some), format!("params.{name} must come with a stream"));
         }
+        for wrong in [json!(vec!["a"; 17]), json!(["a\nb"]), json!([""]), json!([7])] {
+            assert!(refused("collect", wrong).starts_with("params.collect must be up to 16 patterns"));
+        }
+    }
+
+    #[test]
+    fn what_is_wanted_with_a_file() {
+        let of = |does: &str, path: Value| order(FILE, &json!({ "instance_id": APP, "do": does, "path": path })).what;
+        let handle = |does| What::Handle(Handle { instance_id: APP.to_owned(), does, path: "out/a b".to_owned() });
+        for (word, does) in [("put", Does::Put), ("get", Does::Get), ("list", Does::Get), ("delete", Does::Delete)] {
+            assert_eq!(of(word, json!("out/a b")), Ok(handle(does)));
+        }
+        assert!(of("move", json!("a")).is_err_and(|why| why.starts_with("params.do must")));
+        for wrong in [json!(""), json!("a\nb"), json!("x".repeat(MAX_PATH_BYTES + 1)), Value::Null] {
+            assert!(of("get", wrong).is_err_and(|why| why.starts_with("params.path must")));
+        }
+        assert!(!format!("{:?}", handle(Does::Put)).contains("a b"), "whose file it is stays between them");
     }
 
     #[test]
