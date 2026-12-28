@@ -130,6 +130,7 @@ pub enum OperationState {
 pub struct Usage {
     pub cpu_millis_used: u64,
     pub memory_bytes_used: u64,
+    /// What a container can still get: the server has it, and all of them together may have it.
     pub memory_bytes_available: u64,
     pub disk_bytes_used: u64,
     pub disk_bytes_available: u64,

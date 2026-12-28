@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use crate::app::pressure::Pressure;
 use crate::protocol::types::{Capacity, Usage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,11 +99,12 @@ pub fn capacity(disk_path: &Path, reserve: Option<u64>) -> Capacity {
 pub struct UsageSampler {
     last: Option<(CpuTimes, Instant)>,
     disk_path: std::path::PathBuf,
+    pressure: Pressure,
 }
 
 impl UsageSampler {
-    pub fn new(disk_path: impl Into<std::path::PathBuf>) -> Self {
-        let mut s = Self { last: None, disk_path: disk_path.into() };
+    pub fn new(disk_path: impl Into<std::path::PathBuf>, pressure: Pressure) -> Self {
+        let mut s = Self { last: None, disk_path: disk_path.into(), pressure };
         s.last = s.read_cpu().map(|c| (c, Instant::now()));
         s
     }
@@ -126,15 +128,14 @@ impl UsageSampler {
         }
         let (mem_total, mem_available) =
             read_small(Path::new("/proc/meminfo")).map(|t| parse_meminfo(&t)).unwrap_or_default();
-        let mem_available = mem_available.unwrap_or(0);
         let (disk_used, disk_available) = disk_usage(&self.disk_path);
         let load1 = read_small(Path::new("/proc/loadavg"))
             .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
             .unwrap_or(0.0);
         Usage {
             cpu_millis_used,
-            memory_bytes_used: mem_total.saturating_sub(mem_available),
-            memory_bytes_available: mem_available,
+            memory_bytes_used: mem_total.saturating_sub(mem_available.unwrap_or(0)),
+            memory_bytes_available: self.pressure.available().unwrap_or(0),
             disk_bytes_used: disk_used,
             disk_bytes_available: disk_available,
             load1,
@@ -205,12 +206,26 @@ mod tests {
 
     #[test]
     fn live_samples_are_sane() {
-        let mut s = UsageSampler::new("/");
+        let mut s = UsageSampler::new("/", Pressure::default());
         let u = s.sample();
         assert!(u.memory_bytes_available > 0);
         assert!(u.cpu_millis_used <= cpu_count() * 1000 + 1);
         let started = process_start_time(std::process::id());
         let now = time::OffsetDateTime::now_utc();
         assert!(started.is_some_and(|t| t <= now + time::Duration::seconds(1) && t > now - time::Duration::days(1)));
+    }
+
+    #[test]
+    fn what_is_available_is_what_a_container_can_still_get() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let sample = || UsageSampler::new("/", Pressure::new(0).within(Some(dir.path().to_owned()))).sample();
+        assert!(sample().memory_bytes_available > 1 << 20, "they have no limit together: what the server has");
+        for (file, text) in [("memory.current", "900"), ("memory.stat", "anon 900\n"), ("memory.high", "1000")] {
+            std::fs::write(dir.path().join(file), text).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let usage = sample();
+        assert_eq!(usage.memory_bytes_available, 100);
+        // What the server itself uses is another matter.
+        assert!(mem_total().is_some_and(|total| total - usage.memory_bytes_used > 1 << 20));
     }
 }

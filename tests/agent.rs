@@ -452,6 +452,9 @@ async fn no_router_ends_when_the_containers_have_used_up_their_memory() {
         }
     });
     eventually("somebody ends", WAIT, || (!runtime.ends().is_empty()).then_some(())).await;
+    // The control plane hears how little a container can still get, and not what the server has.
+    let left = || cp.node(&node)?.last_report?["usage"]["memory_bytes_available"].as_u64();
+    eventually("it hears of it", WAIT, || (left() == Some(12 << 20)).then_some(())).await;
     cp.set_instances(&node, routers);
     eventually("only the routers are left", WAIT, || (runtime.containers().len() == 2).then_some(())).await;
     let nobody = || common::captured_logs().contains("have used up their memory, and no app runs").then_some(());

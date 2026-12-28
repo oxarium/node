@@ -487,6 +487,7 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
     // to. The host of a virtual machine may take some of its memory back for a while, and that makes no other server of
     // it. One that was made larger or smaller has been started again, and this agent with it.
     let capacity = crate::metrics::capacity(&config.disk_path, config.server_reserve_bytes);
+    let sampler = UsageSampler::new(config.disk_path.clone(), pressure.clone());
     let mut tasks: Vec<JoinHandle<()>> = vec![
         tokio::spawn(reconciler.run()),
         tokio::spawn(pressure.watch(capacity.workload_memory_bytes, alarms)),
@@ -496,7 +497,7 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
             shared.clone(),
             status_rx.clone(),
             network.clone(),
-            (config.disk_path.clone(), capacity),
+            (sampler, capacity),
             Accepts { runs: acks, commands },
             log_store,
         )),
@@ -667,11 +668,10 @@ async fn report_loop<N: NetworkDriver>(
     shared: Arc<Shared>,
     mut status_rx: watch::Receiver<NodeStatus>,
     network: Arc<N>,
-    (disk_path, capacity): (std::path::PathBuf, Capacity),
+    (mut sampler, capacity): (UsageSampler, Capacity),
     accepts: Accepts,
     log_chunks: ChunkStore,
 ) {
-    let mut sampler = UsageSampler::new(disk_path);
     let mut interval = DEFAULT_REPORT_INTERVAL;
     let mut backoff = Backoff::control_plane();
     let mut next = Instant::now();
