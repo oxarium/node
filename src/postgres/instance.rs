@@ -37,7 +37,7 @@ use tokio::time::Instant;
 use super::files::{self, Layout};
 use super::spec::{BackupMode, InitSpec, PostgresSpec};
 use super::wire::{PgConn, PgError};
-use super::{OpResult, PgDesired, PgOp, PgView, Phase, apps, data_api, sql, verify, walg};
+use super::{OpResult, PgDesired, PgOp, PgView, Phase, apps, changes, data_api, sql, verify, walg};
 use crate::backoff::Backoff;
 use crate::cgroup::{StartBoost, oom_kills};
 use crate::network::NetworkDriver;
@@ -1796,15 +1796,19 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// A failure is tried again with backoff. At a start it leaves the API off (both logins
     /// `NOLOGIN`): a restore may have brought back old grants. On a change while the API serves,
     /// everything stays as it was and the report keeps `on` with the error: a long migration that
-    /// holds a lock must not take a serving API down.
+    /// holds a lock must not take a serving API down. Realtime's part comes after it, by itself: what
+    /// fails there leaves the API as it is, too.
     async fn converge_data_api(&mut self, d: &PgDesired, at_start: bool, force: bool) {
         if d.spec.verifying() {
             return;
         }
         let script = d.spec.data_api.as_ref().map(data_api::on);
+        let realtime =
+            if d.spec.data_api.as_ref().is_some_and(|api| api.realtime) { changes::ON } else { changes::OFF };
         let mut h = Sha256::new();
         h.update(b"data-api-v1\0");
         h.update(script.as_deref().unwrap_or("off").as_bytes());
+        h.update(realtime.as_bytes());
         let hash = data_encoding::HEXLOWER.encode(&h.finalize()[..16]);
         if !force && self.persisted.data_api_hash.as_deref() == Some(hash.as_str()) {
             return;
@@ -1818,7 +1822,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 return;
             }
         };
-        let (state, error) = match &script {
+        let (state, mut error) = match &script {
             Some(sql) => match m.query(sql, SQL_TIMEOUT).await {
                 Ok(_) => {
                     let answer = m.query_one(data_api::STATE, SQL_TIMEOUT).await.ok().flatten();
@@ -1859,13 +1863,24 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 ("off", None)
             }
         };
+        let mut done = state != "failed";
+        if done && let Err(e) = m.query(realtime, SQL_TIMEOUT).await {
+            let code = e.code().map(str::to_owned);
+            let _ = m.query("ROLLBACK", SQL_TIMEOUT).await;
+            tracing::warn!(instance = %self.id, sqlstate = ?code, "data api: changes of tables could not be set up; trying again");
+            self.data_api_failed();
+            if state == "on" {
+                error = Some(changes::failure_sentence(code.as_deref()));
+            }
+            done = false;
+        }
         m.close().await;
         tracing::info!(instance = %self.id, state, "data api converged");
         // Reported from the first spec that had the field on: an older control plane never sees it.
         if script.is_some() || self.persisted.report.data_api.is_some() {
             self.persisted.report.data_api = Some(DataApiReport { state: state.to_owned(), error });
         }
-        if state != "failed" {
+        if done {
             self.persisted.data_api_hash = Some(hash);
             self.data_api_retry = None;
             self.data_api_backoff.reset();
