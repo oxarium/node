@@ -30,7 +30,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use time::OffsetDateTime;
 use tokio::sync::{Notify, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::AgentError;
@@ -292,6 +292,16 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         .map_err(|e| AgentError::State(e.to_string()))?;
     let wg_public = wg.public_bytes();
 
+    // Before all that may take a while: what runs here goes on without the agent, and without a firewall if another program
+    // has deleted that meanwhile.
+    let network =
+        HostNetwork::new(&config.run_dir, &config.cni_bin_dir, &config.nft_binary, wg, config.local_storage_port)
+            .map_err(|e| AgentError::Runtime(format!("network driver: {e}")))?;
+    let network = Arc::new(network);
+    // It ends with this.
+    let mut guard = JoinSet::new();
+    guard.spawn(network.clone().guard_firewall());
+
     let runtime = Containerd::new(ContainerdConfig {
         socket: config.containerd_socket.clone(),
         namespace: config.containerd_namespace.clone(),
@@ -336,19 +346,12 @@ pub async fn run(config: Config) -> Result<Exit, AgentError> {
         }
     }
 
-    let network =
-        HostNetwork::new(&config.run_dir, &config.cni_bin_dir, &config.nft_binary, wg, config.local_storage_port)
-            .map_err(|e| AgentError::Runtime(format!("network driver: {e}")))?;
     let idle_stop = config.containerd_idle_stop;
     if let Some(after) = idle_stop {
         tracing::info!(after_s = after.as_secs(), "containerd is stopped while nothing changes");
     }
     let runtime = Idle::new(Arc::new(runtime), unit, idle_stop);
-    let network = Arc::new(network);
-    let guard = tokio::spawn(network.clone().guard_firewall());
-    let exit = run_with(config, state, runtime, network, wg_public, shutdown).await;
-    guard.abort();
-    exit
+    run_with(config, state, runtime, network, wg_public, shutdown).await
 }
 
 /// The daemon with injected drivers (used by `run` and by tests).

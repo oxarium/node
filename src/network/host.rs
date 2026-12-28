@@ -50,20 +50,35 @@ struct Applied {
     /// the agent left in the kernel before (a restart) stays as it is: the node's policy alone
     /// would open, for the moment until the instances' rules follow, what those rules close.
     rules_known: bool,
+    /// There was no firewall for a while. What a sandbox has begun meanwhile is still to be forgotten.
+    was_gone: bool,
 }
 
 impl Applied {
+    /// Whether the kernel has the firewall that the agent before this one left there. When another program has deleted it
+    /// since, it gets the same one again.
+    async fn still_stands(&mut self, firewall: &Firewall) -> Result<bool, NetError> {
+        if tables::both_exist()? {
+            return Ok(true);
+        }
+        self.was_gone = true;
+        Ok(firewall.apply_last().await)
+    }
+
     /// Applies the firewall if the policy changed.
     async fn converge_firewall(
         &mut self,
         firewall: &Firewall,
         local_storage_port: Option<u16>,
     ) -> Result<(), NetError> {
-        let Some(config) = self.config.as_ref() else { return Ok(()) };
-        if !self.rules_known && self.policy.is_none() && tables::both_exist()? {
+        if self.config.is_none() {
+            return Ok(());
+        }
+        if !self.rules_known && self.policy.is_none() && self.still_stands(firewall).await? {
             tracing::info!("keeping the firewall of the previous start until the instances' rules are known");
             return Ok(());
         }
+        let Some(config) = self.config.as_ref() else { return Ok(()) };
         let policy = Policy {
             overlay_cidr: config.overlay_cidr,
             instance_cidr: config.instance_cidr,
@@ -83,6 +98,10 @@ impl Applied {
                 "firewall policy applied"
             );
             self.policy = Some(policy);
+            // It would go on as something that the rules allow.
+            if self.rules_known && std::mem::take(&mut self.was_gone) {
+                forget_connections(self.rules.sandboxes.iter().map(|sandbox| sandbox.address).collect()).await;
+            }
         }
         Ok(())
     }
@@ -105,7 +124,7 @@ impl HostNetwork {
         Ok(Self {
             netlink: Netlink::open()?,
             cni,
-            firewall: Firewall::new(nft),
+            firewall: Firewall::new(nft).kept_in(run_dir.join("firewall.nft")),
             netns_dir: run_dir.join("netns"),
             key,
             local_storage_port,
@@ -115,7 +134,8 @@ impl HostNetwork {
     }
 
     /// Writes the firewall again as soon as another program has deleted it (`nft flush ruleset`, with
-    /// which a reload of Debian's `/etc/nftables.conf` begins). For as long as the agent runs.
+    /// which a reload of Debian's `/etc/nftables.conf` begins), or if one did while no agent ran. For as long as this one
+    /// runs.
     pub async fn guard_firewall(self: Arc<Self>) {
         loop {
             let Err(e) = self.watch_firewall().await;
@@ -137,14 +157,16 @@ impl HostNetwork {
     /// Writes the firewall when the kernel does not have it any more; whether that was so.
     async fn restore_firewall(&self) -> Result<bool, NetError> {
         let mut applied = self.applied.lock().await;
-        // Without the node's network there is none yet, or (fenced) none any more.
-        if applied.config.is_none() || tables::both_exist()? {
+        if tables::both_exist()? {
             return Ok(false);
         }
+        if applied.config.is_none() {
+            // The agent has only just started, or (fenced) there is to be none any more.
+            return applied.still_stands(&self.firewall).await;
+        }
+        applied.was_gone = true;
         applied.policy = None;
         applied.converge_firewall(&self.firewall, self.local_storage_port).await?;
-        // What a sandbox has begun without its rules would go on as something that they allow.
-        forget_connections(applied.rules.sandboxes.iter().map(|rules| rules.address).collect()).await;
         Ok(true)
     }
 

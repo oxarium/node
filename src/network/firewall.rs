@@ -477,11 +477,18 @@ const QUESTION: &str = "table inet oxarium_question {
 #[derive(Clone, Debug)]
 pub struct Firewall {
     nft: PathBuf,
+    /// Where the last rules are written down.
+    last: Option<PathBuf>,
 }
 
 impl Firewall {
     pub fn new(nft: impl Into<PathBuf>) -> Self {
-        Self { nft: nft.into() }
+        Self { nft: nft.into(), last: None }
+    }
+
+    /// Writes down what the kernel is given, for [`Firewall::apply_last`] of this agent and the next one.
+    pub fn kept_in(self, file: PathBuf) -> Self {
+        Self { last: Some(file), ..self }
     }
 
     async fn run(&self, stdin: &str) -> Result<(), NetError> {
@@ -528,10 +535,38 @@ impl Firewall {
     }
 
     pub async fn apply(&self, policy: &Policy) -> Result<(), NetError> {
-        self.run(&ruleset(policy)).await
+        let rules = ruleset(policy);
+        self.run(&rules).await?;
+        if let Some(last) = &self.last
+            && let Err(e) = crate::state::write_atomic(last, rules.as_bytes())
+        {
+            tracing::warn!(error = %e, "cannot write down the rules of the firewall");
+        }
+        Ok(())
+    }
+
+    /// Gives the kernel the rules that it was given last. `false`: nobody knows them.
+    pub async fn apply_last(&self) -> bool {
+        let Some(last) = &self.last else { return false };
+        let applied = match std::fs::read_to_string(last) {
+            Ok(rules) => self.run(&rules).await,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = &applied {
+            tracing::warn!(error = %e, "cannot write the last rules of the firewall again");
+        }
+        applied.is_ok()
     }
 
     pub async fn remove(&self) -> Result<(), NetError> {
+        // Whoever finds the tables gone writes the last rules again.
+        if let Some(last) = &self.last
+            && let Err(e) = std::fs::remove_file(last)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
         let tables = [format!("inet {TABLE}"), format!("bridge {TABLE}"), format!("inet {}", sandbox::LIMITS)];
         self.run(&tables.map(|table| format!("table {table}\ndelete table {table}\n")).concat()).await
     }
