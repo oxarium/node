@@ -17,6 +17,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod address;
+mod alone;
 mod artifact;
 mod buildkit;
 mod choice;
