@@ -16,8 +16,10 @@ use serde_json::{Value, json};
 use super::image::ProcessConfig;
 use crate::app::files::{content_path, folder_path};
 use crate::runtime::{
-    BindMount, CreateRequest, ExecProcess, ExecRequest, Helper, RuntimeError, VolumeMount, Window, WorkloadNetwork,
+    BindMount, CreateRequest, ExecProcess, ExecRequest, Helper, RuntimeError, SandboxRequest, VolumeMount, Window,
+    WorkloadNetwork,
 };
+use crate::sandbox::spec::Resources;
 use crate::validate::ServiceIdentity;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -260,6 +262,7 @@ pub fn oom_score_adj(request: &CreateRequest) -> i32 {
             OOM_SCORE_ADJ_ROUTER
         }
         WorkloadKind::Postgres => OOM_SCORE_ADJ_DATABASE,
+        WorkloadKind::Sandbox => OOM_SCORE_ADJ_REPEATABLE,
         WorkloadKind::App | WorkloadKind::Container => OOM_SCORE_ADJ,
     }
 }
@@ -473,6 +476,78 @@ pub fn build(
         linux.remove("seccomp");
     }
     Ok(spec)
+}
+
+/// What a sandbox has of processes and threads from outside, for each that a user in it may have: gVisor needs some itself.
+/// Whoever reaches it ends the whole sandbox, while one that is at its own limit only starts nothing more.
+const TASKS_FOR_EACH: u32 = 4;
+
+/// The spec of a sandbox, always for gVisor: the files of its image, and in them the agent's program, which starts what it
+/// is told to as the image's user. Nothing that is secret, for containerd keeps it.
+pub fn sandbox(request: &SandboxRequest, program: &Path, cgroups_path: &str) -> Value {
+    let Resources { cpu_millis, memory_bytes, disk_bytes, pids } = request.resources;
+    let mut mounts = usual_mounts(&request.etc_dir, "size=65536k");
+    mounts.push(json!({
+        "destination": crate::sandbox::PROGRAM,
+        "type": "bind",
+        "source": program.to_string_lossy(),
+        "options": ["bind", "nosuid", "nodev", "ro"]
+    }));
+    let mut annotations = json!({ "io.kubernetes.cri.container-type": "sandbox" });
+    // What is written goes into one file of the sandbox's own file system, as with any other container in gVisor. This way
+    // that has a size, and whoever has written so much hears that the disk is full. The source is asked for and not used.
+    let root = [
+        ("source", "/".to_owned()),
+        ("type", "bind".to_owned()),
+        ("overlay", "self".to_owned()),
+        ("options", format!("size={disk_bytes}")),
+    ];
+    for (name, value) in root {
+        annotations[format!("dev.gvisor.spec.rootfs.{name}")] = json!(value);
+    }
+    let mut namespaces = ["pid", "ipc", "uts", "mount", "cgroup"].map(|kind| json!({ "type": kind })).to_vec();
+    namespaces.push(json!({ "type": "network", "path": request.netns_path.to_string_lossy() }));
+    json!({
+        "ociVersion": "1.1.0",
+        "annotations": annotations,
+        "process": {
+            "terminal": false,
+            "user": { "uid": 0, "gid": 0 },
+            "args": [crate::sandbox::PROGRAM, "inside"],
+            "env": [],
+            "cwd": "/",
+            "capabilities": {
+                "bounding": CAPABILITIES,
+                "effective": CAPABILITIES,
+                "permitted": CAPABILITIES
+            },
+            "rlimits": [
+                { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 },
+                { "type": "RLIMIT_NPROC", "hard": pids, "soft": pids }
+            ],
+            "noNewPrivileges": true,
+            "oomScoreAdj": OOM_SCORE_ADJ_REPEATABLE
+        },
+        "root": { "path": "rootfs", "readonly": false },
+        "hostname": crate::sandbox::HOSTNAME,
+        "mounts": mounts,
+        "linux": {
+            "resources": {
+                "devices": [ { "allow": false, "access": "rwm" } ],
+                "memory": { "limit": memory_bytes, "swap": memory_bytes },
+                "cpu": { "quota": u64::from(cpu_millis) * CPU_PERIOD_US / 1000, "period": CPU_PERIOD_US },
+                "pids": { "limit": pids.saturating_mul(TASKS_FOR_EACH) },
+                // Half a sandbox is none.
+                "unified": { "memory.oom.group": "1" }
+            },
+            "cgroupsPath": cgroups_path,
+            "namespaces": namespaces,
+            "sysctl": { "net.ipv4.ping_group_range": "0 2147483647", "net.ipv4.ip_unprivileged_port_start": "0" },
+            "maskedPaths": MASKED_PATHS,
+            "readonlyPaths": READONLY_PATHS,
+            "seccomp": seccomp_profile()
+        }
+    })
 }
 
 /// What a helper may do with files that are not its own. It gets no other right.

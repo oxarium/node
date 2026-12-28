@@ -41,7 +41,8 @@ use tokio::time::Instant;
 use super::containerd::start_time;
 use super::{
     CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, NotStarted, ObservedWorkload, ProcessId,
-    Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskStatus, Window, WorkloadKind,
+    Processes, PullAuth, RuntimeDriver, RuntimeError, SandboxCreated, SandboxRequest, StartError, TaskStatus, Window,
+    WorkloadKind,
 };
 use crate::inotify::Changes;
 use crate::validate::{ImageRef, Sandbox};
@@ -343,8 +344,8 @@ impl<R: RuntimeDriver, U: Unit> Idle<R, U> {
 
     async fn listed(&self) -> Result<Vec<ObservedWorkload>, RuntimeError> {
         let all = self.inner.list().await?;
-        let apps = all.iter().filter(|w| w.kind == WorkloadKind::App).map(|w| w.container_id.clone());
-        *lock(&self.apps) = apps.collect();
+        let may_end = |w: &&ObservedWorkload| matches!(w.kind, WorkloadKind::App | WorkloadKind::Sandbox);
+        *lock(&self.apps) = all.iter().filter(may_end).map(|w| w.container_id.clone()).collect();
         Ok(all)
     }
 
@@ -676,6 +677,16 @@ impl<R: RuntimeDriver, U: Unit> RuntimeDriver for Idle<R, U> {
         let _busy = self.change().await?;
         lock(&self.ready_images).clear();
         self.inner.prune_images(keep_digests, in_use).await
+    }
+
+    async fn create_sandbox(&self, request: &SandboxRequest) -> Result<SandboxCreated, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.create_sandbox(request).await
+    }
+
+    async fn start_sandbox(&self, container_id: &str, pipes: &[PathBuf; 3]) -> Result<u32, RuntimeError> {
+        let _busy = self.change().await?;
+        self.inner.start_sandbox(container_id, pipes).await
     }
 
     // containerd has no part in helpers.
