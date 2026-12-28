@@ -11,9 +11,9 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use nix::fcntl::OFlag;
@@ -23,8 +23,8 @@ use oxarium_fakecp::Stream;
 use oxarium_node::network::{Connections, Flows, InstanceRules, MeshStatus, NetError, NetworkDriver, PostgresIngress};
 use oxarium_node::runtime::{
     BindMount, CreateRequest, Created, ExecOutput, ExecProcess, ExecRequest, Helper, MountedVolume, NotStarted,
-    ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError, StartError, TaskState,
-    TaskStatus, VolumeMount, Window, WorkloadKey, WorkloadKind,
+    ObservedApp, ObservedWorkload, ProcessId, Processes, PullAuth, RuntimeDriver, RuntimeError, SandboxCreated,
+    SandboxRequest, StartError, TaskState, TaskStatus, VolumeMount, Window, WorkloadKey, WorkloadKind,
 };
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use serde_json::Value;
@@ -59,6 +59,33 @@ pub struct FakeContainer {
     pub first_start: Option<u64>,
 }
 
+impl FakeContainer {
+    /// One of which nothing else is known. No task of it runs.
+    fn bare(key: WorkloadKey, kind: WorkloadKind, image: &str, sandbox: Sandbox, address: Ipv4Addr) -> Self {
+        Self {
+            key,
+            image: image.to_owned(),
+            sandbox,
+            address: Some(address),
+            spec_hash: String::new(),
+            task: None,
+            starts: 0,
+            kind,
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            mounts: Vec::new(),
+            volumes: Vec::new(),
+            app: ObservedApp::default(),
+            user: None,
+            locked_down: false,
+            pids_limit: 0,
+            builder: None,
+            repeatable: false,
+            first_start: None,
+        }
+    }
+}
+
 /// One clock for the fakes, so a test can tell what the network was given before a start.
 static STEP: AtomicU64 = AtomicU64::new(1);
 
@@ -74,6 +101,10 @@ struct RuntimeState {
     pulls: u32,
     /// Pulls still to come whose transfer breaks off.
     broken_pulls: u32,
+    /// How long a pull takes, when that is more than a moment.
+    pull_takes: Duration,
+    /// Pulls that nobody waited for any more before they were over.
+    given_up: u32,
     /// `(image, registry, token)` of every authenticated pull.
     pull_auth: Vec<(String, String, String)>,
     /// Images that need this bearer token.
@@ -81,9 +112,15 @@ struct RuntimeState {
     stops: Vec<String>,
     /// Containers ended at once ([`RuntimeDriver::end_now`]), in order.
     ends: Vec<String>,
+    /// When that was asked of them for the first time ([`step`]).
+    first_end: HashMap<String, u64>,
+    /// Containers of sandboxes whose program was started, in order.
+    sandbox_starts: Vec<String>,
     /// Stops still to refuse: the task goes on running, as a sandbox that
     /// does not end.
     refuse_stops: u32,
+    /// Removals still to refuse: the container stays.
+    refuse_removals: u32,
     /// How often failed health checks are still the server's ([`RuntimeDriver::stop_unwell`]).
     stand_still: u32,
     /// How long a container that is removed drains first.
@@ -105,13 +142,115 @@ struct RuntimeState {
 
 #[derive(Default)]
 pub struct FakeRuntime {
-    state: Mutex<RuntimeState>,
+    state: Arc<Mutex<RuntimeState>>,
     only_runc: bool,
     /// Parent of the fake cgroup directories (`<root>/<container id>`).
     pub cgroup_root: Mutex<Option<PathBuf>>,
     /// The agent's own programs that run beside it.
     helpers: Mutex<BTreeMap<String, Child>>,
     commands: Mutex<Commands>,
+    /// The programs in the sandboxes, by their containers.
+    inside: Mutex<BTreeMap<String, Arc<Mutex<Inside>>>>,
+    /// The file that has what is written in a sandbox.
+    pub written: Mutex<Option<PathBuf>>,
+}
+
+/// The program in a sandbox. It is the real one, as a process of this machine with nothing around it.
+struct Inside {
+    program: Child,
+    /// The shim's own ends of its pipes. They stay when the agent goes.
+    _held: Vec<File>,
+    /// What its container says of its end, when somebody else has ended it.
+    code: Option<u32>,
+}
+
+impl Inside {
+    fn start(pipes: &[PathBuf; 3]) -> io::Result<Self> {
+        let end = |path: &Path, read: bool| OpenOptions::new().read(read).write(!read).open(path);
+        let [input, output, errors] = pipes;
+        for path in [output, errors] {
+            // Fails when nobody reads; the shim would wait, and so would the test.
+            OpenOptions::new().write(true).custom_flags(OFlag::O_NONBLOCK.bits()).open(path)?;
+        }
+        let both = |path: &PathBuf| OpenOptions::new().read(true).write(true).open(path);
+        let held = pipes.iter().map(both).collect::<io::Result<_>>()?;
+        let mut program = Command::new(env!("CARGO_BIN_EXE_oxarium-node"));
+        program.arg("inside").env_clear().stdin(end(input, true)?);
+        let program = program.stdout(end(output, false)?).stderr(end(errors, false)?).spawn()?;
+        Ok(Self { program, _held: held, code: None })
+    }
+
+    fn end(&mut self, code: u32) {
+        self.code.get_or_insert(code);
+        let _ = self.program.kill();
+    }
+
+    /// Its exit code, once it has ended.
+    fn ended(&mut self) -> Option<u32> {
+        let status = self.program.try_wait().ok()??;
+        self.code.or(exit_code(status))
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        let _ = (self.program.kill(), self.program.wait());
+    }
+}
+
+/// As a shell says it, and containerd.
+fn exit_code(status: ExitStatus) -> Option<u32> {
+    let signal = || 128 + status.signal().unwrap_or_default();
+    u32::try_from(status.code().unwrap_or_else(signal)).ok()
+}
+
+/// What the kernel says of the processes of a container.
+fn has_processes(cgroup: &Path, yes: bool) {
+    let _ = std::fs::write(cgroup.join("cgroup.events"), format!("populated {}\nfrozen 0\n", u8::from(yes)));
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Says that a sandbox has ended when its program has, unless the runtime is gone before.
+fn watch_inside(state: Arc<Mutex<RuntimeState>>, id: String, inside: Weak<Mutex<Inside>>, cgroup: Option<PathBuf>) {
+    let exit_code = loop {
+        let Some(inside) = inside.upgrade() else { return };
+        if let Some(code) = lock(&inside).ended() {
+            break code;
+        }
+        drop(inside);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The kernel knows it first.
+    if let Some(cgroup) = cgroup {
+        has_processes(&cgroup, false);
+    }
+    let tell = {
+        let mut state = lock(&state);
+        if let Some(task) = state.containers.get_mut(&id).and_then(|c| c.task.as_mut()) {
+            task.status = TaskStatus::Stopped { exit_code };
+        }
+        state.exit_tx.clone()
+    };
+    if let Some(tell) = tell {
+        let _ = tell.try_send(());
+    }
+}
+
+/// A pull that somebody waits for.
+struct Transfer<'a> {
+    state: &'a Mutex<RuntimeState>,
+    is_over: bool,
+}
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        if !self.is_over {
+            lock(self.state).given_up += 1;
+        }
+    }
 }
 
 /// The processes beside the first one of a container ([`Processes`]). They are real, on this
@@ -174,8 +313,7 @@ impl Beside {
         if self.ended.is_none()
             && let Ok(Some(status)) = child.try_wait()
         {
-            let signal = || 128 + status.signal().unwrap_or_default();
-            self.ended = u32::try_from(status.code().unwrap_or_else(signal)).ok();
+            self.ended = exit_code(status);
             (self.held, self.stdin) = (Vec::new(), None);
         }
         self.ended.map_or(TaskStatus::Running, |exit_code| TaskStatus::Stopped { exit_code })
@@ -303,6 +441,31 @@ impl FakeRuntime {
         self.with(|s| s.broken_pulls = n);
     }
 
+    /// Pulls take so long from now on.
+    pub fn pulls_take(&self, time: Duration) {
+        self.with(|s| s.pull_takes = time);
+    }
+
+    /// Pulls that nobody waited for any more before they were over.
+    pub fn given_up(&self) -> u32 {
+        self.with(|s| s.given_up)
+    }
+
+    /// The containers of the sandboxes whose program was started, in order.
+    pub fn sandbox_starts(&self) -> Vec<String> {
+        self.with(|s| s.sandbox_starts.clone())
+    }
+
+    /// When a container was to be ended at once for the first time.
+    pub fn first_end(&self, container_id: &str) -> Option<u64> {
+        self.with(|s| s.first_end.get(container_id).copied())
+    }
+
+    /// The next `n` removals of a container fail.
+    pub fn refuse_removals(&self, n: u32) {
+        self.with(|s| s.refuse_removals = n);
+    }
+
     pub fn pull_auth(&self) -> Vec<(String, String, String)> {
         self.with(|s| s.pull_auth.clone())
     }
@@ -375,26 +538,12 @@ impl FakeRuntime {
         let key = WorkloadKey::new(instance_id, 1);
         self.with(|s| {
             s.next_pid += 1;
+            let image = "oxarium-registry:5000/oxarium/postgres:18.7-1";
             let container = FakeContainer {
-                key: key.clone(),
-                image: "oxarium-registry:5000/oxarium/postgres:18.7-1".into(),
-                sandbox: Sandbox::Runc,
-                address: Some(address),
-                spec_hash: String::new(),
                 task: Some(TaskState { pid: 100_000 + s.next_pid, status: TaskStatus::Running, exited_at: None }),
                 starts: 1,
-                kind: WorkloadKind::Postgres,
-                env: BTreeMap::new(),
-                secret_env: BTreeMap::new(),
-                mounts: Vec::new(),
-                volumes: Vec::new(),
-                app: ObservedApp::default(),
-                user: None,
                 locked_down: true,
-                pids_limit: 0,
-                builder: None,
-                repeatable: false,
-                first_start: None,
+                ..FakeContainer::bare(key.clone(), WorkloadKind::Postgres, image, Sandbox::Runc, address)
             };
             s.containers.insert(key.container_id(), container);
         });
@@ -440,6 +589,11 @@ impl FakeRuntime {
     }
 
     pub fn crash(&self, container_id: &str, exit_code: u32) {
+        if let Some(inside) = lock(&self.inside).get(container_id) {
+            // The rest follows when it has.
+            lock(inside).end(exit_code);
+            return;
+        }
         let tx = self.with(|s| {
             if let Some(c) = s.containers.get_mut(container_id)
                 && let Some(task) = c.task.as_mut()
@@ -469,7 +623,9 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn pull(&self, image: &ImageRef, auth: Option<&PullAuth>) -> Result<(), RuntimeError> {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut transfer = Transfer { state: &self.state, is_over: false };
+        tokio::time::sleep(self.with(|s| s.pull_takes).max(Duration::from_millis(50))).await;
+        transfer.is_over = true;
         self.with(|s| {
             s.pulls += 1;
             if s.broken_pulls > 0 {
@@ -644,21 +800,78 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn end_now(&self, container_id: &str) -> Result<(), RuntimeError> {
-        self.with(|s| s.ends.push(container_id.to_owned()));
+        self.with(|s| {
+            s.ends.push(container_id.to_owned());
+            s.first_end.entry(container_id.to_owned()).or_insert_with(step);
+        });
         // As the kernel's SIGKILL: 128 + 9.
         self.crash(container_id, 137);
+        while self.task_running(container_id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         Ok(())
     }
 
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {
         tokio::time::sleep(self.with(|s| s.drain)).await;
         self.with(|s| {
+            if s.refuse_removals > 0 && s.containers.contains_key(container_id) {
+                s.refuse_removals -= 1;
+                return Err(RuntimeError::Other(format!("{container_id} is still in use")));
+            }
             if let Some(c) = s.containers.remove(container_id) {
                 s.removed.insert(c.key.instance_id, (step(), timeout));
             }
-        });
+            Ok(())
+        })?;
         self.commands().known.retain(|(container, _), _| container != container_id);
+        if lock(&self.inside).remove(container_id).is_some()
+            && let Some(cgroup) = self.cgroup_dir(container_id)
+        {
+            let _ = std::fs::remove_dir_all(cgroup);
+        }
         Ok(())
+    }
+
+    async fn create_sandbox(&self, request: &SandboxRequest) -> Result<SandboxCreated, RuntimeError> {
+        let id = oxarium_node::sandbox::container_id(&request.instance_id);
+        let (key, image) = (WorkloadKey::new(request.instance_id.clone(), 0), request.image.as_str());
+        let new = || FakeContainer {
+            pids_limit: request.resources.pids,
+            ..FakeContainer::bare(key, WorkloadKind::Sandbox, image, Sandbox::Gvisor, request.address)
+        };
+        self.with(|s| {
+            s.containers.entry(id).or_insert_with(new);
+        });
+        let (uid, gid) = process_user();
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        Ok(SandboxCreated { uid, gid, groups: Vec::new(), env, written: lock(&self.written).clone() })
+    }
+
+    async fn start_sandbox(&self, container_id: &str, pipes: &[PathBuf; 3]) -> Result<u32, RuntimeError> {
+        let inside = Inside::start(pipes).map_err(|e| RuntimeError::Other(format!("{container_id}: {e}")))?;
+        let pid = inside.program.id();
+        let cgroup = self.cgroup_dir(container_id);
+        if let Some(cgroup) = &cgroup {
+            let _ = std::fs::create_dir_all(cgroup);
+            has_processes(cgroup, true);
+        }
+        let is_there = self.with(|s| {
+            let Some(c) = s.containers.get_mut(container_id) else { return false };
+            c.task = Some(TaskState { pid, status: TaskStatus::Running, exited_at: None });
+            c.starts += 1;
+            c.first_start.get_or_insert_with(step);
+            s.sandbox_starts.push(container_id.to_owned());
+            true
+        });
+        if !is_there {
+            return Err(RuntimeError::NotFound(container_id.to_owned()));
+        }
+        let inside = Arc::new(Mutex::new(inside));
+        let (state, id, watched) = (self.state.clone(), container_id.to_owned(), Arc::downgrade(&inside));
+        lock(&self.inside).insert(id.clone(), inside);
+        std::thread::spawn(move || watch_inside(state, id, watched, cgroup));
+        Ok(pid)
     }
 
     async fn gc_images(&self, keep: &HashSet<String>) -> Result<usize, RuntimeError> {
@@ -847,6 +1060,10 @@ pub struct FakeNetwork {
     pub rules_history: Mutex<Vec<(u64, InstanceRules)>>,
     /// Containers whose network was detached, in order.
     pub detached: Mutex<Vec<String>>,
+    /// Containers whose connections were closed before that, in order, with the [`step`].
+    pub cuts: Mutex<Vec<(u64, String)>>,
+    /// The firewall takes no rules of sandboxes.
+    pub refuses_sandboxes: Mutex<bool>,
     /// Connections by (address, port); `None` = cannot be counted.
     pub connections: Mutex<Option<Connections>>,
     /// The kernel cannot hold an instance to a number of them.
@@ -934,10 +1151,14 @@ impl NetworkDriver for FakeNetwork {
         if let Ok(mut g) = self.attached.lock() {
             g.remove(container_id);
         }
+        lock(&self.cuts).push((step(), container_id.to_owned()));
         Ok(())
     }
 
     async fn set_rules(&self, rules: &InstanceRules) -> Result<(), NetError> {
+        if !rules.sandboxes.is_empty() && *lock(&self.refuses_sandboxes) {
+            return Err(NetError("the firewall does not take them".to_owned()));
+        }
         if let Ok(mut g) = self.rules.lock() {
             *g = Some(rules.clone());
         }
