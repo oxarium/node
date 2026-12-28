@@ -122,7 +122,8 @@ fn a_full_page_cache_gives_way_and_nobody_is_killed() {
 }
 
 /// 40,000 files that a cgroup has made are in memory as its own, and stay there when it has no process any more. They go
-/// when it is told so, before the cgroup does: what it still has then its parent gets.
+/// when it is told so, before the cgroup does: what it still has then its parent gets. A few stay, and with them the
+/// pages that they lie in.
 #[test]
 #[ignore = "needs root and cgroup v2: CI runs it as root"]
 fn the_names_of_files_go_back_when_nobody_needs_them() {
@@ -154,7 +155,7 @@ fn the_names_of_files_go_back_when_nobody_needs_them() {
             "names of files: {had} MiB, then {has} MiB ({above} with the parent); {} MiB without it",
             names(&root)
         );
-        assert!(had >= 24 && (has < 8) == forgets, "{had} MiB, then {has} MiB");
+        assert!(had >= 24 && (has * 3 < had) == forgets, "{had} MiB, then {has} MiB");
     }
 }
 
