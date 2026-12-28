@@ -23,6 +23,10 @@ const MAX_PER_INSTANCE: usize = 8;
 const MAX_OPEN: usize = 32;
 /// and as many in its sandboxes. The program in each does the work there, and here is what connects them with their clients.
 const MAX_IN_SANDBOXES: usize = 256;
+/// As much is wanted at once with files of one sandbox,
+const MAX_FILES_IN_ONE: usize = 32;
+/// and in all of them. Only a few of these are done at once, and the others wait for that.
+const MAX_FILES: usize = 128;
 /// So much of what they wrote is in one report: as much as a single one may have written.
 const ROOM: usize = 2 * KEPT;
 /// An older desired state may still list one that this agent has told the end of.
@@ -59,10 +63,31 @@ impl From<Word> for Over {
     }
 }
 
+/// What an order has a place among.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Among {
+    /// The commands of services.
+    Services,
+    /// Those of sandboxes.
+    Sandboxes,
+    /// What is wanted with files.
+    Files,
+}
+
+impl Among {
+    /// So many of one instance, and so many of all.
+    fn most(self) -> (usize, usize) {
+        match self {
+            Self::Services => (MAX_PER_INSTANCE, MAX_OPEN),
+            Self::Sandboxes => (MAX_PER_INSTANCE, MAX_IN_SANDBOXES),
+            Self::Files => (MAX_FILES_IN_ONE, MAX_FILES),
+        }
+    }
+}
+
 struct Entry {
     instance_id: String,
-    /// The program in a sandbox starts it. That is no work for the server.
-    in_sandbox: bool,
+    among: Among,
     /// In the newest desired state.
     listed: bool,
     /// It counts until its process is gone.
@@ -145,16 +170,16 @@ impl Table {
         unseen
     }
 
-    /// Gives a new command a place. `false`: there is none.
-    pub fn admit(&self, id: &str, instance_id: &str, in_sandbox: bool) -> bool {
+    /// Gives a new order a place. `false`: there is none.
+    pub fn admit(&self, id: &str, instance_id: &str, among: Among) -> bool {
         let mut state = self.state();
-        let open = state.entries.values().filter(|entry| entry.open);
-        let (all, own) = open.fold((0, 0), |(all, own), entry| {
-            (all + usize::from(entry.in_sandbox == in_sandbox), own + usize::from(entry.instance_id == instance_id))
-        });
-        let free = own < MAX_PER_INSTANCE && all < if in_sandbox { MAX_IN_SANDBOXES } else { MAX_OPEN };
+        let open = state.entries.values().filter(|entry| entry.open && entry.among == among);
+        let (own, all) =
+            open.fold((0, 0), |(own, all), entry| (own + usize::from(entry.instance_id == instance_id), all + 1));
+        let (most_own, most) = among.most();
+        let free = own < most_own && all < most;
         if free {
-            let entry = Entry { in_sandbox, listed: true, open: true, ..Entry::new(instance_id) };
+            let entry = Entry { among, listed: true, open: true, ..Entry::new(instance_id) };
             state.entries.insert(id.to_owned(), entry);
         }
         free
@@ -162,7 +187,7 @@ impl Table {
 
     /// An order that needs no place: a question, or a command that may run in its sandbox already.
     pub fn enter(&self, id: &str) {
-        self.state().entries.insert(id.to_owned(), Entry { in_sandbox: true, listed: true, ..Entry::new("") });
+        self.state().entries.insert(id.to_owned(), Entry { listed: true, ..Entry::new("") });
     }
 
     /// A new command that does not run.
@@ -327,7 +352,8 @@ impl Drop for Open<'_> {
 impl Entry {
     fn new(instance_id: &str) -> Self {
         let instance_id = instance_id.to_owned();
-        Self { instance_id, in_sandbox: false, listed: false, open: false, over: None, output: false, told: false }
+        let among = Among::Services;
+        Self { instance_id, among, listed: false, open: false, over: None, output: false, told: false }
     }
 }
 
@@ -395,7 +421,7 @@ mod tests {
 
     /// A command that has written `text`.
     fn with_output(table: &Table, id: &str, text: &str) {
-        assert!(table.admit(id, "app", false));
+        assert!(table.admit(id, "app", Among::Services));
         let folder = table.folder(id);
         ok(folder.make(false, true));
         ok(std::fs::write(folder.stdout().with_extension("newer"), text));
@@ -443,7 +469,7 @@ mod tests {
         let dir = ok(tempfile::tempdir());
         let table = Table::new(dir.path());
         assert!(table.unseen(vec![order("a"), order("b")]).len() == 2);
-        assert!(table.admit("a", "app", false) && table.admit("b", "app", false));
+        assert!(table.admit("a", "app", Among::Services) && table.admit("b", "app", Among::Services));
         assert!(table.unseen(vec![order("a")]).is_empty());
         assert!(table.listed("a") && !table.listed("b"));
         // What is not listed any more is told all the same, until the control plane has its end.
@@ -465,24 +491,31 @@ mod tests {
         let table = Table::new(dir.path());
         // Those in sandboxes take none from the others.
         for i in 0..MAX_IN_SANDBOXES - 1 {
-            assert!(table.admit(&format!("s{i}"), &format!("sandbox {}", i / MAX_PER_INSTANCE), true));
+            assert!(table.admit(&format!("s{i}"), &format!("sandbox {}", i / MAX_PER_INSTANCE), Among::Sandboxes));
         }
-        assert!(!table.admit("more", "sandbox 0", true), "8 of one sandbox");
+        assert!(!table.admit("more", "sandbox 0", Among::Sandboxes), "8 of one sandbox");
         table.enter("a question");
-        assert!(table.admit("the last", "another sandbox", true));
-        assert!(!table.admit("more", "a third one", true));
+        assert!(table.admit("the last", "another sandbox", Among::Sandboxes));
+        assert!(!table.admit("more", "a third one", Among::Sandboxes));
         for i in 0..MAX_OPEN {
-            assert!(table.admit(&format!("{i}"), &format!("app {}", i / MAX_PER_INSTANCE), false));
+            assert!(table.admit(&format!("{i}"), &format!("app {}", i / MAX_PER_INSTANCE), Among::Services));
         }
-        assert!(!table.admit("more", "another app", false));
+        assert!(!table.admit("more", "another app", Among::Services));
         // The place is free when the process is gone, not when its end is told.
         table.end("0", End { how: How::Failed(Word::TimedOut), cut: false });
-        assert!(!table.admit("more", "another app", false));
+        assert!(!table.admit("more", "another app", Among::Services));
         table.close("0");
         table.close("8");
-        assert!(table.admit("a", "app 0", false));
-        assert!(!table.admit("b", "app 0", false), "8 of one instance");
-        assert!(table.admit("c", "app 1", false));
+        assert!(table.admit("a", "app 0", Among::Services));
+        assert!(!table.admit("b", "app 0", Among::Services), "8 of one instance");
+        assert!(table.admit("c", "app 1", Among::Services));
+        // What is wanted with files takes none from the commands either.
+        for i in 0..MAX_FILES - 1 {
+            assert!(table.admit(&format!("f{i}"), &format!("sandbox {}", i / MAX_FILES_IN_ONE), Among::Files));
+        }
+        assert!(!table.admit("more", "sandbox 0", Among::Files), "32 of one sandbox");
+        assert!(table.admit("the last file", "another sandbox", Among::Files));
+        assert!(!table.admit("more", "a third one", Among::Files));
     }
 
     #[test]
@@ -522,7 +555,7 @@ mod tests {
     async fn whoever_looks_after_a_command_hears_what_the_control_plane_does() {
         let dir = ok(tempfile::tempdir());
         let table = Table::new(dir.path());
-        assert!(table.admit("a", "sandbox", true));
+        assert!(table.admit("a", "sandbox", Among::Sandboxes));
         let soon = Duration::from_secs(20);
         let (mut taken, mut unlisted) = (Box::pin(table.taken("a")), Box::pin(table.unlisted("a")));
         assert!(is_quiet(&mut taken).await && is_quiet(&mut unlisted).await);
@@ -559,7 +592,7 @@ mod tests {
     async fn a_command_is_known_for_a_while_after_its_end_was_told() {
         let dir = ok(tempfile::tempdir());
         let table = Table::new(dir.path());
-        assert!(table.admit("a", "app", false));
+        assert!(table.admit("a", "app", Among::Services));
         table.end("a", exit(0));
         table.close("a");
         tokio::time::advance(REMEMBERED).await;
