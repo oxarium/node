@@ -5,6 +5,8 @@
 use std::path::Path;
 use std::time::Instant;
 
+use nix::sys::statvfs::{Statvfs, statvfs};
+
 use crate::app::pressure::Pressure;
 use crate::protocol::types::{Capacity, Usage};
 
@@ -82,19 +84,45 @@ pub fn cpu_count() -> u64 {
     std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1)
 }
 
-/// Filesystem (used, available) bytes for `path` (falls back to `/`).
+/// The filesystem of `path` (falls back to `/`).
+fn filesystem(path: &Path) -> Option<Statvfs> {
+    statvfs(path).or_else(|_| statvfs("/")).ok()
+}
+
+/// Filesystem (used, available) bytes for `path`.
 pub fn disk_usage(path: &Path) -> (u64, u64) {
-    let stat = nix::sys::statvfs::statvfs(path).or_else(|_| nix::sys::statvfs::statvfs("/"));
-    match stat {
-        Ok(s) => {
-            let frsize = s.fragment_size();
-            let total = s.blocks().saturating_mul(frsize);
-            let free = s.blocks_free().saturating_mul(frsize);
-            let avail = s.blocks_available().saturating_mul(frsize);
-            (total.saturating_sub(free), avail)
-        }
-        Err(_) => (0, 0),
-    }
+    filesystem(path).map_or((0, 0), |s| usage_of(&s))
+}
+
+fn usage_of(s: &Statvfs) -> (u64, u64) {
+    let frsize = s.fragment_size();
+    let total = s.blocks().saturating_mul(frsize);
+    let free = s.blocks_free().saturating_mul(frsize);
+    let avail = s.blocks_available().saturating_mul(frsize);
+    (total.saturating_sub(free), avail)
+}
+
+/// What a filesystem has left, and how full it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Disk {
+    pub free_bytes: u64,
+    /// So many files can still be made. 0 where nobody has set a number for that.
+    pub free_files: u64,
+    /// The used share of its bytes or of its files, whichever is more. A disk that has no room for another file is full.
+    pub used: f64,
+}
+
+/// The filesystem of `path`. Of one that says nothing nothing is used.
+pub fn disk(path: &Path) -> Disk {
+    let Some(s) = filesystem(path) else { return Disk::default() };
+    let ((bytes, free_bytes), free_files) = (usage_of(&s), s.files_available());
+    let files = s.files().saturating_sub(s.files_free());
+    Disk { free_bytes, free_files, used: share(bytes, free_bytes).max(share(files, free_files)) }
+}
+
+fn share(used: u64, left: u64) -> f64 {
+    let all = used.saturating_add(left);
+    if all == 0 { 0.0 } else { used as f64 / all as f64 }
 }
 
 /// `reserve`: what all containers together leave to the server ([`crate::cgroup::all_may_hold`]).
@@ -209,6 +237,15 @@ mod tests {
         assert_eq!(parse_cpu_line(stat), Some(CpuTimes { busy: 150, total: 1000 }));
         let mem = "MemTotal:       8000000 kB\nMemFree:  1 kB\nMemAvailable:   6000000 kB\n";
         assert_eq!(parse_meminfo(mem), (8_192_000_000, Some(6_144_000_000)));
+    }
+
+    #[test]
+    fn a_disk_is_as_full_as_its_bytes_or_its_files() {
+        assert_eq!((share(3, 1), share(0, 4), share(0, 0)), (0.75, 0.0, 0.0));
+        let disk = disk(Path::new("/"));
+        assert!(disk.free_bytes > 0 && disk.used > 0.0 && disk.used <= 1.0, "{disk:?}");
+        let (used, available) = disk_usage(Path::new("/"));
+        assert!(disk.used > share(used, available) - 0.01, "{disk:?}");
     }
 
     #[test]
