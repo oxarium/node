@@ -32,6 +32,8 @@ const CONTROL: u8 = 3;
 const WAITING: usize = 4;
 /// Between two tries to reach the console process that has the client.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
+/// And less often the longer that has taken: after a twentieth of it.
+const LESS_OFTEN: u32 = 20;
 /// What the console has after the last word to close the connection.
 const CLOSES: Duration = Duration::from_secs(5);
 /// What a terminal makes of Ctrl-D, which is how the input ends there.
@@ -48,6 +50,7 @@ pub struct Side<'a, R> {
 
 /// Opens the connection to the client of a command. `None`: nobody waits for it.
 pub async fn open(console: &Console, table: &Table, id: &str, until: Instant) -> Option<Line> {
+    let since = Instant::now();
     let mut why = None;
     let opens = async {
         while table.listed(id) {
@@ -60,7 +63,7 @@ pub async fn open(console: &Console, table: &Table, id: &str, until: Instant) ->
                     return None;
                 }
             }
-            sleep(ASK_AGAIN).await;
+            sleep(ASK_AGAIN.max(since.elapsed() / LESS_OFTEN)).await;
         }
         None
     };
