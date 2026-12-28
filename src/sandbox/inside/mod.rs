@@ -6,6 +6,7 @@
 
 mod children;
 mod commands;
+mod files;
 mod process;
 mod session;
 mod start;
@@ -37,16 +38,16 @@ use super::talk::words::{Answer, Ask, Begin, VERSION};
 
 /// The agent that has made a sandbox says at once what it is for. One that nobody comes to ends by itself.
 const NOBODY_COMES: Duration = Duration::from_secs(600);
-/// The variables and the input of a command are the longest that anybody asks with.
+/// A word is not longer. The variables and the input of a command are the longest that anybody asks with.
 const MOST_ASKED: usize = 1024 * 1024;
 const PASSWD: u64 = 1024 * 1024;
 
 /// `args`: what follows the word that this program was called with.
 pub fn main(args: &[String]) -> ExitCode {
-    if let Some((word, args)) = args.split_first()
-        && word == start::WORD
-    {
-        return start::main(args);
+    match args.split_first() {
+        Some((word, args)) if word == start::WORD => return start::main(args),
+        Some((word, args)) if word == files::WORD => return files::main(args),
+        _ => {}
     }
     match live() {
         // Its time is over.
@@ -154,6 +155,7 @@ impl Sandbox {
                 self.commands.told(&id);
                 Ok(())
             }
+            Ask::Files { folder } => self.commands.files(folder.as_deref(), call).await,
         }
     }
 }
