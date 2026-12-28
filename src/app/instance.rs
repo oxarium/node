@@ -835,7 +835,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         // What a build has said is reported from the start: to the control plane, one that says nothing has not got
         // its source yet.
-        self.build_status = self.build_spec().and_then(|b| self.read_build(b)).map(|status| self.reportable(status));
+        self.build_status = self.build_spec().and_then(|b| Some(self.reportable(b, self.read_build(b)?)));
     }
 
     async fn step(&mut self) {
