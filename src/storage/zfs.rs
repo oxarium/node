@@ -168,6 +168,7 @@ impl<C: ZfsCommand> StorageDriver for ZfsStorage<C> {
             id: volume_id.to_owned(),
             path,
             used_bytes: used,
+            names: 0,
             quota_bytes: Some(quota_bytes),
             instance_id: Some(instance_id.to_owned()),
         })
@@ -211,6 +212,7 @@ impl<C: ZfsCommand> StorageDriver for ZfsStorage<C> {
             volumes.push(VolumeInfo {
                 id: id.to_owned(),
                 used_bytes: used.parse().unwrap_or(0),
+                names: 0,
                 quota_bytes: fields.next().and_then(|q| q.parse::<u64>().ok()).filter(|q| *q > 0),
                 instance_id: meta.instance_id,
                 path,
@@ -385,7 +387,7 @@ mod tests {
         // `zfs list` measures it with the others.
         let listed = zfs.list().await.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(listed.iter().map(|v| (v.id.as_str(), v.quota_bytes)).collect::<Vec<_>>(), [(id, None)]);
-        assert_eq!(zfs.list_apps().await, Ok(vec![]));
+        assert_eq!(zfs.list_apps(vec![]).await, Ok(vec![]));
         assert!(zfs.prepare(id, 1 << 30, "inst").await.is_err(), "no database gets it");
         assert!(!fake.calls().iter().any(|c| c[0] == "set"), "nor its quota");
     }
