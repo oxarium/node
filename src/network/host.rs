@@ -1,6 +1,8 @@
 //! Linux network driver: WireGuard mesh + CNI bridge + nftables.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
+use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -141,6 +143,8 @@ impl HostNetwork {
         }
         applied.policy = None;
         applied.converge_firewall(&self.firewall, self.local_storage_port).await?;
+        // What a sandbox has begun without its rules would go on as something that they allow.
+        forget_connections(applied.rules.sandboxes.iter().map(|rules| rules.address).collect()).await;
         Ok(true)
     }
 
@@ -198,6 +202,15 @@ impl HostNetwork {
             Way::Overlay => Some(&config.overlay_cidr),
         };
         Ok(cni::bridge_config(&config.instance_subnet, gateway, address, way, uplink_mtu()))
+    }
+}
+
+/// Takes the connections of these addresses out of the kernel's table. Without that they would stay in it for days.
+async fn forget_connections(addresses: HashSet<Ipv4Addr>) {
+    let forgotten = tokio::task::spawn_blocking(move || conntrack::forget(&addresses)).await;
+    match forgotten.unwrap_or_else(|e| Err(io::Error::other(e))) {
+        Ok(count) => tracing::debug!(count, "connections forgotten"),
+        Err(e) => tracing::warn!(error = %e, "cannot forget the connections of an instance"),
     }
 }
 
@@ -371,6 +384,10 @@ impl NetworkDriver for HostNetwork {
             .await
             .map_err(|e| NetError(e.to_string()))?
             .map_err(|e| NetError(format!("cannot delete the network namespace: {e}")))?;
+        // Nothing comes from there any more, and soon another instance has the address.
+        if let Some(address) = address {
+            forget_connections(HashSet::from([address])).await;
+        }
         self.unmark(container_id)
     }
 

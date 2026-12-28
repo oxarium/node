@@ -6,7 +6,8 @@
 //! instance reaches them (contract "Containers of a compose file"). And a build reaches the sites
 //! of its own server at their public address, like anybody, and nothing else of the fleet. And a
 //! sandbox reaches the internet by TCP and the node's DNS servers, or nothing at all, and only so
-//! many of its connections are open at once (contract "Sandboxes").
+//! many of its connections are open at once (contract "Sandboxes"). Whoever has its address next
+//! begins without them.
 //!
 //! The node, its instances, another node and the internet are network namespaces wired as the
 //! agent wires them (bridge `oxarium-br0`, overlay interface `oxarium0`); the ruleset is the
@@ -15,14 +16,17 @@
 //! it is ignored by default; CI runs it as root (`.github/workflows/ci.yml`, "Firewall on a
 //! real kernel").
 
+use std::collections::HashSet;
 use std::fmt::Display;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write as _};
 use std::net::Ipv4Addr;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
+use nix::sched::{CloneFlags, setns};
 use oxarium_node::network::firewall::{Firewall, Policy, ruleset};
-use oxarium_node::network::{AppRules, InstanceRules, RestrictedRules, SandboxRules};
+use oxarium_node::network::{AppRules, InstanceRules, RestrictedRules, SandboxRules, conntrack};
 use oxarium_node::sandbox::spec::Network;
 use oxarium_node::validate::{EgressTarget, HostInterface, HostPort, Ipv4Net};
 
@@ -64,6 +68,28 @@ fn ip(ns: &str, line: &str) {
     run(Some(ns), &[&["ip"][..], args.as_slice()].concat());
 }
 
+/// Does this in the network of the node, as the agent would.
+fn on_the_node<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+    // A network belongs to a thread. This one ends with it.
+    let there = std::thread::spawn(move || {
+        let node = ok(File::open(format!("/run/netns/{NODE}")), "the node's network");
+        ok(setns(node, CloneFlags::CLONE_NEWNET), "setns");
+        job()
+    });
+    there.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// An instance's network, wired to the node's bridge by `port`.
+fn instance(ns: &str, port: &str, address: &str) {
+    run(None, &["ip", "netns", "add", ns]);
+    ip(ns, "link set lo up");
+    run(None, &["ip", "-n", NODE, "link", "add", port, "type", "veth", "peer", "name", "eth0", "netns", ns]);
+    ip(NODE, &format!("link set {port} master oxarium-br0 up"));
+    ip(ns, &format!("addr add {address} dev eth0"));
+    ip(ns, "link set eth0 up");
+    ip(ns, "route add default via 10.96.7.1");
+}
+
 /// The namespaces and the processes in them; all gone on drop.
 struct Lab {
     listeners: Vec<Child>,
@@ -80,7 +106,7 @@ impl Lab {
         Self::remove();
         // Built first, so a step that fails still removes what was made.
         let mut lab = Self { listeners: Vec::new() };
-        for ns in [NODE, DATA, OTHER, PEER, INET] {
+        for ns in [NODE, PEER, INET] {
             run(None, &["ip", "netns", "add", ns]);
             ip(ns, "link set lo up");
         }
@@ -88,13 +114,8 @@ impl Lab {
         ip(NODE, "link add oxarium-br0 type bridge");
         ip(NODE, "addr add 10.96.7.1/24 dev oxarium-br0");
         ip(NODE, "link set oxarium-br0 up");
-        for (ns, port, address) in [(DATA, "oxafw-d0", "10.96.7.20/24"), (OTHER, "oxafw-o0", "10.96.7.21/24")] {
-            run(None, &["ip", "-n", NODE, "link", "add", port, "type", "veth", "peer", "name", "eth0", "netns", ns]);
-            ip(NODE, &format!("link set {port} master oxarium-br0 up"));
-            ip(ns, &format!("addr add {address} dev eth0"));
-            ip(ns, "link set eth0 up");
-            ip(ns, "route add default via 10.96.7.1");
-        }
+        instance(DATA, "oxafw-d0", "10.96.7.20/24");
+        instance(OTHER, "oxafw-o0", "10.96.7.21/24");
         // Another node behind the overlay: its overlay address, the control plane's agent
         // listener, an instance of its own.
         run(None, &["ip", "-n", NODE, "link", "add", "oxarium0", "type", "veth", "peer", "name", "wg0", "netns", PEER]);
@@ -583,9 +604,13 @@ fn a_sandbox_reaches_the_internet_and_nothing_near_it() {
 
 /// How many connections a program in the sandbox gets to open at once, and the program, which holds them.
 fn held(to: &str) -> (usize, Child) {
+    held_in(DATA, to)
+}
+
+fn held_in(ns: &str, to: &str) -> (usize, Child) {
     let mut holder = ok(
         Command::new("ip")
-            .args(["netns", "exec", DATA, "python3", "-I", "-c", HOLDER, to])
+            .args(["netns", "exec", ns, "python3", "-I", "-c", HOLDER, to])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn(),
@@ -626,6 +651,41 @@ fn a_sandbox_has_so_many_connections_and_no_more() {
     let (again, holder) = held(web);
     assert_eq!(again, 7, "what is closed counts no more");
     end(holder);
+}
+
+/// Nobody closes the connections of an instance that is ended, and the kernel does not see that it is gone.
+#[test]
+#[ignore = "needs root, ip, nft and python3; CI runs it as root"]
+fn who_has_the_address_next_begins_without_the_connections_of_the_one_before() {
+    let _lab = Lab::build();
+    let web = "203.0.113.2:443";
+    let policy = with_sandbox(Network { connections: 7, ..sandbox_network() });
+    load(&policy);
+    let (others, beside) = held_in(OTHER, web);
+    let (count, holder) = held(web);
+    assert_eq!((others, count), (100, 7), "\n{}", ruleset(&policy));
+
+    // Its wire goes first, so that no word of its end gets out.
+    ip(NODE, "link del oxafw-d0");
+    end(holder);
+    run(None, &["ip", "netns", "del", DATA]);
+    instance(DATA, "oxafw-d0", "10.96.7.20/24");
+    let (left, next) = held(web);
+    assert_eq!(left, 0, "they count for the next one");
+    end(next);
+
+    let forget = |address: [u8; 4]| {
+        let addresses = HashSet::from([Ipv4Addr::from(address)]);
+        ok(on_the_node(move || conntrack::forget(&addresses)), "the kernel's table")
+    };
+    assert_eq!(forget([10, 96, 7, 20]), 7);
+    assert_eq!(forget([10, 96, 7, 20]), 0, "they are gone");
+    let (whole, next) = held(web);
+    assert_eq!(whole, 7, "\n{}", ruleset(&policy));
+    end(next);
+    // What the one beside it has is still there, and goes by the other side's address as well.
+    assert_eq!(forget([203, 0, 113, 2]), 100 + 7);
+    end(beside);
 }
 
 #[test]
