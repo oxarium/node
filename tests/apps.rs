@@ -2041,6 +2041,70 @@ async fn what_the_control_plane_does_not_take_ends_the_build() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_build_that_failed_brings_the_compose_file_that_can_be_chosen_first() {
+    use oxarium_node::app::build::{BuildFailure, BuildPhase, BuildReport};
+    let w = World::plain();
+    let s = w.start(BUILD_ID, Ipv4Addr::new(10, 96, 7, 47), 1, &brought_by_the_agent());
+    let compose = json!({ "file": "compose.yaml", "services": [{ "name": "vote", "built": true, "started": true }] });
+    // The builder of this generation says what there is, and ends.
+    let fails = async |generation: u64, archive: Option<usize>| {
+        s.desired.send_replace(Some(desired(generation, &brought_by_the_agent())));
+        let v = until(&s, "running", |v| v.phase == Phase::Running && v.generation == generation).await;
+        if let Some(bytes) = archive {
+            std::fs::write(w.build_dir().join("artifacts.tar.zst"), vec![7; bytes]).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let status = json!({ "phase": "detecting", "failure": "detection_failed", "failure_detail": "several apps",
+                             "choice": { "service": "web", "apps": [], "compose": compose } });
+        std::fs::write(w.build_dir().join("status.json"), status.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        w.exit(&container_id(&v), 1);
+    };
+    let ended = async || within(&s, "the end", Duration::from_secs(120), |v| v.phase == Phase::Stopped).await;
+    let failed = |v: &AppView, choice: Value| {
+        let report = build_of(v);
+        assert_eq!((report.failure, report.choice), (Some(BuildFailure::DetectionFailed), Some(choice)));
+        assert_eq!(v.message.as_deref(), Some("detection_failed: several apps"));
+    };
+    let without = json!({ "service": "web", "apps": [] });
+
+    // Nobody hears of the failure while the control plane is away for a moment.
+    w.artifacts.away.store(true, Ordering::SeqCst);
+    fails(2, Some(20)).await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let v = view(&s);
+    let nothing_yet = BuildReport { phase: Some(BuildPhase::Detecting), ..Default::default() };
+    assert_eq!((v.phase, build_of(&v)), (Phase::Running, nothing_yet));
+    assert!(w.asked() > 1);
+    w.artifacts.away.store(false, Ordering::SeqCst);
+    failed(&ended().await, json!({ "service": "web", "apps": [], "compose": compose }));
+    assert_eq!(w.brought().len(), 1);
+
+    // It stays away: a minute later the failure goes without the file, also when the build's own time is up meanwhile.
+    fails(3, None).await;
+    let v = until(&s, "nothing to bring", |v| v.phase == Phase::Stopped).await;
+    failed(&v, without.clone());
+    s.desired.send_replace(Some(desired(4, &brought_by_the_agent())));
+    until(&s, "running", |v| v.phase == Phase::Running && v.generation == 4).await;
+    tokio::time::sleep(Duration::from_secs(870)).await;
+    w.artifacts.away.store(true, Ordering::SeqCst);
+    fails(4, Some(20)).await;
+    let began = tokio::time::Instant::now();
+    failed(&ended().await, without.clone());
+    assert!((55..=70).contains(&began.elapsed().as_secs()), "after {:?}", began.elapsed());
+
+    // What nobody takes holds nothing up.
+    w.artifacts.away.store(false, Ordering::SeqCst);
+    let asked = w.asked();
+    fails(5, Some((2 << 20) + 1)).await;
+    failed(&until(&s, "too large", |v| v.phase == Phase::Stopped && v.generation == 5).await, without.clone());
+    assert_eq!(w.asked(), asked);
+    let no = ApiError::Http { status: 404, code: Some("not_found".to_owned()), retry_after: None };
+    w.artifacts.answers.lock().unwrap_or_else(|p| p.into_inner()).push_back(no);
+    fails(6, Some(20)).await;
+    failed(&until(&s, "refused", |v| v.phase == Phase::Stopped && v.generation == 6).await, without);
+    assert_eq!((w.asked(), w.brought().len()), (asked + 1, 1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_build_that_is_done_does_not_fail_with_its_layer_cache() {
     use oxarium_node::app::build::BuildPhase;
     let w = World::plain();
