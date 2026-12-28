@@ -302,8 +302,17 @@ async fn an_apps_disks_are_saved_and_come_back_on_others() {
     ok(fs::write(w.data(&old[1]).join("2026/photo"), "a photo"), "a file");
     let of = disks(&[("db", old[0].clone()), ("files", old[1].clone()), ("cache", volume(3))]);
     let counts = Counts::begin(&cgroup, [w.data(&old[0]).join("n"), w.data(&old[1]).join("n")]);
+    let helper = w.config.disk_path.join("cgroup").join(format!("disks-{}", w.order(1, "", json!({})).0));
+    ok(fs::create_dir_all(&helper), "a cgroup");
+    for (file, text) in
+        [("memory.stat", "slab_reclaimable 200000000\n"), ("memory.current", "250000000\n"), ("memory.reclaim", "")]
+    {
+        ok(fs::write(helper.join(file), text), "a cgroup");
+    }
     let saved = w.done(1, "disks.backup", backup(1, &of)).await;
     let last = counts.end();
+    let back = ok(fs::read_to_string(helper.join("memory.reclaim")), "a cgroup");
+    assert_eq!(back, "250000000", "the names of all the files are in memory no longer than they are needed");
     assert_eq!(saved["whole"], json!(true), "{saved}");
     let trees = saved["trees"].as_array().into_iter().flatten();
     let trees: Value = trees.map(|tree| json!([tree["name"], tree["files"]])).collect();

@@ -21,8 +21,12 @@ use nix::sys::stat::{FileStat, Mode, SFlag, fchmod, fstat, fstatat, futimens, mk
 use nix::sys::time::TimeSpec;
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, fchownat, symlinkat, unlinkat};
 
+use crate::cgroup;
+
 /// How many directories deep a tree is measured and copied. Each level is two open directories.
 const MAX_DEPTH: usize = 256;
+/// So many names a walk has in memory at a time: some 20 MiB.
+const NAMES_AT_A_TIME: u64 = 16 << 10;
 /// As many symlinks as the kernel follows for one path.
 const MAX_LINKS: usize = 40;
 const DIRECTORY: OFlag = OFlag::O_RDONLY.union(OFlag::O_DIRECTORY).union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
@@ -89,9 +93,13 @@ fn walk(root: &OwnedFd, mut visit: impl FnMut(&FileStat)) -> io::Result<bool> {
     let device = fstat(root)?.st_dev;
     let mut whole = true;
     let mut levels = vec![Level::new(open_child(root, c".")?)?];
-    loop {
+    for seen in 1.. {
+        // Nobody asks for these files again before the next walk, and some apps have a million.
+        if seen % NAMES_AT_A_TIME == 0 {
+            cgroup::forget_own_names();
+        }
         let depth = levels.len();
-        let Some(level) = levels.last_mut() else { return Ok(whole) };
+        let Some(level) = levels.last_mut() else { break };
         // Containers write while it is read: what is gone in between is not there.
         let Some(Ok(name)) = level.names.next() else {
             levels.pop();
@@ -108,6 +116,8 @@ fn walk(root: &OwnedFd, mut visit: impl FnMut(&FileStat)) -> io::Result<bool> {
             levels.push(next);
         }
     }
+    cgroup::forget_own_names();
+    Ok(whole)
 }
 
 /// What a tree takes on the disk, down to [`MAX_DEPTH`]. A file with several names counts once.

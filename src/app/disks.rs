@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
 use super::OpResult;
@@ -362,6 +363,7 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Jobs<R, N> {
         let ended = self.answer(job).await;
         lock(&self.points).remove(&job.id);
         let result = ended.map_err(|e| format!("interrupted: {e}")).and_then(|()| self.outcome(job));
+        let _ = self.forget_names(job).await;
         if let Err(e) = self.ctx.runtime.end_helper(&job.helper()).await {
             tracing::warn!(operation = %job.id, error = %e, "cannot remove what is left of its program");
         }
@@ -472,6 +474,8 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Jobs<R, N> {
                         None => false,
                     };
                     self.share_cpu(job, WAITS);
+                    // It looks at the disks again only if this moment did not do, and then before the next one.
+                    drop(self.forget_names(job));
                     Reply { stood_still, ..Reply::default() }
                 }
                 Ok(Say::Dump { name }) => dumps.dump(&mut kept, &name).await.into(),
@@ -545,6 +549,17 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Jobs<R, N> {
         let mut list = self.ctx.runtime.list().await.map_err(|e| e.to_string())?;
         list.retain(|w| job.is_written_by(w));
         Ok(list)
+    }
+
+    /// The names of all files on the disks are in the memory of its program, so that the app stands still only for a
+    /// moment. Nobody needs them any more ([`cgroup::forget_names`]).
+    fn forget_names(&self, job: &Job) -> JoinHandle<()> {
+        let dir = self.ctx.runtime.cgroup_dir(&job.helper());
+        tokio::task::spawn_blocking(move || {
+            if let Some(dir) = dir {
+                cgroup::forget_names(&dir);
+            }
+        })
     }
 
     fn share_cpu(&self, job: &Job, weight: u64) {

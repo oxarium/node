@@ -2,10 +2,12 @@
 //! weight and the start boost of a starting task (and of a restore's
 //! replay), a task's memory guarantee and limit, the limit of all of them
 //! together, the OOM-kill counter, the end of every process of a cgroup,
-//! what the kernel does at an OOM, and how much a task waits for memory, and
-//! whether it is for the disk.
+//! what the kernel does at an OOM, how much a task waits for memory, and
+//! whether it is for the disk, and what it has looked at and needs no more.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
@@ -354,6 +356,58 @@ fn part_for_each(files: u64, mut has: Vec<u64>) -> u64 {
     ROOM_FOR_FILES
 }
 
+/// With less than this, the names of some ten thousand files, there is nothing to gain ([`forget_names`]).
+const MANY_NAMES: u64 = 16 << 20;
+
+/// Gives back what a cgroup has in memory of the files that its processes have looked at, their names above all. For every
+/// file that somebody only counts the kernel keeps more than a kibibyte, as memory of whoever looked first, in case that it
+/// is asked again. It takes that back late and in small parts: on a server that is nearly full it first takes the pages of
+/// all programs, which read them again at once, and nobody answers any more. What a cgroup still has when it goes its
+/// parent gets, and that one has nobody who could give it back.
+///
+/// The processes keep their own memory, and read files again that they need again. A kernel before 5.19 cannot do this,
+/// and nothing happens there. It takes a moment: not for the thread that answers.
+pub fn forget_names(cgroup_dir: &Path) {
+    let read = |name: &str| std::fs::read_to_string(cgroup_dir.join(name)).unwrap_or_default();
+    let write = |name: &str, text: &str| {
+        let file = std::fs::OpenOptions::new().write(true).open(cgroup_dir.join(name));
+        file.and_then(|mut file| file.write_all(text.as_bytes()))
+    };
+    let names = field(&read("memory.stat"), "slab_reclaimable").unwrap_or(0);
+    if names < MANY_NAMES {
+        return;
+    }
+    // Where the server has swap, the memory of the processes would go there for this.
+    let _ = write("memory.swap.max", "0");
+    // As much as it has. The kernel does not count names in what it takes back for this, so it goes on until nothing is left
+    // to take, and says that (EAGAIN).
+    if let Err(e) = write("memory.reclaim", read("memory.current").trim())
+        && !is_gone(&e)
+        && e.kind() != std::io::ErrorKind::WouldBlock
+    {
+        tracing::debug!(cgroup = %cgroup_dir.display(), names, error = %e, "cannot give back the names of files");
+    }
+}
+
+/// [`forget_names`] for the agent itself, where systemd gave it a cgroup of its own.
+pub fn forget_own_names() {
+    static OWN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let own = OWN.get_or_init(|| {
+        let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        agents_unit(&text).map(|path| Path::new("/sys/fs/cgroup").join(path))
+    });
+    if let Some(dir) = own {
+        forget_names(dir);
+    }
+}
+
+/// The cgroup of the agent's unit in `/proc/self/cgroup`. Another one may be somebody else's too: of a test, or of whoever
+/// started the agent by hand.
+fn agents_unit(text: &str) -> Option<&Path> {
+    let path = Path::new(text.lines().find_map(|line| line.strip_prefix("0::/"))?);
+    (path.file_name()? == "oxarium-node.service").then_some(path)
+}
+
 /// What the kernel ends the processes of a cgroup at. `None` without a limit.
 pub fn memory_max(cgroup_dir: &Path) -> Option<u64> {
     parse_limit(cgroup_dir, "memory.max")
@@ -648,6 +702,35 @@ mod tests {
         assert_eq!(part_for_each(64, vec![24, 4, 30, 4, 28]), 18);
         assert_eq!([part_for_each(64 * MIB, vec![0; 9]), part_for_each(5, vec![])], [ROOM_FOR_FILES; 2]);
         assert_eq!(part_for_each(0, vec![1; 3]), 0);
+    }
+
+    #[test]
+    fn what_was_looked_at_goes_back_when_it_is_much() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let write = |file: &str, text: &str| {
+            std::fs::write(dir.path().join(file), text).unwrap_or_else(|e| panic!("{e}"));
+        };
+        let asked = |names: u64| {
+            write("memory.stat", &format!("anon 9000000\nslab_reclaimable {names}\nslab_unreclaimable 500000\n"));
+            forget_names(dir.path());
+            ["memory.reclaim", "memory.swap.max"].map(|file| std::fs::read_to_string(dir.path().join(file)).ok())
+        };
+        write("memory.current", "250000000\n");
+        assert_eq!(asked(200_000_000), [None, None], "a kernel that cannot do it");
+        write("memory.reclaim", "");
+        write("memory.swap.max", "9");
+        assert_eq!(asked(9_000_000), ["", "9"].map(|text| Some(text.to_owned())), "not worth it");
+        assert_eq!(asked(200_000_000), ["250000000", "0"].map(|text| Some(text.to_owned())));
+        // A cgroup that is gone.
+        forget_names(&dir.path().join("gone"));
+    }
+
+    #[test]
+    fn the_agent_gives_back_only_what_is_its_own() {
+        let own = Path::new("system.slice/oxarium-node.service");
+        assert_eq!(agents_unit("12:memory:/x\n0::/system.slice/oxarium-node.service\n"), Some(own));
+        let others = ["0::/\n", "0::/system.slice/ssh.service\n", "0::/user.slice/user-0.slice/session-1.scope\n", ""];
+        assert_eq!(others.map(agents_unit), [None; 4]);
     }
 
     #[test]

@@ -6,6 +6,8 @@
 //! And all containers have one limit together ("All containers of a server have one limit
 //! together"): the kernel ends an app for it, not a database, and it holds for those that run.
 //!
+//! And whoever only looks at files gives their names back.
+//!
 //! Needs root and a writable cgroup v2 hierarchy, so it is ignored by default; CI runs it
 //! as root (`.github/workflows/ci.yml`, "Memory on a real cgroup").
 
@@ -15,8 +17,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use oxarium_node::cgroup::{
-    CommonLook, keep_files, kill_all, limit_all, memory_look, oom_kills, own_ooms, page_cache_bytes, processes,
-    protect_children, set_memory,
+    CommonLook, forget_names, keep_files, kill_all, limit_all, memory_look, oom_kills, own_ooms, page_cache_bytes,
+    processes, protect_children, set_memory,
 };
 
 const MIB: u64 = 1 << 20;
@@ -115,6 +117,43 @@ fn a_full_page_cache_gives_way_and_nobody_is_killed() {
     }
     protect_children(&root);
     assert_eq!(read_u64(&root.join("memory.low")), 0);
+}
+
+/// 40,000 files that a cgroup has made are in memory as its own, and stay there when it has no process any more. They go
+/// when it is told so, before the cgroup does: what it still has then its parent gets.
+#[test]
+#[ignore = "needs root and cgroup v2: CI runs it as root"]
+fn the_names_of_files_go_back_when_nobody_needs_them() {
+    let root = PathBuf::from(format!("/sys/fs/cgroup/oxarium-names-test-{}", std::process::id()));
+    ok(std::fs::create_dir(&root), "the test's cgroup (root and cgroup v2 needed)");
+    let (first, second) = (root.join("first"), root.join("second"));
+    let mut tree = Tree { root: root.clone(), children: Vec::new() };
+    ok(std::fs::write(root.join("cgroup.subtree_control"), "+memory"), "enable the memory controller");
+    let names = |dir: &Path| {
+        let stat = ok(std::fs::read_to_string(dir.join("memory.stat")), "memory.stat");
+        let line = stat.lines().find_map(|line| line.strip_prefix("slab_reclaimable "));
+        line.and_then(|bytes| bytes.parse::<u64>().ok()).unwrap_or_else(|| panic!("{stat}")) / MIB
+    };
+    let data = ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")), "a data directory");
+    for (dir, forgets) in [(&first, true), (&second, false)] {
+        ok(std::fs::create_dir(dir), "a cgroup");
+        tree.children.push(dir.clone());
+        let files = data.path().join(ok(dir.file_name().ok_or("no name"), "its name"));
+        ok(std::fs::create_dir(&files), "a directory");
+        let make = format!("sh -c 'cd {} && seq 40000 | xargs touch && sync -f .'", files.display());
+        assert!(run_in(dir, &make), "making files");
+        let had = names(dir);
+        if forgets {
+            forget_names(dir);
+        }
+        let (has, above) = (names(dir), names(&root));
+        ok(std::fs::remove_dir(dir), "remove a cgroup");
+        println!(
+            "names of files: {had} MiB, then {has} MiB ({above} with the parent); {} MiB without it",
+            names(&root)
+        );
+        assert!(had >= 24 && (has < 8) == forgets, "{had} MiB, then {has} MiB");
+    }
 }
 
 /// Runs a script inside the cgroup `dir` with this `oom_score_adj`.
