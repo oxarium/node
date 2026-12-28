@@ -20,7 +20,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use self::piece::{HEAD, Kind, Reader, put};
 use self::wire::{Broken, Call, Gone, Pieces, Side, To, Wire};
-use self::words::{Answer, Ask, Begin, End, More, OLDEST, Run, Size, VERSION};
+use self::words::{Answer, Ask, Begin, End, How, More, OLDEST, Run, Size, VERSION};
 
 /// The program in a sandbox is there within milliseconds, on a server that is busy too.
 const ANSWERS: Duration = Duration::from_secs(10);
@@ -125,7 +125,8 @@ pub enum State {
 
 impl Talk {
     /// Greets the program in a sandbox. What an agent before this one had asked it for, and what that one had not read of
-    /// the answers, is over then. The second value says what has ended the talk, and there is one only while it is polled.
+    /// the answers, is over then. The second value says what has ended the talk. There is one only while it is polled, and
+    /// when it is dropped everybody who waits for an answer hears that there will be none.
     pub async fn open(
         to: pipe::Sender,
         from: pipe::Receiver,
@@ -138,14 +139,14 @@ impl Talk {
         if !(OLDEST..=VERSION).contains(&answer.version) {
             return Err(NoTalk::Version(answer.version));
         }
-        let hears = wire.clone();
+        let hears = Closes(wire.clone());
         let talks = async move {
-            let why = tokio::select! {
-                why = hear(&hears, from, &pace) => why,
+            // All of it, whether this was polled or not.
+            let hears = hears;
+            tokio::select! {
+                why = hear(&hears.0, from, &pace) => why,
                 why = tells => why,
-            };
-            hears.close();
-            why
+            }
         };
         Ok((Self { wire, version: answer.version }, talks))
     }
@@ -178,10 +179,11 @@ impl Talk {
         self.tell(&Ask::Life { left_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX) }).await
     }
 
-    /// Starts a command, at most once for each id. `Ok(Err(…))`: it has not run, and never will. One without a stream goes on
-    /// when what this returns is dropped.
+    /// Starts a command, at most once for each id. `Ok(Err(…))`: it has not run, and never will. `Err`: nobody can say. One
+    /// without a stream goes on when what this returns is dropped.
     pub async fn run(&self, run: Run) -> Result<Result<Stream, End>, Gone> {
-        let mut call = self.ask(&Ask::Run(run)).await?;
+        // Of an order that has not arrived as a whole nothing is done.
+        let Ok(mut call) = self.ask(&Ask::Run(run)).await else { return Ok(Err(How::NotStarted.into())) };
         match answer(&self.wire, &mut call.from).await? {
             Answer::Started => Ok(Ok(Stream { wire: self.wire.clone(), call })),
             Answer::Ended(end) => Ok(Err(end)),
@@ -234,6 +236,14 @@ impl Talk {
     /// The end of this command is known: of one that somebody has waited for nothing is kept any more.
     pub async fn told(&self, id: &str) -> Result<(), Gone> {
         self.tell(&Ask::Told { id: id.to_owned() }).await
+    }
+}
+
+struct Closes(Arc<Wire>);
+
+impl Drop for Closes {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -352,7 +362,7 @@ impl News {
 
 #[cfg(test)]
 mod tests {
-    use super::words::{How, Mode};
+    use super::words::Mode;
     use super::*;
 
     fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
