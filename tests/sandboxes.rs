@@ -2,6 +2,8 @@
 //! control plane or the firewall is not there for a while. In memory: the runtime and the network. The program in each
 //! sandbox is the real one, as a process of this machine (`sandboxes_gvisor.rs` has it in gVisor).
 
+#[path = "sandboxes/commands.rs"]
+mod commands;
 mod common;
 
 use std::fs;
@@ -264,6 +266,10 @@ impl World {
 
     /// Whoever reads the server's disk, the agent's log or its report finds no secret in it.
     fn keeps_secrets(&self) {
+        self.keeps(&[TOKEN, SECRET]);
+    }
+
+    fn keeps(&self, secrets: &[&str]) {
         let report = self.cp().node(&self.node).and_then(|node| node.last_report).unwrap_or_default();
         let mut texts =
             vec![("the log".to_owned(), common::captured_logs()), ("a report".to_owned(), report.to_string())];
@@ -280,7 +286,7 @@ impl World {
         }
         assert!(texts.iter().any(|(place, _)| place.ends_with("desired.json")), "it has kept nothing");
         for (place, text) in texts {
-            assert!(![TOKEN, SECRET].iter().any(|word| text.contains(word)), "a secret is in {place}");
+            assert!(!secrets.iter().any(|word| text.contains(word)), "a secret is in {place}");
         }
     }
 }
