@@ -278,7 +278,9 @@ impl Candidate<'_> {
             let places: Vec<Option<String>> = takes.iter().filter_map(|take| take.place_of(inside)).collect();
             somewhere += usize::from(!places.is_empty());
             let wanted = clean(&format!("{}/{file}", folder.to));
-            there += usize::from(places.iter().flatten().any(|place| *place == wanted));
+            // `COPY . $APP_HOME`: whoever mounts the same over it knows the place.
+            let is_there = |place: &Option<String>| place.as_ref().is_none_or(|place| *place == wanted);
+            there += usize::from(places.iter().any(is_there));
         }
         let is_most = |count: usize| count * 2 >= folder.files.len();
         if is_most(there) {
