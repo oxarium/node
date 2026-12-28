@@ -4,7 +4,7 @@ name: try
 
 on:
   push:
-    branches: ["try/every-project-2"]
+    branches: ["try/larger-builds"]
 
 permissions:
   contents: read
@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        part: [0, 1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -82,7 +82,7 @@ jobs:
       - name: The projects, as their create commands make them
         run: |
           mkdir -p source
-          for name in $(awk -v part=${{ matrix.part }} 'NR % 12 == part' builder/try/projects); do
+          for name in $(awk -v part=${{ matrix.part }} 'NR % 5 == part' builder/try/projects); do
             echo "== $name"
             STAGE=make timeout 900 builder/try/app.sh "$name" > "make-$name.log" 2>&1 || { tail -n 40 "make-$name.log"; echo "RESULT $name: FAILS to be made"; rm -f "source/$name.json"; }
           done
@@ -92,8 +92,8 @@ jobs:
         env:
           OXA_TEST_PROGRAM: ${{ github.workspace }}/made/oxarium-node
           PROJECTS: ${{ github.workspace }}/source
-          # After 512: what servers with 2, 4 and 8 GB give a build.
-          SIZES: "512 784 1552 3072"
+          # The part of a server with 2 GB, and what is free there beside one app, a small one and none.
+          SIZES: "784 912 1024 1168 1280 1400"
         run: |
           # The runner's Docker lets nothing through but its own.
           sudo iptables -P FORWARD ACCEPT
