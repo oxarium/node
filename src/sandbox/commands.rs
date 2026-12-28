@@ -1,0 +1,441 @@
+//! The commands of sandboxes: `instance.exec` of an instance of the kind `sandbox`, and `sandbox.command`, which asks after
+//! one that goes on without anybody.
+//!
+//! The program in a sandbox starts each command once, by the id of its order, and keeps what becomes of it until the
+//! control plane knows that. So nothing is written down here, and the agent after this one asks there. Somebody in there may
+//! be stronger than that program and say anything in its place: that is a lie about the commands of that sandbox, and costs
+//! nobody else more than the places that these have.
+
+use std::future::pending;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::split;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout};
+
+use super::door::{Door, Doors, Ended};
+use super::talk::wire::Gone;
+use super::talk::words::{self, Mode, Run, Size};
+use super::talk::{Said, State, Stream, Talk, ToCommand};
+use crate::exec::Console;
+use crate::exec::journal::{End, How, Word};
+use crate::exec::order::{Command, Input, Look, What};
+use crate::exec::stream::{self, HEAD, hear, say, send_output};
+use crate::exec::table::{Over, Table};
+use crate::protocol::client::Line;
+use crate::protocol::types::SandboxEnd;
+use crate::runtime::Window;
+use crate::validate::{DesiredState, RunState};
+
+/// A command waits so long at most until its sandbox is there, whatever the clock of this server says.
+const COMES_WITHIN: Duration = Duration::from_secs(600);
+/// And whoever asks after a command so long for the answer, which takes milliseconds.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
+/// What so many commands have written lies in the server's memory at once, until the control plane has it.
+const OUTPUTS: usize = 8;
+/// So many pieces wait here for a command that does not read them, beside those that are on their way to it.
+const WAITING: usize = 1;
+
+pub struct Commands {
+    doors: Arc<Doors>,
+    table: Arc<Table>,
+    console: Console,
+    outputs: Semaphore,
+}
+
+/// A sandbox that lives.
+struct There {
+    door: Arc<Door>,
+    talk: Talk,
+}
+
+/// Why a sandbox cannot be asked.
+enum NotThere {
+    Ended(Ended),
+    /// It has not come in time, or nobody waits for that any more.
+    Late,
+}
+
+/// What has become of an order, and the room that its output has until the control plane has that too.
+struct Outcome<'a> {
+    over: Over,
+    room: Option<SemaphorePermit<'a>>,
+}
+
+impl Outcome<'_> {
+    fn of(over: impl Into<Over>) -> Self {
+        Self { over: over.into(), room: None }
+    }
+}
+
+/// As the program in its sandbox says.
+impl From<words::End> for Over {
+    fn from(end: words::End) -> Self {
+        Self::Ended { end: End { how: end.how.into(), cut: end.cut }, disk_full: end.disk_full }
+    }
+}
+
+/// Of a command that has run until its sandbox ended.
+impl From<Ended> for Over {
+    fn from(ended: Ended) -> Self {
+        let word = match ended.how {
+            SandboxEnd::OutOfMemory => Word::OutOfMemory,
+            SandboxEnd::TooManyProcesses => Word::TooManyProcesses,
+            _ => Word::ContainerEnded,
+        };
+        Self::Ended { end: End { how: How::Failed(word), cut: false }, disk_full: ended.disk_full }
+    }
+}
+
+impl Commands {
+    pub fn new(doors: Arc<Doors>, table: Arc<Table>, console: Console) -> Self {
+        Self { doors, table, console, outputs: Semaphore::new(OUTPUTS) }
+    }
+
+    /// Whether this instance is a sandbox.
+    pub fn has(&self, state: &DesiredState, instance_id: &str) -> bool {
+        state.sandboxes.iter().any(|entry| entry.id == instance_id) || self.doors.get(instance_id).is_some()
+    }
+
+    /// Begins with a new order for a sandbox, or says why not. `left`: a command has to have started by then. `None`: it was
+    /// handed out before, perhaps to the agent before this one.
+    pub fn begin(
+        self: &Arc<Self>,
+        state: &DesiredState,
+        id: &str,
+        what: What,
+        left: Option<Duration>,
+        tasks: &mut JoinSet<()>,
+    ) -> Result<(), Word> {
+        let (all, id, instance_id) = (self.clone(), id.to_owned(), what.instance_id());
+        let comes = state.sandboxes.iter().any(|entry| entry.id == instance_id && entry.desired == RunState::Running)
+            && !state.carried.iter().any(|refused| refused.id == instance_id);
+        // Every sandbox that was ever here has a door for as long as it is listed.
+        let never_here = !comes && self.doors.get(instance_id).is_none();
+        match (what, left) {
+            (What::Look(_), _) if never_here => return Err(Word::NotRunning),
+            (What::Run(_), _) if never_here => return Err(Word::NotStarted),
+            (What::Look(look), _) => {
+                self.table.enter(&id);
+                tasks.spawn(async move { all.answer(&id, &look).await });
+            }
+            (What::Run(command), Some(left)) => {
+                if !self.table.admit(&id, &command.instance_id, true) {
+                    return Err(Word::TooMany);
+                }
+                let until = Instant::now() + left.min(COMES_WITHIN);
+                tasks.spawn(async move { all.run(&id, command, until).await });
+            }
+            (What::Run(command), None) => {
+                self.table.enter(&id);
+                tasks.spawn(async move { all.go_on(&id, &command).await });
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a command that has a place in the table. `until`: when it has to have started.
+    async fn run(&self, id: &str, command: Command, until: Instant) {
+        let _open = self.table.holds_open(id);
+        let work = async {
+            let (instance_id, asked) = (command.instance_id.clone(), command.in_sandbox.clone());
+            let mut line = None;
+            let there = self.meet(id, &command, &mut line, until).await;
+            let outcome = match &there {
+                Ok(there) => self.start(id, command, there, line.as_mut()).await,
+                Err(_) => Outcome::of(Word::NotStarted),
+            };
+            let last = last(&outcome.over);
+            let told = async {
+                if let Some(line) = line {
+                    stream::close(line, &last).await;
+                }
+            };
+            let reported = async {
+                if asked.then_end {
+                    self.end_sandbox(&instance_id).await;
+                }
+                self.tell(id, outcome, there.ok().filter(|_| !asked.detach)).await;
+            };
+            tokio::join!(told, reported);
+        };
+        self.table.told_soon(id, work).await;
+    }
+
+    /// Goes on with a command that an agent before this one may have asked for. Its client was gone with that agent.
+    async fn go_on(&self, id: &str, command: &Command) {
+        let work = async {
+            let asked = &command.in_sandbox;
+            let there = self.reach(id, &command.instance_id, Instant::now() + COMES_WITHIN).await;
+            let outcome = match &there {
+                Ok(there) if asked.detach => self.has_begun(id, there).await,
+                Ok(there) => self.follow(id, there, !command.stream, Word::NotStarted).await,
+                Err(NotThere::Ended(ended)) if !ended.has_lived => Outcome::of(Word::NotStarted),
+                Err(NotThere::Late) if self.doors.get(&command.instance_id).is_none() => Outcome::of(Word::NotStarted),
+                Err(_) => Outcome::of(Word::UnknownEnd),
+            };
+            if asked.then_end {
+                self.end_sandbox(&command.instance_id).await;
+            }
+            self.tell(id, outcome, there.ok().filter(|_| !asked.detach)).await;
+        };
+        self.table.told_soon(id, work).await;
+    }
+
+    /// Answers a question about a command.
+    async fn answer(&self, id: &str, look: &Look) {
+        let work = async {
+            let outcome = match self.reach(id, &look.instance_id, Instant::now() + ANSWERS_WITHIN).await {
+                Ok(there) => self.look(id, look, &there).await,
+                Err(_) => Outcome::of(Word::NotRunning),
+            };
+            self.tell(id, outcome, None).await;
+        };
+        self.table.told_soon(id, work).await;
+    }
+
+    /// Waits for the client of a command with a stream, and then for the sandbox, as long as the client does.
+    async fn meet(
+        &self,
+        id: &str,
+        command: &Command,
+        line: &mut Option<Line>,
+        until: Instant,
+    ) -> Result<There, NotThere> {
+        if command.stream {
+            *line = Some(stream::open(&self.console, &self.table, id, until).await.ok_or(NotThere::Late)?);
+        }
+        let leaves = async {
+            match line {
+                Some(line) => line.other_side.leaves().await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            there = self.reach(id, &command.instance_id, until) => there,
+            () = leaves => Err(NotThere::Late),
+        }
+    }
+
+    /// Waits for the sandbox of an order, for as long as that is listed.
+    async fn reach(&self, id: &str, instance_id: &str, until: Instant) -> Result<There, NotThere> {
+        let comes = async {
+            let door = self.doors.wait(instance_id).await;
+            match door.opens().await {
+                Ok(talk) => Ok(There { door, talk }),
+                Err(ended) => Err(NotThere::Ended(ended)),
+            }
+        };
+        tokio::select! {
+            there = comes => there,
+            () = self.table.unlisted(id) => Err(NotThere::Late),
+            () = sleep_until(until) => Err(NotThere::Late),
+        }
+    }
+
+    /// Asks for a command and stays with it, until its end or until it goes on without anybody.
+    async fn start(&self, id: &str, command: Command, there: &There, line: Option<&mut Line>) -> Outcome<'_> {
+        let Command { instance_id, words, env, stdin, timeout_s, terminal, in_sandbox, .. } = command;
+        let mode = match line {
+            Some(_) => Mode::Stream { terminal: terminal.map(size) },
+            None if in_sandbox.detach => Mode::Detach,
+            None => Mode::Wait,
+        };
+        let timeout_ms = timeout_s.map(|seconds| u64::from(seconds) * 1000);
+        let run = Run { id: id.to_owned(), words, env, folder: in_sandbox.folder, stdin, timeout_ms, mode };
+        let command = match there.talk.run(run).await {
+            Ok(Ok(command)) => command,
+            Ok(Err(end)) => return Outcome::of(end),
+            // It was asked for, and nobody has said that it began.
+            Err(Gone) => return Outcome::of(Word::UnknownEnd),
+        };
+        tracing::info!(operation = %id, instance = %instance_id, "a command has started in a sandbox");
+        let Some(line) = line else {
+            drop(command);
+            if mode == Mode::Detach {
+                return Outcome::of(Over::Started);
+            }
+            return self.follow(id, there, true, Word::UnknownEnd).await;
+        };
+        match converse(line, command, terminal).await {
+            Ok(Some(end)) => Outcome::of(end),
+            // Its client has left, and it hears that.
+            Ok(None) => self.follow(id, there, false, Word::UnknownEnd).await,
+            Err(Gone) => Outcome::of(there.door.ended().await),
+        }
+    }
+
+    /// Waits for the end of a command. `writes`: what it has written is kept in the sandbox. `unknown`: what is said when
+    /// nobody there knows of it.
+    async fn follow(&self, id: &str, there: &There, writes: bool, unknown: Word) -> Outcome<'_> {
+        let end = match there.talk.ended(id, false).await {
+            Ok(Some(end)) => end,
+            Ok(None) => return Outcome::of(unknown),
+            Err(Gone) => return Outcome::of(there.door.ended().await),
+        };
+        if !writes || !end.how.has_run() {
+            return Outcome::of(end);
+        }
+        match self.fetch(id, id, there).await {
+            Some((State::Ended(end), room)) => Outcome { over: end.into(), room },
+            // Its output is lost then, and the control plane says so.
+            _ => Outcome::of(end),
+        }
+    }
+
+    /// Whether one that goes on without anybody has begun.
+    async fn has_begun(&self, id: &str, there: &There) -> Outcome<'_> {
+        let _turn = there.door.output.lock().await;
+        match timeout(ANSWERS_WITHIN, there.talk.look(id)).await.map(|seen| seen.map(|seen| seen.state)) {
+            Ok(Ok(State::Unknown)) => Outcome::of(Word::NotStarted),
+            Ok(Ok(State::Ended(end))) if !end.how.has_run() => Outcome::of(end),
+            Ok(Ok(State::Running { .. } | State::Ended(_))) => Outcome::of(Over::Started),
+            Ok(Err(Gone)) | Err(_) => Outcome::of(Word::UnknownEnd),
+        }
+    }
+
+    async fn look(&self, id: &str, look: &Look, there: &There) -> Outcome<'_> {
+        let of = &look.command_id;
+        if look.end {
+            match timeout(ANSWERS_WITHIN, there.talk.ended(of, true)).await {
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => return Outcome::of(Word::NotFound),
+                Ok(Err(Gone)) | Err(_) => return Outcome::of(Word::NotRunning),
+            }
+        }
+        let Some((state, room)) = self.fetch(id, of, there).await else { return Outcome::of(Word::NotRunning) };
+        let over = match state {
+            State::Running { cut } => Over::Seen { how: None, cut, disk_full: false },
+            State::Ended(end) => Over::Seen { how: Some(end.how.into()), cut: end.cut, disk_full: end.disk_full },
+            State::Unknown => return Outcome::of(Word::NotFound),
+        };
+        Outcome { over, room }
+    }
+
+    /// Brings what the command `of` has written out of its sandbox, into the folder of the order `id`, and how it stands.
+    /// `None`: nobody answers.
+    async fn fetch(&self, id: &str, of: &str, there: &There) -> Option<(State, Option<SemaphorePermit<'_>>)> {
+        // Of each sandbox one after the other, also while it waits for its room here.
+        let _turn = there.door.output.lock().await;
+        let seen = timeout(ANSWERS_WITHIN, there.talk.look(of)).await.ok()?.ok()?;
+        if seen.state == State::Unknown {
+            return Some((State::Unknown, None));
+        }
+        let room = self.outputs.acquire().await.ok()?;
+        let folder = self.table.folder(id);
+        if let Err(e) = folder.put([&seen.stdout, &seen.stderr]) {
+            tracing::warn!(operation = %id, error = %e, "cannot keep what a command in a sandbox has written");
+            let _ = folder.remove();
+            return Some((seen.state, None));
+        }
+        Some((seen.state, Some(room)))
+    }
+
+    /// The command that a sandbox was made for has ended. This returns when the sandbox does: until then the command is
+    /// listed, and the agent after this one would end it.
+    async fn end_sandbox(&self, instance_id: &str) {
+        // One that is not here yet the control plane does not begin with any more.
+        if let Some(door) = self.doors.get(instance_id) {
+            door.end_sandbox();
+            door.ended().await;
+        }
+    }
+
+    /// Tells the control plane what has become of an order, and then the program in the sandbox that this is known.
+    async fn tell(&self, id: &str, outcome: Outcome<'_>, there: Option<There>) {
+        let Outcome { over, room } = outcome;
+        match over {
+            Over::Ended { end: End { how: How::ExitCode(exit_code), .. }, .. } => {
+                tracing::info!(operation = %id, exit_code, "a command has ended in a sandbox");
+            }
+            Over::Ended { end: End { how: How::Failed(word), .. }, .. } => {
+                tracing::info!(operation = %id, end = word.as_str(), "a command has ended in a sandbox");
+            }
+            Over::Started | Over::Seen { .. } => {}
+        }
+        self.table.end(id, over);
+        self.table.close(id);
+        self.table.taken(id).await;
+        drop(room);
+        if let Some(there) = there {
+            let _ = there.talk.told(id).await;
+        }
+    }
+}
+
+/// Lets a command and the client in front of it talk, until all is said. `None`: the client has left.
+async fn converse(line: &mut Line, mut command: Stream, terminal: Option<Window>) -> Result<Option<words::End>, Gone> {
+    let Line { io, other_side, .. } = line;
+    let (from, mut to) = split(io);
+    let (typed, input) = mpsc::channel(WAITING);
+    let (size, sizes) = watch::channel(terminal);
+    let there = command.input();
+    let gives = async {
+        tokio::join!(feed(&there, input, terminal.is_some()), resize(&there, sizes));
+        pending::<()>().await;
+    };
+    let tells = async {
+        if say(&mut to, &json!({ "started": {} })).await.is_err() {
+            return Ok(None);
+        }
+        loop {
+            let (which, bytes) = match command.next().await {
+                Ok(Said::Stdout(bytes)) => (0, bytes),
+                Ok(Said::Stderr(bytes)) => (1, bytes),
+                Ok(Said::Ended(end)) => return Ok(Some(end)),
+                Err(Gone) => return Err(Gone),
+            };
+            let mut piece = vec![0; HEAD];
+            piece.extend_from_slice(&bytes);
+            if send_output(&mut to, which, piece).await.is_err() {
+                return Ok(None);
+            }
+        }
+    };
+    tokio::select! {
+        told = tells => told,
+        () = hear(from, other_side, typed, size) => Ok(None),
+        () = gives => Ok(None),
+    }
+}
+
+/// Gives a command what its client types, until it wants no more or has all.
+async fn feed(to: &ToCommand, mut typed: mpsc::Receiver<Option<Input>>, terminal: bool) {
+    while let Some(input) = typed.recv().await {
+        let is_last = input.is_none() && !terminal;
+        let given = match input {
+            Some(input) => to.write(input.expose()).await,
+            None => to.eof().await,
+        };
+        if given.is_err() || is_last {
+            return;
+        }
+    }
+}
+
+/// It has the first size of its terminal from its start.
+async fn resize(to: &ToCommand, mut sizes: watch::Receiver<Option<Window>>) {
+    while sizes.changed().await.is_ok() {
+        let now = *sizes.borrow_and_update();
+        if let Some(now) = now
+            && to.size(size(now)).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn size(window: Window) -> Size {
+    Size { cols: window.cols, rows: window.rows }
+}
+
+/// The last word to a client.
+fn last(over: &Over) -> Value {
+    let Over::Ended { end, disk_full } = over else { return stream::last(How::Failed(Word::UnknownEnd)) };
+    let mut last = stream::last(end.how);
+    last["ended"]["disk_full"] = json!(disk_full);
+    last
+}
