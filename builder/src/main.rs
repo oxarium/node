@@ -28,6 +28,7 @@ mod detect;
 mod developing;
 mod disk;
 mod dockerfile;
+mod entry;
 mod fetch;
 mod git;
 mod go;
