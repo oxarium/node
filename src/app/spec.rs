@@ -194,7 +194,7 @@ pub(crate) fn parse_image_pull(value: &serde_json::Value) -> Result<ImagePull, V
 }
 
 /// `{ "NAME": "value" }`. Errors name the key, never the value.
-fn parse_secret_env(
+pub(crate) fn parse_secret_env(
     value: &serde_json::Value,
     env: &BTreeMap<String, String>,
     of_compose: bool,

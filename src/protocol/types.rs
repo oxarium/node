@@ -101,6 +101,9 @@ pub struct RawDesiredState {
     /// Images to hold before they are needed (iteration 8).
     #[serde(default)]
     pub prefetch: Vec<serde_json::Value>,
+    /// What all sandboxes of the node have together.
+    #[serde(default)]
+    pub sandboxes: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -155,6 +158,8 @@ pub struct InstanceReport {
     /// `build` instances: what the builder reports and how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::app::build::BuildReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxReport>,
 }
 
 impl InstanceReport {
@@ -181,6 +186,63 @@ impl InstanceReport {
                 _ => true,
             }
             || self.build != new.build
+            || match (&self.sandbox, &new.sandbox) {
+                (Some(old), Some(new)) => old.notable_change(new),
+                (None, None) => false,
+                _ => true,
+            }
+    }
+}
+
+/// How a sandbox has ended (`sandboxes.md`, "How it ends").
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxEnd {
+    /// Somebody ended it, or the command that it was made for has.
+    Ended,
+    TimeOver,
+    OutOfMemory,
+    /// More processes than all its users may have together: gVisor itself gets none any more then.
+    TooManyProcesses,
+    /// The instance's `message` says why.
+    Failed,
+    ServerRestarted,
+}
+
+/// Report addition of a `sandbox` instance (`fleet-protocol.md`, "Sandboxes").
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SandboxReport {
+    /// `None` while it lives.
+    pub end: Option<SandboxEnd>,
+    pub memory_bytes: u64,
+    pub cpu_millis: u32,
+    pub disk_bytes: u64,
+    /// The disk is full now, or was when it ended.
+    pub disk_full: bool,
+    /// Those of `detach` that have ended since the last accepted report, at most [`SANDBOX_COMMANDS_MAX`].
+    pub commands: Vec<EndedCommand>,
+}
+
+/// Ended commands in one report. The others come with the next.
+pub const SANDBOX_COMMANDS_MAX: usize = 20;
+
+/// A command of a sandbox that nobody waited for.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EndedCommand {
+    /// The id of its operation (`instance.exec`).
+    pub id: String,
+    pub exit_code: Option<u32>,
+    /// One word when it has not ended by itself.
+    pub problem: Option<String>,
+}
+
+impl SandboxReport {
+    /// Something that the control plane has not seen: an end, a full disk, a command's end. What it uses of the server is
+    /// not, neither is a command leaving the list once it was accepted.
+    pub fn notable_change(&self, new: &Self) -> bool {
+        self.end != new.end
+            || self.disk_full != new.disk_full
+            || new.commands.iter().any(|command| !self.commands.contains(command))
     }
 }
 
@@ -533,12 +595,22 @@ pub enum PrefetchState {
     NotNow,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CannotSandbox {
+    /// This kernel cannot hold a container to a number of connections.
+    NoConnectionLimit,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Report {
     pub observed_generation: u64,
     pub agent_version: String,
     /// What the server has, as measured when this agent started.
     pub capacity: Capacity,
+    /// Why it can have no sandbox though the agent and gVisor are there. Not sent when it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_sandbox: Option<CannotSandbox>,
     pub usage: Usage,
     pub instances: Vec<InstanceReport>,
     pub operations: Vec<OperationReport>,
@@ -614,6 +686,25 @@ mod tests {
         assert!(old.notable_change(&other));
         let json = serde_json::to_value(PostgresReport::default()).unwrap_or_default();
         assert!(json.get("cpu_millis").is_none(), "omitted while unknown: {json}");
+    }
+
+    #[test]
+    fn what_a_sandbox_uses_is_no_reason_for_a_report_and_an_end_is() {
+        let command = |id: &str| EndedCommand { id: id.into(), exit_code: Some(0), problem: None };
+        let old = SandboxReport { memory_bytes: 1, commands: vec![command("a")], ..Default::default() };
+        let used = SandboxReport { memory_bytes: 9, cpu_millis: 9, disk_bytes: 9, commands: vec![], ..old.clone() };
+        assert!(!old.notable_change(&used), "nor that a command has left the list");
+        for new in [
+            SandboxReport { end: Some(SandboxEnd::TimeOver), ..used.clone() },
+            SandboxReport { disk_full: true, ..used.clone() },
+            SandboxReport { commands: vec![command("a"), command("b")], ..used.clone() },
+        ] {
+            assert!(old.notable_change(&new), "{new:?}");
+        }
+        let json = serde_json::to_value(SandboxReport { end: Some(SandboxEnd::OutOfMemory), ..old });
+        let json = json.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((json["end"].as_str(), json["commands"][0]["problem"].is_null()), (Some("out_of_memory"), true));
+        assert!(serde_json::to_value(SandboxReport::default()).is_ok_and(|json| json["end"].is_null()));
     }
 
     #[test]
