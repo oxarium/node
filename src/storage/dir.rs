@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
+use super::tree::Usage;
 use super::{
     DiskSpace, StorageDriver, StorageError, VolumeInfo, VolumeMeta, read_meta, tree, valid_volume_id, write_meta,
 };
@@ -27,8 +28,8 @@ impl DirStorage {
         Ok(self.root.join(id))
     }
 
-    /// The volumes of apps, or all the others, with their usage.
-    async fn measured(&self, apps: bool) -> Result<Vec<VolumeInfo>, StorageError> {
+    /// The volumes of apps, or all the others, with their usage: what is `known`, or else measured now.
+    async fn measured(&self, apps: bool, known: Vec<VolumeInfo>) -> Result<Vec<VolumeInfo>, StorageError> {
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || -> io::Result<Vec<VolumeInfo>> {
             let entries = match fs::read_dir(&root) {
@@ -46,14 +47,19 @@ impl DirStorage {
                     if meta.app != apps {
                         continue;
                     }
-                    let used_bytes = match tree::usage(&path) {
-                        Ok(bytes) => bytes,
+                    let used = match known.iter().find(|volume| volume.id == id) {
+                        Some(known) => Ok(Usage { bytes: known.used_bytes, names: known.names }),
+                        None => tree::usage(&path),
+                    };
+                    let used = match used {
+                        Ok(used) => used,
                         // Deleted (`volume.delete`) while we listed.
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e),
                     };
                     out.push(VolumeInfo {
-                        used_bytes,
+                        used_bytes: used.bytes,
+                        names: used.names,
                         id,
                         path,
                         quota_bytes: meta.quota_bytes,
@@ -108,16 +114,17 @@ impl StorageDriver for DirStorage {
             ..Default::default()
         };
         let m = meta.clone();
-        tokio::task::spawn_blocking(move || -> Result<u64, StorageError> {
+        tokio::task::spawn_blocking(move || -> Result<Usage, StorageError> {
             create(&root, &p, &m)?;
             tree::usage(&p).map_err(err)
         })
         .await
         .map_err(|e| StorageError(e.to_string()))?
-        .map(|used_bytes| VolumeInfo {
+        .map(|used| VolumeInfo {
             id: volume_id.to_owned(),
             path,
-            used_bytes,
+            used_bytes: used.bytes,
+            names: used.names,
             quota_bytes: meta.quota_bytes,
             instance_id: meta.instance_id,
         })
@@ -142,11 +149,11 @@ impl StorageDriver for DirStorage {
     }
 
     async fn list(&self) -> Result<Vec<VolumeInfo>, StorageError> {
-        self.measured(false).await
+        self.measured(false, Vec::new()).await
     }
 
-    async fn list_apps(&self) -> Result<Vec<VolumeInfo>, StorageError> {
-        self.measured(true).await
+    async fn list_apps(&self, known: Vec<VolumeInfo>) -> Result<Vec<VolumeInfo>, StorageError> {
+        self.measured(true, known).await
     }
 
     fn path(&self, volume_id: &str) -> PathBuf {
@@ -220,7 +227,7 @@ mod tests {
 
         let ids = |list: Vec<VolumeInfo>| list.into_iter().map(|v| v.id).collect::<Vec<_>>();
         assert_eq!(driver.list().await.map(ids).ok(), Some(vec!["pg-1".to_owned()]));
-        let apps = driver.list_apps().await.unwrap_or_else(|e| panic!("{e}"));
+        let apps = driver.list_apps(vec![]).await.unwrap_or_else(|e| panic!("{e}"));
         assert!(apps[0].used_bytes >= 10_000 && apps[0].quota_bytes.is_none() && apps[0].instance_id.is_none());
         assert_eq!(ids(apps), ["app-1"]);
 
@@ -228,6 +235,30 @@ mod tests {
         assert!(driver.prepare_app("pg-1").await.is_err());
         assert!(driver.prepare_app("../pg-1").await.is_err());
         driver.remove("app-1").await.unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(driver.list_apps().await.map(|l| l.len()).ok(), Some(0));
+        assert_eq!(driver.list_apps(vec![]).await.map(|l| l.len()).ok(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_is_known_is_not_measured_again() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let driver = DirStorage::new(tmp.path().join("volumes"));
+        let write = async |id: &str, name: &str, bytes: usize| {
+            let volume = driver.prepare_app(id).await.unwrap_or_else(|e| panic!("{e}"));
+            fs::write(volume.join(name), vec![1u8; bytes]).unwrap_or_else(|e| panic!("{e}"));
+        };
+        let list = async |known: Vec<VolumeInfo>| driver.list_apps(known).await.unwrap_or_else(|e| panic!("{e}"));
+        write("app-1", "data", 10_000).await;
+        write("app-3", "data", 10_000).await;
+        let before = list(vec![]).await;
+        // One has written since, one is new, and one is gone.
+        write("app-1", "more", 1 << 20).await;
+        write("app-2", "data", 1 << 20).await;
+        driver.remove("app-3").await.unwrap_or_else(|e| panic!("{e}"));
+        let now = list(before.clone()).await;
+        assert_eq!(now.iter().map(|volume| volume.id.as_str()).collect::<Vec<_>>(), ["app-1", "app-2"]);
+        assert_eq!(now[0], before[0]);
+        assert!(now[1].used_bytes >= 1 << 20);
+        let again = list(vec![]).await;
+        assert!(again[0].used_bytes >= 1 << 20 && again[0].names == before[0].names + 1, "{again:?}");
     }
 }
