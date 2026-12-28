@@ -4,7 +4,7 @@
 set -euo pipefail
 unit=$(cd "$(dirname "$0")" && pwd)/../dist/oxarium-node.service
 rights='NoNewPrivileges|CapabilityBoundingSet|AmbientCapabilities|Restrict[A-Za-z]+|SystemCall[A-Za-z]+|LockPersonality'
-rights+='|MemoryDenyWriteExecute|Protect[A-Za-z]+|DevicePolicy|MemoryMax|TasksMax|LimitNOFILE|UMask'
+rights+='|MemoryDenyWriteExecute|Protect[A-Za-z]+|DevicePolicy|MemoryMax|TasksMax|Limit[A-Z]+|UMask'
 options=()
 while IFS= read -r right; do options+=("--property=$right"); done < <(grep -E "^($rights)=" "$unit")
 while IFS= read -r name; do options+=("--setenv=$name"); done < <(compgen -e OXA_TEST_)

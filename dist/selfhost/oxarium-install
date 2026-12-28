@@ -632,10 +632,11 @@ setup_postgres() { # owner_pw app_pw
 # memory is a guarantee"): its Postgres 64 MiB and the agent 16 MiB here (the backend's 48 MiB are
 # in its unit), and system.slice their sum, without which theirs would not hold
 # (memory_recursiveprot). A database may use what nobody else needs; these are taken back first.
+# The agent also keeps its program in memory: its unit says so too, but an upgrade leaves that one.
 protect_platform() {
   install -d -m 0755 "$UNITS/postgresql@$PG_MAJOR-main.service.d" "$UNITS/oxarium-node.service.d" "$UNITS/system.slice.d"
   printf '[Service]\nMemoryLow=64M\n' > "$UNITS/postgresql@$PG_MAJOR-main.service.d/oxarium-memory.conf"
-  printf '[Service]\nMemoryLow=16M\n' > "$UNITS/oxarium-node.service.d/memory.conf"
+  printf '[Service]\nMemoryLow=16M\nLimitMEMLOCK=64M\n' > "$UNITS/oxarium-node.service.d/memory.conf"
   printf '[Slice]\nMemoryLow=128M\n' > "$UNITS/system.slice.d/oxarium.conf"
 }
 

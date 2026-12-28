@@ -6,7 +6,7 @@
 //! And all containers have one limit together ("All containers of a server have one limit
 //! together"): the kernel ends an app for it, not a database, and it holds for those that run.
 //!
-//! And whoever only looks at files gives their names back.
+//! And whoever only looks at files gives their names back, and the agent keeps its own program.
 //!
 //! Needs root and a writable cgroup v2 hierarchy, so it is ignored by default; CI runs it
 //! as root (`.github/workflows/ci.yml`, "Memory on a real cgroup").
@@ -20,6 +20,8 @@ use oxarium_node::cgroup::{
     CommonLook, forget_names, keep_files, kill_all, limit_all, memory_look, oom_kills, own_ooms, page_cache_bytes,
     processes, protect_children, set_memory,
 };
+use oxarium_node::identity::WireguardKey;
+use oxarium_node::state::StateDir;
 
 const MIB: u64 = 1 << 20;
 
@@ -154,6 +156,37 @@ fn the_names_of_files_go_back_when_nobody_needs_them() {
         );
         assert!(had >= 24 && (has < 8) == forgets, "{had} MiB, then {has} MiB");
     }
+}
+
+/// An agent that has joined, and waits for containerd.
+#[test]
+#[ignore = "needs a limit for locked memory as the agent's unit has it: CI runs it so"]
+fn the_agents_program_stays_in_memory() {
+    struct Agent(Child);
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            let _ = (self.0.kill(), self.0.wait());
+        }
+    }
+    let dir = ok(tempfile::tempdir(), "a directory");
+    let at = |name: &str| dir.path().join(name);
+    let state = ok(StateDir::open(at("state")), "the state");
+    for path in [state.node_path(), state.key_path(), state.cert_path(), state.ca_path()] {
+        ok(std::fs::write(path, ""), "the state");
+    }
+    let key = ok(WireguardKey::generate(), "a key");
+    ok(std::fs::write(state.wireguard_key_path(), key.private_base64().as_bytes()), "the state");
+    let mut run = Command::new(env!("CARGO_BIN_EXE_oxarium-node"));
+    run.arg("run").env("OXARIUM_NODE_STATE_DIR", at("state")).env("OXARIUM_NODE_RUN_DIR", at("run"));
+    run.env("OXARIUM_NODE_LOG_DIR", at("log")).env("OXARIUM_NODE_CONTAINERD_SOCKET", at("nobody.sock"));
+    let agent = Agent(ok(run.spawn(), "the agent"));
+    let mib = |name: &str| {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", agent.0.id())).unwrap_or_default();
+        let kib = status.lines().find_map(|line| line.strip_prefix(name)?.trim().strip_suffix(" kB"));
+        kib.and_then(|kib| kib.parse::<u64>().ok()).unwrap_or(0) / 1024
+    };
+    until("it keeps its program", || mib("VmLck:") > 0);
+    println!("of its {} MiB of addresses {} are kept, {} in memory now", mib("VmSize:"), mib("VmLck:"), mib("VmRSS:"));
 }
 
 /// Runs a script inside the cgroup `dir` with this `oom_score_adj`.

@@ -23,6 +23,8 @@ MemoryLow=16M
 MemoryMax=256M
 TasksMax=128
 LimitNOFILE=65536
+# Its own program stays in memory, a few MiB: so it can still act when the server has none left.
+LimitMEMLOCK=64M
 UMask=0077
 
 # --- Sandboxing -------------------------------------------------------------

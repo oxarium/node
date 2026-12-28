@@ -8,6 +8,7 @@ use oxarium_node::agent::{AgentError, exit_code, join, status};
 use oxarium_node::cli::{self, Command};
 use oxarium_node::config::{Config, Overrides};
 use oxarium_node::state::StateDir;
+use rustix::mm::{MlockAllFlags, mlockall};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,6 +67,7 @@ fn main() -> ExitCode {
                 eprintln!("error: {e}");
                 return ExitCode::from(exit_code::USAGE);
             }
+            keep_program_in_memory();
             match block_on(daemon::run(config)) {
                 Ok(Ok(Exit::Shutdown)) => ExitCode::SUCCESS,
                 Ok(Ok(Exit::Fenced)) => ExitCode::from(exit_code::FENCED),
@@ -76,6 +78,15 @@ fn main() -> ExitCode {
                 Err(code) => code,
             }
         }
+    }
+}
+
+/// When a server has no memory left, the kernel takes the pages of all programs from them, and each reads its own from the
+/// disk again and again. Nothing goes on then until somebody ends, and the agent is to see to that. So it keeps its own
+/// pages, a few mebibytes: those that it uses, from then on.
+fn keep_program_in_memory() {
+    if let Err(e) = mlockall(MlockAllFlags::CURRENT | MlockAllFlags::ONFAULT) {
+        tracing::warn!(error = %e, "cannot keep the agent's own program in memory");
     }
 }
 
