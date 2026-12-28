@@ -19,7 +19,7 @@ const MAX_BYTES: u64 = 1 << 40;
 const MIN_PIDS: u32 = 8;
 const MAX_PIDS: u32 = 32_768;
 const MAX_WEIGHT: u32 = 10_000;
-const MAX_LIFETIME_S: u32 = 7 * 24 * 3600;
+pub const MAX_LIFETIME_S: u32 = 7 * 24 * 3600;
 /// The public addresses of a fleet.
 const MAX_CLOSED: usize = 8192;
 const MAX_INGRESS: usize = 64;

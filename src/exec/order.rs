@@ -10,6 +10,7 @@ use time::format_description::well_known::Rfc3339;
 use zeroize::Zeroizing;
 
 use crate::runtime::Window;
+use crate::sandbox::spec::MAX_LIFETIME_S;
 use crate::secret::Secret;
 use crate::validate::{ValidationError, check_env_key, parse_uuid};
 
@@ -20,7 +21,7 @@ const ABOUT: &str = "sandbox.command";
 const FILE: &str = "sandbox.file";
 
 const DEFAULT_TIMEOUT_S: u32 = 60;
-const MAX_TIMEOUT_S: u64 = 3600;
+const MAX_TIMEOUT_S: u32 = 3600;
 const MAX_WORDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
 const MAX_ENV: usize = 64;
@@ -245,15 +246,17 @@ fn command(params: &Value, is_new: bool) -> Result<Command, String> {
             _ => return wrong("stdin", "be base64 of at most 64 KiB"),
         },
     };
+    let (stream, detach, then_end) = (flag("stream")?, flag("detach")?, flag("then_end")?);
+    // What goes on without anybody may do so for as long as its sandbox lives.
+    let most_s = if detach { MAX_LIFETIME_S } else { MAX_TIMEOUT_S };
     let timeout_s = match field("timeout_s") {
         None => None,
-        Some(value) => match value.as_u64().filter(|s| (1..=MAX_TIMEOUT_S).contains(s)) {
-            Some(seconds) => Some(seconds as u32),
-            None => return wrong("timeout_s", "be between 1 and 3600"),
+        Some(value) => match value.as_u64().and_then(|s| u32::try_from(s).ok()).filter(|s| (1..=most_s).contains(s)) {
+            Some(seconds) => Some(seconds),
+            None => return wrong("timeout_s", &format!("be between 1 and {most_s}")),
         },
     };
     let folder = field("folder").map(|_| path(params, "folder")).transpose()?;
-    let (stream, detach, then_end) = (flag("stream")?, flag("detach")?, flag("then_end")?);
     let (takes_files, collect) = (flag("takes_files")?, field("collect").map_or_else(|| Some(Vec::new()), patterns));
     let Some(collect) = collect else {
         return wrong("collect", "be up to 16 patterns of at most 1024 bytes without control characters");
@@ -407,7 +410,11 @@ mod tests {
         assert_eq!(of(json!({ "folder": "src/web app", "then_end": true, "stream": true })), Ok((None, expected)));
         let detached = InSandbox { detach: true, ..InSandbox::default() };
         assert_eq!(of(json!({ "detach": true })), Ok((None, detached.clone())), "until the end of the sandbox");
-        assert_eq!(of(json!({ "detach": true, "timeout_s": 7 })), Ok((Some(7), detached)));
+        for seconds in [7, 86_400, MAX_LIFETIME_S] {
+            assert_eq!(of(json!({ "detach": true, "timeout_s": seconds })), Ok((Some(seconds), detached.clone())));
+        }
+        let longer = of(json!({ "detach": true, "timeout_s": MAX_LIFETIME_S + 1 }));
+        assert_eq!(longer.err().as_deref(), Some("params.timeout_s must be between 1 and 604800"));
         for with in ["stream", "then_end"] {
             assert!(of(json!({ "detach": true, with: true })).is_err_and(|why| why.starts_with("params.detach must")));
         }
