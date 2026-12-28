@@ -1,0 +1,32 @@
+# Public repositories whose documents have people run something by hand: what the builder finds of it. Nothing is built.
+name: by-hand
+
+on:
+  push:
+    branches: ["try/by-hand"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: by-hand
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  plans:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked -p oxarium-build
+      - run: python3 -I builder/try/by_hand.py target/debug/oxarium-build builder/try/by-hand-repositories
+        env:
+          OXARIUM_BUILD_TEMPLATES: images/builder/templates
+          GIT_TERMINAL_PROMPT: "0"
