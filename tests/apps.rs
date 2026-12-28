@@ -1740,6 +1740,12 @@ fn brought_by_the_agent() -> ContainerSpec {
     build_spec(json!({ "artifacts_url": null }))
 }
 
+/// The same, and a compose file of the repository says what is built.
+fn build_of_compose() -> ContainerSpec {
+    let compose = json!({ "file": "compose.yaml", "settings": null });
+    build_spec(json!({ "artifacts_url": null, "services": [], "compose": compose }))
+}
+
 const DONE: &str =
     r#"{"phase":"done","current_service":null,"services":[{"name":"web","state":"succeeded"}],"failure":null}"#;
 
@@ -1932,6 +1938,69 @@ async fn a_build_that_failed_brings_the_compose_file_that_can_be_chosen_first() 
     fails(6, Some(20)).await;
     failed(&until(&s, "refused", |v| v.phase == Phase::Stopped && v.generation == 6).await, without);
     assert_eq!((w.asked(), w.brought().len()), (asked + 1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn whatever_ends_the_build_of_a_compose_file_what_it_left_goes_first() {
+    use oxarium_node::app::build::{BuildFailure, BuildPhase, BuildReport};
+    let w = World::plain();
+    let s = w.start(BUILD_ID, Ipv4Addr::new(10, 96, 7, 48), 1, &build_of_compose());
+    let write = |name: &str, content: &str| {
+        std::fs::write(w.build_dir().join(name), content).unwrap_or_else(|e| panic!("{e}"));
+    };
+    let begins = async |generation: u64| {
+        s.desired.send_replace(Some(desired(generation, &build_of_compose())));
+        container_id(&until(&s, "running", |v| v.phase == Phase::Running && v.generation == generation).await)
+    };
+    let ended =
+        async |limit: u64| within(&s, "the end", Duration::from_secs(limit), |v| v.phase == Phase::Stopped).await;
+    let is_wrong = r#"{"phase":"detecting","failure":"config_invalid","failure_detail":"PASSWORD has no value"}"#;
+
+    // The builder says what is wrong, without a choice. Nobody hears of it before the control plane has the file.
+    let id = begins(2).await;
+    w.artifacts.away.store(true, Ordering::SeqCst);
+    write("artifacts.tar.zst", "the compose file");
+    write("status.json", is_wrong);
+    w.exit(&id, 1);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let v = view(&s);
+    let nothing_yet = BuildReport { phase: Some(BuildPhase::Detecting), ..Default::default() };
+    assert_eq!((v.phase, build_of(&v)), (Phase::Running, nothing_yet));
+    w.artifacts.away.store(false, Ordering::SeqCst);
+    let v = ended(60).await;
+    assert_eq!(build_of(&v).failure, Some(BuildFailure::ConfigInvalid));
+    assert_eq!(v.message.as_deref(), Some("config_invalid: PASSWORD has no value"));
+    assert_eq!(w.brought().len(), 1);
+
+    // Nothing was left: the repository was not even there.
+    let asked = w.asked();
+    let id = begins(3).await;
+    write("status.json", r#"{"phase":"fetching","failure":"source_fetch_failed","failure_detail":"not found"}"#);
+    w.exit(&id, 1);
+    let v = ended(5).await;
+    assert_eq!((build_of(&v).failure, w.asked()), (Some(BuildFailure::SourceFetchFailed), asked));
+
+    // The builder ends in the middle of its work: by itself, and by the agent when its time is up.
+    let id = begins(4).await;
+    write("artifacts.tar.zst", "the compose file");
+    write("status.json", r#"{"phase":"building","failure":null}"#);
+    w.exit(&id, 137);
+    let v = ended(5).await;
+    assert_eq!((build_of(&v).failure, w.brought().len()), (Some(BuildFailure::BuildFailed), 2));
+    begins(5).await;
+    write("artifacts.tar.zst", "the compose file");
+    write("status.json", r#"{"phase":"building","failure":null}"#);
+    let v = ended(1_000).await;
+    assert_eq!((build_of(&v).failure, w.brought().len()), (Some(BuildFailure::BuildTimeout), 3));
+
+    // Without a compose file a failure waits for nothing.
+    s.desired.send_replace(Some(desired(6, &brought_by_the_agent())));
+    let v = until(&s, "running", |v| v.phase == Phase::Running && v.generation == 6).await;
+    write("artifacts.tar.zst", "what it left behind");
+    write("status.json", is_wrong);
+    w.exit(&container_id(&v), 1);
+    let v = ended(5).await;
+    assert_eq!((build_of(&v).failure, w.brought().len()), (Some(BuildFailure::ConfigInvalid), 3));
 }
 
 #[tokio::test(start_paused = true)]
