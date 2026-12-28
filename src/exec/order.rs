@@ -43,6 +43,15 @@ pub enum What {
     Look(Look),
 }
 
+impl What {
+    pub fn instance_id(&self) -> &str {
+        match self {
+            Self::Run(command) => &command.instance_id,
+            Self::Look(look) => &look.instance_id,
+        }
+    }
+}
+
 /// How does a command stand that goes on in a sandbox without anybody, and what has it written of late?
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Look {
