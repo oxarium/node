@@ -26,6 +26,9 @@ pub enum Word {
     /// These have.
     TimedOut,
     ContainerEnded,
+    /// Its sandbox ended with it, and that because of these.
+    OutOfMemory,
+    TooManyProcesses,
     /// It may have run, and nobody knows how it ended.
     UnknownEnd,
 }
@@ -41,6 +44,8 @@ impl Word {
             Self::NotStarted => "not_started",
             Self::TimedOut => "timed_out",
             Self::ContainerEnded => "container_ended",
+            Self::OutOfMemory => "out_of_memory",
+            Self::TooManyProcesses => "too_many_processes",
             Self::UnknownEnd => "unknown_end",
         }
     }
