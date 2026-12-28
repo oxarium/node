@@ -1,4 +1,5 @@
-//! Commands that a person runs in the container of an app (`instance.exec`, `exec.md`).
+//! Commands that a person runs in the container of an app (`instance.exec`, `exec.md`). Those in a sandbox go their own way
+//! from here ([`crate::sandbox::commands`]).
 //!
 //! An order comes with a desired state and starts only from one that has just come: it carries
 //! secrets, so it is not kept with the state on the disk. The command then runs beside the first
@@ -33,6 +34,8 @@ use self::run::Context;
 use self::table::{Fresh, Table};
 use crate::protocol::ControlPlane;
 use crate::runtime::Processes;
+use crate::sandbox::commands::Commands;
+use crate::sandbox::door::Doors;
 use crate::state::StateDir;
 use crate::validate::{DesiredState, RunState};
 use crate::wake::Registry;
@@ -77,16 +80,18 @@ impl Exec {
         self.table.clone()
     }
 
-    /// `handed_over`: the folders in which the shims write a process down.
+    /// `handed_over`: the folders in which the shims write a process down. `doors`: where the sandboxes are.
     pub async fn serve<R: Processes>(
         self,
         runtime: Arc<R>,
         registry: Registry,
         console: Console,
         handed_over: Vec<PathBuf>,
+        doors: Arc<Doors>,
     ) {
         let _ = tokio::task::spawn_blocking(move || handed_over.iter().for_each(|folder| remove_left(folder))).await;
         let Self { table, journal, left } = self;
+        let sandboxes = Arc::new(Commands::new(doors, table.clone(), console.clone()));
         let ctx = Arc::new(Context { runtime, registry, journal, table, console });
         let mut commands = JoinSet::new();
         for (id, note) in left {
@@ -94,48 +99,41 @@ impl Exec {
         }
         loop {
             tokio::select! {
-                fresh = ctx.table.fresh() => take(&ctx, fresh, &mut commands),
+                fresh = ctx.table.fresh() => take(&ctx, &sandboxes, fresh, &mut commands),
                 Some(_) = commands.join_next() => {}
             }
         }
     }
 }
 
-/// Starts the commands of a desired state that were never seen, or tells why not.
-fn take<R: Processes>(ctx: &Arc<Context<R>>, Fresh { state, orders }: Fresh, commands: &mut JoinSet<()>) {
+/// Begins with the orders of a desired state that were never seen, or tells why not.
+fn take<R: Processes>(
+    ctx: &Arc<Context<R>>,
+    sandboxes: &Arc<Commands>,
+    Fresh { state, orders }: Fresh,
+    commands: &mut JoinSet<()>,
+) {
     for Order { id, deadline, what } in ctx.table.unseen(orders) {
         let left = deadline.and_then(|deadline| Duration::try_from(deadline - OffsetDateTime::now_utc()).ok());
-        let until = left.map(|left| Instant::now() + left.min(STARTS_WITHIN));
-        let refused = match (until, what) {
-            // It was over when it came. One that an agent has told of before is listed on, with the first
-            // of all times.
-            (None, _) => {
-                if let Some(deadline) = deadline.filter(|deadline| *deadline > OffsetDateTime::UNIX_EPOCH) {
-                    let ago_s = (OffsetDateTime::now_utc() - deadline).whole_seconds();
-                    tracing::warn!(operation = %id, ago_s, "a command came after its time: is this server's clock right?");
-                }
-                Word::NotStarted
-            }
-            (_, Err(why)) => {
+        // One that an agent has told of before is listed on, with the first of all times.
+        if left.is_none()
+            && let Some(deadline) = deadline.filter(|deadline| *deadline > OffsetDateTime::UNIX_EPOCH)
+        {
+            let ago_s = (OffsetDateTime::now_utc() - deadline).whole_seconds();
+            tracing::warn!(operation = %id, ago_s, "a command came after its time: is this server's clock right?");
+        }
+        let begun = match what {
+            Ok(what) if sandboxes.has(&state, what.instance_id()) => sandboxes.begin(&state, &id, what, left, commands),
+            Ok(what) => begin(ctx, &state, &id, what, left, commands),
+            Err(why) => {
                 tracing::warn!(operation = %id, why = %why, "a command that cannot be run");
-                Word::NotStarted
+                Err(Word::NotStarted)
             }
-            (_, Ok(What::Look(_))) => Word::NotRunning,
-            (_, Ok(What::Run(command))) if command.in_sandbox != InSandbox::default() => {
-                tracing::warn!(operation = %id, instance = %command.instance_id, "only a sandbox could run this command");
-                Word::NotStarted
-            }
-            (Some(until), Ok(What::Run(command))) => match runs_commands(&state, &command.instance_id) {
-                Err(word) => word,
-                Ok(()) if ctx.table.admit(&id, &command.instance_id, false) => {
-                    commands.spawn(run::run(ctx.clone(), id, command, until));
-                    continue;
-                }
-                Ok(()) => Word::TooMany,
-            },
         };
-        tracing::info!(operation = %id, refused = refused.as_str(), "a command does not run");
-        ctx.table.refuse(&id, refused);
+        if let Err(word) = begun {
+            tracing::info!(operation = %id, refused = word.as_str(), "a command does not run");
+            ctx.table.refuse(&id, word);
+        }
     }
     let old = ctx.table.forget_old();
     if !old.is_empty() {
@@ -145,6 +143,34 @@ fn take<R: Processes>(ctx: &Arc<Context<R>>, Fresh { state, orders }: Fresh, com
             let _ = journal.change(move |notes| notes.retain(|id, _| !old.contains(id))).await;
         });
     }
+}
+
+/// Begins with a command in the container of an app, or says why not.
+fn begin<R: Processes>(
+    ctx: &Arc<Context<R>>,
+    state: &DesiredState,
+    id: &str,
+    what: What,
+    left: Option<Duration>,
+    commands: &mut JoinSet<()>,
+) -> Result<(), Word> {
+    let What::Run(command) = what else { return Err(Word::NotRunning) };
+    let Some(left) = left else {
+        // One that has run is known here by its note. Only a sandbox that is not listed any more has left none.
+        let is_listed = state.instances.iter().any(|instance| instance.id == command.instance_id)
+            || state.postgres.iter().any(|instance| instance.id == command.instance_id);
+        return Err(if is_listed { Word::NotStarted } else { Word::UnknownEnd });
+    };
+    if command.in_sandbox != InSandbox::default() {
+        tracing::warn!(operation = %id, instance = %command.instance_id, "only a sandbox could run this command");
+        return Err(Word::NotStarted);
+    }
+    runs_commands(state, &command.instance_id)?;
+    if !ctx.table.admit(id, &command.instance_id, false) {
+        return Err(Word::TooMany);
+    }
+    commands.spawn(run::run(ctx.clone(), id.to_owned(), command, Instant::now() + left.min(STARTS_WITHIN)));
+    Ok(())
 }
 
 /// Only services of a project have commands, and only those that are to run all the time.

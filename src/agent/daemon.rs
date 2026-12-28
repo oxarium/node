@@ -430,13 +430,6 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
     }
     let exec = Exec::new(state.clone(), &config.run_dir);
     let commands = exec.table();
-    // Where the shims write a process down for a moment: see `containerd.service`.
-    let handed_over = config.containerd_socket.parent().into_iter().chain([Path::new("/tmp")]).map(Path::to_owned);
-    let console = {
-        let shared = shared.clone();
-        Arc::new(move || shared.client())
-    };
-    let exec = exec.serve(runtime.clone(), registry.clone(), console, handed_over.collect());
     let services = Services {
         storage: storage.clone(),
         usage: UsageMonitor::spawn(storage, VOLUME_USAGE_INTERVAL),
@@ -457,6 +450,13 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
     .map_err(state_err("operation log"))?;
     let (acks, pressure, alarms) = (reconciler.acks(), reconciler.pressure(), reconciler.alarms());
     let doors = reconciler.doors();
+    // Where the shims write a process down for a moment: see `containerd.service`.
+    let handed_over = config.containerd_socket.parent().into_iter().chain([Path::new("/tmp")]).map(Path::to_owned);
+    let console = {
+        let shared = shared.clone();
+        Arc::new(move || shared.client())
+    };
+    let exec = exec.serve(runtime.clone(), registry.clone(), console, handed_over.collect(), doors.clone());
 
     // Wake API: TLS 1.3 with the node certificate, router client certs only.
     let resolver = Arc::new(NodeCertResolver::new(&cert_pem, key.pem()).map_err(|e| AgentError::State(e.to_string()))?);
