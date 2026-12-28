@@ -267,6 +267,7 @@ struct Actor<R, N> {
     stale: Vec<ObservedWorkload>,
     phase: Phase,
     message: Option<String>,
+    /// Of the task that runs. `None`: none does.
     started_at: Option<OffsetDateTime>,
     healthy: Option<bool>,
     persisted: Persisted,
@@ -792,7 +793,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         match current.task.as_ref().map(|t| (t.status, t.pid)) {
             Some((TaskStatus::Running | TaskStatus::Paused, pid)) => {
                 tracing::info!(instance = %self.id, container = %current.container_id, "adopted running app instance");
-                self.started_at = crate::metrics::process_start_time(pid);
+                self.started_at = crate::metrics::process_start_time(pid).or_else(|| Some(self.ctx.clock.now()));
                 self.oom_baseline = Ooms::default();
                 self.persisted.sleeping = false;
                 self.set(Phase::Running, None);
