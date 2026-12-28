@@ -13,11 +13,11 @@
 //! per due minute ([`cron`]).
 //!
 //! Modules: [`spec`] (validation), [`files`] (the hosts file), [`probe`]
-//! (readiness and health probes), [`pressure`] (who sleeps first when
-//! memory is short, and who ends when there is none), [`standstill`] (the
-//! server itself has none), [`still`] (nobody writes to a volume for a
-//! moment), [`disks`] and [`dumps`] (backups of the volumes and of the
-//! databases).
+//! (readiness and health probes), [`looks`] (when a task's memory is looked
+//! at), [`pressure`] (who sleeps first when memory is short, and who ends
+//! when there is none), [`standstill`] (the server itself has none),
+//! [`still`] (nobody writes to a volume for a moment), [`disks`] and
+//! [`dumps`] (backups of the volumes and of the databases).
 
 pub mod alarm;
 pub mod build;
@@ -30,6 +30,7 @@ mod dumps;
 pub mod files;
 pub mod idle;
 pub mod instance;
+pub mod looks;
 pub mod pressure;
 pub mod probe;
 pub mod spec;
