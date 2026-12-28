@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
+use super::door::Doors;
 use super::group;
 use super::instance::{Order, Shared, Spawned, spawn};
 use super::record::{Record, Records};
@@ -81,8 +82,18 @@ impl<R: RuntimeDriver, N: NetworkDriver> Sandboxes<R, N> {
     pub fn new(ctx: Arc<AppContext<R, N>>, containers: Option<PathBuf>) -> io::Result<Self> {
         let records = Records::new(ctx.state.clone());
         let left = records.load()?;
-        let shared = Shared { ctx, records, pace: Arc::new(Pace::default()), images: Semaphore::new(1) };
+        let doors = Arc::new(Doors::default());
+        for id in left.keys() {
+            // Whoever comes before the first pass sees that it was here.
+            doors.make(id);
+        }
+        let shared = Shared { ctx, records, pace: Arc::new(Pace::default()), images: Semaphore::new(1), doors };
         Ok(Self { shared: Arc::new(shared), containers, left, all: BTreeMap::new(), waits: BTreeMap::new() })
+    }
+
+    /// Where their commands find them.
+    pub fn doors(&self) -> Arc<Doors> {
+        self.shared.doors.clone()
     }
 
     /// Goes on with what the agents before this one have left, also while containerd is away.

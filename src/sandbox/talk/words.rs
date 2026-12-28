@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::journal::{self, Word};
 use crate::exec::order::Input;
 use crate::secret::Secret;
 
@@ -154,6 +155,20 @@ impl How {
 impl From<How> for End {
     fn from(how: How) -> Self {
         Self { how, disk_full: false, cut: false }
+    }
+}
+
+/// As the control plane hears it.
+impl From<How> for journal::How {
+    fn from(how: How) -> Self {
+        Self::Failed(match how {
+            How::ExitCode(code) => return Self::ExitCode(code.into()),
+            How::TimedOut => Word::TimedOut,
+            How::NotFound => Word::NotFound,
+            How::NoShell => Word::NoShell,
+            How::NotStarted => Word::NotStarted,
+            How::TooMany => Word::TooMany,
+        })
     }
 }
 

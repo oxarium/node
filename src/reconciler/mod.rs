@@ -77,6 +77,7 @@ use crate::runtime::{
     WorkloadKey, WorkloadKind, WorkloadNetwork,
 };
 use crate::sandbox::all::Sandboxes;
+use crate::sandbox::door::Doors;
 use crate::state::StateDir;
 use crate::storage::{AnyStorage, StorageDriver, UsageMonitor};
 use crate::validate::{
@@ -601,6 +602,11 @@ impl<R: RuntimeDriver + Processes, N: NetworkDriver> Reconciler<R, N> {
 
     pub fn alarms(&self) -> Alarms {
         self.app_ctx.alarms.clone()
+    }
+
+    /// Where the commands of sandboxes find these.
+    pub fn doors(&self) -> Arc<Doors> {
+        self.sandboxes.doors()
     }
 
     /// The handle through which the reporter confirms accepted reports.

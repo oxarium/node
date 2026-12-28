@@ -57,6 +57,7 @@ use crate::reconciler::{self, NodeStatus, Reconciler, ReportAcks, Services, Sett
 use crate::runtime::containerd::{Containerd, ContainerdConfig, Tmp};
 use crate::runtime::idle::{Idle, Systemd, Unit as _};
 use crate::runtime::{Processes, RuntimeDriver};
+use crate::sandbox::door::Doors;
 use crate::state::{NodeRecord, StateDir};
 use crate::storage::{AnyStorage, UsageMonitor, dir::DirStorage, zfs};
 use crate::tls::NodeCertResolver;
@@ -455,6 +456,7 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
     )
     .map_err(state_err("operation log"))?;
     let (acks, pressure, alarms) = (reconciler.acks(), reconciler.pressure(), reconciler.alarms());
+    let doors = reconciler.doors();
 
     // Wake API: TLS 1.3 with the node certificate, router client certs only.
     let resolver = Arc::new(NodeCertResolver::new(&cert_pem, key.pem()).map_err(|e| AgentError::State(e.to_string()))?);
@@ -502,7 +504,7 @@ pub async fn run_with<R: RuntimeDriver + Processes, N: NetworkDriver>(
             status_rx.clone(),
             network.clone(),
             machine,
-            Accepts { runs: acks, commands },
+            Accepts { runs: acks, commands, sandboxes: doors },
             log_store,
         )),
         log_task,
@@ -662,6 +664,8 @@ async fn poll_loop(
 struct Accepts {
     runs: ReportAcks,
     commands: Arc<Table>,
+    /// Of the ends of commands that nobody waited for.
+    sandboxes: Arc<Doors>,
 }
 
 /// Now, or `pause` after `last`.
@@ -753,6 +757,7 @@ async fn report_loop<N: NetworkDriver>(
                 // Cron runs the control plane has now seen leave the report.
                 accepts.runs.accepted(&report.instances);
                 accepts.commands.accepted(&report.operations);
+                accepts.sandboxes.accepted(&report.instances);
                 if !report.log_chunks.is_empty() {
                     let (store, ids) = (log_chunks.clone(), report.log_chunks);
                     let _ = tokio::task::spawn_blocking(move || store.confirmed(&ids)).await;

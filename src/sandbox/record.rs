@@ -83,7 +83,9 @@ impl Record {
     pub fn lost(address: Ipv4Addr, why: &str) -> Self {
         let order = Order { generation: 0, run: RunState::Running, lifetime_s: 0 };
         let resources = Resources { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0, pids: 0 };
-        Self { end: Some(End::failed(why)), ..Self::new(order, address, resources) }
+        // Since when nobody can say. But nobody may say either that nothing has run in it.
+        let since = Moment::now().ok();
+        Self { since, end: Some(End::failed(why)), ..Self::new(order, address, resources) }
     }
 
     /// It is asked for as it was when this was written.
