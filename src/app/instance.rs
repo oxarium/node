@@ -544,6 +544,11 @@ impl Ooms {
     }
 }
 
+/// What this build leaves behind says more than its failure does: there is a compose file in it.
+fn leaves_compose(b: &BuildSpec, status: &BuildReport) -> bool {
+    b.has_compose || status.offers_compose()
+}
+
 /// "exited with code 1", "out of memory (exit code 137)", ...
 fn describe_exit(last: Option<LastExit>, code: Option<u32>) -> String {
     match (last, code) {
@@ -1933,8 +1938,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             {
                 if let Some(b) = &app.build {
                     let status = self.read_build(b).unwrap_or_default();
-                    let has_gone_well = code == Some(0) || status.is_done();
-                    if (has_gone_well || status.offers_compose()) && !self.artifacts_are_there(b, &status).await {
+                    let failed = !status.is_done() && (code != Some(0) || status.failure.is_some());
+                    if (!failed || leaves_compose(b, &status)) && !self.artifacts_are_there(b, failed).await {
                         // The control plane does not have all of it: looked at again in a moment.
                         return;
                     }
@@ -2073,10 +2078,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         if now >= self.next_build_poll {
             self.next_build_poll = now + BUILD_POLL;
             if let Some(status) = self.read_build(b) {
-                if status.is_done() || status.offers_compose() {
-                    self.artifacts_are_there(b, &status).await;
+                let failed = status.failure.is_some() && leaves_compose(b, &status);
+                if status.is_done() || failed {
+                    self.artifacts_are_there(b, failed).await;
                 }
-                self.build_status = Some(self.reportable(status));
+                self.build_status = Some(self.reportable(b, status));
             }
         }
     }
@@ -2096,15 +2102,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         self.build_spec().is_some_and(|b| b.brings_artifacts) && !sent
     }
 
-    /// A build is `done` once the control plane has all of it: it takes the images then. One that has failed and offers
-    /// a compose file says so once that file is there, or without it.
-    fn reportable(&self, mut status: BuildReport) -> BuildReport {
+    /// A build is `done` once the control plane has all of it: it takes the images then. One that has failed and has a
+    /// compose file says so once that file is there, or without it.
+    fn reportable(&self, b: &BuildSpec, mut status: BuildReport) -> BuildReport {
         if !self.owes_artifacts() {
             return status;
         }
         if status.is_done() {
             status.phase = Some(BuildPhase::Pushing);
-        } else if status.offers_compose() {
+        } else if status.failure.is_some() && leaves_compose(b, &status) {
             if self.failure_held_until.is_some_and(|until| until <= Instant::now()) {
                 status.leave_out_compose();
             } else {
@@ -2116,12 +2122,13 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
 
     /// Brings what a build has left behind to the control plane. `false`: that has not worked yet. A refusal ends a
     /// build that has gone well. For one that has failed, why it did matters more: it goes without its archive.
-    async fn artifacts_are_there(&mut self, b: &BuildSpec, status: &BuildReport) -> bool {
-        let Some(c) = self.container.clone().filter(|_| self.owes_artifacts() && self.build_verdict.is_none()) else {
+    async fn artifacts_are_there(&mut self, b: &BuildSpec, failed: bool) -> bool {
+        let goes_on = failed || self.build_verdict.is_none();
+        let Some(c) = self.container.clone().filter(|_| self.owes_artifacts() && goes_on) else {
             return true;
         };
         let now = Instant::now();
-        if status.offers_compose() {
+        if failed {
             let until = *self.failure_held_until.get_or_insert(now + FAILURE_HELD);
             if until <= now {
                 return true;
@@ -2153,8 +2160,8 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             },
             Err(e) => format!("what the build left behind cannot be read: {e}"),
         };
-        if status.offers_compose() {
-            tracing::warn!(instance = %self.id, reason = %refused, "the build offers a compose file that is left out");
+        if failed {
+            tracing::info!(instance = %self.id, reason = %refused, "the build's failure goes without its archive");
             self.failure_held_until = Some(now);
         } else {
             self.end_build(&c.id, BuildFailure::BuildFailed, refused).await;

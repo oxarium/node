@@ -141,6 +141,9 @@ pub struct BuildSpec {
     pub deployment_id: String,
     /// The spec has no `artifacts_url`: what the build leaves behind goes to the control plane through the agent.
     pub brings_artifacts: bool,
+    /// A compose file of the repository says what is built. What the build leaves behind has that file, and with it
+    /// what a person is asked for and what is wrong there: also when the build has failed.
+    pub has_compose: bool,
     pub disk_bytes: u64,
     pub pids: u32,
     pub cpu_weight: u32,
@@ -240,10 +243,9 @@ impl BuildReport {
         self.phase == Some(BuildPhase::Done) && self.failure.is_none()
     }
 
-    /// It has failed, and a person can choose a compose file of the repository, which is in the archive.
+    /// A person can choose a compose file of the repository, which is in the archive.
     pub fn offers_compose(&self) -> bool {
-        let choice = self.choice.as_ref().filter(|_| self.failure.is_some());
-        choice.is_some_and(|choice| !choice["compose"].is_null())
+        self.choice.as_ref().is_some_and(|choice| !choice["compose"].is_null())
     }
 
     /// For a control plane that does not have the archive.
@@ -538,6 +540,7 @@ pub fn parse_build_spec(value: &serde_json::Value) -> Result<ContainerSpec, Vali
         hidden: Hidden { credentials, variables },
         deployment_id: deployment_id.to_owned(),
         brings_artifacts,
+        has_compose: has(spec, "compose"),
         disk_bytes,
         pids: narrow(pids),
         cpu_weight: narrow(cpu_weight),
@@ -623,8 +626,7 @@ fn read_untrusted(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// What the build has left for the control plane. It is there before the builder says `done`, or that it has failed and
-/// a person can choose a compose file.
+/// What the build has left for the control plane. It is there before the builder says `done`, or that it has failed.
 pub fn read_artifacts(spec_dir: &Path) -> io::Result<Vec<u8>> {
     read_untrusted(&spec_dir.join(ARTIFACTS_FILE), MAX_ARTIFACTS_BYTES)
 }
@@ -978,6 +980,10 @@ pub mod tests {
         ] {
             let build = build_of(&with(good.clone()).unwrap_or_else(|e| panic!("{good}: {e:?}")));
             assert!(build.document.expose().contains("compose"), "the builder gets it");
+            assert!(build.has_compose);
+        }
+        for without in [parse_build_spec(&sample()), with(json!(null))] {
+            assert!(!build_of(&without.unwrap_or_else(|e| panic!("{e:?}"))).has_compose);
         }
         for bad in [
             json!("docker-compose.yml"),
