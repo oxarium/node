@@ -15,13 +15,14 @@ pub const PUBLICATION: &str = "DO $do$ BEGIN
 END $do$;
 ";
 
-/// The first lines of both scripts. The time is shorter than the one after which Postgres looks for a
+/// The first lines of these scripts. The time is shorter than the one after which Postgres looks for a
 /// deadlock: of two that wait for each other, this one gives up, and never a statement of the project's.
 macro_rules! begin {
     () => {
         "BEGIN;\nSET LOCAL event_triggers = off;\nSET LOCAL lock_timeout = '900ms';\n"
     };
 }
+pub(super) use begin;
 
 /// Switches it on, or converges it again (every start, every change of the spec). Run on `main`.
 pub const ON: &str = concat!(begin!(), include_str!("changes.sql"), "COMMIT;\n");

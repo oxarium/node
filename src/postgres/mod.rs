@@ -23,6 +23,7 @@ pub mod data_api;
 pub mod dump;
 pub mod files;
 pub mod instance;
+pub mod messages;
 pub mod spec;
 pub mod sql;
 #[cfg(test)]
