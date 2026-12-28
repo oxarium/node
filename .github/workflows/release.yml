@@ -1,8 +1,8 @@
 # Release builds (owner decision 2026-12-14: release binaries and images come from GitHub
 # Actions only). The node repo ships the agent (oxarium-node, a static host binary and
 # release asset), the containerd daemon servers run (dist/containerd/build.sh: upstream at a
-# pinned commit with fewer plugins) and three images: oxarium-postgres, oxarium-builder and
-# oxarium-static.
+# pinned commit with fewer plugins) and four images: oxarium-postgres, oxarium-builder,
+# oxarium-static and oxarium-sandbox.
 #
 # - workflow_dispatch (any ref): builds everything; uploads the agent and the images of builds as artifacts. Publishes
 #   nothing.
@@ -107,22 +107,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [postgres, builder, static]
+        image: [postgres, builder, static, sandbox]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Toolchain for build.sh (builder, static compile their binary first)
-        if: matrix.image != 'postgres'
+        if: matrix.image == 'builder' || matrix.image == 'static'
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
           rustup default "$RUST_VERSION"
           sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: matrix.image != 'postgres'
+        if: matrix.image == 'builder' || matrix.image == 'static'
         with: { key: "${{ env.TARGET }}-${{ matrix.image }}" }
       # build.sh copies the notices into the image (builder, static).
       - name: Third-party notices
-        if: matrix.image != 'postgres'
+        if: matrix.image == 'builder' || matrix.image == 'static'
         run: |
           set -euo pipefail
           cargo metadata --format-version 1 --locked --filter-platform "$TARGET" \
@@ -146,9 +146,9 @@ jobs:
               docker buildx build --platform linux/amd64 $out \
                 --cache-from type=gha,scope=postgres --cache-to type=gha,scope=postgres,mode=max \
                 -t "$ref:$v" images/postgres ;;
-            builder | static)
-              # build.sh compiles its binary with --release for musl (the target is installed
-              # above), then builds the image locally: with no registry argument it pushes
+            builder | static | sandbox)
+              # build.sh compiles its binary, if it has one, with --release for musl (the target is
+              # installed above), then builds the image locally: with no registry argument it pushes
               # nothing. Its own push uses a fixed tag "1" and paths that don't fit GHCR
               # (<registry>/oxarium-builder), so the workflow tags and pushes instead.
               images/${{ matrix.image }}/build.sh
