@@ -1144,7 +1144,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
             return false;
         }
         let dir = support::etc_dir(&self.ctx.run_dir, &c.id);
-        if let Err(e) = files::write_contents(&dir, &app.container.files, c.user) {
+        if let Err(e) = files::write_contents(&dir, &app.container, c.user) {
             self.fail_setup(format!("cannot write the files of the spec: {e}"));
             return false;
         }

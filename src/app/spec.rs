@@ -575,6 +575,7 @@ pub mod tests {
             "tmpfs",
             "volumes",
             "files",
+            "folders",
             "stack",
         ] {
             nulls[key] = json!(null);

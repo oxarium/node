@@ -3,17 +3,18 @@
 //! carries the `hosts` of the spec and is rewritten **in place** when they
 //! change: the file is bind-mounted into the running container as a single
 //! file, so a replacement by rename would never be seen there. And the
-//! `files` of the spec, whose content is a secret: they are in the agent's
-//! run directory (`/run`, a tmpfs) and nowhere else on the server in clear.
+//! `files` and `folders` of the spec, whose content is a secret: they are in
+//! the agent's run directory (`/run`, a tmpfs) and nowhere else on the server
+//! in clear.
 
 use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _, chown, fchown};
 use std::path::{Path, PathBuf};
 
-use super::container::File;
+use super::container::Container;
 
 /// Readable by every user of the container: many images run as another user than root, and
 /// without these files such an app finds neither its database nor any name.
@@ -93,25 +94,55 @@ pub fn content_path(dir: &Path, n: usize) -> PathBuf {
     dir.join("files").join(n.to_string())
 }
 
-/// Writes the files of the spec for the container's user. Before every start, when nothing of the
-/// container runs: after a restart of the server they are gone.
-pub fn write_contents(dir: &Path, files: &[File], (uid, gid): (u32, u32)) -> io::Result<()> {
-    match std::fs::remove_dir_all(dir.join("files")) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+/// And its `n`th folder.
+pub fn folder_path(dir: &Path, n: usize) -> PathBuf {
+    dir.join("folders").join(n.to_string())
+}
+
+/// Writes the files and folders of the spec for the container's user, its `owner`. Before every start, when
+/// nothing of the container runs: after a restart of the server they are gone.
+pub fn write_contents(dir: &Path, container: &Container, owner: (u32, u32)) -> io::Result<()> {
+    for (name, has_some) in [("files", !container.files.is_empty()), ("folders", !container.folders.is_empty())] {
+        let all = dir.join(name);
+        match std::fs::remove_dir_all(&all) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        if has_some {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(all)?;
+        }
     }
-    if files.is_empty() {
-        return Ok(());
+    for (n, file) in container.files.iter().enumerate() {
+        write_new(&content_path(dir, n), &file.bytes()?, file.mode, owner)?;
     }
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("files"))?;
-    for (n, file) in files.iter().enumerate() {
-        let path = content_path(dir, n);
-        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        out.write_all(&file.bytes()?)?;
-        fchown(&out, Some(uid), Some(gid))?;
-        out.set_permissions(Permissions::from_mode(file.mode))?;
+    for (n, folder) in container.folders.iter().enumerate() {
+        let folder_dir = folder_path(dir, n);
+        make_dir(&folder_dir, owner)?;
+        for path in &folder.directories {
+            make_dir(&folder_dir.join(path), owner)?;
+        }
+        for file in &folder.files {
+            write_new(&folder_dir.join(&file.path), &file.bytes()?, file.mode, owner)?;
+        }
+        for path in &folder.places {
+            write_new(&folder_dir.join(path), b"", 0o444, owner)?;
+        }
     }
     Ok(())
+}
+
+fn write_new(path: &Path, bytes: &[u8], mode: u32, (uid, gid): (u32, u32)) -> io::Result<()> {
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    out.write_all(bytes)?;
+    fchown(&out, Some(uid), Some(gid))?;
+    out.set_permissions(Permissions::from_mode(mode))
+}
+
+/// A directory that every user of the container can look into, whatever the umask says.
+fn make_dir(path: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
+    std::fs::create_dir(path)?;
+    chown(path, Some(uid), Some(gid))?;
+    std::fs::set_permissions(path, Permissions::from_mode(0o755))
 }
 
 #[cfg(test)]

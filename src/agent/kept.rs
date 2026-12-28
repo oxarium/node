@@ -1,10 +1,11 @@
 //! The desired state on disk (`desired.json`), by which a server goes on without its control
 //! plane. It is the document as it came, but for two things. What the files of apps hold
-//! (`spec.files[].content`) and what opens the repository of a build (`spec.source.token`,
-//! `spec.source.ssh.private_key`) is sealed with a key made from the node's own, so that a copy of
-//! this file alone does not tell it. And two kinds of operations are not in it, because they carry
-//! secrets and none begins without the control plane: those on the disks of apps (the keys to an
-//! app's backups) and the commands to run in containers (what they are given to read).
+//! (`spec.files[].content`, `spec.folders[].files[].content`) and what opens the repository of a
+//! build (`spec.source.token`, `spec.source.ssh.private_key`) is sealed with a key made from the
+//! node's own, so that a copy of this file alone does not tell it. And two kinds of operations are
+//! not in it, because they carry secrets and none begins without the control plane: those on the
+//! disks of apps (the keys to an app's backups) and the commands to run in containers (what they are
+//! given to read).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -83,6 +84,18 @@ impl Kept {
     }
 }
 
+/// Puts what these files hold through `with`.
+fn change_files(files: Option<&mut Value>, with: &impl Fn(&str, bool) -> io::Result<Option<String>>) -> io::Result<()> {
+    for file in files.and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(Value::String(content)) = file.get_mut("content")
+            && let Some(changed) = with(content, false)?
+        {
+            *content = changed;
+        }
+    }
+    Ok(())
+}
+
 /// The document with what is to be sealed put through `with` (`None`: as it is; `true`: it is text), and
 /// without the operations that are not kept. `None`: it has neither. Only instances that have something
 /// to seal are looked into; the rest is long, and stays as it is.
@@ -123,13 +136,10 @@ fn change(document: &[u8], with: impl Fn(&str, bool) -> io::Result<Option<String
                 continue;
             }
             let mut entry: Value = serde_json::from_str(entry.get())?;
-            let files = entry.pointer_mut("/spec/files").and_then(Value::as_array_mut);
-            for file in files.into_iter().flatten() {
-                if let Some(Value::String(content)) = file.get_mut("content")
-                    && let Some(changed) = with(content, false)?
-                {
-                    *content = changed;
-                }
+            change_files(entry.pointer_mut("/spec/files"), &with)?;
+            let folders = entry.pointer_mut("/spec/folders").and_then(Value::as_array_mut);
+            for folder in folders.into_iter().flatten() {
+                change_files(folder.get_mut("files"), &with)?;
             }
             for place in SEALED_TEXTS {
                 if let Some(Value::String(content)) = entry.pointer_mut(place)
@@ -192,6 +202,23 @@ mod tests {
         // The same content twice does not look the same.
         ok(kept.write(&first));
         assert_ne!(on_disk(&kept), disk);
+    }
+
+    #[test]
+    fn what_the_files_of_folders_hold_is_sealed_too() {
+        let dir = ok(tempfile::tempdir());
+        let kept = kept(&dir, "the node's key");
+        let secret = BASE64.encode(b"password = hunter2-value");
+        let folders = json!([
+            { "path": "/etc/app/conf.d", "files": [{ "path": "own.conf", "content": secret }, { "path": "b" }] },
+            { "path": "/wrong", "files": 7 },
+            7
+        ]);
+        let state = json!({ "generation": 7, "instances": [{ "id": "a", "spec": { "folders": folders } }] });
+        ok(kept.write(&ok(serde_json::to_vec(&state))));
+        let disk = on_disk(&kept);
+        assert!(disk.contains("own.conf") && disk.contains(SEALED) && !disk.contains(&secret), "{disk}");
+        assert_eq!(ok(serde_json::from_slice::<Value>(&ok(kept.read()))), state);
     }
 
     #[test]

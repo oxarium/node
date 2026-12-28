@@ -382,6 +382,69 @@ async fn files_of_the_spec_are_in_the_container_and_nowhere_else() {
     node.end().await;
 }
 
+/// As a compose file mounts folders of its repository, one of them where the image has its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
+async fn a_folder_of_the_spec_is_all_that_there_is_and_what_is_mounted_in_it() {
+    let node = Node::start().await;
+    let script = "#!/bin/sh\n\
+                  { cd /etc; find . | sort; cat app.conf app/conf.d/only.conf app/conf.d/over.conf\n\
+                  stat -c '%a %u %n' . app app.conf\n\
+                  . /hooks/lib/part.sh\n\
+                  for file in new app/conf.d/new app/run/new app/data/new /hooks/new app.conf /out/inside; do\n\
+                  if echo changed > $file; then echo \"$file: written\"; fi; done\n\
+                  cat /out/inside; } > /out/said 2>/dev/null\n\
+                  touch /out/ready\n\
+                  while :; do sleep 60 & wait; done\n";
+    let file = |path: &str, content: &str, mode: &str| json!({ "path": path, "content": BASE64.encode(content.as_bytes()), "mode": mode });
+    let sandboxes = [(1, "gvisor"), (2, "runc")];
+    let apps = sandboxes.map(|(n, sandbox)| {
+        let fields = json!({
+            "command": ["/hooks/run.sh"],
+            "user": "www-data",
+            "sandbox": sandbox,
+            "folders": [
+                { "path": "/etc", "files": [file("app.conf", "its own\n", "0400"), file("app/inner/x", "", "0444")] },
+                { "path": "/etc/app/conf.d", "files": [
+                    file("only.conf", "only this\n", "0444"), file("over.conf", "below\n", "0444")
+                ] },
+                { "path": "/hooks", "files": [
+                    file("run.sh", script, "0555"), file("lib/part.sh", "echo a part of it\n", "0444")
+                ] }
+            ],
+            "files": [
+                file("/etc/app/conf.d/over.conf", "over it\n", "0444"),
+                file("/out/inside", "in a disk\n", "0644")
+            ],
+            "tmpfs": [{ "path": "/etc/app/run" }],
+            "volumes": [volume(n, "/out"), volume(n + 10, "/etc/app/data")]
+        });
+        app(n, 1, BUSYBOX, &fields)
+    });
+    node.set(apps.to_vec());
+    for (n, sandbox) in sandboxes {
+        node.running(n, 1, 120).await;
+        let out = node.data(n);
+        node.until("the script's answers", 30, || out.join("ready").exists().then_some(())).await;
+        let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
+        assert_eq!(
+            read("said"),
+            ".\n./app\n./app.conf\n./app/conf.d\n./app/conf.d/only.conf\n./app/conf.d/over.conf\n./app/data\n\
+             ./app/inner\n./app/inner/x\n./app/run\n./hostname\n./hosts\n./resolv.conf\n\
+             its own\nonly this\nover it\n\
+             755 33 .\n755 33 app\n400 33 app.conf\n\
+             a part of it\n\
+             app/run/new: written\napp/data/new: written\n\
+             in a disk\n",
+            "{sandbox}"
+        );
+        assert_eq!(read("inside"), "", "{sandbox}: the disk has the place, not what is mounted there");
+        let data = std::fs::read_to_string(node.data(n + 10).join("new")).unwrap_or_default();
+        assert_eq!(data, "changed\n", "{sandbox}");
+    }
+    node.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root, cgroup v2, containerd, runsc, CNI plugins and nft: CI runs it as root"]
 async fn a_health_command_tells_when_an_app_is_ready() {
