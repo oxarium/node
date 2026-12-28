@@ -552,7 +552,8 @@ impl Build<'_> {
         }
     }
 
-    fn service(&self, plan: &plan::ServicePlan, dirs: &buildkit::Dirs) -> Result<(), Fail> {
+    /// Builds and pushes an image. Returns what it says about itself.
+    fn service(&self, plan: &plan::ServicePlan, dirs: &buildkit::Dirs) -> Result<Option<serde_json::Value>, Fail> {
         let spec = self.spec;
         let name = &plan.name;
         let started = Instant::now();
@@ -632,9 +633,10 @@ impl Build<'_> {
             username: &spec.push.username,
             token: spec.push.token.expose(),
         };
-        let http::Pushed { bytes: image_bytes, port } = registry
-            .pushed(&plan.repository, &digest, plan.exposed)
+        let http::Pushed { bytes: image_bytes, configuration } = registry
+            .pushed(&plan.repository, &digest)
             .map_err(|e| Fail::new(Failure::BuildFailed, format!("service {name}: {e}")))?;
+        let port = configuration.as_ref().and_then(|configuration| http::port_of(configuration, plan.exposed));
         if let Some(max) = spec.max_image_bytes
             && image_bytes > max
         {
@@ -655,7 +657,7 @@ impl Build<'_> {
             "service {name}: pushed {}@{digest} ({image_bytes} bytes) in {duration_ms} ms",
             plan.repository
         ));
-        Ok(())
+        Ok(configuration)
     }
 
     /// Packs the artefact archive with `result` as `result.json`, and uploads it or leaves it to the agent.
