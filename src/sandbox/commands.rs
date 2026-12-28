@@ -24,7 +24,7 @@ use crate::exec::Console;
 use crate::exec::journal::{End, How, Word};
 use crate::exec::order::{Command, Input, Look, What};
 use crate::exec::stream::{self, HEAD, hear, say, send_output};
-use crate::exec::table::{Over, Table};
+use crate::exec::table::{Among, Over, Table};
 use crate::protocol::client::Line;
 use crate::protocol::types::SandboxEnd;
 use crate::runtime::Window;
@@ -123,7 +123,7 @@ impl Commands {
                 tasks.spawn(async move { all.answer(&id, &look).await });
             }
             (What::Run(command), Some(left)) => {
-                if !self.table.admit(&id, &command.instance_id, true) {
+                if !self.table.admit(&id, &command.instance_id, Among::Sandboxes) {
                     return Err(Word::TooMany);
                 }
                 let until = Instant::now() + left.min(COMES_WITHIN);

@@ -31,7 +31,7 @@ use self::journal::{Journal, Notes, Word};
 use self::order::{InSandbox, Order, What};
 use self::output::Folder;
 use self::run::Context;
-use self::table::{Fresh, Table};
+use self::table::{Among, Fresh, Table};
 use crate::protocol::ControlPlane;
 use crate::runtime::Processes;
 use crate::sandbox::commands::Commands;
@@ -166,7 +166,7 @@ fn begin<R: Processes>(
         return Err(Word::NotStarted);
     }
     runs_commands(state, &command.instance_id)?;
-    if !ctx.table.admit(id, &command.instance_id, false) {
+    if !ctx.table.admit(id, &command.instance_id, Among::Services) {
         return Err(Word::TooMany);
     }
     commands.spawn(run::run(ctx.clone(), id.to_owned(), command, Instant::now() + left.min(STARTS_WITHIN)));
