@@ -1,6 +1,6 @@
 //! Sandboxes by the whole agent: from the entry that asks for one to the last that is said of it, also when the agent, the
 //! control plane or the firewall is not there for a while. In memory: the runtime and the network. The program in each
-//! sandbox is the real one, as a process of this machine (`containers.rs` has it in gVisor).
+//! sandbox is the real one, as a process of this machine (`sandboxes_gvisor.rs` has it in gVisor).
 
 mod common;
 
@@ -159,11 +159,14 @@ impl World {
     /// The next agent takes over what this one leaves, and has said how it found it.
     async fn restart(&mut self) {
         self.stop().await;
-        let reports = || self.cp().node(&self.node).map_or(0, |node| node.reports);
-        let before = reports();
+        let before = self.reports();
         self.start();
-        let reports = || self.cp().node(&self.node).map_or(0, |node| node.reports);
-        eventually("the next agent speaks", WAIT, || (reports() > before + 1).then_some(())).await;
+        eventually("the next agent speaks", WAIT, || (self.reports() > before + 1).then_some(())).await;
+    }
+
+    /// So many have come from its agents.
+    fn reports(&self) -> u64 {
+        self.cp().node(&self.node).map_or(0, |node| node.reports)
     }
 
     fn cp(&self) -> &Handle {
@@ -485,7 +488,7 @@ async fn how_a_sandbox_has_ended_by_itself_is_what_the_kernel_says() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_a_sandbox_takes_of_the_server_is_said() {
-    let world = World::new().await;
+    let mut world = World::new().await;
     let written = world.temp.path().join("written");
     ok(fs::write(&written, noise(15 * MIB + MIB / 2)), "a file");
     ok(fs::File::open(&written).and_then(|file| file.sync_all()), "a file");
@@ -497,6 +500,17 @@ async fn what_a_sandbox_takes_of_the_server_is_said() {
     let uses = &full["sandbox"];
     assert_eq!((&full["state"], &uses["memory_bytes"]), (&json!("running"), &json!(100 * MIB)), "{full}");
     assert!(uses["disk_bytes"].as_u64().is_some_and(|bytes| (15 * MIB..17 * MIB).contains(&bytes)), "{full}");
+
+    // The next agent knows it from its first word on.
+    world.stop().await;
+    let before = world.reports();
+    world.start();
+    let next = || if world.reports() > before { world.report(1) } else { None };
+    let found = eventually("the next agent speaks of it", WAIT, next).await;
+    for name in ["memory_bytes", "disk_bytes", "disk_full"] {
+        assert_eq!(found["sandbox"][name], uses[name], "{name} of {found}");
+    }
+
     world.list(vec![stopped(world.entry(1, 2, json!({})))]);
     let over = world.is(1, "stopped").await;
     let had = &over["sandbox"];
