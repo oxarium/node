@@ -82,9 +82,11 @@ impl Containerd {
         Ok(())
     }
 
-    /// Lets go of what has come for a container of an image that is not there.
+    /// Lets go of what has come for a container of an image that is not there. It is gone when this returns: containerd
+    /// passes over what is let go of while it removes the files of a layer, until somebody changes something else.
     pub(super) async fn forget_fetched(&self, container_id: &str) {
-        self.delete_lease(&lease_of(container_id)).await;
+        let wanted = leases::DeleteRequest { id: lease_of(container_id), sync: true };
+        let _ = with_timeout(CALL_TIMEOUT, self.leases().delete(wanted)).await;
     }
 
     pub(super) async fn count_fetched(&self, container_id: &str) -> Result<Fetched, RuntimeError> {
