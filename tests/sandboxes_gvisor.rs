@@ -205,7 +205,8 @@ fn file(n: u8, what: &str, path: &str) -> Value {
 
 /// The last word to the client of a command that has ended by itself, or of what was done with a file.
 fn ended(exit_code: Option<u32>) -> Value {
-    json!({ "exit_code": exit_code, "problem": null, "disk_full": false, "files_truncated": false })
+    json!({ "exit_code": exit_code, "problem": null, "truncated": false, "disk_full": false,
+            "files_truncated": false })
 }
 
 /// Asks for a command, and is its client.
@@ -484,7 +485,8 @@ async fn files_go_into_a_sandbox_and_come_out_of_it() {
     assert!(one.files.len() == 1 && one.files[0].bytes == all, "it is another one");
     let mut one = client(&node, &file(3, "put", "in/more.bin")).await;
     one.brings("in/more.bin", &all[..40 << 20]).await;
-    let full = json!({ "exit_code": null, "problem": "disk_full", "disk_full": true, "files_truncated": false });
+    let mut full = ended(None);
+    (full["problem"], full["disk_full"]) = (json!("disk_full"), json!(true));
     assert_eq!(one.end().await, Some(full));
 
     // Of that one nothing is left. A command finds its files, and gives those that it has made.

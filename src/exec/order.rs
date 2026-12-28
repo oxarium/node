@@ -117,7 +117,7 @@ pub struct InSandbox {
     pub detach: bool,
     /// The sandbox ends with it, whatever becomes of it.
     pub then_end: bool,
-    /// Its client has files for it, and it starts when they are all there.
+    /// Its client has files for it, and it starts when they are all there. What it writes comes after its end.
     pub takes_files: bool,
     /// Its client gets the files that these name after its end.
     pub collect: Vec<String>,
@@ -272,8 +272,12 @@ fn command(params: &Value, is_new: bool) -> Result<Command, String> {
     if terminal.is_some() && !stream {
         return wrong("terminal", "be null without a stream");
     }
-    if stdin.is_some() && stream {
+    // Whoever brings files does not type.
+    if stdin.is_some() && stream && !takes_files {
         return wrong("stdin", "be null with a stream");
+    }
+    if terminal.is_some() && takes_files {
+        return wrong("terminal", "be null for a command that takes files");
     }
     // Nobody waits for the end of a detached one, neither its client nor whoever would end the sandbox then.
     if detach && (stream || then_end) {
@@ -428,6 +432,11 @@ mod tests {
         let collect = vec!["out/*.png".to_owned()];
         let files = InSandbox { takes_files: true, collect: collect.clone(), ..InSandbox::default() };
         assert_eq!(of(json!({ "stream": true, "takes_files": true, "collect": collect })), Ok((None, files)));
+        // Then it types nothing, and what the command reads comes with the order.
+        let input = json!({ "stream": true, "takes_files": true, "stdin": BASE64.encode(b"line") });
+        assert!(of(input).is_ok());
+        let window = json!({ "stream": true, "takes_files": true, "terminal": { "cols": 80, "rows": 24 } });
+        assert!(of(window).is_err_and(|why| why.starts_with("params.terminal must be null")));
         for (name, nothing, some) in
             [("takes_files", json!(false), json!(true)), ("collect", json!([]), json!(collect))]
         {

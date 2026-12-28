@@ -203,8 +203,18 @@ async fn tell(mut to: impl AsyncWrite + Unpin, pipes: &mut Pipes, mut ended: one
     to.shutdown().await
 }
 
-/// `stream`: the first or the second one. `piece` has room for the head in front of what the command wrote.
-pub async fn send_output(to: &mut (impl AsyncWrite + Unpin), stream: usize, piece: Vec<u8>) -> io::Result<()> {
+/// Sends what a command has written on the first or the second of its streams.
+pub async fn send_written(to: &mut (impl AsyncWrite + Unpin), stream: usize, bytes: &[u8]) -> io::Result<()> {
+    for part in bytes.chunks(PIECE) {
+        let mut piece = vec![0; HEAD];
+        piece.extend_from_slice(part);
+        send_output(to, stream, piece).await?;
+    }
+    Ok(())
+}
+
+/// `piece` has room for the head in front of what the command wrote.
+async fn send_output(to: &mut (impl AsyncWrite + Unpin), stream: usize, piece: Vec<u8>) -> io::Result<()> {
     send(to, if stream == 0 { 1 } else { 2 }, piece).await?;
     // The agent has one thread, and more to do than this.
     tokio::task::yield_now().await;
