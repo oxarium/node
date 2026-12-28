@@ -28,6 +28,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
 use self::commands::Commands;
+use self::start::User;
 use super::talk::Greeting;
 use super::talk::piece::{Kind, Reader};
 use super::talk::wire::{Broken, Call, Gone, Side, Wire};
@@ -174,6 +175,19 @@ impl Begun {
         let home = passwd().and_then(|passwd| home(&passwd, of.uid)).unwrap_or_else(|| "/".to_owned());
         let has_folder = make_folder(Path::new(&of.folder), of.uid, of.gid).is_ok();
         Self { of, home, has_folder }
+    }
+
+    fn user(&self) -> User {
+        User { uid: self.of.uid, gid: self.of.gid, groups: self.of.groups.clone() }
+    }
+
+    /// Where something begins: in the folder of all, unless it says another one, which may be below that.
+    fn folder(&self, own: Option<&str>) -> String {
+        match own {
+            Some(folder) if folder.starts_with('/') => folder.to_owned(),
+            Some(folder) => format!("{}/{folder}", self.of.folder),
+            None => self.of.folder.clone(),
+        }
     }
 }
 

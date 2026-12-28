@@ -32,12 +32,52 @@ pub fn said(all: &[u8]) -> Result<(), How> {
     }
 }
 
-/// Whom a command runs as, and where.
+/// Whom a process of this program becomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Start {
+pub struct User {
     pub uid: u32,
     pub gid: u32,
     pub groups: Vec<u32>,
+}
+
+impl User {
+    /// As three arguments of that process.
+    pub fn args(&self) -> [String; 3] {
+        let groups: Vec<String> = self.groups.iter().map(u32::to_string).collect();
+        [self.uid.to_string(), self.gid.to_string(), groups.join(",")]
+    }
+
+    pub fn read(uid: &str, gid: &str, groups: &str) -> Option<Self> {
+        let groups = groups.split(',').filter(|group| !group.is_empty()).map(|group| group.parse().ok());
+        Some(Self { uid: uid.parse().ok()?, gid: gid.parse().ok()?, groups: groups.collect::<Option<_>>()? })
+    }
+
+    pub fn give_up_root(&self) -> nix::Result<()> {
+        let mut now: Vec<u32> = getgroups()?.into_iter().map(Gid::as_raw).collect();
+        let mut then = self.groups.clone();
+        now.sort_unstable();
+        then.sort_unstable();
+        // Only root may change them, and in the agent's tests this may be somebody else.
+        if now != then {
+            setgroups(&then.into_iter().map(Gid::from_raw).collect::<Vec<_>>())?;
+        }
+        let (uid, gid) = (Uid::from_raw(self.uid), Gid::from_raw(self.gid));
+        setresgid(gid, gid, gid)?;
+        setresuid(uid, uid, uid)
+    }
+}
+
+/// Goes to a folder, and makes what is missing of it. That is for a process that is the user already: a program that ran
+/// before may have laid a link there that leads elsewhere.
+pub fn enter(folder: &str) -> io::Result<()> {
+    DirBuilder::new().recursive(true).create(folder)?;
+    std::env::set_current_dir(folder)
+}
+
+/// What a command runs as, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Start {
+    pub user: User,
     /// Its input is a terminal, which is to be its own.
     pub terminal: bool,
     pub folder: String,
@@ -48,17 +88,9 @@ pub struct Start {
 impl Start {
     /// The arguments of this program. `says`: where it says how it went.
     pub fn args(self, says: RawFd) -> Vec<String> {
-        let groups: Vec<String> = self.groups.iter().map(u32::to_string).collect();
-        let mut args = vec![
-            "inside".to_owned(),
-            WORD.to_owned(),
-            says.to_string(),
-            self.uid.to_string(),
-            self.gid.to_string(),
-            groups.join(","),
-            u8::from(self.terminal).to_string(),
-            self.folder,
-        ];
+        let mut args = vec!["inside".to_owned(), WORD.to_owned(), says.to_string()];
+        args.extend(self.user.args());
+        args.extend([u8::from(self.terminal).to_string(), self.folder]);
         args.extend(self.words);
         args
     }
@@ -66,11 +98,8 @@ impl Start {
     /// From what follows [`WORD`].
     fn read(args: &[String]) -> Option<(RawFd, Self)> {
         let [says, uid, gid, groups, terminal, folder, words @ ..] = args else { return None };
-        let groups = groups.split(',').filter(|group| !group.is_empty()).map(|group| group.parse().ok());
         let start = Self {
-            uid: uid.parse().ok()?,
-            gid: gid.parse().ok()?,
-            groups: groups.collect::<Option<_>>()?,
+            user: User::read(uid, gid, groups)?,
             terminal: terminal == "1",
             folder: folder.clone(),
             words: words.to_vec(),
@@ -103,24 +132,8 @@ impl Start {
         if self.terminal {
             ioctl_tiocsctty(io::stdin())?;
         }
-        self.give_up_root()?;
-        // As the user: a program that ran before may have laid a link there that leads elsewhere.
-        DirBuilder::new().recursive(true).create(&self.folder)?;
-        std::env::set_current_dir(&self.folder)
-    }
-
-    fn give_up_root(&self) -> nix::Result<()> {
-        let mut now: Vec<u32> = getgroups()?.into_iter().map(Gid::as_raw).collect();
-        let mut then = self.groups.clone();
-        now.sort_unstable();
-        then.sort_unstable();
-        // Only root may change them, and in the agent's tests this may be somebody else.
-        if now != then {
-            setgroups(&then.into_iter().map(Gid::from_raw).collect::<Vec<_>>())?;
-        }
-        let (uid, gid) = (Uid::from_raw(self.uid), Gid::from_raw(self.gid));
-        setresgid(gid, gid, gid)?;
-        setresuid(uid, uid, uid)
+        self.user.give_up_root()?;
+        enter(&self.folder)
     }
 }
 
@@ -150,14 +163,13 @@ mod tests {
     #[test]
     fn the_arguments_say_what_was_meant() {
         let start = Start {
-            uid: 1000,
-            gid: 50,
-            groups: vec![27, 100],
+            user: User { uid: 1000, gid: 50, groups: vec![27, 100] },
             terminal: true,
             folder: "/work/a b".to_owned(),
             words: vec!["sh".to_owned(), "-c".to_owned(), String::new()],
         };
-        for start in [start.clone(), Start { groups: Vec::new(), terminal: false, words: Vec::new(), ..start }] {
+        let alone = User { groups: Vec::new(), ..start.user.clone() };
+        for start in [start.clone(), Start { user: alone, terminal: false, words: Vec::new(), ..start }] {
             let args = start.clone().args(7);
             assert_eq!(args[..2], ["inside", WORD]);
             assert_eq!(Start::read(&args[2..]), Some((7, start)));
