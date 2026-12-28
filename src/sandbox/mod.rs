@@ -1,8 +1,16 @@
 //! Sandboxes (`kind: "sandbox"`, fleet-protocol.md "Sandboxes"): containers for code that nobody has read yet. Always in
 //! gVisor, started once, and gone with everything in them when their time is over.
+//!
+//! [`all`] is what the reconciler has of them, [`instance`] looks after one, [`record`] and [`folder`] are what there is of
+//! it on the server beside its container. [`inside`] is the program that runs in it, and [`talk`] how the agent speaks with
+//! that.
 
+pub mod all;
+pub mod folder;
 pub mod group;
 pub mod inside;
+pub mod instance;
+pub mod record;
 pub mod spec;
 pub mod talk;
 
