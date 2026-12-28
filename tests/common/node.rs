@@ -95,6 +95,16 @@ impl Drop for Log {
     }
 }
 
+/// The agent's program without libraries.
+pub fn program() -> PathBuf {
+    setting("OXA_TEST_PROGRAM", "/usr/local/bin/oxarium-node")
+}
+
+/// Where a test puts a copy of it that the next agent is to have in its place.
+pub fn release(config: &Config) -> PathBuf {
+    config.disk_path.join("oxarium-node")
+}
+
 pub fn containerd(config: &Config) -> Containerd {
     ok(
         Containerd::new(ContainerdConfig {
@@ -108,7 +118,7 @@ pub fn containerd(config: &Config) -> Containerd {
             insecure_registries: config.insecure_registries.clone(),
             registry_hosts_dir: None,
             direct_runc: None,
-            program: setting("OXA_TEST_PROGRAM", "/usr/local/bin/oxarium-node"),
+            program: Some(release(config)).filter(|own| own.exists()).unwrap_or_else(program),
             tmp: Some(Tmp::below(&config.state_dir)),
         }),
         "containerd",
@@ -185,19 +195,21 @@ impl Node {
         Self { cp, id, config, runtime, network, agent, _dir: dir, _log: Log }
     }
 
+    /// The agent ends, and what it has started goes on.
+    pub async fn stop(&mut self) {
+        let (stop, _) = oneshot::channel();
+        let nobody = Agent { stop, task: tokio::spawn(async { Ok(Exit::Shutdown) }) };
+        let ended = std::mem::replace(&mut self.agent, nobody);
+        let _ = ended.stop.send(());
+        let exit = ok(ok(ended.task.await, "the agent's task"), "the agent");
+        assert_eq!(exit, Exit::Shutdown);
+    }
+
     /// The agent ends and another one takes over what it left.
     pub async fn restart(&mut self) {
         let reports = self.cp.node(&self.id).map_or(0, |n| n.reports);
-        let (runtime, network, agent) = {
-            let (stop, _) = oneshot::channel();
-            let ended =
-                std::mem::replace(&mut self.agent, Agent { stop, task: tokio::spawn(async { Ok(Exit::Shutdown) }) });
-            let _ = ended.stop.send(());
-            let exit = ok(ok(ended.task.await, "the agent's task"), "the agent");
-            assert_eq!(exit, Exit::Shutdown);
-            start_agent(&self.config)
-        };
-        (self.runtime, self.network, self.agent) = (runtime, network, agent);
+        self.stop().await;
+        (self.runtime, self.network, self.agent) = start_agent(&self.config);
         self.until("a report of the new agent", 30, || self.cp.node(&self.id).filter(|n| n.reports > reports + 1))
             .await;
     }
