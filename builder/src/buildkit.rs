@@ -204,7 +204,7 @@ fn solve_arguments(plan: &ServicePlan, run: &BuildRun) -> Vec<OsString> {
         "--opt".into(),
         format!("filename={}", plan.dockerfile_name).into(),
     ];
-    if let Some(target) = plan.target {
+    if let Some(target) = &plan.target {
         args.extend(["--opt".into(), format!("target={target}").into()]);
     }
     for (key, value) in &plan.args {
@@ -419,7 +419,7 @@ mod tests {
             from: None,
             dockerfile_dir: "/usr/share/oxarium-builder/templates/javascript".into(),
             dockerfile_name: "Dockerfile".into(),
-            target: Some("server"),
+            target: Some("server".into()),
             args: vec![("PORT".into(), "8080".into()), ("START".into(), "node -e \"a,b\" --x=y; $(id)".into())],
             missed: Vec::new(),
             unseen: Vec::new(),

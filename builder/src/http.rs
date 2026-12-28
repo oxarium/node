@@ -133,12 +133,12 @@ const MANIFEST_TYPES: &str = "application/vnd.oci.image.manifest.v1+json, applic
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What the registry holds under the digest of a pushed image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pushed {
     /// Compressed: its layers and its configuration.
     pub bytes: u64,
-    /// The one port that it says it listens on.
-    pub port: Option<u16>,
+    /// What the image says about itself.
+    pub configuration: Option<serde_json::Value>,
 }
 
 fn percent(text: &str) -> String {
@@ -271,18 +271,17 @@ impl Registry<'_> {
         serde_json::from_slice(&body).map_err(|_| "the pushed manifest is not JSON".into())
     }
 
-    /// The port in the configuration of the image that `manifest` describes. An image without one is as good.
-    fn port(&self, name: &str, manifest: &serde_json::Value, own: Option<u16>) -> Option<u16> {
+    /// The configuration of the image that `manifest` describes. An image without one is as good.
+    fn configuration(&self, name: &str, manifest: &serde_json::Value) -> Option<serde_json::Value> {
         let digest = manifest.pointer("/config/digest")?.as_str()?;
         if !crate::paths::is_image_reference(&format!("{}/{name}@{digest}", self.host)) {
             return None;
         }
-        port_of(&self.read(name, "blobs", digest).ok()?, own)
+        self.read(name, "blobs", digest).ok()
     }
 
-    /// The image `repository@digest`. Also proves the registry holds the manifest. `own`: the port that the project's
-    /// own Dockerfile exposes.
-    pub fn pushed(&self, repository: &str, digest: &str, own: Option<u16>) -> Result<Pushed, String> {
+    /// The image `repository@digest`. Also proves the registry holds the manifest.
+    pub fn pushed(&self, repository: &str, digest: &str) -> Result<Pushed, String> {
         let name = repository
             .strip_prefix(self.host)
             .and_then(|r| r.strip_prefix('/'))
@@ -291,7 +290,7 @@ impl Registry<'_> {
         match manifest.get("manifests").and_then(|m| m.as_array()) {
             // An index: the images in it (attestations are not images).
             Some(children) => {
-                let mut all = Pushed { bytes: 0, port: None };
+                let mut all = Pushed { bytes: 0, configuration: None };
                 for child in children.iter().take(16) {
                     let kind = child.pointer("/annotations/vnd.docker.reference.type").and_then(|v| v.as_str());
                     if kind == Some("attestation-manifest") {
@@ -306,11 +305,13 @@ impl Registry<'_> {
                     }
                     let manifest = self.read(name, "manifests", digest)?;
                     all.bytes = all.bytes.saturating_add(manifest_bytes(&manifest)?);
-                    all.port = all.port.or_else(|| self.port(name, &manifest, own));
+                    all.configuration = all.configuration.or_else(|| self.configuration(name, &manifest));
                 }
                 Ok(all)
             }
-            None => Ok(Pushed { bytes: manifest_bytes(&manifest)?, port: self.port(name, &manifest, own) }),
+            None => {
+                Ok(Pushed { bytes: manifest_bytes(&manifest)?, configuration: self.configuration(name, &manifest) })
+            }
         }
     }
 }
