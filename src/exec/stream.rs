@@ -22,7 +22,7 @@ use crate::protocol::client::{Line, OtherSide};
 use crate::runtime::{ProcessId, Processes, Window};
 
 /// The channel, and the length of what follows, big-endian.
-const HEAD: usize = 5;
+pub const HEAD: usize = 5;
 /// As much follows at most.
 const PIECE: usize = 32 * 1024;
 const STDIN: u8 = 0;
@@ -74,9 +74,14 @@ pub async fn open(console: &Console, table: &Table, id: &str, until: Instant) ->
 
 /// Tells the client why nothing runs.
 pub async fn refuse(line: Line, word: Word) {
+    close(line, &last(How::Failed(word))).await;
+}
+
+/// Says the last word to the client, who closes the connection then.
+pub async fn close(line: Line, last: &Value) {
     let (mut from, mut to) = split(line.io);
     let told = async {
-        say(&mut to, &last(How::Failed(word))).await?;
+        say(&mut to, last).await?;
         to.shutdown().await?;
         copy(&mut from, &mut sink()).await
     };
@@ -112,7 +117,7 @@ pub async fn talk<R: Processes>(line: Line, side: Side<'_, R>, pipes: &mut Pipes
 }
 
 /// Takes what the client sends, for as long as it is there: `None` is the end of what it types.
-async fn hear(
+pub async fn hear(
     mut from: impl AsyncRead + Unpin,
     other_side: &OtherSide,
     typed: mpsc::Sender<Option<Input>>,
@@ -192,15 +197,15 @@ async fn tell(mut to: impl AsyncWrite + Unpin, pipes: &mut Pipes, mut ended: one
     to.shutdown().await
 }
 
-/// `stream`: the first or the second one.
-async fn send_output(to: &mut (impl AsyncWrite + Unpin), stream: usize, piece: Vec<u8>) -> io::Result<()> {
+/// `stream`: the first or the second one. `piece` has room for the head in front of what the command wrote.
+pub async fn send_output(to: &mut (impl AsyncWrite + Unpin), stream: usize, piece: Vec<u8>) -> io::Result<()> {
     send(to, if stream == 0 { 1 } else { 2 }, piece).await?;
     // The agent has one thread, and more to do than this.
     tokio::task::yield_now().await;
     Ok(())
 }
 
-async fn say(to: &mut (impl AsyncWrite + Unpin), what: &Value) -> io::Result<()> {
+pub async fn say(to: &mut (impl AsyncWrite + Unpin), what: &Value) -> io::Result<()> {
     let mut piece = vec![0; HEAD];
     serde_json::to_writer(&mut piece, what)?;
     send(to, CONTROL, piece).await
@@ -215,12 +220,9 @@ async fn send(to: &mut (impl AsyncWrite + Unpin), channel: u8, mut piece: Vec<u8
     to.flush().await
 }
 
-fn last(how: How) -> Value {
-    let (exit_code, problem) = match how {
-        How::ExitCode(code) => (json!(code), Value::Null),
-        How::Failed(word) => (Value::Null, json!(word)),
-    };
-    json!({ "ended": { "exit_code": exit_code, "problem": problem } })
+/// The last word to a client.
+pub fn last(how: How) -> Value {
+    json!({ "ended": { "exit_code": how.exit_code(), "problem": how.problem() } })
 }
 
 /// What a client sends.

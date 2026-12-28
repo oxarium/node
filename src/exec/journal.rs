@@ -53,6 +53,23 @@ pub enum How {
     Failed(Word),
 }
 
+impl How {
+    pub fn exit_code(self) -> Option<u32> {
+        match self {
+            Self::ExitCode(code) => Some(code),
+            Self::Failed(_) => None,
+        }
+    }
+
+    /// Why it has none.
+    pub fn problem(self) -> Option<Word> {
+        match self {
+            Self::ExitCode(_) => None,
+            Self::Failed(word) => Some(word),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct End {
     pub how: How,

@@ -38,10 +38,8 @@ const GONE: Duration = Duration::from_secs(10);
 /// The runtime starts a process first and then gives up on one of whose output nobody reads, after
 /// 30 s. One that it still calls "made" so long after the start was asked for may have run.
 const MADE: Duration = Duration::from_secs(25);
-/// Who has not ended by then is noted to run,
+/// Who has not ended by then is noted to run.
 const SOON: Duration = Duration::from_millis(300);
-/// and by then the control plane is told so. Nobody waits for that word as for the end.
-const TOLD: Duration = Duration::from_secs(1);
 /// Between two tries to start in a container that comes, goes or stands still.
 const AGAIN: Duration = Duration::from_millis(100);
 /// Between two questions to a runtime that does not answer.
@@ -79,22 +77,9 @@ impl From<Word> for Refused {
     }
 }
 
-/// Closes the command's entry, whatever happens. When the agent itself ends, the next one goes on
-/// with the command: nothing is told then.
-struct Open<'a>(&'a Table, &'a str);
-
-impl Drop for Open<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.end(self.1, End { how: How::Failed(Word::UnknownEnd), cut: false });
-        }
-        self.0.close(self.1);
-    }
-}
-
 /// Runs a command that has a place in the table. `until`: when it has to have started.
 pub async fn run<R: Processes>(ctx: Arc<Context<R>>, id: String, mut command: Command, until: Instant) {
-    let _open = Open(&ctx.table, &id);
+    let _open = ctx.table.holds_open(&id);
     let work = async {
         let mut line = None;
         match begin(&ctx, &id, &command, &mut line, until).await {
@@ -120,18 +105,12 @@ pub async fn run<R: Processes>(ctx: Arc<Context<R>>, id: String, mut command: Co
             }
         }
     };
-    tokio::pin!(work);
-    if timeout(TOLD, work.as_mut()).await.is_err() {
-        if !ctx.table.has_ended(&id) {
-            ctx.table.tell();
-        }
-        work.await;
-    }
+    ctx.table.told_soon(&id, work).await;
 }
 
 /// Goes on with a command that an agent before this one has noted.
 pub async fn go_on<R: Processes>(ctx: Arc<Context<R>>, id: String, note: Note) {
-    let _open = Open(&ctx.table, &id);
+    let _open = ctx.table.holds_open(&id);
     let process = ProcessId { container_id: note.container_id.clone(), exec_id: id.clone() };
     if note.end.is_some() {
         // Perhaps it was only noted.
