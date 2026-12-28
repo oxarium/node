@@ -339,6 +339,24 @@ async fn a_sandbox_starts_once_and_goes_with_its_entry() {
     world.keeps_secrets();
 }
 
+/// Another one may wait for the memory that it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_sandbox_is_told_at_once() {
+    let world = World::new().await;
+    let mut took = Vec::new();
+    for n in 1..=3 {
+        world.list(vec![world.entry(n, 1, json!({}))]);
+        // That was just worth a report. The next one would come a second later.
+        world.is(n, "running").await;
+        let since = Instant::now();
+        world.list(vec![stopped(world.entry(n, 2, json!({})))]);
+        world.is(n, "stopped").await;
+        took.push(since.elapsed());
+    }
+    println!("told after {took:?}");
+    assert!(took.iter().any(|after| *after < Duration::from_millis(600)), "{took:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sandbox_whose_time_is_over_never_runs_again() {
     let mut world = World::new().await;
