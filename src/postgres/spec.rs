@@ -323,6 +323,8 @@ pub struct DataApiSpec {
     pub schemas: Vec<String>,
     /// Tables made by SQL in an exposed schema get row level security at once.
     pub auto_rls: bool,
+    /// Changes of tables are noted for whoever listens to them ([`super::changes`]).
+    pub realtime: bool,
     pub authenticator: Secret,
     pub service: Secret,
 }
@@ -436,6 +438,8 @@ struct RawApp {
 struct RawDataApi {
     schemas: Vec<String>,
     auto_rls: bool,
+    #[serde(default)]
+    realtime: bool,
     authenticator_verifier: String,
     service_verifier: String,
 }
@@ -1063,6 +1067,7 @@ fn parse_data_api(raw: RawDataApi) -> Result<DataApiSpec, ValidationError> {
     Ok(DataApiSpec {
         schemas,
         auto_rls: raw.auto_rls,
+        realtime: raw.realtime,
         authenticator: Secret::new(raw.authenticator_verifier),
         service: Secret::new(raw.service_verifier),
     })
@@ -1695,8 +1700,11 @@ pub mod tests {
         let spec = api(field(json!(["public", "api", "public"]), &other)).unwrap_or_else(|e| panic!("{e}"));
         let Some(got) = spec.data_api.as_ref() else { panic!("no data_api") };
         assert_eq!(got.schemas, ["api", "public"]);
-        assert!(got.auto_rls);
+        assert!(got.auto_rls && !got.realtime);
         assert!(spec.secrets().contains(&other.as_str()));
+        let mut listened = field(json!(["public"]), &other);
+        listened["realtime"] = json!(true);
+        assert!(api(listened).unwrap_or_else(|e| panic!("{e}")).data_api.is_some_and(|api| api.realtime));
         let many: Vec<String> = (0..17).map(|i| format!("s{i}")).collect();
         for (schemas, second) in [
             (json!([]), other.as_str()),
