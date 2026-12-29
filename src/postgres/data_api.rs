@@ -1891,6 +1891,10 @@ mod tests {
                 "CREATE STATISTICS pairs (dependencies) ON id, words FROM notes",
                 "CREATE TEXT SEARCH CONFIGURATION plain_words (COPY = simple)",
                 "CREATE EXTENSION citext",
+                // As TypeORM does before it makes a table whose key is a UUID.
+                r#"CREATE EXTENSION IF NOT EXISTS "uuid-ossp""#,
+                "CREATE TABLE keyed (id uuid PRIMARY KEY DEFAULT uuid_generate_v4())",
+                "INSERT INTO keyed DEFAULT VALUES",
                 "CREATE TEMP TABLE soon_gone (id int)",
                 "DO $$ BEGIN CREATE TABLE in_a_block (id int); END $$",
                 "BEGIN; CREATE TABLE in_one (id int); ALTER TABLE in_one ADD COLUMN words text; COMMIT",

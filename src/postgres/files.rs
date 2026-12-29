@@ -262,8 +262,10 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr, disk_bytes: u64) 
     if let Some(max) = spec.resources.memory_max_bytes {
         let _ = writeln!(out, "effective_cache_size = '{}MB'", (max / 4 * 3) >> 20);
     }
+    if spec.kind != DbKind::Workspace {
+        let _ = writeln!(out, "extension_control_path = '$system:{MORE_EXTENSIONS}'");
+    }
     if spec.kind == DbKind::Apps {
-        let _ = writeln!(out, "extension_control_path = '$system:{APP_EXTENSIONS}'");
         let room = if disk_bytes == 0 { spec.volume.quota_bytes } else { spec.volume.quota_bytes.min(disk_bytes) };
         let _ = writeln!(out, "temp_file_limit = '{}MB'", app_temp_file_mib(room));
     }
@@ -271,10 +273,11 @@ pub fn postgresql_conf(spec: &PostgresSpec, address: Ipv4Addr, disk_bytes: u64) 
     out
 }
 
-/// The extensions that Postgres trusts the owner of a database with and that projects do not get
-/// (DB-11: `uuid-ossp`, `hstore`, `unaccent` and the rest of contrib): apps written for any Postgres
-/// create them in their first migration. An image without the folder has none of them.
-pub const APP_EXTENSIONS: &str = "/usr/local/share/oxarium/apps";
+/// The extensions that Postgres trusts the owner of a database with, beside those of the contract's
+/// list (DB-11): `uuid-ossp`, `hstore`, `unaccent` and the rest of contrib. Apps and frameworks that are
+/// written for any Postgres create them themselves (TypeORM the first one at every start). An image
+/// without the folder has none of them. In a Workspace DB nobody owns the database.
+pub const MORE_EXTENSIONS: &str = "/usr/local/share/oxarium/apps";
 
 /// `archive_timeout` in seconds. PITR (paid) bounds the data a lost node
 /// takes with it to a minute; daily backups (free) restore to a base backup
@@ -665,14 +668,18 @@ mod tests {
     }
 
     #[test]
-    fn only_apps_get_the_rest_of_contrib() {
+    fn who_owns_a_database_may_use_the_rest_of_contrib() {
         let conf = |v: serde_json::Value| {
             let spec = parse_postgres_spec(&v).unwrap_or_else(|e| panic!("{e}"));
             postgresql_conf(&spec, Ipv4Addr::new(10, 96, 7, 12), 0)
         };
         let line = "extension_control_path = '$system:/usr/local/share/oxarium/apps'\n";
         assert!(conf(apps_sample(serde_json::json!([]))).contains(line));
-        assert!(!conf(sample()).contains("extension_control_path"));
+        assert!(conf(sample()).contains(line));
+        let mut shared = sample();
+        shared["kind"] = serde_json::json!("workspace");
+        shared["workspace"] = serde_json::json!({ "projects": [] });
+        assert!(!conf(shared).contains("extension_control_path"));
     }
 
     #[test]
