@@ -1990,6 +1990,30 @@ mod tests {
             assert!(!pg.yes("SELECT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname LIKE 'oxarium_app_%')").await);
         }
 
+        /// Rights that are there stay when a table gets row level security later. It binds the app's server where the
+        /// table says that it binds its owner too.
+        #[tokio::test]
+        async fn a_table_may_bind_its_owner() {
+            let Some(pg) = Server::start().await else { return };
+            pg.converge_base(&owning(false)).await;
+            let mut app = pg.login("app").await.unwrap();
+            ok(
+                &mut app,
+                "CREATE TABLE invoices (tenant int); INSERT INTO invoices VALUES (1), (2);
+                 ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY own ON invoices USING (tenant = current_setting('app.tenant')::int);
+                 SET app.tenant = 1",
+            )
+            .await;
+            pg.converge_base(&owning(false)).await;
+            assert_eq!(pg.ask(sql::APP_OWNS).await, "1");
+            for (sql, rows) in [("NO FORCE", "2"), ("FORCE", "1")] {
+                ok(&mut app, &format!("ALTER TABLE invoices {sql} ROW LEVEL SECURITY")).await;
+                let seen = app.query_one("SELECT count(*) FROM invoices", T).await.unwrap();
+                assert_eq!(seen.as_deref(), Some(rows), "{sql}");
+            }
+        }
+
         /// With the Data API on, a table that the app makes is one like any other.
         #[tokio::test]
         async fn a_table_that_the_app_makes_is_served() {
