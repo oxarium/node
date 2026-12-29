@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::detect::{Builder, text};
+use crate::image::Dockerfile;
 use crate::paths::Checkout;
 use crate::spec::valid_env_key;
 
@@ -590,7 +591,7 @@ impl Project<'_> {
         }
         // Rails, whose own Dockerfile says nothing of it.
         let settings = text(self.checkout, self.dir, &["config/database.yml"])?;
-        let at = instruction(dockerfile, "WORKDIR").filter(|at| at.starts_with('/') && !at.contains('$'))?;
+        let at = folder_of(dockerfile)?;
         let is_it = settings.contains("sqlite3") && settings.contains("storage/");
         is_it.then(|| format!("{}/storage", at.trim_end_matches('/')))
     }
@@ -632,6 +633,13 @@ fn instruction<'a>(dockerfile: &'a str, name: &str) -> Option<&'a str> {
         word if word.eq_ignore_ascii_case(name) => Some(rest.trim()),
         _ => found,
     })
+}
+
+/// The folder that an image starts in, whichever of its stages says so.
+fn folder_of(dockerfile: &str) -> Option<String> {
+    let image = Dockerfile::read(dockerfile, &[]);
+    let folder = image.folder(image.stage(None)?)?;
+    (folder.starts_with('/') && folder != "/").then(|| folder.to_owned())
 }
 
 /// The disk of a project whose settings ask for the address with `url = env("DATABASE_URL")`. `kind`: how one begins.
@@ -963,7 +971,7 @@ mod tests {
         );
         is(found(Builder::Dockerfile, None, &[own, ("package.json", DRIVER)]), "-");
         let rails = [
-            ("Dockerfile", "FROM ruby AS base\nWORKDIR /rails\nFROM base\nWORKDIR /rails\nCMD [\"./bin/thrust\"]"),
+            ("Dockerfile", include_str!("ruby/Dockerfile.rails")),
             ("Gemfile", "gem \"sqlite3\", \">= 2.1\""),
             (
                 "config/database.yml",
