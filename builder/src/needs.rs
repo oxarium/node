@@ -12,7 +12,7 @@ use crate::disk::{self, Disk, Project};
 use crate::javascript::{self, Package};
 use crate::paths::Checkout;
 use crate::spec::valid_env_key;
-use crate::{address, php, port, python, ruby};
+use crate::{address, button, php, port, python, ruby};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Needs {
@@ -492,12 +492,24 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         listed = lines(&text(checkout, dir, &[".env"]).unwrap_or_default());
         listed.retain(|(name, value)| value.is_empty() || name == "DATABASE_URL");
     }
+    let mut random = Vec::new();
+    for one in button::asked(checkout, dir).into_iter().filter(|_| runs) {
+        if one.random {
+            random.push(one.name);
+        } else if !listed.iter().any(|(known, _)| *known == one.name) {
+            listed.push((one.name, String::new()));
+        }
+    }
     let named = |name: &str| listed.iter().find(|(known, _)| known == name).map(|(_, value)| value.as_str());
     for (name, kind) in OWN_KEYS.into_iter().filter(|_| runs) {
         if named(name).is_some() || read.contains(name) {
             needs.secrets.insert(name.to_owned(), kind);
         }
     }
+    for name in random.into_iter().filter(|name| part_of(name).is_none()) {
+        needs.secrets.entry(name).or_insert("hex:32");
+    }
+
     if framework == Some("Strapi") {
         needs.secrets.insert("ENCRYPTION_KEY".to_owned(), "hex:16");
     }
@@ -844,6 +856,22 @@ mod tests {
 
     fn asked(needs: &Needs) -> Vec<(&str, &str)> {
         needs.variables.iter().map(|asked| (asked.name.as_str(), asked.example.as_str())).collect()
+    }
+
+    #[test]
+    fn what_a_button_elsewhere_makes_at_random() {
+        let button = r#"{"env": {"SECRET_KEY_BASE": {"generator": "secret"}, "ENCRYPTION_PRIMARY_KEY": {"generator": "secret"},
+            "POSTGRES_PASSWORD": {"generator": "secret"}, "SMTP_HOST": {"description": "for mail"}, "MAIL_FROM": {}}}"#;
+        let files =
+            [("Gemfile", "gem \"sinatra\""), ("app.json", button), (".env.example", "MAIL_FROM=me@example.com")];
+        let found = of(Builder::Ruby, None, None, &files);
+        let kinds: Vec<(&str, &str)> = found.secrets.iter().map(|(name, kind)| (name.as_str(), *kind)).collect();
+        assert_eq!(kinds, [("ENCRYPTION_PRIMARY_KEY", "hex:32"), ("SECRET_KEY_BASE", "hex:32")]);
+        assert_eq!(asked(&found), [("MAIL_FROM", "me@example.com"), ("SMTP_HOST", "")]);
+        // One whose length is known, because the framework says it, keeps that.
+        let rails = "module Shop; class Application < Rails::Application; end; end";
+        let found = of(Builder::Ruby, None, None, &[files[0], files[1], ("config/application.rb", rails)]);
+        assert_eq!(found.secrets.get("SECRET_KEY_BASE"), Some(&"hex:64"));
     }
 
     #[test]

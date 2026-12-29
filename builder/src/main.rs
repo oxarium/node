@@ -20,6 +20,7 @@ mod address;
 mod alone;
 mod artifact;
 mod buildkit;
+mod button;
 mod by_hand;
 mod choice;
 mod command;
