@@ -12,6 +12,8 @@ printf 'root:x:0:0::/root:/bin/sh\nme:x:%s::/tmp:/bin/sh\n' "$me" > passwd
 node() { [ -n "${in:-}" ] || rmdir "$made/$name" 2>/dev/null || true; docker run --rm -u "$me" -v "$PWD/passwd:/etc/passwd:ro" -e HOME=/tmp -e npm_config_yes=true -e npm_config_fund=false -e npm_config_audit=false -e CI=true -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v "$made:/w" -w "/w/${in:-.}" "$NODE" sh -c "$1"; }
 bun() { docker run --rm -u "$me" -e HOME=/tmp -v "$made:/w" -w "/w/${in:-.}" "$BUN" sh -c "$1"; }
 go() { docker run --rm -u "$me" -e HOME=/tmp -v "$made/$name:/w" -w /w golang:1.27-alpine go "$@"; }
+# With what compiles gems. `with=3.2.11`: another Ruby.
+ruby() { docker run --rm -u "$me" -v "$PWD/passwd:/etc/passwd:ro" -e HOME=/tmp -v "$made:/w" -w "/w/${in:-.}" "ruby:${with:-3.4.13}-trixie" sh -c "$1"; }
 composer() { docker run --rm -u "$me" -e COMPOSER_HOME=/tmp/composer -e COMPOSER_NO_SECURITY_BLOCKING=1 -v "$made:/app" -w "/app/${in:-.}" composer:2 "$@"; }
 put() { mkdir -p "$(dirname "$made/$name/$1")"; cat > "$made/$name/$1"; }
 lock() { in=$name node "npm install --package-lock-only --ignore-scripts"; }
@@ -75,8 +77,9 @@ got=$(at '[(.needs.secrets // {} | keys[]), (if .needs.database then "database" 
 # By its address: gVisor does not reach the names that Docker gives.
 host=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' db)
 env+=(-e GREETING=hi); [ "$(at '.needs.disk != null and .needs.database == null')" = true ] || env+=(-e DATABASE_URL="postgres://postgres:pw@$host:5432/app")
+schemas=()
 while read -r key part; do
-  case $part in host) value=$host ;; port) value=5432 ;; user) value=postgres ;; password) value=pw ;; name) value=app ;; type:*) value=${part#type:} ;; *) value="postgres://postgres:pw@$host:5432/app" ;; esac
+  case $part in schema:*) value="postgres://postgres:pw@$host:5432/app?schema_search_path=${part#schema:}"; schemas+=("${part#schema:}") ;; host) value=$host ;; port) value=5432 ;; user) value=postgres ;; password) value=pw ;; name) value=app ;; type:*) value=${part#type:} ;; *) value="postgres://postgres:pw@$host:5432/app" ;; esac
   env+=(-e "$key=$value"); echo "== for the database: $key = $part"
 done < <(at '.needs.database // {} | to_entries[] | "\(.key) \(.value)"')
 # Its own address, under the names that it reads it by.
@@ -84,7 +87,10 @@ while read -r key part; do
   case $part in url) value=https://app.example.com ;; url:*) value=https://app.example.com${part#url:} ;; *) value=app.example.com ;; esac
   env+=(-e "$key=$value"); echo "== its own address: $key=$value"
 done < <(at '.needs.address // {} | to_entries[] | "\(.key) \(.value)"')
+# What it is told for good, unless somebody has said something else.
+while read -r key value; do [[ " ${env[*]} " != *" $key="* ]] || continue; env+=(-e "$key=$value"); echo "== it is told: $key=$value"; done < <(at '.needs.values // {} | to_entries[] | "\(.key) \(.value)"')
 until docker exec db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 0.5; done
+for schema in "${schemas[@]}"; do docker exec db psql -q -U postgres -d app -c "create schema \"$schema\""; done
 sandbox=(--memory "$memory" --memory-swap "$memory" --cpus 1 --security-opt no-new-privileges)
 # Ours need none of the rights that a container has by default. An image of the project's own may.
 [ "$(at .builder)" = dockerfile ] || sandbox+=(--cap-drop ALL)
@@ -104,7 +110,8 @@ start() {
   # shellcheck disable=SC2046
   docker run -d --name "$1" --runtime "$2" "${sandbox[@]}" "${env[@]}" $([ -z "${3:-}" ] || disk_of "$3") tried >/dev/null
   ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1")
-  until ask -m 10 -L -o out/first -w '%{http_code}' "http://$ip:$port$path" > out/code 2>/dev/null; do
+  # A web server in front of it in the same container is there before it, and says 502 until then.
+  until ask -m 10 -L -o out/first -w '%{http_code}' "http://$ip:$port$path" > out/code 2>/dev/null && ! grep -q '^50[24]$' out/code; do
     [ "$(($(date +%s) - ${from%.*}))" -lt 90 ] || { echo "no answer"; break; }; sleep 0.1
   done
   to=$(date +%s.%N)
@@ -121,7 +128,7 @@ for runtime in runc runsc; do
   docker stats --no-stream --format "$runtime: {{.MemUsage}}, {{.PIDs}} processes" "web-$runtime"
   from=$(date +%s%N); docker stop -t 10 "web-$runtime" >/dev/null; echo "$runtime: stops in $((($(date +%s%N) - from) / 1000000)) ms"; docker start "web-$runtime" >/dev/null
   ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "web-$runtime")
-  for _ in $(seq 200); do ask -o /dev/null "http://$ip:$port$path" 2>/dev/null && break; sleep 0.1; done
+  for _ in $(seq 200); do case $(ask -o /dev/null -w '%{http_code}' "http://$ip:$port$path" 2>/dev/null || true) in 000 | 502 | 504) sleep 0.1 ;; *) break ;; esac; done
 done
 head -c 500 out/first | tr -d '\0'; echo
 # More of its addresses: "<path> <status>[ <words in it, or in its headers>]". With POST: before the path, a form of its own.
