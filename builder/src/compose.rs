@@ -483,6 +483,7 @@ fn planned(
         framework: None,
         root: None,
         needs: Needs::default(),
+        instead: None,
         start: None,
         from: (dockerfile_dir != context && build.inline.is_none()).then(|| build.context.clone()),
         context,

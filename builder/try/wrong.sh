@@ -10,6 +10,7 @@ page() { put app/page.tsx; echo 'export default function Root({ children }: { ch
 ALL=(python-package python-version python-headers python-stack npm-package npm-version npm-peers npm-command npm-throws
   pnpm-package yarn-package bun-package heap next-types next-import next-window vite-import svelte-env svelte-config astro-import
   nuxt-import eslint tsc webpack esbuild go-name go-module go-version rust-name rust-package rust-manifest php-package
+  ruby-gem ruby-version ruby-native ruby-code ruby-sealed
   docker-command docker-copy docker-base docker-word docker-quiet)
 
 # In its folder: makes the project, and sets what has to be said.
@@ -47,6 +48,18 @@ make_it() {
     rust-name) printf '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2024"\n' | put Cargo.toml; printf 'fn main() {\n    println!("{}", greeting);\n}\n' | put src/main.rs; says="src/main.rs:2:20: error[E0425]: cannot find value \`greeting\` in this scope" ;;
     rust-package) printf '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\n%s = "1"\n' $none | put Cargo.toml; echo 'fn main() {}' | put src/main.rs; says="$none" ;;
     php-package) echo '{"require": {"no-such/package-of-oxarium": "^1.0"}}' | put composer.json; echo '<?php require "vendor/autoload.php";' | put index.php; says="no-such/package-of-oxarium" ;;
+    ruby-gem) printf 'source "https://rubygems.org"\ngem "sinatra"\ngem "%s"\n' $none | put Gemfile; echo 'require "sinatra"' | put app.rb; says="Could not find gem '$none' in rubygems repository" ;;
+    ruby-version) printf 'source "https://rubygems.org"\ngem "sinatra", "99.0"\n' | put Gemfile; echo 'require "sinatra"' | put app.rb; says="Could not find gem 'sinatra (= 99.0)'" ;;
+    ruby-native) printf 'source "https://rubygems.org"\ngem "sinatra"\ngem "ruby-ldap"\n' | put Gemfile; echo 'require "sinatra"' | put app.rb; says=", which is not there" ;;
+    ruby-code) printf 'source "https://rubygems.org"\ngem "railties"\ngem "propshaft"\n' | put Gemfile; printf 'require_relative "config/application"\nRails.application.load_tasks\n' | put Rakefile
+      printf 'APP_PATH = File.expand_path("../config/application", __dir__)\nrequire "rails/commands"\n' | put bin/rails; echo 'require_relative "application"; Rails.application.initialize!' | put config/environment.rb
+      printf 'require "rails"\nrequire "action_controller/railtie"\nrequire "propshaft"\nmodule Shop\n  class Application < Rails::Application; end\nend\n' | put config/application.rb
+      printf 'Rails.application.config.greeting = Greeting.new\n' | put config/initializers/greeting.rb; says="uninitialized constant Greeting" ;;
+    ruby-sealed) printf 'source "https://rubygems.org"\ngem "railties"\ngem "propshaft"\n' | put Gemfile; printf 'require_relative "config/application"\nRails.application.load_tasks\n' | put Rakefile
+      printf 'APP_PATH = File.expand_path("../config/application", __dir__)\nrequire "rails/commands"\n' | put bin/rails; echo 'require_relative "application"; Rails.application.initialize!' | put config/environment.rb
+      printf 'require "rails"\nrequire "action_controller/railtie"\nrequire "propshaft"\nmodule Shop\n  class Application < Rails::Application; end\nend\n' | put config/application.rb
+      echo 'c2VhbGVk--c2VhbGVk--c2VhbGVk' | put config/credentials.yml.enc
+      printf 'Rails.application.config.price = Rails.application.credentials.stripe[:price]\n' | put config/initializers/stripe.rb; says="builds have to see RAILS_MASTER_KEY" ;;
     docker-command) printf 'FROM debian:trixie-slim\nCOPY . .\nRUN make all\nCMD ./shop\n' | put Dockerfile; says="make: not found" ;;
     docker-copy) printf 'FROM debian:trixie-slim\nCOPY no-such-file /etc/\nCMD ./shop\n' | put Dockerfile; says="no-such-file" ;;
     docker-base) printf 'FROM localhost:5000/no-such-image:1\nCMD ./shop\n' | put Dockerfile; says="no-such-image:1" ;;
