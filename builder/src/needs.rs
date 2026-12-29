@@ -12,7 +12,7 @@ use crate::disk::{self, Disk, Project};
 use crate::javascript::{self, Package};
 use crate::paths::Checkout;
 use crate::spec::valid_env_key;
-use crate::{address, button, php, port, python, ruby};
+use crate::{address, button, php, port, python, ruby, tls};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Needs {
@@ -22,6 +22,9 @@ pub struct Needs {
     /// It works with PostgreSQL. `DATABASE_URL` says where it is, and each of these names a part of that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<Names>,
+    /// It takes that database only with TLS ([`tls`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tls: bool,
     /// What brings the tables up to date, before each release.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
@@ -68,6 +71,9 @@ impl Needs {
         }
         if self.database.is_some() {
             said.push("it works with PostgreSQL".to_owned());
+        }
+        if self.tls {
+            said.push("its code takes that with TLS only".to_owned());
         }
         if !self.values.is_empty() {
             let values: Vec<String> = self.values.iter().map(|(name, value)| format!("{name}={value}")).collect();
@@ -434,8 +440,9 @@ pub fn named_in(checkout: &Checkout, dir: &Path, builder: Builder, names: &[Stri
     names.iter().filter(|name| !left.contains(name)).cloned().collect()
 }
 
-fn read_by_the_code(checkout: &Checkout, dir: &Path, builder: Builder) -> BTreeSet<String> {
-    let ends: &[&str] = match builder {
+/// How the files end in which its code is.
+fn ends_of(builder: Builder) -> &'static [&'static str] {
+    match builder {
         Builder::Nextjs | Builder::Node | Builder::Bun | Builder::Vite => {
             &[".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx", ".jsx", ".svelte", ".vue", ".astro"]
         }
@@ -450,9 +457,23 @@ fn read_by_the_code(checkout: &Checkout, dir: &Path, builder: Builder) -> BTreeS
         ],
         // Laravel's own files name every variable that there is.
         Builder::Php | Builder::Static => &[],
-    };
+    }
+}
+
+/// Whether its code takes a database only with TLS, or that of the workspace that it belongs to.
+fn insists_on_tls(checkout: &Checkout, dir: &Path, whole: Option<&Path>, builder: Builder) -> bool {
+    const SETTINGS: [&str; 3] = ["config/database.php", "config/database.yml", "config/packages/doctrine.yaml"];
+    let says = |dir: &Path, file: &str| text(checkout, dir, &[file]).is_some_and(|code| tls::insists(&code));
+    SETTINGS.iter().any(|file| says(dir, file))
+        || [Some(dir), whole].into_iter().flatten().any(|dir| {
+            let mut files = ends_of(builder).iter().flat_map(|end| checkout.files(dir, end, MAX_FILES));
+            files.any(|file| says(dir, &file))
+        })
+}
+
+fn read_by_the_code(checkout: &Checkout, dir: &Path, builder: Builder) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for file in ends.iter().flat_map(|end| checkout.files(dir, end, MAX_FILES)) {
+    for file in ends_of(builder).iter().flat_map(|end| checkout.files(dir, end, MAX_FILES)) {
         let code = text(checkout, dir, &[&file]).unwrap_or_default();
         code.lines().for_each(|line| read_in(&file, line, &mut names));
     }
@@ -588,6 +609,7 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         if text(checkout, dir, &["go.mod"]).is_some_and(|its| its.contains("github.com/lib/pq ")) {
             names.insert("PGSSLMODE".to_owned(), WITHOUT_TLS.to_owned());
         }
+        needs.tls = insists_on_tls(checkout, dir, whole, builder);
     }
     needs.addons = kinds;
     if runs && needs.database.is_none() {
@@ -872,6 +894,33 @@ mod tests {
         let rails = "module Shop; class Application < Rails::Application; end; end";
         let found = of(Builder::Ruby, None, None, &[files[0], files[1], ("config/application.rb", rails)]);
         assert_eq!(found.secrets.get("SECRET_KEY_BASE"), Some(&"hex:64"));
+    }
+
+    #[test]
+    fn a_database_with_tls_only() {
+        let package = ("package.json", r#"{"dependencies": {"pg": "8"}}"#);
+        let pool = |ssl: &str| format!("new Pool({{ connectionString: process.env.DATABASE_URL, {ssl} }})");
+        let (insists, plain) = (pool("ssl: { rejectUnauthorized: false }"), pool("max: 5"));
+        let found = of(Builder::Node, None, None, &[package, ("src/db.ts", &insists)]);
+        assert_eq!((found.database.is_some(), found.tls), (true, true));
+        assert_eq!(serde_json::to_value(&found).unwrap()["tls"], true);
+        let found = of(Builder::Node, None, None, &[package, ("src/db.ts", &plain)]);
+        assert_eq!((found.database.is_some(), found.tls), (true, false));
+        // One without a database asks something else for TLS.
+        let found = of(Builder::Node, None, None, &[("package.json", "{}"), ("src/mail.ts", "smtp({ ssl: true })")]);
+        assert_eq!((found.database.is_some(), found.tls), (false, false));
+        // Its settings, where they are no code.
+        let rails = "module Shop; class Application < Rails::Application; end; end";
+        let settings = "production:\n  adapter: postgresql\n  url: <%= ENV[\"DATABASE_URL\"] %>\n  sslmode: require\n";
+        let lock = "GEM\n  specs:\n    pg (1.6.2)\n    rails (8.1.4)\n";
+        let files = [("Gemfile.lock", lock), ("config/application.rb", rails)];
+        let found = of(Builder::Ruby, None, None, &[files[0], files[1], ("config/database.yml", settings)]);
+        assert_eq!((found.database.is_some(), found.tls), (true, true));
+        // The connection is made in a package beside it.
+        let (_tmp, checkout) = dir(&[("apps/web/package.json", package.1), ("packages/db/index.ts", &insists)]);
+        let web = checkout.root().join("apps/web");
+        assert!(insists_on_tls(&checkout, &web, Some(checkout.root()), Builder::Node));
+        assert!(!insists_on_tls(&checkout, &web, None, Builder::Node));
     }
 
     #[test]

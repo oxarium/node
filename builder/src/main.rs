@@ -50,6 +50,7 @@ mod rust;
 mod script;
 mod spec;
 mod status;
+mod tls;
 
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
