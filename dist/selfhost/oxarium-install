@@ -2161,7 +2161,7 @@ cmd_upgrade_ended() {
 
 cmd_rollback() {
   need_root
-  local cur prev apps addons
+  local cur prev apps addons files tls
   cur=$(version_of current) || die "not installed"
   prev=$(version_of previous) || die "no previous release to go back to"
   log "rollback $cur -> $prev"
@@ -2179,6 +2179,18 @@ cmd_rollback() {
   if ! grep -qs addon_of "$PREFIX/releases/$prev/oxarium-backend" &&
     addons=$(platform_db "SELECT count(*) FROM addons WHERE removed_at IS NULL" 2>/dev/null) && [ "${addons:-0}" -gt 0 ]; then
     log "release $prev has no add-ons: the code that uses one ($addons here) does not reach it until the next upgrade; their data stay"
+  fi
+  # One from before 0.3.0 builds no compose file of a repository. Its agent refuses a container that has
+  # a folder of it, and the word for that lies sealed.
+  if ! grep -qs project_compose "$PREFIX/releases/$prev/oxarium-backend" &&
+    files=$(platform_db "SELECT count(*) FROM project_compose" 2>/dev/null) && [ "${files:-0}" -gt 0 ]; then
+    log "release $prev does not know compose files in a repository ($files here): a service with a folder of the repository cannot be opened until the next upgrade; its data stay"
+  fi
+  # And its database router has no port with TLS.
+  if ! grep -qs database_tls "$PREFIX/releases/$prev/oxarium-backend" &&
+    tls=$(platform_db "SELECT count(*) FROM service_runtimes WHERE config @> '{\"database_tls\": true}'" 2>/dev/null) &&
+    [ "${tls:-0}" -gt 0 ]; then
+    log "release $prev has databases without TLS only: code that insists on it ($tls here) does not reach its own until the next upgrade"
   fi
   switch_to "$prev" || die "release $prev is not healthy (journalctl -u oxarium-backend)"
   point previous "$cur"

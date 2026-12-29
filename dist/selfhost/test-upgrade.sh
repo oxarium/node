@@ -242,6 +242,16 @@ grep -q "release 2 has no add-ons: the code that uses one (5 here) does not reac
 : > "$T/said"; run cmd_rollback || fail "forward again with add-ons"
 is "forward again with add-ons" "$(runs) $(grep -c 'add-ons\|app store' "$T/said" || true)" "3 after 2 of 1 2 3 0"
 echo "ok: a release without add-ons says so, too"
+fresh; echo "project_apps addon_of project_compose database_tls" > "$PREFIX/releases/3/oxarium-backend"
+echo "project_apps addon_of" > "$PREFIX/releases/2/oxarium-backend"
+point current 3; point previous 2; LEFT=5
+run cmd_rollback || fail "a way back with a repository's compose file"
+grep -q "release 2 does not know compose files in a repository (5 here): a service with a folder" "$T/said" ||
+  fail "it does not say what becomes of a compose file's services"
+grep -q "release 2 has databases without TLS only: code that insists on it (5 here)" "$T/said" ||
+  fail "it does not say what becomes of code that wants TLS"
+is "nothing about what it knows" "$(grep -c 'has no add-ons\|no app store' "$T/said" || true)" "0"
+echo "ok: a release that knows less of an app says that"
 
 # --- the way back to an agent that does not know all words ---
 agent() { # release, its agent's version
