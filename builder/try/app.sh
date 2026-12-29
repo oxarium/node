@@ -65,7 +65,15 @@ port=${port:-$(at '.port // 8080')}
 echo "== port $port"; env+=(-e PORT="$port")
 
 # On Docker's usual network: gVisor asks for names there as it does on a server.
-docker run -d --name db -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=app postgres:18-alpine >/dev/null
+# With TLS, as the platform's router has it on a port of its own, only for code that is seen to want it.
+keys=(); tls=()
+if [ "$(at '.needs.tls // false')" = true ]; then
+  echo "== the database with TLS"; mkdir -p tls
+  openssl req -new -x509 -days 2 -nodes -subj /CN=db -out tls/db.crt -keyout tls/db.key 2>/dev/null
+  sudo chown 70:70 tls/db.key; sudo chmod 600 tls/db.key
+  keys=(-v "$PWD/tls:/tls:ro"); tls=(-c ssl=on -c ssl_cert_file=/tls/db.crt -c ssl_key_file=/tls/db.key)
+fi
+docker run -d --name db -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=app "${keys[@]}" postgres:18-alpine "${tls[@]}" >/dev/null
 # What the control plane does with what the plan says: keys that are made once, and the command before the release.
 while read -r key kind; do
   case $kind in base64:*) value="base64:$(head -c "${kind#*:}" /dev/urandom | base64 -w 0)" ;; *) value=$(head -c "${kind#*:}" /dev/urandom | od -An -v -tx1 | tr -d ' \n') ;; esac

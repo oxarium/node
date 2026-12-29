@@ -88,6 +88,8 @@ sveltekit-vercel
 symfony
 tanstack-start
 torch
+tls
+tls--django
 tsx-prisma
 turborepo
 turborepo-web
