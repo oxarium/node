@@ -323,6 +323,10 @@ healthy() { # version timeout_s
 newer_words_out() { # version
   local agent sql=""
   agent=$("$PREFIX/releases/$1/oxarium-node" version 2>/dev/null | grep -oEm1 '[0-9]+(\.[0-9]+)+') || return 0
+  not_older "$agent" 0.9.0 || sql+="
+    UPDATE instances SET spec = jsonb_set(spec #- '{health,until_ready}', '{health,http_path}', 'null')
+     WHERE spec #> '{health,until_ready}' IS NOT NULL;
+    UPDATE instances SET spec = spec - 'schemas' WHERE kind = 'postgres' AND spec ? 'schemas';"
   not_older "$agent" 0.8.0 || sql+="
     UPDATE instances SET spec = spec - 'stack' WHERE spec #> '{stack,joins}' = 'true';
     UPDATE instances SET spec = jsonb_set(spec, '{roles}',
