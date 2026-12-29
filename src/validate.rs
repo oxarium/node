@@ -387,6 +387,8 @@ pub struct HealthCheck {
     pub command: Option<Vec<String>>,
     /// `None`: the check is a TCP accept on `port`.
     pub http_path: Option<String>,
+    /// `http_path` is asked only until the instance is ready, and says so with every answer but 502 and 504.
+    pub until_ready: bool,
     /// There is one unless there is a `command`.
     pub port: Option<u16>,
     pub interval_s: u32,
@@ -718,6 +720,8 @@ struct RawHealth {
     #[serde(default)]
     http_path: Option<String>,
     #[serde(default)]
+    until_ready: bool,
+    #[serde(default)]
     port: Option<u64>,
     #[serde(default)]
     interval_s: Option<u64>,
@@ -872,6 +876,9 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
             if h.http_path.as_deref().is_some_and(|p| !valid_http_path(p)) {
                 return Err(invalid("health.http_path must start with '/' and contain only visible ASCII"));
             }
+            if h.until_ready && h.http_path.is_none() {
+                return Err(invalid("health.until_ready needs a health.http_path"));
+            }
             let start_timeout_s = h.start_timeout_s.unwrap_or(u64::from(DEFAULT_START_TIMEOUT_S));
             if !(1..=3600).contains(&start_timeout_s) {
                 return Err(invalid("health.start_timeout_s must be between 1 and 3600"));
@@ -905,6 +912,7 @@ pub fn parse_container_spec(value: &serde_json::Value) -> Result<ContainerSpec, 
             Some(HealthCheck {
                 command,
                 http_path: h.http_path,
+                until_ready: h.until_ready,
                 port,
                 interval_s: interval_s as u32,
                 timeout_s: timeout_s as u32,

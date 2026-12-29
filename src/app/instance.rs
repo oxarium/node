@@ -1530,6 +1530,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         let volumes = self.container.as_ref().map(|c| c.volumes.clone()).unwrap_or_default();
         let Some(command) = d.spec.health.as_ref().and_then(|h| h.command.clone()) else {
             let target = Target::of(&d.spec);
+            let target = if self.phase == Phase::Running { target.while_it_runs() } else { target };
             let check = || probe::check(&target, self.address, connect, timeout);
             let (waited, answer) = self.ctx.volume_locks.ask(&volumes, check).await;
             self.start_deadline += waited;

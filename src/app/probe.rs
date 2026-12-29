@@ -26,6 +26,12 @@ pub enum Target {
     Tcp {
         port: u16,
     },
+    /// A web server stands in front of the app in its own container, and is there before it: until the app is, it
+    /// answers 502 or 504 to whoever comes. Every other answer is the app's. Once ready, the port is enough.
+    Behind {
+        port: u16,
+        path: String,
+    },
     /// No health check and no TCP port (a worker): ready once it runs.
     None,
 }
@@ -37,6 +43,7 @@ impl Target {
         let first = spec.ports.iter().find(|p| p.protocol == Protocol::Tcp).map(|p| p.container_port);
         let health = spec.health.as_ref();
         match (health.and_then(|h| h.port).or(first), health.and_then(|h| h.http_path.clone())) {
+            (Some(port), Some(path)) if health.is_some_and(|h| h.until_ready) => Self::Behind { port, path },
             (Some(port), Some(path)) => Self::Http { port, path },
             (Some(port), None) => Self::Tcp { port },
             (None, _) => Self::None,
@@ -45,9 +52,14 @@ impl Target {
 
     pub fn port(&self) -> Option<u16> {
         match self {
-            Self::Http { port, .. } | Self::Tcp { port } => Some(*port),
+            Self::Http { port, .. } | Self::Tcp { port } | Self::Behind { port, .. } => Some(*port),
             Self::None => None,
         }
+    }
+
+    /// What it is asked for once it is ready.
+    pub fn while_it_runs(self) -> Self {
+        if let Self::Behind { port, .. } = self { Self::Tcp { port } } else { self }
     }
 }
 
@@ -72,6 +84,13 @@ pub async fn check(
     match target {
         Target::None => Ok(()),
         Target::Tcp { port } => connect(address, *port, connect_timeout.min(timeout)).await.map(drop),
+        Target::Behind { port, path } => {
+            let stream = connect(address, *port, connect_timeout.min(timeout)).await?;
+            match tokio::time::timeout(timeout, support::http_get(stream, address, *port, path)).await {
+                Ok(Err(e)) if e == "HTTP 502" || e == "HTTP 504" => Err(e),
+                _ => Ok(()),
+            }
+        }
         Target::Http { port, path } => {
             let stream = connect(address, *port, connect_timeout.min(timeout)).await?;
             match tokio::time::timeout(timeout, support::http_get(stream, address, *port, path)).await {
@@ -113,7 +132,7 @@ pub async fn met(
     inside: impl Future<Output = Option<String>>,
 ) -> String {
     let Some(port) = target.port() else { return error.to_owned() };
-    if let Target::Http { path, .. } = target
+    if let Target::Http { path, .. } | Target::Behind { path, .. } = target
         && !error.starts_with("connect: ")
     {
         return format!("GET {path} on port {port}: {error}");
@@ -171,6 +190,11 @@ mod tests {
         assert_eq!(Target::of(&http), Target::Http { port: 9000, path: "/healthz".to_owned() });
         let tcp = spec(serde_json::json!({ "ports": ports, "health": { "port": 9000 } }));
         assert_eq!(Target::of(&tcp), Target::Tcp { port: 9000 });
+        let behind = serde_json::json!({ "http_path": "/", "until_ready": true, "port": 9000 });
+        let behind = spec(serde_json::json!({ "ports": ports, "health": behind }));
+        assert_eq!(Target::of(&behind), Target::Behind { port: 9000, path: "/".to_owned() });
+        assert_eq!(Target::of(&behind).while_it_runs(), Target::Tcp { port: 9000 });
+        assert_eq!(Target::of(&http).while_it_runs(), Target::of(&http));
         let plain = spec(serde_json::json!({ "ports": ports }));
         assert_eq!(Target::of(&plain), Target::Tcp { port: 8080 });
         assert_eq!(Target::of(&plain).port(), Some(8080));
@@ -223,6 +247,38 @@ mod tests {
         assert_eq!(met(&http, ip, "HTTP 500", nobody()).await, format!("GET /healthz on port {port}: HTTP 500"));
         let late = met(&target, ip, "connect: timed out", nobody()).await;
         assert_eq!(late, format!("port {closed_port}: connect: timed out"));
+    }
+
+    #[tokio::test]
+    async fn a_web_server_in_front_is_there_before_the_app() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap_or_else(|e| panic!("{e}"));
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
+        tokio::spawn(async move {
+            let said = ["502 Bad Gateway", "504 Gateway Timeout", "200 OK", "404 Not Found", "503 Service Unavailable"];
+            for status in said {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = socket.read(&mut [0u8; 1024]).await;
+                    let _ =
+                        socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n").as_bytes()).await;
+                }
+            }
+            // One that takes its time, and one that speaks something else.
+            let _held = listener.accept().await;
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.write_all(b"220 ready\r\n").await;
+            }
+        });
+        let target = Target::Behind { port, path: "/".to_owned() };
+        let ask = || check(&target, Ipv4Addr::LOCALHOST, Duration::from_millis(200), Duration::from_millis(500));
+        for not_yet in ["HTTP 502", "HTTP 504"] {
+            let Err(e) = ask().await else { panic!("the app is not there yet") };
+            assert_eq!(e, not_yet);
+            let said = met(&target, Ipv4Addr::LOCALHOST, &e, async { None }).await;
+            assert_eq!(said, format!("GET / on port {port}: {not_yet}"));
+        }
+        for _ in 0..5 {
+            assert_eq!(ask().await, Ok(()));
+        }
     }
 
     #[tokio::test]
