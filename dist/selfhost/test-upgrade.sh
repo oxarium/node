@@ -35,7 +35,7 @@ healthy() { if grep -q '^DATA_IMAGE=' "$ETC/release.env"; then "$WITH"; else "$W
 stage_release() { echo "$1"; }   # --from names the release: each is there already
 mem_mb() { echo "$MEM"; }
 platform_db() { # what is left of the memory; nothing: the database does not answer
-  case "$1" in *"FOR NO KEY UPDATE"*) note "out: $(grep -oE 'sandboxes|until_ready|schemas|joins|as_owner|approvals' <<< "$1" | awk '!seen[$0]++' | tr '\n' ' ')"; esac
+  case "$1" in *"FOR NO KEY UPDATE"*) note "out: $(grep -oE 'sandboxes|until_ready|schemas|instance_settings|api_tokens|joins|as_owner|approvals' <<< "$1" | awk '!seen[$0]++' | tr '\n' ' ')"; esac
   [ -n "$LEFT" ] && echo "$LEFT"
 }
 platform_backup_before_upgrade() { note "backup before"; }
@@ -243,7 +243,7 @@ grep -q "release 2 has no add-ons: the code that uses one (5 here) does not reac
 : > "$T/said"; run cmd_rollback || fail "forward again with add-ons"
 is "forward again with add-ons" "$(runs) $(grep -c 'add-ons\|app store' "$T/said" || true)" "3 after 2 of 1 2 3 0"
 echo "ok: a release without add-ons says so, too"
-fresh; echo "project_apps addon_of project_compose database_tls" > "$PREFIX/releases/3/oxarium-backend"
+fresh; echo "project_apps addon_of project_compose database_tls sandbox_names" > "$PREFIX/releases/3/oxarium-backend"
 echo "project_apps addon_of" > "$PREFIX/releases/2/oxarium-backend"
 point current 3; point previous 2; LEFT=5
 run cmd_rollback || fail "a way back with a repository's compose file"
@@ -251,6 +251,7 @@ grep -q "release 2 does not know compose files in a repository (5 here): a servi
   fail "it does not say what becomes of a compose file's services"
 grep -q "release 2 has databases without TLS only: code that insists on it (5 here)" "$T/said" ||
   fail "it does not say what becomes of code that wants TLS"
+grep -q "release 2 has no sandboxes: those that run (5) end now" "$T/said" || fail "it does not say what becomes of sandboxes"
 is "nothing about what it knows" "$(grep -c 'has no add-ons\|no app store' "$T/said" || true)" "0"
 echo "ok: a release that knows less of an app says that"
 
@@ -266,7 +267,7 @@ back() { # the older agent's version, whether that release comes up
 none="stop oxarium-node;stop oxarium-backend;"
 back 0.7.0 true; run cmd_rollback || fail "a way back to an older agent"
 is "what the older agent does not know is out before it starts" "$(did) $(ls "$T/node")" \
-  "${none}out: sandboxes until_ready schemas joins as_owner approvals ;${both}own storage; "
+  "${none}out: sandboxes until_ready schemas instance_settings api_tokens joins as_owner approvals ;${both}own storage; "
 back 0.9.0 true; run cmd_rollback || fail "a way back by one release"
 is "only what it does not know" "$(did)" "${none}out: sandboxes ;${both}own storage;"
 is "no sandbox runs on" "$(cat "$T/cgroup/sandboxes/cgroup.kill")" 1
@@ -276,7 +277,7 @@ is "its sandboxes run on" "$(cat "$T/cgroup/sandboxes/cgroup.kill")" ""
 back 0.7.0 false
 ! run cmd_rollback || fail "a way back to a release that does not come up"
 is "the agent runs all the same" "$(did)" \
-  "${none}out: sandboxes until_ready schemas joins as_owner approvals ;restart oxarium-backend;start oxarium-node;"
+  "${none}out: sandboxes until_ready schemas instance_settings api_tokens joins as_owner approvals ;restart oxarium-backend;start oxarium-node;"
 echo "ok: on the way back the settings hold no word that the older agent does not know"
 
 # --- containerd ---

@@ -319,7 +319,8 @@ healthy() { # version timeout_s
 # app has no visitors until the control plane has written them again. So on the way back these words go
 # out first: the SQL for what the agent of that release does not know, nothing when it knows all. And
 # what an agent has asked for that the older console has no word for: its list of approvals would not
-# open. The history keeps who has asked and who has decided.
+# open. The history keeps who has asked and who has decided. A console before 0.3.0 does not read past
+# a group of settings, or a right of a token, that it does not know.
 newer_words_out() { # version
   local agent sql=""
   agent=$("$PREFIX/releases/$1/oxarium-node" version 2>/dev/null | grep -oEm1 '[0-9]+(\.[0-9]+)+') || return 0
@@ -332,7 +333,9 @@ newer_words_out() { # version
   not_older "$agent" 0.9.0 || sql+="
     UPDATE instances SET spec = jsonb_set(spec #- '{health,until_ready}', '{health,http_path}', 'null')
      WHERE spec #> '{health,until_ready}' IS NOT NULL;
-    UPDATE instances SET spec = spec - 'schemas' WHERE kind = 'postgres' AND spec ? 'schemas';"
+    UPDATE instances SET spec = spec - 'schemas' WHERE kind = 'postgres' AND spec ? 'schemas';
+    DELETE FROM instance_settings WHERE settings_group = 'sandboxes';
+    UPDATE api_tokens SET scopes = array_remove(scopes, 'sandboxes:run') WHERE 'sandboxes:run' = ANY (scopes);"
   not_older "$agent" 0.8.0 || sql+="
     UPDATE instances SET spec = spec - 'stack' WHERE spec #> '{stack,joins}' = 'true';
     UPDATE instances SET spec = jsonb_set(spec, '{roles}',
@@ -2171,7 +2174,7 @@ cmd_upgrade_ended() {
 
 cmd_rollback() {
   need_root
-  local cur prev apps addons files tls
+  local cur prev apps addons files tls sandboxes
   cur=$(version_of current) || die "not installed"
   prev=$(version_of previous) || die "no previous release to go back to"
   log "rollback $cur -> $prev"
@@ -2189,6 +2192,11 @@ cmd_rollback() {
   if ! grep -qs addon_of "$PREFIX/releases/$prev/oxarium-backend" &&
     addons=$(platform_db "SELECT count(*) FROM addons WHERE removed_at IS NULL" 2>/dev/null) && [ "${addons:-0}" -gt 0 ]; then
     log "release $prev has no add-ons: the code that uses one ($addons here) does not reach it until the next upgrade; their data stay"
+  fi
+  if ! grep -qs sandbox_names "$PREFIX/releases/$prev/oxarium-backend" &&
+    sandboxes=$(platform_db "SELECT count(*) FROM sandboxes WHERE state <> 'ended'" 2>/dev/null) &&
+    [ "${sandboxes:-0}" -gt 0 ]; then
+    log "release $prev has no sandboxes: those that run ($sandboxes) end now"
   fi
   # One from before 0.3.0 builds no compose file of a repository. Its agent refuses a container that has
   # a folder of it, and the word for that lies sealed.
