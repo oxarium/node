@@ -86,7 +86,21 @@ pub struct Running {
     pub counted: Option<u64>,
     /// It writes to a disk of its own. That may be a database too.
     pub has_disk: bool,
+    /// Its task hears that it is ended for the others: it writes that down, and sees to the rest.
     pub end_now: Arc<Notify>,
+    /// Ends its processes at once ([`crate::runtime::RuntimeDriver::kill_first`]). Its task may just wait for an answer of
+    /// containerd, and on a server without memory that takes as long as nobody ends.
+    pub kill: Box<dyn Fn() + Send + Sync>,
+}
+
+/// Whether it has been said that this one ends for the others ([`Running::end_now`]). For a task that has ended while its
+/// own was at something else.
+pub async fn is_told(end_now: &Notify) -> bool {
+    tokio::select! {
+        biased;
+        () = end_now.notified() => true,
+        () = std::future::ready(()) => false,
+    }
 }
 
 /// Whether the memory of all containers together is used up, look by look: hardly anything is left below their limit, that
@@ -301,6 +315,7 @@ impl Pressure {
             Some(((above, _, own), id, one)) => {
                 tracing::warn!(instance = %id, own, above, build = one.counted.is_none(), "{why}: this one is to end");
                 one.end_now.notify_one();
+                (one.kill)();
             }
             None if running.is_empty() => tracing::warn!("{why}, and no app runs"),
             None => tracing::warn!("{why}, and no app holds so much that its end would help"),
@@ -453,6 +468,7 @@ mod tests {
     async fn who_has_taken_more_than_was_counted_for_it_ends_before_the_others() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let pressure = Pressure::new(0);
+        let killed = Arc::new(Mutex::new(Vec::new()));
         let run = |id: &str, counted: Option<u64>, own: u64, has_disk: bool| {
             let cgroup = dir.path().join(id);
             std::fs::create_dir(&cgroup).unwrap_or_else(|e| panic!("{e}"));
@@ -462,7 +478,9 @@ mod tests {
                 std::fs::write(cgroup.join(file), text).unwrap_or_else(|e| panic!("{e}"));
             }
             let end_now = Arc::new(Notify::new());
-            pressure.set_running(id, Running { cgroup, counted, has_disk, end_now: end_now.clone() });
+            let (name, killed) = (id.to_owned(), killed.clone());
+            let kill = Box::new(move || killed.lock().unwrap_or_else(PoisonError::into_inner).push(name.clone()));
+            pressure.set_running(id, Running { cgroup, counted, has_disk, end_now: end_now.clone(), kill });
             (id.to_owned(), end_now)
         };
         let all = [
@@ -496,6 +514,8 @@ mod tests {
         ] {
             pressure.end_one("why", least);
             assert_eq!(told().await, Vec::from_iter(who), "{least}");
+            let killed = std::mem::take(&mut *killed.lock().unwrap_or_else(PoisonError::into_inner));
+            assert_eq!(killed, Vec::from_iter(who), "who is told does not have to hear it: {least}");
         }
         let mut ended = Vec::new();
         for _ in 0..6 {

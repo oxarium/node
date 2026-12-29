@@ -1653,6 +1653,46 @@ async fn when_all_containers_together_have_no_more_memory_the_app_that_took_more
     writer.abort();
 }
 
+/// On a server without memory containerd answers nobody, and the task of an app may just wait for it. The app ends for the
+/// others all the same, and its task learns why.
+#[tokio::test(start_paused = true)]
+async fn an_app_ends_for_the_others_also_while_containerd_does_not_answer() {
+    const LIMIT: u64 = 512 << 20;
+    let w = World::plain();
+    let s = w.start(ID, Ipv4Addr::new(10, 96, 7, 46), 1, &spec(json!({})));
+    let id = container_id(&running(&s).await);
+    let all = w.cgroup("all").parent().unwrap_or_else(|| panic!("no parent")).to_owned();
+    // Less than its own limit.
+    holds(&w.cgroup(&id), 24 << 20, 0);
+    holds(&all, LIMIT / 2, 0);
+    let writer = stall(all.clone(), Arc::new(90.into()));
+    let watch = tokio::spawn(w.ctx.pressure.clone().watch(None, Alarms::start()));
+    let none = || std::fs::read_to_string(all.join("memory.max")).ok().filter(|limit| limit == "max");
+    eventually("this server has no limit", WAIT, none).await;
+    std::fs::write(all.join("memory.high"), LIMIT.to_string()).unwrap_or_else(|e| panic!("{e}"));
+
+    // It is asked for every app once a minute.
+    w.runtime.hold_answers(true);
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    assert!(w.runtime.task_running(&id));
+    holds(&all, LIMIT - (12 << 20), (12 << 20) - 4096);
+    eventually("its end", Duration::from_secs(7), || (!w.runtime.task_running(&id)).then_some(())).await;
+    holds(&all, LIMIT / 2, 0);
+    assert_eq!((view(&s).phase, view(&s).restarts), (Phase::Running, 0), "its task waits");
+
+    w.runtime.hold_answers(false);
+    let v = until(&s, "another start", |v| v.phase == Phase::Running && v.restarts == 1).await;
+    assert_eq!(v.report.last_exit, Some(LastExit::Oom));
+    let line =
+        "oom_killed: out of memory (exit code 137): all apps and databases together had used up the server's memory";
+    assert_eq!(w.system_lines(), ["started", line, "started"]);
+    // And the task after it is not ended for that.
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    assert_eq!((view(&s).phase, view(&s).restarts), (Phase::Running, 1));
+    watch.abort();
+    writer.abort();
+}
+
 // ---------------------------------------------------------------------------
 // Build instances
 

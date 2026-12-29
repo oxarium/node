@@ -29,7 +29,7 @@ use oxarium_node::runtime::{
 use oxarium_node::validate::{ImageRef, NetworkConfig, Sandbox};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -107,6 +107,8 @@ struct RuntimeState {
 pub struct FakeRuntime {
     state: Mutex<RuntimeState>,
     only_runc: bool,
+    /// Nobody is told how a container stands ([`FakeRuntime::hold_answers`]).
+    held: watch::Sender<bool>,
     /// Parent of the fake cgroup directories (`<root>/<container id>`).
     pub cgroup_root: Mutex<Option<PathBuf>>,
     /// The agent's own programs that run beside it.
@@ -332,6 +334,12 @@ impl FakeRuntime {
         self.with(|s| s.nobody_knows = unknown);
     }
 
+    /// From now on whoever asks how a container stands waits for the answer, as on a server without memory. `false`: all of
+    /// them get it.
+    pub fn hold_answers(&self, hold: bool) {
+        self.held.send_replace(hold);
+    }
+
     fn observed(s: &RuntimeState, id: &str, c: &FakeContainer) -> ObservedWorkload {
         let unknown = TaskState { pid: 0, status: TaskStatus::Unknown, exited_at: None };
         ObservedWorkload {
@@ -531,6 +539,7 @@ impl RuntimeDriver for FakeRuntime {
     }
 
     async fn inspect(&self, container_id: &str) -> Result<Option<ObservedWorkload>, RuntimeError> {
+        let _ = self.held.subscribe().wait_for(|held| !held).await;
         Ok(self.with(|s| s.containers.get(container_id).map(|c| Self::observed(s, container_id, c))))
     }
 
@@ -648,6 +657,14 @@ impl RuntimeDriver for FakeRuntime {
         // As the kernel's SIGKILL: 128 + 9.
         self.crash(container_id, 137);
         Ok(())
+    }
+
+    fn kill_first(&self, container_id: &str) -> bool {
+        let runs = self.task_running(container_id);
+        if runs {
+            self.crash(container_id, 137);
+        }
+        runs
     }
 
     async fn remove(&self, container_id: &str, timeout: Duration) -> Result<(), RuntimeError> {

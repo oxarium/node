@@ -46,7 +46,7 @@ use super::crash::{CrashTracker, STABLE_RUN, THRESHOLD};
 use super::crawl::{self, Crawl, Finds};
 use super::cron::minute_of;
 use super::idle::IdleTracker;
-use super::pressure::{Pressure, Running};
+use super::pressure::{Pressure, Running, is_told};
 use super::probe::{self, Target};
 use super::spec::{AppSpec, CronSpec, Restart, run_hash, run_hash_matches, tcp_ports};
 use super::stack::Names;
@@ -510,6 +510,8 @@ fn and_ended(what: String, ended: Result<(), String>) -> String {
 }
 
 const ALL_TOGETHER: &str = "all apps and databases together had used up the server's memory";
+/// The same in the agent's own log.
+const NO_MORE: &str = "all containers together have no more";
 
 /// Which limit left a task no memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -914,7 +916,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         // Before the exit check: the end that they may cause is taken up in this
         // step (`check_task` does not outlive the step).
         if std::mem::take(&mut self.told_to_end) {
-            self.end_out_of_memory(Limit::Common, "all containers together have no more").await;
+            self.end_out_of_memory(Limit::Common, NO_MORE).await;
         }
         self.mind_memory(&d, kind).await;
         match kind {
@@ -1342,23 +1344,28 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     async fn task_exit(&mut self) -> Option<Option<u32>> {
         let id = self.container.as_ref()?.id.clone();
         self.last_inspect = Instant::now();
-        match self.ctx.runtime.inspect(&id).await {
+        let code = match self.ctx.runtime.inspect(&id).await {
             Ok(Some(w)) => match w.task.map(|t| t.status) {
-                // A sandbox that was killed says 128.
-                Some(TaskStatus::Stopped { .. }) if self.ended_for.is_some() => Some(Some(KILLED)),
-                Some(TaskStatus::Stopped { exit_code }) => Some(Some(exit_code)),
-                Some(_) => None,
-                None => Some(None),
+                Some(TaskStatus::Stopped { exit_code }) => Some(exit_code),
+                Some(_) => return None,
+                None => None,
             },
             Ok(None) => {
                 self.container = None;
-                Some(None)
+                None
             }
             Err(e) => {
                 tracing::debug!(instance = %self.id, error = %e, "cannot inspect the task");
-                None
+                return None;
             }
+        };
+        // While containerd was asked.
+        if is_told(&self.end_now).await && self.ended_for.is_none() {
+            tracing::warn!(instance = %self.id, "app instance is out of memory: {NO_MORE}; it has ended");
+            self.ended_for = Some(Limit::Common);
         }
+        // A sandbox that was killed says 128.
+        Some(code.map(|code| if self.ended_for.is_some() { KILLED } else { code }))
     }
 
     /// Classifies an exit, records it and frees the task. The kernel's OOM
@@ -1778,11 +1785,15 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// It runs: it can be the one that has to go when all containers
     /// together have no more memory ([`super::pressure`]).
     fn may_be_told_to_end(&self) {
-        let cgroup = self.container.as_ref().and_then(|c| self.ctx.runtime.cgroup_dir(&c.id));
-        if let (Some(cgroup), Some(d)) = (cgroup, &self.desired) {
+        let Some(c) = &self.container else { return };
+        if let (Some(cgroup), Some(d)) = (self.ctx.runtime.cgroup_dir(&c.id), &self.desired) {
             let counted = (!self.is_build()).then_some(d.spec.resources.memory_bytes);
             let has_disk = d.spec.app.as_ref().is_some_and(|app| app.container.writes());
-            let one = Running { cgroup, counted, has_disk, end_now: self.end_now.clone() };
+            let (runtime, container) = (self.ctx.runtime.clone(), c.id.clone());
+            let kill = Box::new(move || {
+                runtime.kill_first(&container);
+            });
+            let one = Running { cgroup, counted, has_disk, end_now: self.end_now.clone(), kill };
             self.ctx.pressure.set_running(&self.id, one);
         }
     }
