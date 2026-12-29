@@ -515,6 +515,39 @@ async fn how_a_sandbox_has_ended_by_itself_is_what_the_kernel_says() {
     assert_eq!((&over["sandbox"]["end"], &over["message"]), (&json!("out_of_memory"), &Value::Null), "{over}");
 }
 
+/// Without memory for all containers a sandbox goes before any app. Its processes end at that moment, and it says for whom
+/// that was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_that_has_to_go_for_the_others_says_so() {
+    let world = World::new().await;
+    world.list(vec![world.entry(1, 1, json!({}))]);
+    world.is(1, "running").await;
+    let all = world.config.disk_path.join("cgroup");
+    let keeps = |cgroup: &Path, bytes: u64| {
+        ok(fs::create_dir_all(cgroup), "a cgroup");
+        ok(fs::write(cgroup.join("memory.stat"), format!("anon {bytes}\n")), "a cgroup");
+        ok(fs::write(cgroup.join("memory.current"), format!("{bytes}\n")), "a cgroup");
+    };
+    keeps(&world.cgroup(1), 100 * MIB);
+    let limit = || fs::read_to_string(all.join("memory.high")).ok()?.trim().parse::<u64>().ok();
+    keeps(&all, eventually("their limit", WAIT, limit).await - 12 * MIB);
+    let began = Instant::now();
+    let waits = tokio::spawn(async move {
+        loop {
+            let waited = began.elapsed().as_micros() * 9 / 10;
+            let some = format!("some avg10=90.00 avg60=0.00 avg300=0.00 total={waited}\n");
+            ok(fs::write(all.join("memory.pressure"), some), "a cgroup");
+            ok(fs::write(all.join("memory.events.local"), format!("high {waited}\n")), "a cgroup");
+            sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let over = world.is(1, "stopped").await;
+    waits.abort();
+    let how = (over["sandbox"]["end"].as_str(), over["message"].as_str());
+    assert_eq!(how, (Some("failed"), Some("the server had no memory left for it")), "{over}");
+    assert!(world.has_gone(1));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_a_sandbox_takes_of_the_server_is_said() {
     let mut world = World::new().await;

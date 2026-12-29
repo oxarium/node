@@ -29,7 +29,7 @@ use super::talk::{NoTalk, Pace, Talk};
 use crate::app::crawl;
 use crate::app::instance::AppContext;
 use crate::app::looks::Looks;
-use crate::app::pressure::Running;
+use crate::app::pressure::{Running, is_told};
 use crate::cgroup::{is_empty, oom_kills, own_ooms, pids_refused};
 use crate::exec::journal::Moment;
 use crate::network::NetworkDriver;
@@ -627,7 +627,11 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
     /// Looks after it from now on: its processes, its memory, and the talk with it.
     fn lives(&mut self, begin: Option<Begin>, began: Instant) -> Lives {
         if let Some(cgroup) = self.container.cgroup() {
-            let one = Running { cgroup, counted: None, has_disk: false, end_now: self.end_now.clone() };
+            let (runtime, container) = (self.shared.ctx.runtime.clone(), self.container.id.clone());
+            let kill = Box::new(move || {
+                runtime.kill_first(&container);
+            });
+            let one = Running { cgroup, counted: None, has_disk: false, end_now: self.end_now.clone(), kill };
             self.shared.ctx.pressure.set_running(&self.id, one);
         }
         self.looks.next = Some(Instant::now());
@@ -671,7 +675,9 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
                 }
                 () = door.told_to_end() => return End::of(SandboxEnd::Ended),
                 Ok(()) = self.news.changed() => self.say(InstanceState::Running),
-                end = first(&mut lives.ends) => return end,
+                end = first(&mut lives.ends) => {
+                    return if is_told(&self.end_now).await { End::failed(NO_MEMORY) } else { end };
+                }
                 () = self.looks.held_back() => {}
                 () = self.end_now.notified() => return End::failed(NO_MEMORY),
                 () = sleep_until(next) => {}
