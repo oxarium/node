@@ -14,26 +14,29 @@ HELD=; sed() { [ "$1 ${!#}" != "-i $HELD" ] || return 1; command sed "$@"; }
 # shellcheck disable=SC2034   # the functions below use them
 PREFIX=$T/opt ETC=$T/etc UNITS=$T/units PLATFORM_KEY=$T/etc/recovery.key RELEASE_DIR="" BASE_URL_DEFAULT="" YES=false
 eval "$(grep -E '^(DATA_ADDR|HTTP_ROUTER_WHOLE_FROM|HTTP_ROUTER_GREW)=' oxarium-install)"
-for f in env_value version_of point release_env write_release_env unfinished switch_to small_server upgrade_data_addr \
-  http_router_held_back memory_left http_router_fits upgrade_http_router small_sizes upgrade_small_sizes cmd_upgrade \
-  cmd_rollback; do
+for f in env_value version_of point release_env write_release_env unfinished newer_words_out not_older switch_to \
+  small_server upgrade_data_addr http_router_held_back memory_left http_router_fits upgrade_http_router small_sizes \
+  upgrade_small_sizes cmd_upgrade cmd_rollback; do
   code=$(sed -n "/^$f() {.*}/p" oxarium-install)
   [ -n "$code" ] || code=$(sed -n "/^$f() {/,/^}/p" oxarium-install)
   [ -n "$code" ] || fail "$f is not in oxarium-install"
-  eval "$code"
+  eval "${code//\/var\/lib\/oxarium-node/\"\$T\"\/node}"
 done
 
 # --- the machine ---
 die() { echo "die: $*" >> "$T/said"; exit 1; }
 log() { echo "$*" >> "$T/said"; }
 note() { echo "$*" >> "$T/done"; }
-systemctl() { case "$*" in restart*) note "$*" ;; esac; }
+systemctl() { case "$*" in restart* | "stop oxarium-node" | "start oxarium-node") note "$*" ;; esac; }
 install() { case "${!#}" in /usr/local/*) note "its installer" ;; *) command install "$@" ;; esac; }
 # Whether the backend comes up: with the Data API's image, and without it.
 healthy() { if grep -q '^DATA_IMAGE=' "$ETC/release.env"; then "$WITH"; else "$WITHOUT"; fi; }
 stage_release() { echo "$1"; }   # --from names the release: each is there already
 mem_mb() { echo "$MEM"; }
-platform_db() { [ -n "$LEFT" ] && echo "$LEFT"; }   # what is left of the memory; nothing: the database does not answer
+platform_db() { # what is left of the memory; nothing: the database does not answer
+  case "$1" in *"FOR NO KEY UPDATE"*) note "out: $(grep -oE 'joins|as_owner' <<< "$1" | awk '!seen[$0]++' | tr '\n' ' ')"; esac
+  [ -n "$LEFT" ] && echo "$LEFT"
+}
 platform_backup_before_upgrade() { note "backup before"; }
 platform_backup_install() { touch "$PLATFORM_KEY"; }
 platform_first_backup() { note "first backup"; }
@@ -231,6 +234,33 @@ for left in 0 ""; do
   is "a way back without apps" "$(runs) $(grep -c 'app store' "$T/said" || true)" "2 after 3 of 1 2 3 0"
 done
 echo "ok: a release without the app store says before it runs what becomes of the apps"
+fresh; echo "FROM project_apps a; addon_of" > "$PREFIX/releases/3/oxarium-backend"; echo "FROM project_apps a" > "$PREFIX/releases/2/oxarium-backend"
+point current 3; point previous 2; LEFT=5
+run cmd_rollback || fail "a way back with add-ons"
+grep -q "release 2 has no add-ons: the code that uses one (5 here) does not reach it until the next upgrade" "$T/said" ||
+  fail "it does not say what becomes of the add-ons"
+: > "$T/said"; run cmd_rollback || fail "forward again with add-ons"
+is "forward again with add-ons" "$(runs) $(grep -c 'add-ons\|app store' "$T/said" || true)" "3 after 2 of 1 2 3 0"
+echo "ok: a release without add-ons says so, too"
+
+# --- the way back to an agent that does not know all words ---
+agent() { # release, its agent's version
+  printf '#!/bin/sh\necho "oxarium-node %s"\n' "$2" > "$PREFIX/releases/$1/oxarium-node"
+  chmod +x "$PREFIX/releases/$1/oxarium-node"
+}
+back() { # the older agent's version, whether that release comes up
+  fresh; point current 3; point previous 2; agent 3 0.8.0; agent 2 "$1"; WITHOUT=$2
+  mkdir "$T/node"; touch "$T/node/desired.json"
+}
+back 0.7.0 true; run cmd_rollback || fail "a way back to an older agent"
+is "what the older agent does not know is out before it starts" "$(did) $(ls "$T/node")" \
+  "stop oxarium-node;out: joins as_owner ;${both}own storage; "
+back 0.8.0 true; run cmd_rollback || fail "a way back to the same agent"
+is "nothing for one that knows all" "$(did) $(ls "$T/node")" "${both}own storage; desired.json"
+back 0.7.0 false
+! run cmd_rollback || fail "a way back to a release that does not come up"
+is "the agent runs all the same" "$(did)" "stop oxarium-node;out: joins as_owner ;restart oxarium-backend;start oxarium-node;"
+echo "ok: on the way back the settings hold no word that the older agent does not know"
 
 # --- containerd ---
 code=$(sed -n "/^apply_containerd() {/,/^}/p" oxarium-install)

@@ -315,9 +315,26 @@ healthy() { # version timeout_s
   return 1
 }
 
+# An agent refuses an app or a database whose settings hold a word that it does not know, and such an
+# app has no visitors until the control plane has written them again. So on the way back these words go
+# out first: the SQL for what the agent of that release does not know, nothing when it knows all.
+newer_words_out() { # version
+  local agent sql=""
+  agent=$("$PREFIX/releases/$1/oxarium-node" version 2>/dev/null | grep -oEm1 '[0-9]+(\.[0-9]+)+') || return 0
+  not_older "$agent" 0.8.0 || sql+="
+    UPDATE instances SET spec = spec - 'stack' WHERE spec #> '{stack,joins}' = 'true';
+    UPDATE instances SET spec = jsonb_set(spec, '{roles}',
+        (SELECT jsonb_agg(r.role - 'as_owner' ORDER BY r.n)
+           FROM jsonb_array_elements(spec -> 'roles') WITH ORDINALITY r (role, n)))
+     WHERE kind = 'postgres' AND spec @> '{\"roles\": [{\"as_owner\": true}]}';"
+  [ -z "$sql" ] || echo "SELECT 1 FROM nodes ORDER BY id FOR NO KEY UPDATE;$sql"
+}
+
 # Restarts the backend (sockets stay open: no refused connections) and the agent
 # (its workloads keep running), then waits for the health check.
 switch_to() { # version
+  local out
+  out=$(newer_words_out "$1")
   write_release_env "$1"
   point current "$1"
   # Full analytics runs from the release too (its socket is back before the backend asks).
@@ -325,8 +342,15 @@ switch_to() { # version
     [ -x "$PREFIX/releases/$1/oxa-analytics" ] || return 1
     systemctl restart oxarium-analytics
   fi
+  if [ -n "$out" ]; then
+    # Stopped before: what goes out would change something under the newer agent. The older one gets all
+    # from the control plane, and nothing from the copy that the newer one keeps.
+    systemctl stop oxarium-node
+    platform_db "$out" >/dev/null || true
+    rm -f /var/lib/oxarium-node/desired.json
+  fi
   systemctl restart oxarium-backend
-  healthy "$1" 120 || return 1
+  healthy "$1" 120 || { [ -z "$out" ] || systemctl start oxarium-node; return 1; }
   systemctl restart oxarium-node
   # The storage too, if it runs; its socket keeps new connections meanwhile, and WAL-G asks again.
   systemctl try-restart oxarium-storage.service 2>/dev/null || true
@@ -2128,7 +2152,7 @@ cmd_upgrade_ended() {
 
 cmd_rollback() {
   need_root
-  local cur prev apps
+  local cur prev apps addons
   cur=$(version_of current) || die "not installed"
   prev=$(version_of previous) || die "no previous release to go back to"
   log "rollback $cur -> $prev"
@@ -2141,6 +2165,11 @@ cmd_rollback() {
   if ! grep -qs project_apps "$PREFIX/releases/$prev/oxarium-backend" &&
     apps=$(platform_db "SELECT count(*) FROM project_apps" 2>/dev/null) && [ "${apps:-0}" -gt 0 ]; then
     log "release $prev has no app store: apps from it ($apps here) cannot be opened until the next upgrade; their data stay"
+  fi
+  # And one from before the add-ons does not lead the code of a project to them.
+  if ! grep -qs addon_of "$PREFIX/releases/$prev/oxarium-backend" &&
+    addons=$(platform_db "SELECT count(*) FROM addons WHERE removed_at IS NULL" 2>/dev/null) && [ "${addons:-0}" -gt 0 ]; then
+    log "release $prev has no add-ons: the code that uses one ($addons here) does not reach it until the next upgrade; their data stay"
   fi
   switch_to "$prev" || die "release $prev is not healthy (journalctl -u oxarium-backend)"
   point previous "$cur"
