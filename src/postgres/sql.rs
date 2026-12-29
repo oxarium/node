@@ -66,8 +66,13 @@ const TENANT_ATTRIBUTES_BYPASS: &str = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROL
 /// their sessions ended afterwards, because a prepared statement keeps the plan it was made with.
 pub const BYPASSING: &str = "SELECT string_agg(rolname, ',' ORDER BY rolname) FROM pg_roles WHERE rolbypassrls AND rolname IN ('app', 'readonly')";
 
+/// "1" while the app's login has the rights of the owner (before [`main`] runs): when it loses them its sessions end
+/// too, for the same reason.
+pub const APP_OWNS: &str = "SELECT count(*) FROM pg_auth_members m JOIN pg_roles o ON o.oid = m.roleid \
+    JOIN pg_roles a ON a.oid = m.member WHERE o.rolname = 'migration' AND a.rolname = 'app'";
+
 /// Ends the sessions of the tenant roles in `roles` (names from [`BYPASSING`] that the spec no
-/// longer lets bypass RLS).
+/// longer lets bypass RLS, or `app` after [`APP_OWNS`]).
 pub fn end_sessions_of(roles: &[&str]) -> String {
     let names: Vec<String> = roles.iter().map(|r| literal(r)).collect();
     format!("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename IN ({})", names.join(", "))
@@ -250,8 +255,10 @@ DO $do$ DECLARE r record; BEGIN
 END $do$;
 "#,
     );
-    if spec.kind == DbKind::Workspace {
-        out.push_str(WORKSPACE_READONLY);
+    match spec.kind {
+        DbKind::Project => app_as_owner(&mut out, spec),
+        DbKind::Workspace => out.push_str(WORKSPACE_READONLY),
+        DbKind::Apps => {}
     }
     for ext in &spec.extensions {
         let _ = writeln!(out, "CREATE EXTENSION IF NOT EXISTS {} WITH SCHEMA extensions;", ident(ext.as_str()));
@@ -280,6 +287,105 @@ CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;
     }
     projects(&mut out, spec);
     out
+}
+
+/// The login of a project's app with the rights of `migration`, which owns everything (`roles[].as_owner`, `database.md`
+/// "The app's own login"). Frameworks bring their tables up to date with the one address that they are given, and many
+/// an app makes them at its start.
+///
+/// Everything keeps one owner. For the one command that creates something, two event triggers let `app` be `migration`:
+/// so it belongs to `migration`, with its default privileges, and stays when the rights are taken away again.
+///
+/// Row level security does not bind an owner. Where a table has it and nobody has said that the app's server goes past
+/// it (`bypass_rls`), the rights are not given: some projects keep their customers apart that way.
+fn app_as_owner(out: &mut String, spec: &PostgresSpec) {
+    let Some(app) = spec.roles.iter().find(|r| r.role == TenantRole::App && r.as_owner) else {
+        out.push_str(
+            r#"DROP EVENT TRIGGER IF EXISTS oxarium_app_creates;
+DROP EVENT TRIGGER IF EXISTS oxarium_app_created;
+DROP FUNCTION IF EXISTS _platform.app_creates(), _platform.app_created();
+DO $do$ BEGIN
+    IF pg_has_role('app', 'migration', 'MEMBER') THEN
+        REVOKE migration FROM app;
+    END IF;
+END $do$;
+"#,
+        );
+        return;
+    };
+    out.push_str(
+        r#"CREATE OR REPLACE FUNCTION _platform.app_creates() RETURNS event_trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $f$
+BEGIN
+    IF session_user = 'app' AND current_user = 'app' AND pg_has_role('app', 'migration', 'SET') THEN
+        PERFORM set_config('role', 'migration', true);
+        PERFORM set_config('oxarium.creates_for', 'app', true);
+    END IF;
+END
+$f$;
+CREATE OR REPLACE FUNCTION _platform.app_created() RETURNS event_trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $f$
+BEGIN
+    IF current_user = 'migration' AND current_setting('oxarium.creates_for', true) = 'app' THEN
+        PERFORM set_config('oxarium.creates_for', '', true);
+        PERFORM set_config('role', 'none', true);
+    END IF;
+END
+$f$;
+ALTER FUNCTION _platform.app_creates() OWNER TO postgres;
+ALTER FUNCTION _platform.app_created() OWNER TO postgres;
+REVOKE ALL ON FUNCTION _platform.app_creates(), _platform.app_created() FROM PUBLIC;
+"#,
+    );
+    // Everything that has an owner, and the default privileges, which are kept for the role that sets them.
+    let creates = [
+        "ALTER DEFAULT PRIVILEGES",
+        "CREATE AGGREGATE",
+        "CREATE COLLATION",
+        "CREATE CONVERSION",
+        "CREATE DOMAIN",
+        "CREATE EXTENSION",
+        "CREATE FOREIGN TABLE",
+        "CREATE FUNCTION",
+        "CREATE MATERIALIZED VIEW",
+        "CREATE OPERATOR",
+        "CREATE OPERATOR CLASS",
+        "CREATE OPERATOR FAMILY",
+        "CREATE PROCEDURE",
+        "CREATE PUBLICATION",
+        "CREATE SCHEMA",
+        "CREATE SEQUENCE",
+        "CREATE STATISTICS",
+        "CREATE TABLE",
+        "CREATE TABLE AS",
+        "CREATE TEXT SEARCH CONFIGURATION",
+        "CREATE TEXT SEARCH DICTIONARY",
+        "CREATE TYPE",
+        "CREATE VIEW",
+        "SELECT INTO",
+    ];
+    let creates: Vec<String> = creates.iter().map(|tag| literal(tag)).collect();
+    for (name, event, function) in [
+        ("oxarium_app_creates", "ddl_command_start", "app_creates"),
+        ("oxarium_app_created", "ddl_command_end", "app_created"),
+    ] {
+        let _ = writeln!(
+            out,
+            "DROP EVENT TRIGGER IF EXISTS {name};
+CREATE EVENT TRIGGER {name} ON {event} WHEN TAG IN ({}) EXECUTE FUNCTION _platform.{function}();",
+            creates.join(", ")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "DO $do$ BEGIN
+    IF NOT pg_has_role('app', 'migration', 'MEMBER') AND ({} OR NOT EXISTS (SELECT 1 FROM pg_class
+        WHERE relrowsecurity AND relowner IN ('app'::regrole, 'migration'::regrole))) THEN
+        GRANT migration TO app;
+    END IF;
+END $do$;",
+        app.bypass_rls
+    );
 }
 
 /// `readonly` of a Workspace DB has no `pg_read_all_data` (see [`roles`]):
@@ -603,6 +709,16 @@ mod tests {
         assert!(!sql.contains("CREATE SCHEMA IF NOT EXISTS auth"));
         assert!(!sql.contains("grant_schema_usage_readonly"), "project databases keep pg_read_all_data");
         assert!(!sql.contains(VERIFIER));
+        // Not without `as_owner`, and taken away again.
+        assert!(!sql.contains("GRANT migration TO app"), "{sql}");
+        assert!(sql.contains("REVOKE migration FROM app"), "{sql}");
+        let mut v = sample();
+        v["roles"][0]["as_owner"] = serde_json::json!(true);
+        let sql = main(&spec(v.clone()));
+        assert!(sql.contains("AND (false OR NOT EXISTS (SELECT 1 FROM pg_class"), "{sql}");
+        assert!(!sql.contains("REVOKE migration FROM app"), "{sql}");
+        v["roles"][0]["bypass_rls"] = serde_json::json!(true);
+        assert!(main(&spec(v)).contains("AND (true OR NOT EXISTS (SELECT 1 FROM pg_class"));
     }
 
     #[test]

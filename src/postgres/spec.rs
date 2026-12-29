@@ -120,6 +120,9 @@ pub struct RoleSecret {
     /// `BYPASSRLS` (`docs/data-api.md`, "The app's own server is not a visitor"): `app` and
     /// `readonly` of a project database only.
     pub bypass_rls: bool,
+    /// The rights of `migration`, which owns everything (`database.md`, "The app's own login"): `app` of a project
+    /// database only.
+    pub as_owner: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -459,6 +462,8 @@ struct RawRole {
     verifier: String,
     #[serde(default)]
     bypass_rls: bool,
+    #[serde(default)]
+    as_owner: bool,
 }
 
 #[derive(Deserialize)]
@@ -1110,7 +1115,15 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         if r.bypass_rls && (role == TenantRole::Migration || kind != DbKind::Project) {
             return Err(invalid(format!("roles[{i}].bypass_rls is only for app and readonly of a project database")));
         }
-        roles.push(RoleSecret { role, verifier: Secret::new(r.verifier), bypass_rls: r.bypass_rls });
+        if r.as_owner && (role != TenantRole::App || kind != DbKind::Project) {
+            return Err(invalid(format!("roles[{i}].as_owner is only for app of a project database")));
+        }
+        roles.push(RoleSecret {
+            role,
+            verifier: Secret::new(r.verifier),
+            bypass_rls: r.bypass_rls,
+            as_owner: r.as_owner,
+        });
     }
     if roles.len() != 3 {
         return Err(invalid("roles must list app, migration and readonly"));
@@ -1697,6 +1710,27 @@ pub mod tests {
         v["roles"][0]["bypass_rls"] = json!("yes");
         assert!(parse_postgres_spec(&v).is_err());
         assert!(parse_postgres_spec(&sample()).is_ok_and(|s| s.roles.iter().all(|r| !r.bypass_rls)));
+    }
+
+    #[test]
+    fn as_owner_is_for_the_apps_login_of_a_project_only() {
+        let role = |i: usize, value: serde_json::Value| {
+            let mut v = sample();
+            v["roles"][i]["as_owner"] = value;
+            v
+        };
+        let spec = parse_postgres_spec(&role(0, json!(true))).unwrap_or_else(|e| panic!("{e}"));
+        let owning: Vec<&str> = spec.roles.iter().filter(|r| r.as_owner).map(|r| r.role.as_str()).collect();
+        assert_eq!(owning, ["app"]);
+        for (what, v) in
+            [("migration", role(1, json!(true))), ("readonly", role(2, json!(true))), ("a word", role(0, json!("yes")))]
+        {
+            assert!(parse_postgres_spec(&v).is_err(), "{what}");
+        }
+        assert!(parse_postgres_spec(&sample()).is_ok_and(|s| s.roles.iter().all(|r| !r.as_owner)));
+        let mut workspace = with(role(0, json!(true)), "/kind", json!("workspace"));
+        workspace["workspace"] = json!({ "projects": [] });
+        assert!(parse_postgres_spec(&workspace).is_err());
     }
 
     #[test]

@@ -1852,6 +1852,162 @@ mod tests {
             assert!(admin.query_one(sql::BYPASSING, T).await.unwrap().is_none());
         }
 
+        /// The app's login with the owner's rights, and past row level security or not.
+        fn owning(bypass_rls: bool) -> PostgresSpec {
+            spec_with(|v| {
+                v["roles"][0]["as_owner"] = serde_json::json!(true);
+                v["roles"][0]["bypass_rls"] = serde_json::json!(bypass_rls);
+            })
+        }
+
+        /// Frameworks make and change their tables with the one address that they are given, many at the app's start.
+        #[tokio::test]
+        async fn what_the_app_makes_belongs_to_the_owner() {
+            let Some(pg) = Server::start().await else { return };
+            let mut app = pg.login("app").await.unwrap();
+            assert_eq!(refused(&mut app, "CREATE TABLE early (id int)").await, "42501");
+            assert_eq!(pg.ask(sql::APP_OWNS).await, "0");
+            // Twice, as every start does. The session that is open already has the rights at once.
+            for _ in 0..2 {
+                pg.converge_base(&owning(false)).await;
+            }
+            assert_eq!(pg.ask(sql::APP_OWNS).await, "1");
+            for sql in [
+                "CREATE TABLE notes (id serial PRIMARY KEY, words text)",
+                "CREATE TABLE copies AS SELECT * FROM notes",
+                "SELECT * INTO more FROM notes",
+                "CREATE VIEW seen AS SELECT words FROM notes",
+                "CREATE MATERIALIZED VIEW kept AS SELECT words FROM notes",
+                "CREATE TYPE mood AS ENUM ('good', 'bad')",
+                "CREATE TYPE pair AS (a int, b int)",
+                "CREATE DOMAIN word AS text CHECK (value <> '')",
+                "CREATE SEQUENCE numbers",
+                "CREATE FUNCTION one() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "CREATE PROCEDURE nothing() LANGUAGE sql AS 'SELECT 1'",
+                "CREATE AGGREGATE total (int) (sfunc = int4pl, stype = int)",
+                "CREATE SCHEMA shop",
+                "CREATE TABLE shop.orders (id bigint GENERATED ALWAYS AS IDENTITY, day date) PARTITION BY RANGE (day)",
+                "CREATE SCHEMA stock CREATE TABLE items (id int) CREATE VIEW every_item AS SELECT * FROM items",
+                "CREATE STATISTICS pairs (dependencies) ON id, words FROM notes",
+                "CREATE TEXT SEARCH CONFIGURATION plain_words (COPY = simple)",
+                "CREATE EXTENSION citext",
+                "CREATE TEMP TABLE soon_gone (id int)",
+                "DO $$ BEGIN CREATE TABLE in_a_block (id int); END $$",
+                "BEGIN; CREATE TABLE in_one (id int); ALTER TABLE in_one ADD COLUMN words text; COMMIT",
+                "DISCARD ALL",
+                "CREATE TABLE public.after_a_reset (id int)",
+            ] {
+                ok(&mut app, sql).await;
+                let who = app.query_one("SELECT current_user || ' ' || session_user", T).await.unwrap();
+                assert_eq!(who.as_deref(), Some("app app"), "{sql}");
+            }
+            let its_own = "SELECT coalesce(string_agg(classid::regclass || ' ' || objid, ', '), '') FROM pg_shdepend \
+                           WHERE refclassid = 'pg_authid'::regclass AND refobjid = 'app'::regrole AND deptype = 'o'";
+            assert_eq!(pg.ask(its_own).await, "");
+
+            // A command that fails changes nobody, wherever it stands.
+            ok(&mut app, "SET search_path = public").await;
+            assert_eq!(refused(&mut app, "CREATE TABLE notes (id int)").await, "42P07");
+            ok(&mut app, "BEGIN; SAVEPOINT before").await;
+            assert!(app.query("CREATE TABLE notes (id int)", T).await.is_err());
+            ok(&mut app, "ROLLBACK TO before; CREATE TABLE after_it (id int); COMMIT").await;
+            ok(&mut app, "DO $$ BEGIN CREATE TABLE notes (id int); EXCEPTION WHEN duplicate_table THEN NULL; END $$")
+                .await;
+            assert_eq!(app.query_one("SELECT current_user", T).await.unwrap().as_deref(), Some("app"));
+
+            // It is as if a migration had made it, and each may change what came by the other.
+            let mut m = pg.tenant().await;
+            ok(&mut m, "CREATE TABLE by_a_migration (id serial PRIMARY KEY, words text)").await;
+            ok(&mut m, "CREATE MATERIALIZED VIEW counted AS SELECT count(*) FROM by_a_migration").await;
+            let rights =
+                |table: &str| format!("SELECT relacl::text FROM pg_class WHERE oid = 'public.{table}'::regclass");
+            assert_eq!(pg.ask(&rights("notes")).await, pg.ask(&rights("by_a_migration")).await);
+            ok(&mut app, "ALTER TABLE by_a_migration ADD COLUMN more int; CREATE INDEX ON by_a_migration (more)").await;
+            ok(&mut app, "TRUNCATE by_a_migration RESTART IDENTITY; REFRESH MATERIALIZED VIEW counted").await;
+            ok(&mut app, "DROP MATERIALIZED VIEW counted").await;
+            ok(&mut m, "ALTER TABLE notes ADD COLUMN more int; DROP TABLE copies").await;
+
+            // So are the rights that it gives for what comes later.
+            ok(&mut app, "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC").await;
+            ok(&mut app, "CREATE FUNCTION two() RETURNS int LANGUAGE sql AS 'SELECT 2'").await;
+            assert!(!pg.yes("SELECT has_function_privilege('readonly', 'public.two()', 'EXECUTE')").await);
+
+            // The platform's own stays out of reach, as it is for the owner.
+            for sql in [
+                "DROP EVENT TRIGGER oxarium_app_creates",
+                "ALTER EVENT TRIGGER oxarium_app_created DISABLE",
+                "DROP FUNCTION _platform.app_creates()",
+                "CREATE OR REPLACE FUNCTION _platform.app_created() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'",
+                "DELETE FROM _platform.migrations",
+                "GRANT migration TO readonly",
+                "ALTER ROLE app BYPASSRLS",
+                "SET ROLE oxarium_admin",
+                "CREATE ROLE another",
+            ] {
+                assert_eq!(refused(&mut app, sql).await, "42501", "{sql}");
+            }
+        }
+
+        /// Row level security does not bind an owner: where a table has it, the rights are given only when somebody has
+        /// said that the app's server goes past it.
+        #[tokio::test]
+        async fn the_owners_rights_open_nothing_that_was_closed() {
+            const MINE: &str = "SELECT count(*) FROM invoices";
+            let Some(pg) = Server::start().await else { return };
+            ok(
+                &mut pg.tenant().await,
+                "CREATE TABLE invoices (tenant int); INSERT INTO invoices VALUES (1), (2);
+                 ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY own ON invoices USING (tenant = current_setting('app.tenant')::int);",
+            )
+            .await;
+            let as_the_first = async || {
+                let mut app = pg.login("app").await.unwrap();
+                ok(&mut app, "SET app.tenant = 1").await;
+                app
+            };
+            pg.converge_base(&owning(false)).await;
+            assert_eq!(pg.ask(sql::APP_OWNS).await, "0");
+            let mut app = as_the_first().await;
+            assert_eq!(app.query_one(MINE, T).await.unwrap().as_deref(), Some("1"));
+            assert_eq!(refused(&mut app, "CREATE TABLE notes (id int)").await, "42501");
+
+            // Somebody has said so. A table may even bind its owner.
+            pg.converge_base(&owning(true)).await;
+            ok(&mut pg.tenant().await, "ALTER TABLE invoices FORCE ROW LEVEL SECURITY").await;
+            let mut app = as_the_first().await;
+            assert_eq!(app.query_one(MINE, T).await.unwrap().as_deref(), Some("2"));
+            ok(&mut app, "CREATE TABLE notes (id serial, words text)").await;
+
+            // Taken away again: it is bound, makes nothing, and reads and writes what it has made.
+            pg.converge_base(&spec()).await;
+            assert_eq!(pg.ask(sql::APP_OWNS).await, "0");
+            let mut app = as_the_first().await;
+            assert_eq!(app.query_one(MINE, T).await.unwrap().as_deref(), Some("1"));
+            assert_eq!(refused(&mut app, "CREATE TABLE more (id int)").await, "42501");
+            assert_eq!(refused(&mut app, "ALTER TABLE notes ADD COLUMN more int").await, "42501");
+            ok(&mut app, "INSERT INTO notes (words) VALUES ('kept'); UPDATE notes SET words = 'read'").await;
+            assert!(!pg.yes("SELECT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname LIKE 'oxarium_app_%')").await);
+        }
+
+        /// With the Data API on, a table that the app makes is one like any other.
+        #[tokio::test]
+        async fn a_table_that_the_app_makes_is_served() {
+            let Some(pg) = Server::start().await else { return };
+            pg.converge_base(&owning(true)).await;
+            pg.on_with(&owning(true)).await.unwrap();
+            let mut app = pg.login("app").await.unwrap();
+            ok(&mut app, "CREATE TABLE tasks (id int, words text); INSERT INTO tasks VALUES (1, 'read me')").await;
+            assert!(pg.yes("SELECT relrowsecurity FROM pg_class WHERE oid = 'public.tasks'::regclass").await);
+            assert!(pg.yes(&table("anon", "public.tasks", "SELECT")).await);
+            let mut anon = pg.visitor("anon", ALICE).await;
+            assert_eq!(anon.query_one("SELECT count(*) FROM public.tasks", T).await.unwrap().as_deref(), Some("0"));
+            ok(&mut app, "CREATE POLICY everybody ON tasks FOR SELECT TO anon USING (true)").await;
+            assert_eq!(anon.query_one("SELECT count(*) FROM public.tasks", T).await.unwrap().as_deref(), Some("1"));
+            assert_eq!(app.query_one("SELECT count(*) FROM tasks", T).await.unwrap().as_deref(), Some("1"));
+            assert!(pg.ask("SELECT coalesce(error, '') FROM _platform.data_api").await.is_empty());
+        }
+
         #[tokio::test]
         async fn the_tenant_cannot_touch_the_platform() {
             let Some(pg) = Server::start().await else { return };

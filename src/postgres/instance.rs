@@ -1754,6 +1754,7 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         }
         let mut c = self.connect(sql::ADMIN_DB).await.map_err(|e| format!("database setup: {e}"))?;
         let bypassing = c.query_one(sql::BYPASSING, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+        let owned = c.query_one(sql::APP_OWNS, SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
         // Carries verifiers: the server's message is never passed on.
         c.query(&roles, SQL_TIMEOUT).await.map_err(|e| format!("role setup failed: {}", e.redacted()))?;
         // A role that loses BYPASSRLS: its sessions end, a prepared statement keeps its plan.
@@ -1777,6 +1778,10 @@ impl<R: RuntimeDriver, N: NetworkDriver> Actor<R, N> {
         c.close().await;
         let mut m = self.connect("main").await.map_err(|e| format!("database setup: {e}"))?;
         m.query(&main, SQL_TIMEOUT).await.map_err(|e| format!("database setup failed: {e}"))?;
+        if owned.as_deref() == Some("1") && !d.spec.roles.iter().any(|r| r.as_owner) {
+            m.query(&sql::end_sessions_of(&["app"]), SQL_TIMEOUT).await.map_err(|e| e.to_string())?;
+            tracing::info!(instance = %self.id, "the owner's rights taken away from the app's login; sessions ended");
+        }
         m.close().await;
         tracing::info!(instance = %self.id, "postgres roles, schemas and extensions converged");
         self.persisted.sql_hash = Some(hash);
