@@ -1959,6 +1959,32 @@ mod tests {
             }
         }
 
+        /// The table of Realtime's messages has row level security too, and is there as soon as the Data API is on.
+        #[tokio::test]
+        async fn the_app_makes_its_tables_beside_realtime_as_well() {
+            let Some(pg) = Server::start().await else { return };
+            pg.on().await.unwrap();
+            assert!(pg.yes("SELECT relrowsecurity FROM pg_class WHERE oid = 'realtime.messages'::regclass").await);
+            pg.converge_base(&owning(false)).await;
+            assert_eq!(pg.ask(sql::APP_OWNS).await, "1");
+            let mut app = pg.login("app").await.unwrap();
+            for sql in [
+                "CREATE TABLE notes (id int PRIMARY KEY)",
+                "DROP PUBLICATION IF EXISTS supabase_realtime",
+                "CREATE PUBLICATION supabase_realtime FOR TABLE notes",
+                "INSERT INTO notes VALUES (1)",
+                "SELECT realtime.send('{}', 'saved', 'notes')",
+            ] {
+                ok(&mut app, sql).await;
+                let who = app.query_one("SELECT current_user || ' ' || session_user", T).await.unwrap();
+                assert_eq!(who.as_deref(), Some("app app"), "{sql}");
+            }
+            let owners = "SELECT string_agg(DISTINCT relowner::regrole::text, ' ') FROM pg_class \
+                          WHERE oid IN ('public.notes'::regclass, 'realtime.messages'::regclass)";
+            assert_eq!(pg.ask(owners).await, "migration");
+            assert!(pg.yes("SELECT relrowsecurity FROM pg_class WHERE oid = 'public.notes'::regclass").await);
+        }
+
         /// Rails has a database for its cache and one for its jobs: each is a schema, and its address leads into it.
         #[tokio::test]
         async fn a_schema_that_the_code_wants_is_there() {

@@ -302,7 +302,8 @@ CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;
 /// so it belongs to `migration`, with its default privileges, and stays when the rights are taken away again.
 ///
 /// Row level security does not bind an owner. Where a table has it and nobody has said that the app's server goes past
-/// it (`bypass_rls`), the rights are not given: some projects keep their customers apart that way.
+/// it (`bypass_rls`), the rights are not given: some projects keep their customers apart that way. The table of Realtime's
+/// messages has it always, and says nothing about the project.
 fn app_as_owner(out: &mut String, spec: &PostgresSpec) {
     let Some(app) = spec.roles.iter().find(|r| r.role == TenantRole::App && r.as_owner) else {
         out.push_str(
@@ -385,7 +386,8 @@ CREATE EVENT TRIGGER {name} ON {event} WHEN TAG IN ({}) EXECUTE FUNCTION _platfo
         out,
         "DO $do$ BEGIN
     IF NOT pg_has_role('app', 'migration', 'MEMBER') AND ({} OR NOT EXISTS (SELECT 1 FROM pg_class
-        WHERE relrowsecurity AND relowner IN ('app'::regrole, 'migration'::regrole))) THEN
+        WHERE relrowsecurity AND relowner IN ('app'::regrole, 'migration'::regrole)
+          AND oid IS DISTINCT FROM to_regclass('realtime.messages'))) THEN
         GRANT migration TO app;
     END IF;
 END $do$;",
