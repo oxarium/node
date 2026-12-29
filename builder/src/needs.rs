@@ -263,7 +263,7 @@ const WHOSE: [(&str, Option<&str>); 16] = [
 ];
 
 /// The end of such a name, and the part of the address that it takes.
-const PARTS: [(&str, &str); 31] = [
+const PARTS: [(&str, &str); 33] = [
     ("HOST", "host"),
     ("HOSTNAME", "host"),
     ("SERVER", "host"),
@@ -295,7 +295,14 @@ const PARTS: [(&str, &str); 31] = [
     ("DRIVER", "type"),
     ("ENGINE", "type"),
     ("PROVIDER", "type"),
+    ("SSLMODE", "sslmode"),
+    ("SSL_MODE", "sslmode"),
 ];
+
+/// Postgres is reached inside the server's own network here, without TLS: what a project has for that is told so, by one
+/// of the words that Postgres has for it. Go's `lib/pq` asks for TLS where nobody says anything.
+const WITHOUT_TLS: &str = "type:disable";
+const TLS_WORDS: [&str; 7] = ["", "disable", "allow", "prefer", "require", "verify-ca", "verify-full"];
 
 /// `POSTGRES_USER`: whose address, and which part of it.
 fn part_of(name: &str) -> Option<(Option<&'static str>, &'static str)> {
@@ -518,6 +525,8 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         let Some(kind) = whose.or(main).filter(|kind| *kind != "redis" || !without_redis) else { continue };
         let word = value.len() <= 40 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b));
         let part = match part {
+            "sslmode" if kind == "postgres" && TLS_WORDS.contains(&value) => WITHOUT_TLS.to_owned(),
+            "sslmode" => continue,
             "type" if value.contains("://") => "url".to_owned(),
             // Which word it wants is only known from its example.
             "type" if value.is_empty() || !word => continue,
@@ -544,6 +553,9 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         if framework == Some("Strapi") {
             // It takes SQLite where nobody says otherwise.
             names.insert("DATABASE_CLIENT".to_owned(), "type:postgres".to_owned());
+        }
+        if text(checkout, dir, &["go.mod"]).is_some_and(|its| its.contains("github.com/lib/pq ")) {
+            names.insert("PGSSLMODE".to_owned(), WITHOUT_TLS.to_owned());
         }
     }
     needs.addons = kinds;
@@ -892,6 +904,12 @@ mod tests {
             ]
         );
         assert_eq!(asked(&found), [("DB_SCHEMA", "public"), ("LOG", "info")]);
+        // Whatever its example asks for, there is no TLS on the way to it. A word of its own for that is its own affair.
+        let tls = "DB_HOST=localhost\nDB_SSLMODE=require\nPG_SSL_MODE=\nPOSTGRES_SSL_MODE=on";
+        let found = of(pg, tls, "");
+        let wants = [("DB_HOST", "host"), ("DB_SSLMODE", "type:disable"), ("PG_SSL_MODE", "type:disable")];
+        assert_eq!(names(found.database.as_ref().unwrap()), wants);
+        assert_eq!(asked(&found), [("POSTGRES_SSL_MODE", "on")]);
         // Only the code says so, and which of the two it is, its driver.
         let code = "export default { host: process.env.DB_HOST, pass: process.env.DB_PASS };";
         assert_eq!(names(of(pg, "", code).database.as_ref().unwrap()), [("DB_HOST", "host"), ("DB_PASS", "password")]);
@@ -983,7 +1001,12 @@ mod tests {
             ("go.mod", "require github.com/jackc/pgx/v5 v5.7"),
             ("main.go", "pgx.Connect(ctx, os.Getenv(\"DATABASE_URL\"))"),
         ];
-        assert!(of(Builder::Go, None, None, &go).database.is_some());
+        assert_eq!(of(Builder::Go, None, None, &go).database, Some(Names::new()));
+        // One that asks for TLS where nobody says anything, also behind a tool for migrations or in a Dockerfile.
+        let pq = [("go.mod", "require (\n\tgithub.com/lib/pq v1.12.3 // indirect\n)"), go[1]];
+        for builder in [Builder::Go, Builder::Dockerfile] {
+            assert_eq!(names(of(builder, None, None, &pq).database.as_ref().unwrap()), [("PGSSLMODE", "type:disable")]);
+        }
     }
 
     #[test]
