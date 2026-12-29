@@ -27,14 +27,14 @@ done
 die() { echo "die: $*" >> "$T/said"; exit 1; }
 log() { echo "$*" >> "$T/said"; }
 note() { echo "$*" >> "$T/done"; }
-systemctl() { case "$*" in restart* | "stop oxarium-node" | "start oxarium-node") note "$*" ;; esac; }
+systemctl() { case "$*" in restart* | "stop oxarium-node" | "stop oxarium-backend" | "start oxarium-node") note "$*" ;; esac; }
 install() { case "${!#}" in /usr/local/*) note "its installer" ;; *) command install "$@" ;; esac; }
 # Whether the backend comes up: with the Data API's image, and without it.
 healthy() { if grep -q '^DATA_IMAGE=' "$ETC/release.env"; then "$WITH"; else "$WITHOUT"; fi; }
 stage_release() { echo "$1"; }   # --from names the release: each is there already
 mem_mb() { echo "$MEM"; }
 platform_db() { # what is left of the memory; nothing: the database does not answer
-  case "$1" in *"FOR NO KEY UPDATE"*) note "out: $(grep -oE 'joins|as_owner' <<< "$1" | awk '!seen[$0]++' | tr '\n' ' ')"; esac
+  case "$1" in *"FOR NO KEY UPDATE"*) note "out: $(grep -oE 'joins|as_owner|approvals' <<< "$1" | awk '!seen[$0]++' | tr '\n' ' ')"; esac
   [ -n "$LEFT" ] && echo "$LEFT"
 }
 platform_backup_before_upgrade() { note "backup before"; }
@@ -252,14 +252,15 @@ back() { # the older agent's version, whether that release comes up
   fresh; point current 3; point previous 2; agent 3 0.8.0; agent 2 "$1"; WITHOUT=$2
   mkdir "$T/node"; touch "$T/node/desired.json"
 }
+none="stop oxarium-node;stop oxarium-backend;"
 back 0.7.0 true; run cmd_rollback || fail "a way back to an older agent"
 is "what the older agent does not know is out before it starts" "$(did) $(ls "$T/node")" \
-  "stop oxarium-node;out: joins as_owner ;${both}own storage; "
+  "${none}out: joins as_owner approvals ;${both}own storage; "
 back 0.8.0 true; run cmd_rollback || fail "a way back to the same agent"
 is "nothing for one that knows all" "$(did) $(ls "$T/node")" "${both}own storage; desired.json"
 back 0.7.0 false
 ! run cmd_rollback || fail "a way back to a release that does not come up"
-is "the agent runs all the same" "$(did)" "stop oxarium-node;out: joins as_owner ;restart oxarium-backend;start oxarium-node;"
+is "the agent runs all the same" "$(did)" "${none}out: joins as_owner approvals ;restart oxarium-backend;start oxarium-node;"
 echo "ok: on the way back the settings hold no word that the older agent does not know"
 
 # --- containerd ---

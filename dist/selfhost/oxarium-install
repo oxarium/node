@@ -317,7 +317,9 @@ healthy() { # version timeout_s
 
 # An agent refuses an app or a database whose settings hold a word that it does not know, and such an
 # app has no visitors until the control plane has written them again. So on the way back these words go
-# out first: the SQL for what the agent of that release does not know, nothing when it knows all.
+# out first: the SQL for what the agent of that release does not know, nothing when it knows all. And
+# what an agent has asked for that the older console has no word for: its list of approvals would not
+# open. The history keeps who has asked and who has decided.
 newer_words_out() { # version
   local agent sql=""
   agent=$("$PREFIX/releases/$1/oxarium-node" version 2>/dev/null | grep -oEm1 '[0-9]+(\.[0-9]+)+') || return 0
@@ -326,7 +328,8 @@ newer_words_out() { # version
     UPDATE instances SET spec = jsonb_set(spec, '{roles}',
         (SELECT jsonb_agg(r.role - 'as_owner' ORDER BY r.n)
            FROM jsonb_array_elements(spec -> 'roles') WITH ORDINALITY r (role, n)))
-     WHERE kind = 'postgres' AND spec @> '{\"roles\": [{\"as_owner\": true}]}';"
+     WHERE kind = 'postgres' AND spec @> '{\"roles\": [{\"as_owner\": true}]}';
+    DELETE FROM approvals WHERE action LIKE 'addon.%';"
   [ -z "$sql" ] || echo "SELECT 1 FROM nodes ORDER BY id FOR NO KEY UPDATE;$sql"
 }
 
@@ -343,9 +346,11 @@ switch_to() { # version
     systemctl restart oxarium-analytics
   fi
   if [ -n "$out" ]; then
-    # Stopped before: what goes out would change something under the newer agent. The older one gets all
-    # from the control plane, and nothing from the copy that the newer one keeps.
+    # Stopped before: what goes out would change something under the newer agent, and the newer console
+    # would put it back. The older agent gets all from the control plane, and nothing from the copy that
+    # the newer one keeps.
     systemctl stop oxarium-node
+    systemctl stop oxarium-backend 2>/dev/null || true
     platform_db "$out" >/dev/null || true
     rm -f /var/lib/oxarium-node/desired.json
   fi
