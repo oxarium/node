@@ -35,7 +35,7 @@ healthy() { if grep -q '^DATA_IMAGE=' "$ETC/release.env"; then "$WITH"; else "$W
 stage_release() { echo "$1"; }   # --from names the release: each is there already
 mem_mb() { echo "$MEM"; }
 platform_db() { # what is left of the memory; nothing: the database does not answer
-  case "$1" in *"FOR NO KEY UPDATE"*) note "out: $(grep -oE 'sandboxes|until_ready|schemas|instance_settings|api_tokens|joins|as_owner|approvals' <<< "$1" | awk '!seen[$0]++' | tr '\n' ' ')"; esac
+  case "$1" in *"FOR NO KEY UPDATE"*) note "out: $(grep -oE 'realtime|sandboxes|until_ready|schemas|instance_settings|api_tokens|joins|as_owner|approvals' <<< "$1" | awk '!seen[$0]++' | tr '\n' ' ')"; esac
   [ -n "$LEFT" ] && echo "$LEFT"
 }
 platform_backup_before_upgrade() { note "backup before"; }
@@ -261,23 +261,24 @@ agent() { # release, its agent's version
   chmod +x "$PREFIX/releases/$1/oxarium-node"
 }
 back() { # the older agent's version, whether that release comes up
-  fresh; point current 3; point previous 2; agent 3 0.10.0; agent 2 "$1"; WITHOUT=$2
+  fresh; point current 3; point previous 2; agent 3 0.11.0; agent 2 "$1"; WITHOUT=$2
   mkdir -p "$T/node" "$T/cgroup/sandboxes"; touch "$T/node/desired.json" "$T/cgroup/sandboxes/cgroup.kill"
 }
 none="stop oxarium-node;stop oxarium-backend;"
 back 0.7.0 true; run cmd_rollback || fail "a way back to an older agent"
 is "what the older agent does not know is out before it starts" "$(did) $(ls "$T/node")" \
-  "${none}out: sandboxes until_ready schemas instance_settings api_tokens joins as_owner approvals ;${both}own storage; "
-back 0.9.0 true; run cmd_rollback || fail "a way back by one release"
-is "only what it does not know" "$(did)" "${none}out: sandboxes ;${both}own storage;"
+  "${none}out: realtime sandboxes until_ready schemas instance_settings api_tokens joins as_owner approvals ;${both}own storage; "
 is "no sandbox runs on" "$(cat "$T/cgroup/sandboxes/cgroup.kill")" 1
-back 0.10.0 true; run cmd_rollback || fail "a way back to the same agent"
+back 0.10.0 true; run cmd_rollback || fail "a way back by one release"
+is "only what it does not know" "$(did)" "${none}out: realtime ;${both}own storage;"
+is "it knows sandboxes" "$(cat "$T/cgroup/sandboxes/cgroup.kill")" ""
+back 0.11.0 true; run cmd_rollback || fail "a way back to the same agent"
 is "nothing for one that knows all" "$(did) $(ls "$T/node")" "${both}own storage; desired.json"
 is "its sandboxes run on" "$(cat "$T/cgroup/sandboxes/cgroup.kill")" ""
 back 0.7.0 false
 ! run cmd_rollback || fail "a way back to a release that does not come up"
 is "the agent runs all the same" "$(did)" \
-  "${none}out: sandboxes until_ready schemas instance_settings api_tokens joins as_owner approvals ;restart oxarium-backend;start oxarium-node;"
+  "${none}out: realtime sandboxes until_ready schemas instance_settings api_tokens joins as_owner approvals ;restart oxarium-backend;start oxarium-node;"
 echo "ok: on the way back the settings hold no word that the older agent does not know"
 
 # --- containerd ---

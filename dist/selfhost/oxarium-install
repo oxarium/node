@@ -324,6 +324,9 @@ healthy() { # version timeout_s
 newer_words_out() { # version
   local agent sql=""
   agent=$("$PREFIX/releases/$1/oxarium-node" version 2>/dev/null | grep -oEm1 '[0-9]+(\.[0-9]+)+') || return 0
+  not_older "$agent" 0.11.0 || sql+="
+    UPDATE instances SET spec = spec #- '{data_api,realtime}'
+     WHERE kind = 'postgres' AND spec #> '{data_api,realtime}' IS NOT NULL;"
   not_older "$agent" 0.10.0 || sql+="
     UPDATE sandboxes SET state = 'ended', ended_as = 'server_restarted', secret_key_id = NULL, secret_sealed = NULL,
            ended_at = LEAST(now(), started_at + make_interval(secs => lifetime_s))
