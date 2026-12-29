@@ -16,6 +16,7 @@ use crate::javascript;
 use crate::needs::{self, Needs};
 use crate::paths::Checkout;
 use crate::port;
+use crate::ruby;
 use crate::spec::{Spec, SpecService};
 use crate::status::{Fail, Failure};
 
@@ -32,6 +33,8 @@ pub struct ServicePlan {
     pub root: Option<String>,
     /// What it needs beside its code.
     pub needs: Needs,
+    /// Why it is built without the Dockerfile that it brings.
+    pub instead: Option<&'static str>,
     /// The start command reported (`None`: the image's own, or none needed).
     pub start: Option<String>,
     /// Build context: a directory inside the checkout.
@@ -89,6 +92,16 @@ struct Merged {
     build_env: Option<Vec<String>>,
     /// The file's release command, for the service whose image it runs in.
     release: Option<String>,
+}
+
+impl Merged {
+    /// Whether what is set for it has the image of its own Dockerfile in mind: that has other folders, another port and
+    /// other commands than one of the templates.
+    fn is_for_its_own_image(&self) -> bool {
+        let is_ours = |disk: &String| [disk::FOLDER, "/app"].iter().any(|ours| Path::new(disk).starts_with(ours));
+        let is_said = self.dockerfile.is_some() || self.start.is_some() || self.port.is_some();
+        is_said || !self.disks.iter().all(is_ours)
+    }
 }
 
 /// How a program says that something is not there which a variable would hold.
@@ -343,7 +356,10 @@ fn directory(checkout: &Checkout, base: &Path, path: &str, name: &str, what: &st
 
 fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Result<ServicePlan, Fail> {
     let name = &m.name;
-    let Place { root, found_in, found } = find(&m, checkout)?;
+    let Place { root, found_in, mut found } = find(&m, checkout)?;
+    if found.instead.is_some() && m.builder.is_none() && m.is_for_its_own_image() {
+        found = detect::named(checkout, &root, Builder::Dockerfile);
+    }
     let mut builder = found.builder;
     let unsupported = |key: &str, hint: &str| {
         let builder = found.builder.as_str();
@@ -357,7 +373,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
     let mut target: Option<&str> = None;
     let procfile = |kind: &str| {
         let text = detect::text(checkout, &root, &["Procfile"])?;
-        command::of_a_procfile(&text, kind).filter(|_| builder == Builder::Python)
+        command::of_a_procfile(&text, kind).filter(|_| matches!(builder, Builder::Python | Builder::Ruby))
     };
     let mut start = m.start.clone().or_else(|| procfile("web")).or_else(|| found.start.clone());
     let output = m.output.clone().or_else(|| found.output.clone());
@@ -369,7 +385,8 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
             )
         })
     };
-    if start.is_none() && matches!(builder, Builder::Node | Builder::Bun | Builder::Python | Builder::Php) {
+    let is_told = !matches!(builder, Builder::Node | Builder::Bun | Builder::Python | Builder::Php | Builder::Ruby);
+    if start.is_none() && !is_told {
         return Err(Fail::new(
             Failure::StartCommandRequired,
             format!("service {name}: the {} builder needs a start command (start in oxarium.toml)", builder.as_str()),
@@ -416,7 +433,8 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         needs.release = None;
     }
     // The command before a release does not see a disk: what makes the tables of a file runs where the code does.
-    let at_start = needs.release.take_if(|_| needs.disk.is_some());
+    let in_a_file = needs.disk.is_some() && needs.database.is_none();
+    let at_start = needs.release.take_if(|_| in_a_file);
     let release = m.release.as_ref().or(needs.release.as_ref()).or(at_start.as_ref()).cloned();
     let at_start = at_start.as_deref().map(command::before);
     if let Some(build) = build {
@@ -529,6 +547,11 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
                 args.push(("BUILD".to_owned(), "npm run build --workspaces --if-present".to_owned()));
             }
         }
+        Builder::Ruby => {
+            let line = ruby::line(checkout, &root);
+            let line = line.map_err(|why| Fail::new(Failure::DetectionFailed, format!("service {name}: {why}")))?;
+            args.push(("RUBY".to_owned(), line));
+        }
         Builder::Go | Builder::Rust | Builder::Python => {}
     }
     if builder != Builder::Dockerfile {
@@ -591,6 +614,7 @@ fn service(spec: &Spec, m: Merged, checkout: &Checkout, templates: &Path) -> Res
         framework: found.framework,
         root: found_in,
         needs,
+        instead: found.instead,
         start,
         context,
         from,
@@ -666,6 +690,44 @@ mod tests {
             (Some("node a.js"), Some("prisma migrate deploy"))
         );
         assert_eq!((arg(&found, "PACKAGES"), arg(&found, "BUILD")), (Some("all"), None));
+    }
+
+    #[test]
+    fn the_usual_image_of_rails_and_what_is_set_for_it() {
+        let entrypoint = "#!/bin/bash -e\nexec \"${@}\"\n";
+        let files = [
+            ("config/application.rb", "class Application < Rails::Application\n"),
+            ("config/environments/production.rb", "  config.active_storage.service = :local\n"),
+            ("app/models/user.rb", "class User\n  has_one_attached :avatar\nend\n"),
+            ("Gemfile", "gem \"rails\"\ngem \"pg\"\n"),
+            ("config/database.yml", "production:\n  adapter: postgresql\n"),
+            ("Dockerfile", include_str!("ruby/Dockerfile.rails")),
+            ("bin/docker-entrypoint", entrypoint),
+        ];
+        let plan = |more: serde_json::Value| {
+            let mut spec = document();
+            let mut service = serde_json::json!({ "name": "web", "repository": "registry.example.com/p4k9x2m7qa/web" });
+            service.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            spec["services"] = serde_json::json!([service]);
+            let plan = plan_of(&spec, None, &files).1.unwrap().remove(0);
+            let disk = plan.needs.disk.clone().and_then(|disk| disk.path);
+            (plan.builder, plan.needs.release.clone(), disk)
+        };
+        // The disk is for what visitors send: the tables are made before the release.
+        let ours = (Builder::Ruby, Some("bundle exec rails db:prepare".to_owned()), Some("/data".to_owned()));
+        assert_eq!(plan(serde_json::json!({})), ours);
+        assert_eq!(plan(serde_json::json!({ "disks": { "data": "/data" } })), ours, "the disk that it got from here");
+        let own = (Builder::Dockerfile, None, Some("/rails/storage".to_owned()));
+        for set in [
+            serde_json::json!({ "disks": { "data": "/rails/storage" } }),
+            serde_json::json!({ "port": 80 }),
+            serde_json::json!({ "start": "./bin/thrust ./bin/rails server" }),
+            serde_json::json!({ "builder": "dockerfile" }),
+        ] {
+            assert_eq!(plan(set.clone()), own, "{set}");
+        }
+        let (builder, ..) = plan(serde_json::json!({ "builder": "ruby", "port": 3000 }));
+        assert_eq!(builder, Builder::Ruby, "somebody has said so");
     }
 
     /// Only a build that fails without them gets these.

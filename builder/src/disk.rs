@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::detect::{Builder, text};
+use crate::image::Dockerfile;
 use crate::paths::Checkout;
 use crate::spec::valid_env_key;
 
@@ -332,6 +333,7 @@ impl Project<'_> {
             Builder::Rust => &[".rs"],
             Builder::Python => &[".py"],
             Builder::Php => &[".php"],
+            Builder::Ruby => &[".rb"],
             // What an image of its own does with its code nobody knows here.
             Builder::Dockerfile | Builder::Vite | Builder::Static => &[],
         };
@@ -368,13 +370,32 @@ impl Project<'_> {
         if written.variables.is_empty() && !is_known {
             return (written.unknown || !written.reads).then(Disk::default);
         }
-        let only_read = !written.writes && written.places.iter().any(|place| self.checkout.has_file(self.dir, place));
+        // Rails and the like write, and no line of the code shows how.
+        let writes = written.writes || self.builder == Builder::Ruby;
+        let only_read = !writes && written.places.iter().any(|place| self.checkout.has_file(self.dir, place));
         written.places.retain(|place| !is_in(place, FOLDER));
         let Some(links) = self.links(&written.places) else {
             let path = (!written.variables.is_empty()).then(|| FOLDER.to_owned());
             return Some(Disk { path, variables: written.variables, links: BTreeSet::new(), only_read });
         };
         Some(Disk { path: Some(FOLDER.to_owned()), variables: written.variables, links, only_read })
+    }
+
+    /// The one for what visitors send, beside a database. `folder`: where the project puts it.
+    pub fn disk_for_files(self, folder: &str) -> Option<Disk> {
+        let at = |path: String| Some(Disk { path: Some(path), ..Disk::default() });
+        if let Some(dockerfile) = self.dockerfile {
+            let top = folder_of(dockerfile)?;
+            return at(self.of_an_image(dockerfile).unwrap_or(format!("{}/{folder}", top.trim_end_matches('/'))));
+        }
+        let place = format!("{}/{folder}", self.inside);
+        match self.disks.iter().find(|disk| Path::new(&place).starts_with(disk)) {
+            Some(disk) => at(disk.clone()),
+            None => Some(Disk {
+                links: BTreeSet::from([format!("{folder}/")]),
+                ..Disk { path: Some(FOLDER.to_owned()), ..Disk::default() }
+            }),
+        }
     }
 
     /// The links for these files. None: two of them have one name, and would be one file there.
@@ -408,11 +429,13 @@ impl Project<'_> {
         const JAVASCRIPT: (&str, &[&str]) = ("package.json", &["\"better-sqlite3\"", "\"sqlite3\"", "\"sqlite\""]);
         const GO: (&str, &[&str]) = ("go.mod", &["sqlite", "pocketbase"]);
         const RUST: (&str, &[&str]) = ("Cargo.toml", &["sqlite"]);
+        const RUBY: (&str, &[&str]) = ("Gemfile", &["sqlite3"]);
         let lists: &[(&str, &[&str])] = match self.builder {
             Builder::Go => &[GO],
             Builder::Rust => &[RUST],
             Builder::Nextjs | Builder::Node | Builder::Bun => &[JAVASCRIPT],
-            Builder::Dockerfile => &[JAVASCRIPT, GO, RUST, ("Gemfile", &["sqlite3"])],
+            Builder::Ruby => &[RUBY],
+            Builder::Dockerfile => &[JAVASCRIPT, GO, RUST, RUBY],
             _ => &[],
         };
         lists.iter().any(|(file, words)| {
@@ -474,7 +497,7 @@ impl Project<'_> {
         let mut holds: BTreeMap<&str, &str> = BTreeMap::new();
         let (mut before, mut read) = ("", None);
         for line in code.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            let hash = matches!(builder, Builder::Python | Builder::Php) && line.starts_with('#');
+            let hash = matches!(builder, Builder::Python | Builder::Php | Builder::Ruby) && line.starts_with('#');
             if hash || line.starts_with("//") || line.starts_with('*') {
                 continue;
             }
@@ -590,7 +613,7 @@ impl Project<'_> {
         }
         // Rails, whose own Dockerfile says nothing of it.
         let settings = text(self.checkout, self.dir, &["config/database.yml"])?;
-        let at = instruction(dockerfile, "WORKDIR").filter(|at| at.starts_with('/') && !at.contains('$'))?;
+        let at = folder_of(dockerfile)?;
         let is_it = settings.contains("sqlite3") && settings.contains("storage/");
         is_it.then(|| format!("{}/storage", at.trim_end_matches('/')))
     }
@@ -632,6 +655,13 @@ fn instruction<'a>(dockerfile: &'a str, name: &str) -> Option<&'a str> {
         word if word.eq_ignore_ascii_case(name) => Some(rest.trim()),
         _ => found,
     })
+}
+
+/// The folder that an image starts in, whichever of its stages says so.
+fn folder_of(dockerfile: &str) -> Option<String> {
+    let image = Dockerfile::read(dockerfile, &[]);
+    let folder = image.folder(image.stage(None)?)?;
+    (folder.starts_with('/') && folder != "/").then(|| folder.to_owned())
 }
 
 /// The disk of a project whose settings ask for the address with `url = env("DATABASE_URL")`. `kind`: how one begins.
@@ -963,7 +993,7 @@ mod tests {
         );
         is(found(Builder::Dockerfile, None, &[own, ("package.json", DRIVER)]), "-");
         let rails = [
-            ("Dockerfile", "FROM ruby AS base\nWORKDIR /rails\nFROM base\nWORKDIR /rails\nCMD [\"./bin/thrust\"]"),
+            ("Dockerfile", include_str!("ruby/Dockerfile.rails")),
             ("Gemfile", "gem \"sqlite3\", \">= 2.1\""),
             (
                 "config/database.yml",

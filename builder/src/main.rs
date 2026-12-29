@@ -20,6 +20,7 @@ mod address;
 mod alone;
 mod artifact;
 mod buildkit;
+mod button;
 mod by_hand;
 mod choice;
 mod command;
@@ -44,10 +45,12 @@ mod port;
 mod python;
 mod reason;
 mod redact;
+mod ruby;
 mod rust;
 mod script;
 mod spec;
 mod status;
+mod tls;
 
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
@@ -474,6 +477,9 @@ impl Build<'_> {
                 plan.builder.runtime(),
                 plan.start.as_deref().unwrap_or("-")
             ));
+            if let Some(why) = plan.instead {
+                self.reporter.log(&format!("service {}: {why}", plan.name));
+            }
             for line in plan.needs.sentences() {
                 self.reporter.log(&format!("service {}: {line}", plan.name));
             }

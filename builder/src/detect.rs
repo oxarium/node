@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::choice::Unclear;
 use crate::paths::Checkout;
-use crate::{go, javascript, php, port, python, rust};
+use crate::{go, javascript, php, port, python, ruby, rust};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builder {
@@ -19,11 +19,12 @@ pub enum Builder {
     Go,
     Rust,
     Python,
+    Ruby,
     Static,
 }
 
 impl Builder {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Dockerfile,
         Self::Php,
         Self::Nextjs,
@@ -33,6 +34,7 @@ impl Builder {
         Self::Go,
         Self::Rust,
         Self::Python,
+        Self::Ruby,
         Self::Static,
     ];
 
@@ -47,6 +49,7 @@ impl Builder {
             Self::Go => "go",
             Self::Rust => "rust",
             Self::Python => "python",
+            Self::Ruby => "ruby",
             Self::Static => "static",
         }
     }
@@ -90,6 +93,8 @@ pub struct Found {
     pub silent: bool,
     /// More that the builder's Dockerfile asks for.
     pub args: Vec<(&'static str, String)>,
+    /// It brings a Dockerfile and is built without it: why, for whoever reads the log.
+    pub instead: Option<&'static str>,
 }
 
 impl Found {
@@ -106,6 +111,7 @@ impl Found {
             guessed: false,
             silent: false,
             args: Vec::new(),
+            instead: None,
         }
     }
 }
@@ -129,7 +135,7 @@ pub fn text(checkout: &Checkout, dir: &Path, names: &[&str]) -> Option<String> {
 /// known, and why it cannot run as it is.
 pub fn detect(checkout: &Checkout, dir: &Path) -> Result<Option<Found>, Unclear> {
     let has = |name: &str| checkout.has_file(dir, name);
-    if has("Dockerfile") {
+    if has("Dockerfile") && !ruby::has_the_usual_image(checkout, dir) {
         let silent = text(checkout, dir, &["Dockerfile"]).is_some_and(|own| port::is_silent(&own));
         return Ok(Some(Found { silent, ..Found::new(Builder::Dockerfile) }));
     }
@@ -137,9 +143,12 @@ pub fn detect(checkout: &Checkout, dir: &Path) -> Result<Option<Found>, Unclear>
     if let Some(folder) = php::served(checkout, dir) {
         return Ok(Some(php::found(checkout, dir, Some(folder))));
     }
-    // Python projects as well.
+    // Python projects and Rails as well.
     if has("manage.py") {
         return Ok(Some(python::found(checkout, dir)));
+    }
+    if ruby::answers(checkout, dir) {
+        return Ok(Some(ruby::found(checkout, dir)));
     }
     if let Some(package) = javascript::package(checkout, dir) {
         return Ok(javascript::detect(checkout, dir, &package)?);
@@ -152,6 +161,13 @@ pub fn detect(checkout: &Checkout, dir: &Path) -> Result<Option<Found>, Unclear>
     }
     if python::FILES.iter().any(|name| has(name)) {
         return Ok(Some(python::found(checkout, dir)));
+    }
+    if ruby::FILES.iter().any(|name| has(name)) {
+        let found = ruby::found(checkout, dir);
+        // Pages may have a Gemfile for what checks them.
+        if found.start.is_some() || !has("index.html") {
+            return Ok(Some(found));
+        }
     }
     // Pages of files with a form that PHP answers: served as files, its source could be read by anybody.
     if checkout.has_extension(dir, "php") || has("composer.json") {
@@ -179,6 +195,7 @@ pub fn named(checkout: &Checkout, dir: &Path, builder: Builder) -> Found {
     let found = match builder {
         Builder::Php => Some(php::found(checkout, dir, php::served(checkout, dir))),
         Builder::Python => Some(python::found(checkout, dir)),
+        Builder::Ruby => Some(ruby::found(checkout, dir)),
         Builder::Nextjs | Builder::Vite | Builder::Node | Builder::Bun => javascript(),
         // Which program it is, is asked only where nobody says how it is built.
         Builder::Go => Some(go::found(checkout, dir).unwrap_or_else(|_| server(builder))),

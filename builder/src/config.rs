@@ -38,8 +38,8 @@ const SERVICE_KEYS: [&str; 18] = [
 const HEALTH_KEYS: [&str; 4] = ["path", "interval_s", "timeout_s", "start_timeout_s"];
 const DATABASE_KEYS: [&str; 2] = ["migrations", "seed"];
 const RELEASE_KEYS: [&str; 2] = ["command", "service"];
-pub const BUILDERS: [&str; 11] =
-    ["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python", "php"];
+pub const BUILDERS: [&str; 12] =
+    ["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python", "php", "ruby"];
 const KINDS: [&str; 4] = ["web", "api", "worker", "cron"];
 /// Longest `build` or `start` command.
 pub const MAX_COMMAND_BYTES: usize = 1000;

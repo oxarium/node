@@ -90,6 +90,7 @@ fn code(checkout: &Checkout, dir: &Path, builder: Builder) -> Vec<String> {
         Builder::Go => &[".go"],
         Builder::Rust => &[".rs"],
         Builder::Python => &[".py"],
+        Builder::Ruby => &[".rb"],
         Builder::Dockerfile => &[".js", ".mjs", ".cjs", ".ts", ".mts", ".go", ".rs", ".py"],
         _ => &[],
     };

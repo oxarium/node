@@ -107,7 +107,8 @@ impl Taken {
 
 /// Whether it has visitors. What draws pages has, whatever it is called, and so has what names a port (not `silent`).
 fn kind(name: &str, builder: Builder, silent: bool) -> &'static str {
-    let is_server = matches!(builder, Builder::Node | Builder::Bun | Builder::Go | Builder::Rust | Builder::Python);
+    use Builder::{Bun, Go, Node, Python, Ruby, Rust};
+    let is_server = matches!(builder, Node | Bun | Go | Rust | Python | Ruby);
     let works = name.split('-').any(|word| WORKERS.contains(&word));
     if (is_server || silent) && works { "worker" } else { "web" }
 }
