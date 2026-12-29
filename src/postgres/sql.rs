@@ -256,7 +256,12 @@ END $do$;
 "#,
     );
     match spec.kind {
-        DbKind::Project => app_as_owner(&mut out, spec),
+        DbKind::Project => {
+            app_as_owner(&mut out, spec);
+            for name in &spec.schemas {
+                let _ = writeln!(out, "CREATE SCHEMA IF NOT EXISTS {} AUTHORIZATION migration;", ident(name));
+            }
+        }
         DbKind::Workspace => out.push_str(WORKSPACE_READONLY),
         DbKind::Apps => {}
     }

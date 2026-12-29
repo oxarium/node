@@ -1952,6 +1952,34 @@ mod tests {
             }
         }
 
+        /// Rails has a database for its cache and one for its jobs: each is a schema, and its address leads into it.
+        #[tokio::test]
+        async fn a_schema_that_the_code_wants_is_there() {
+            let Some(pg) = Server::start().await else { return };
+            let spec = |names: serde_json::Value| {
+                spec_with(|v| {
+                    v["roles"][0]["as_owner"] = serde_json::json!(true);
+                    v["schemas"] = names;
+                })
+            };
+            pg.converge_base(&spec(serde_json::json!(["cache"]))).await;
+            let mut m = pg.tenant().await;
+            ok(&mut m, "SET search_path = cache; CREATE TABLE entries (key text PRIMARY KEY, value text)").await;
+            let mut app = pg.login("app").await.unwrap();
+            ok(&mut app, "SET search_path = cache; INSERT INTO entries VALUES ('seen', 'yes')").await;
+            assert_eq!(
+                app.query_one("SELECT to_regclass('entries')::oid::regclass", T).await.unwrap().as_deref(),
+                Some("entries")
+            );
+            // Another one comes, and one that nobody names any more keeps what it has.
+            pg.converge_base(&spec(serde_json::json!(["queue"]))).await;
+            ok(&mut app, "SET search_path = queue; CREATE TABLE jobs (id serial PRIMARY KEY)").await;
+            ok(&mut app, "INSERT INTO queue.jobs DEFAULT VALUES; INSERT INTO cache.entries VALUES ('more', '')").await;
+            let owners = "SELECT string_agg(nspname || ' ' || nspowner::regrole, ', ' ORDER BY nspname) FROM pg_namespace \
+                          WHERE nspname IN ('cache', 'queue')";
+            assert_eq!(pg.ask(owners).await, "cache migration, queue migration");
+        }
+
         /// Row level security does not bind an owner: where a table has it, the rights are given only when somebody has
         /// said that the app's server goes past it.
         #[tokio::test]

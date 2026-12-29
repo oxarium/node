@@ -298,6 +298,9 @@ pub struct PostgresSpec {
     pub statement_timeout_ms: u32,
     pub roles: Vec<RoleSecret>,
     pub extensions: Vec<Extension>,
+    /// Schemas that a project's code wants to find, which `migration` owns: sorted, without repeats. One that is not
+    /// named any more stays, with all that is in it.
+    pub schemas: Vec<String>,
     /// `Some` for a Workspace DB.
     pub workspace: Option<Vec<ProjectAccess>>,
     pub ingress_from: Vec<Ipv4Net>,
@@ -399,6 +402,8 @@ struct RawSpec {
     roles: Vec<RawRole>,
     #[serde(default)]
     extensions: Option<Vec<String>>,
+    #[serde(default)]
+    schemas: Vec<String>,
     #[serde(default)]
     workspace: Option<RawWorkspace>,
     #[serde(default)]
@@ -943,6 +948,26 @@ fn parse_workspace(raw: RawWorkspace) -> Result<Vec<ProjectAccess>, ValidationEr
     Ok(out)
 }
 
+/// Sorted, without repeats. Those of the platform and of Postgres have other owners.
+fn parse_schemas(mut names: Vec<String>, kind: DbKind) -> Result<Vec<String>, ValidationError> {
+    const MOST: usize = 16;
+    const OURS: [&str; 7] =
+        ["auth", "auth_private", "extensions", "information_schema", "public", "realtime", "storage"];
+    if names.len() > MOST || (kind != DbKind::Project && !names.is_empty()) {
+        return Err(invalid(format!("schemas has at most {MOST} names, of a project database")));
+    }
+    for (i, name) in names.iter().enumerate() {
+        let plain = name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        let begins = name.starts_with(|c: char| c.is_ascii_lowercase()) && !name.starts_with("pg_");
+        if !plain || !begins || name.len() > 63 || OURS.contains(&name.as_str()) {
+            return Err(invalid(format!("schemas[{i}] is not the name of a schema that a project can have")));
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
 /// Sorted, without repeats.
 fn parse_extensions(names: Vec<String>) -> Result<Vec<Extension>, ValidationError> {
     let mut extensions = Vec::new();
@@ -1131,6 +1156,7 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
     roles.sort_by_key(|r| r.role);
 
     let extensions = parse_extensions(raw.extensions.unwrap_or_default())?;
+    let schemas = parse_schemas(raw.schemas, kind)?;
 
     let workspace = match (kind, raw.workspace) {
         (DbKind::Workspace, Some(w)) => Some(parse_workspace(w)?),
@@ -1234,6 +1260,7 @@ pub fn parse_postgres_spec(value: &serde_json::Value) -> Result<PostgresSpec, Va
         statement_timeout_ms,
         roles,
         extensions,
+        schemas,
         workspace,
         ingress_from,
         backup,
@@ -1710,6 +1737,23 @@ pub mod tests {
         v["roles"][0]["bypass_rls"] = json!("yes");
         assert!(parse_postgres_spec(&v).is_err());
         assert!(parse_postgres_spec(&sample()).is_ok_and(|s| s.roles.iter().all(|r| !r.bypass_rls)));
+    }
+
+    #[test]
+    fn schemas_are_a_projects_own() {
+        assert!(parse_postgres_spec(&sample()).is_ok_and(|s| s.schemas.is_empty()));
+        let with = |names: serde_json::Value| {
+            let mut v = sample();
+            v["schemas"] = names;
+            parse_postgres_spec(&v)
+        };
+        let spec = with(json!(["queue", "cache", "cable_2", "queue"])).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.schemas, ["cable_2", "cache", "queue"]);
+        assert!(with(json!(["billing", "ledger"])).is_ok(), "those are the platform's in databases of its own only");
+        for name in ["", "public", "auth", "storage", "_platform", "pg_toast", "Cache", "2nd", "a-b", "a\"b", "a b"] {
+            assert!(with(json!([name])).is_err(), "{name}");
+        }
+        assert!(with(json!((0..17).map(|n| format!("s{n}")).collect::<Vec<_>>())).is_err());
     }
 
     #[test]
