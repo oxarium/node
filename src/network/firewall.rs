@@ -28,8 +28,8 @@
 //!   is masqueraded; overlay traffic keeps its source address;
 //! * an isolated app instance (contract "App instances", `isolation`)
 //!   accepts only its listed ports and only from its `ingress_from` (and
-//!   the node itself); it reaches its `egress_routers` on TCP 80 and 5432,
-//!   the configured DNS servers and the internet, to which this node's
+//!   the node itself); it reaches its `egress_routers` on TCP 80, 5432 and
+//!   5433 (Postgres with TLS), the configured DNS servers and the internet, to which this node's
 //!   advertise address belongs for the ports open to everybody (the edge's
 //!   80 and 443), and nothing else in the overlay and instance ranges, on
 //!   this node's bridge or on the node itself. Instances of different isolation groups never exchange a
@@ -74,6 +74,8 @@ use crate::validate::{HostInterface, Ipv4Net};
 
 pub const TABLE: &str = "oxarium_node";
 pub const POSTGRES_PORT: u16 = 5432;
+/// What an app may ask its routers for: HTTP, Postgres, and Postgres with TLS (contract "The DB router").
+const ROUTER_PORTS: &str = "{ 80, 5432, 5433 }";
 /// The DB router's `data` listener (contract "Data API service": `<overlay_address>:7433`).
 pub const DATA_LISTENER_PORT: u16 = 7433;
 /// The control plane's `data` listener (`DATA_ADDR`, `:8444` on a self-hosted server): treated
@@ -250,10 +252,10 @@ fn app_rules(p: &Policy) -> (String, String, String) {
         let _ = writeln!(bridge, "\t\tether type ip {rule}");
     }
 
-    // Outbound: the routers on 80 and 5432, DNS; nothing else in the fleet.
+    // Outbound: the routers, DNS; nothing else in the fleet.
     for app in apps.iter().filter(|a| !a.egress_routers.is_empty()) {
         let routers = addresses(app.egress_routers.iter().copied());
-        let _ = writeln!(forward, "\t\tip saddr {} ip daddr {routers} tcp dport {{ 80, 5432 }} accept", app.address);
+        let _ = writeln!(forward, "\t\tip saddr {} ip daddr {routers} tcp dport {ROUTER_PORTS} accept", app.address);
     }
     if let Some(dns) = &dns {
         let rule = format!("ip saddr {all} ip daddr {dns} meta l4proto {{ tcp, udp }} th dport 53 accept");
@@ -272,7 +274,7 @@ fn app_rules(p: &Policy) -> (String, String, String) {
         let here = addresses(here);
         let _ = writeln!(
             input,
-            "\t\tiifname \"{br}\" ip saddr {here} ip daddr {} tcp dport {{ 80, 5432 }} jump host_ports",
+            "\t\tiifname \"{br}\" ip saddr {here} ip daddr {} tcp dport {ROUTER_PORTS} jump host_ports",
             p.overlay_address
         );
     }
@@ -785,9 +787,10 @@ mod tests {
         let (inet, bridge) = text.split_at(at(&text, "table bridge oxarium_node {"));
         let all = "{ 10.96.7.5, 10.96.7.6, 10.96.7.9 }";
 
-        // Outbound: the instance's routers on 80 and 5432, DNS, then nothing in the fleet ranges.
-        let routers = at(inet, "ip saddr 10.96.7.6 ip daddr { 10.90.0.3, 10.90.0.7 } tcp dport { 80, 5432 } accept");
-        at(inet, "ip saddr 10.96.7.5 ip daddr { 10.90.0.3 } tcp dport { 80, 5432 } accept");
+        // Outbound: the instance's routers, DNS, then nothing in the fleet ranges.
+        let routers =
+            at(inet, "ip saddr 10.96.7.6 ip daddr { 10.90.0.3, 10.90.0.7 } tcp dport { 80, 5432, 5433 } accept");
+        at(inet, "ip saddr 10.96.7.5 ip daddr { 10.90.0.3 } tcp dport { 80, 5432, 5433 } accept");
         assert!(!inet.contains("ip saddr 10.96.7.9 ip daddr {"), "no routers: nothing accepted");
         let dns = at(
             inet,
@@ -823,7 +826,7 @@ mod tests {
         // The node itself: only for instances that have it as a router, and only through the host ports.
         let jump = at(
             inet,
-            "iifname \"oxarium-br0\" ip saddr { 10.96.7.6 } ip daddr 10.90.0.7 tcp dport { 80, 5432 } jump host_ports",
+            "iifname \"oxarium-br0\" ip saddr { 10.96.7.6 } ip daddr 10.90.0.7 tcp dport { 80, 5432, 5433 } jump host_ports",
         );
         let node_drop = at(inet, &format!("iifname \"oxarium-br0\" ip saddr {all} counter drop"));
         let host_ports = at(inet, "\t\tjump host_ports");
