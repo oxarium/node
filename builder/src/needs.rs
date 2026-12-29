@@ -12,7 +12,7 @@ use crate::disk::{self, Disk, Project};
 use crate::javascript::{self, Package};
 use crate::paths::Checkout;
 use crate::spec::valid_env_key;
-use crate::{address, php, port, python};
+use crate::{address, php, port, python, ruby};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Needs {
@@ -37,13 +37,17 @@ pub struct Needs {
     /// What its example of a `.env` lists besides.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<Asked>,
+    /// What it is told for good, as long as nobody says otherwise: `WEB_CONCURRENCY` = `0`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, String>,
     /// Its database can only be one at Neon: its driver speaks to no other.
     #[serde(skip)]
     pub at_neon: bool,
 }
 
 /// Variables, and which part of an address each takes: `host`, `port`, `user`, `password`, `name`, `url`,
-/// `direct_url` (past the pooler), or `type:` and the word that the project has for this kind of database.
+/// `direct_url` (past the pooler), `type:` and the word that the project has for this kind of database, or `schema:` and
+/// the name of a schema of its own, whose address Rails is told.
 pub type Names = BTreeMap<String, String>;
 
 /// A variable that a person has to look at.
@@ -64,6 +68,10 @@ impl Needs {
         }
         if self.database.is_some() {
             said.push("it works with PostgreSQL".to_owned());
+        }
+        if !self.values.is_empty() {
+            let values: Vec<String> = self.values.iter().map(|(name, value)| format!("{name}={value}")).collect();
+            said.push(format!("it is told {}", values.join(", ")));
         }
         if self.at_neon {
             said.push(
@@ -107,9 +115,12 @@ const MAX_ASKED: usize = 50;
 const MAX_EXAMPLE_CHARS: usize = 200;
 
 /// Keys that a project makes up for itself, and the form that its framework wants.
-const OWN_KEYS: [(&str, &str); 40] = [
+const OWN_KEYS: [(&str, &str); 43] = [
     ("ACCESS_TOKEN_SALT", "hex:32"),
     ("ACCESS_TOKEN_SECRET", "hex:32"),
+    ("ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY", "hex:32"),
+    ("ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT", "hex:32"),
+    ("ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY", "hex:32"),
     ("ADMIN_JWT_SECRET", "hex:32"),
     ("API_TOKEN_SALT", "hex:32"),
     ("APP_KEY", "base64:32"),
@@ -364,6 +375,7 @@ pub fn stand_in(kind: &str, part: &str) -> Option<String> {
         "port" => port.to_string(),
         "user" | "password" | "name" => "build".to_owned(),
         "url" | "direct_url" if kind == "redis" => format!("{scheme}://127.0.0.1:{port}"),
+        part if part.starts_with("schema:") => return stand_in(kind, "url"),
         "url" | "direct_url" => format!("{scheme}://build:build@127.0.0.1:{port}/build"),
         part => part.strip_prefix("type:")?.to_owned(),
     })
@@ -407,6 +419,7 @@ pub fn named_in(checkout: &Checkout, dir: &Path, builder: Builder, names: &[Stri
         Builder::Rust => &[".rs"],
         Builder::Python => &[".py"],
         Builder::Php => &[".php"],
+        Builder::Ruby => &[".rb"],
         Builder::Dockerfile | Builder::Static => &[],
     };
     let mut left: Vec<&String> = names.iter().collect();
@@ -429,6 +442,7 @@ fn read_by_the_code(checkout: &Checkout, dir: &Path, builder: Builder) -> BTreeS
         Builder::Go => &[".go"],
         Builder::Rust => &[".rs"],
         Builder::Python => &[".py"],
+        Builder::Ruby => &[".rb"],
         // It says how it is built, and not in which language.
         Builder::Dockerfile => &[
             ".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx", ".jsx", ".svelte", ".vue", ".astro", ".go", ".rs", ".py",
@@ -471,7 +485,7 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
     let runs = builder.runtime() == "container";
     let example = |dir: &Path| example(checkout, dir, project.dockerfile);
     let mut listed = lines(&example(dir).or_else(|| whole.and_then(example)).unwrap_or_default());
-    let read = read_by_the_code(checkout, dir, builder);
+    let mut read = read_by_the_code(checkout, dir, builder);
     needs.address = own_address(project, &listed, &read);
     if framework == Some("Symfony") || listed.is_empty() {
         // Its own defaults, which it reads itself: what is empty there has to come from somewhere.
@@ -484,7 +498,6 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
             needs.secrets.insert(name.to_owned(), kind);
         }
     }
-
     if framework == Some("Strapi") {
         needs.secrets.insert("ENCRYPTION_KEY".to_owned(), "hex:16");
     }
@@ -492,6 +505,9 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         _ if !runs => Known::default(),
         Builder::Php => php::needs(checkout, dir, framework),
         Builder::Python => python::needs(checkout, dir, framework, start),
+        Builder::Ruby => ruby::needs(checkout, dir),
+        // Its package.json is there for its pages.
+        Builder::Dockerfile if ruby::is_rails(checkout, dir) => ruby::needs(checkout, dir),
         _ => match javascript::package(checkout, dir) {
             Some(package) if !matches!(builder, Builder::Go | Builder::Rust) => {
                 let mut known = of_a_package(checkout, whole, dir, &package, start);
@@ -505,6 +521,8 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         },
     };
     needs.secrets.append(&mut known.secrets);
+    needs.values.append(&mut known.values);
+    read.extend(known.reads.drain(..).map(str::to_owned));
 
     // Its database: what its example says, else what it has a driver for.
     let all = || listed.iter().map(|(name, value)| (name.as_str(), value.as_str()));
@@ -548,6 +566,7 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
     }
     needs.database = kinds.remove("postgres").or_else(|| known.database.then(Names::new));
     if let Some(names) = &mut needs.database {
+        names.append(&mut known.names);
         // Every environment with a database has this one.
         names.remove("DATABASE_URL");
         if framework == Some("Strapi") {
@@ -560,7 +579,15 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
     }
     needs.addons = kinds;
     if runs && needs.database.is_none() {
-        needs.disk = project.disk(&listed, known.disk.or_else(|| in_a_file.then(Disk::default)));
+        let files = known.files.map(|folder| Disk { links: BTreeSet::from([format!("{folder}/")]), ..Disk::default() });
+        needs.disk = project.disk(&listed, known.disk.or(files).or_else(|| in_a_file.then(Disk::default)));
+    } else if runs {
+        needs.disk = known.files.and_then(|folder| project.disk_for_files(folder));
+    }
+    for name in known.asks {
+        if !listed.iter().any(|(known, _)| known == name) {
+            listed.push((name.to_owned(), String::new()));
+        }
     }
     // A Dockerfile brings what it needs, and says itself when it runs it.
     let keeps = needs.database.is_some() || needs.disk.is_some() || needs.addons.contains_key("mysql");
@@ -576,7 +603,7 @@ pub fn needs(project: Project<'_>, whole: Option<&Path>) -> Needs {
         // Laravel's own names: its configuration has an answer for each of them.
         let of_laravel =
             matches!(framework, Some("Laravel" | "Statamic")) && OF_LARAVEL.iter().any(|start| name.starts_with(start));
-        !given && !of_laravel && !taken(name) && !needs.secrets.contains_key(name)
+        !given && !of_laravel && !taken(name) && !needs.secrets.contains_key(name) && !needs.values.contains_key(name)
     });
     needs.variables = listed
         .into_iter()
@@ -600,9 +627,18 @@ pub struct Known {
     pub speaks: Vec<&'static str>,
     /// The only one that it has for PostgreSQL speaks to Neon's servers, in a way of their own.
     pub at_neon: bool,
+    /// Names beside `DATABASE_URL` that its framework reads by itself, and which part of the address each takes.
+    pub names: Names,
+    /// The same of its other servers: `REDIS_URL`.
+    pub reads: Vec<&'static str>,
+    /// What only a person can say, though no example lists it.
+    pub asks: Vec<&'static str>,
+    pub values: BTreeMap<String, String>,
     pub release: Option<String>,
     /// Where its data lies, when it lies in a file.
     pub disk: Option<Disk>,
+    /// The folder in which what visitors send lies, wherever its data does.
+    pub files: Option<&'static str>,
 }
 
 /// The kinds of database that it has a driver for.

@@ -421,6 +421,7 @@ mod tests {
             framework: None,
             root: None,
             needs: crate::needs::Needs::default(),
+            instead: None,
             start: Some("node -e \"a,b\" --x=y".into()),
             context: "/workspace/src/apps/web, x=y".into(),
             from: None,
