@@ -1,15 +1,9 @@
-# Every push and pull request: formatting, clippy (warnings are errors), the workspace's tests
-# (the Data API's SQL tests against PostgreSQL 18 from the PGDG repository),
-# licence and advisory checks (cargo-deny), the third-party notices kept in step with Cargo.lock,
-# and shellcheck of the self-host installer.
-# Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
+# A throwaway branch: the SQL of the way back, on a real Postgres.
 name: ci
 
 on:
   push:
-    branches: [main, "ci/**"]
-  pull_request:
-  workflow_dispatch:
+    branches: ["ci/git-quick"]
 
 permissions:
   contents: read
@@ -18,84 +12,19 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  RUST_VERSION: "1.100.1"
-  CARGO_DENY_VERSION: "0.22.3"
-  CARGO_TERM_COLOR: never
-
 jobs:
-  lint:
+  quick:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
-          rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Formatting
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Third-party notices match Cargo.lock
-        run: |
-          set -euo pipefail
-          cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-musl \
-            | python3 scripts/third_party.py --package oxarium-node --package oxarium-build \
-                --package oxarium-static > THIRD-PARTY-NOTICES.md
-          git diff --exit-code -- THIRD-PARTY-NOTICES.md ||
-            { echo "::error::THIRD-PARTY-NOTICES.md is out of date: regenerate it (scripts/third_party.py)"; exit 1; }
-      - name: Shell scripts
-        run: >-
-          shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/make-release.sh
-          dist/selfhost/test-storage-root.sh dist/selfhost/test-own-storage.sh dist/selfhost/test-upgrade.sh
-          dist/selfhost/test-upgrade-asked.sh
-          dist/selfhost/test-platform-backup.sh dist/selfhost/test-memory.sh dist/selfhost/test-sign-in.sh
-          dev/ci-gvisor-runtime.sh dev/as-the-agent.sh images/builder/oxarium-runc
-      - name: The storage's root secret follows backend.env
-        run: sudo dist/selfhost/test-storage-root.sh
-      - name: Which servers keep their backups themselves
-        run: sudo dist/selfhost/test-own-storage.sh
-      - name: What an upgrade leaves behind
-        run: sudo dist/selfhost/test-upgrade.sh
-      - name: What root takes from the console, and what it does not
-        run: sudo dist/selfhost/test-upgrade-asked.sh
-      - name: The installer waits for a platform backup that is under way
-        run: sudo dist/selfhost/test-platform-backup.sh
-      - name: How much memory the HTTP router gets
-        run: |
-          sudo systemctl start postgresql
-          sudo dist/selfhost/test-memory.sh
-      - name: What it says about the sign-in of end users
-        run: |
-          sudo systemctl start postgresql   # the runner's own: the query on tables like the control plane's
-          sudo dist/selfhost/test-sign-in.sh
-
-  deny:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: cargo-deny-${{ env.CARGO_DENY_VERSION }}
-      - name: cargo-deny
-        run: command -v cargo-deny >/dev/null || cargo install --locked "cargo-deny@$CARGO_DENY_VERSION"
-      - name: Licences, advisories, bans, sources
-        run: cargo deny --locked check
-
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: PostgreSQL 18 for the SQL tests (binaries only, no cluster)
+      - name: The installer's own tests
+        run: cd dist/selfhost && for t in test-*.sh; do [ "$t" != test-memory.sh ] || continue; echo "== $t"; bash "$t" || exit 1; done
+      - name: shellcheck
+        if: always()
+        run: shellcheck --version | sed -n 2p; shellcheck -S warning dist/selfhost/oxarium-install dist/selfhost/test-upgrade.sh
+      - name: PostgreSQL 18
+        if: always()
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg /etc/postgresql-common/createcluster.d
           sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
@@ -103,127 +32,45 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/no-main.conf >/dev/null
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql-18
-          /usr/lib/postgresql/18/bin/postgres --version
-      - name: An SSH server for the builder's tests (each connection starts one of its own)
-        run: test -x /usr/sbin/sshd || sudo apt-get install -y -qq --no-install-recommends openssh-server
-      - name: Build
-        run: cargo test --locked --workspace --all-targets --no-run
-      - name: Tests
-        env:
-          OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
-          OXA_TEST_PG_REQUIRED: "1"
-        run: cargo test --locked --workspace --all-targets
-      # A database's page cache gives way to another workload, nobody is OOM-killed; and what the
-      # kernel ends for the limit of all containers together: on the runner's own cgroup v2, as root
-      # (only this test binary runs under sudo).
-      - name: Memory on a real cgroup
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: cargo test --locked --test memory -- --ignored --test-threads=1 --nocapture
-      - name: What the agent does when the server has no memory left, with the rights that its unit leaves it
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/dev/as-the-agent.sh
-        run: >-
-          cargo test --locked --test memory --
-          --ignored --test-threads=1 --nocapture --exact the_agents_program_stays_in_memory the_names_of_all_files_go_at_once
-      # An image's layers as one tree, also when their names are longer than what the kernel reads
-      # of a mount's options (only this test binary runs under sudo).
-      - name: An image of many layers
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: >-
-          cargo test --locked --lib -- --ignored --exact
-          runtime::containerd::rootfs::tests::an_image_of_many_layers_is_seen_as_a_whole
-      # Restored copies whose agent ends before they are checked or packed, with a real server, and
-      # a sleeping database that needs no new backup: as root, since a volume belongs to the image's
-      # user (only this test binary runs under sudo).
-      - name: Copies and backups under the next agent
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
-        run: cargo test --locked --test agent -- --ignored --test-threads=1 a_copy_ a_backup_ a_database_
-      # The backups of the apps' disks: owners that only root can give, what the first release has
-      # stored, and 200,000 files in 64 MiB of memory (only this test binary runs under sudo).
-      - name: Backups of the apps' disks
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: >-
-          cargo test --locked --test disks -- --include-ignored --test-threads=1 --nocapture
-          whatever_is_on_a_disk stored_backups two_hundred
-      # An app's database in the same backup, with a real server: one moment for its files and its
-      # rows, and an agent that ends while they are on their way (only this test binary runs under
-      # sudo).
-      - name: Backups of the apps' databases
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          OXA_TEST_PG_BIN: /usr/lib/postgresql/18/bin
-        run: cargo test --locked --test disks_agent -- --ignored --test-threads=1 --nocapture
-      # The firewall on a real kernel: a restarted agent leaves its rules in place until the
-      # instances' rules are known, rules that another program deletes are back at once, and what a
-      # Data API instance and the instances of a stack reach, seen from inside them (network
-      # namespaces wired as the agent wires them; only these test binaries run under sudo).
-      - name: Firewall on a real kernel
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+      - name: The SQL, with the console's real tables
+        if: always()
         run: |
-          command -v nft >/dev/null || sudo apt-get install -y -qq --no-install-recommends nftables
-          cargo test --locked --test firewall_start -- --ignored --exact --test-threads=1 --nocapture \
-            a_restarted_agent_never_opens_the_firewall a_firewall_deleted_by_another_program_is_back_at_once
-          cargo test --locked --test firewall -- --ignored --test-threads=1
-
-  # What the agent asks of a gVisor sandbox holds, read from the kernel: memory.oom.group and
-  # oom_score_adj after a start, a stop of a sandbox that does not answer, the end of one that
-  # crawls at its memory limit; and the containers of apps, run by the whole agent: volumes.
-  # containerd, gVisor and the CNI plugins as the installer pins them, a containerd of their own
-  # (the runner's Docker is left alone); only the test binaries run under sudo.
-  gvisor:
-    name: gVisor on a real kernel
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build
-        run: cargo test --locked --test gvisor --test containers --no-run
-      - name: containerd and gVisor
-        run: sudo dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
-      - name: gVisor tests
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
-          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
-        run: cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture
-      # Its unit leaves the agent fewer rights than root has, and the runsc that it starts too.
-      - name: gVisor tests with the agent's rights
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/dev/as-the-agent.sh
-          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
-          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
-        run: >-
-          cargo test --locked --test gvisor -- --ignored --test-threads=1 --nocapture --exact
-          a_health_command_is_the_same_with_and_without_containerd what_ends_at_once_says_its_own_exit_code
-          each_kind_of_container_has_its_place_when_memory_runs_out what_an_app_puts_into_tmp_is_no_memory_of_it
-          an_app_of_an_older_agent_has_its_tmp_on_the_disk_from_its_next_start_on
-          what_has_a_shim_that_does_not_answer_ends_and_starts_again
-          a_start_makes_a_cgroup_of_its_own_whatever_another_one_has_left
-      # The agent runs its own program in containers that have no library.
-      - name: The agent as servers have it
-        run: |
-          rustup target add x86_64-unknown-linux-musl
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
-          cargo build --locked --target x86_64-unknown-linux-musl --bin oxarium-node
-      - name: Containers of apps
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          OXA_TEST_PROGRAM: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/debug/oxarium-node
-          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
-          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
-          OXA_TEST_CNI_DIR: ${{ runner.temp }}/gvisor-runtime/cni
-        run: |
-          command -v nft >/dev/null || sudo apt-get install -y -qq --no-install-recommends nftables
-          cargo test --locked --test containers -- --ignored --test-threads=1 --nocapture
-      - name: containerd's log
-        if: ${{ failure() }}
-        run: sudo tail -n 200 "$RUNNER_TEMP/gvisor-runtime/containerd.log"
+          set -euo pipefail
+          export PATH=/usr/lib/postgresql/18/bin:$PATH
+          curl -fsSL https://github.com/oxarium/backend/archive/dd7eb0a9dcfc0b06f411ee28707a76b5c610166b.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          initdb -D "$RUNNER_TEMP/pg" -A trust -U postgres >/dev/null
+          pg_ctl -D "$RUNNER_TEMP/pg" -o "-k $RUNNER_TEMP -c listen_addresses=''" -w start >/dev/null
+          p() { psql -h "$RUNNER_TEMP" -U postgres -XqAt -v ON_ERROR_STOP=1 -F ' | ' "$@"; }
+          for f in "$RUNNER_TEMP"/backend-*/migrations/*.sql; do p -1 -f "$f" >/dev/null || { echo "::error::$(basename "$f")"; exit 1; }; done
+          echo "migrations: $(ls "$RUNNER_TEMP"/backend-*/migrations/*.sql | wc -l)"
+          cat > "$RUNNER_TEMP/rows.sql" <<'SQL'
+          SET session_replication_role = replica;
+          SET client_min_messages = warning;
+          TRUNCATE instances, approvals CASCADE;
+          INSERT INTO instances (id, service_id, environment_id, deployment_id, node_id, kind, generation, spec, cpu_millis, memory_bytes)
+          SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'container', 1, spec, 1, 1
+            FROM (VALUES ('{"image": "a web app", "health": {"port": 80, "http_path": "/", "until_ready": true}}'::jsonb),
+                         ('{"image": "a path of its own", "health": {"port": 80, "http_path": "/up"}}'),
+                         ('{"image": "with Redis", "stack": {"id": 7, "joins": true}, "health": {"port": 80}}'),
+                         ('{"image": "of a file", "stack": {"id": 7, "name": "web"}}'),
+                         ('{"image": "without a check", "health": null}')) v (spec);
+          INSERT INTO instances (id, database_id, volume_id, node_id, kind, generation, spec, cpu_millis, memory_bytes)
+          SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'postgres', 1, spec, 1, 1
+            FROM (VALUES ('{"image": "a database", "roles": [{"name": "migration"}, {"name": "app", "as_owner": true}, {"name": "platform"}], "schemas": ["queue"], "data_api": {"schemas": ["public"], "realtime": true}}'::jsonb),
+                         ('{"image": "an older one", "roles": [{"name": "migration"}, {"name": "app"}], "data_api": null}')) v (spec);
+          INSERT INTO approvals (id, workspace_id, project_id, environment_id, action, detail, replaces_existing, requested_by_type, requested_by_name, expires_at)
+          SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), action, action, false, 'token', 'an agent', now() + interval '7 days'
+            FROM unnest(ARRAY['addon.add', 'addon.change', 'addon.remove', 'deployment.release', 'service.update']) action;
+          SQL
+          PREFIX=$RUNNER_TEMP/opt
+          for f in newer_words_out not_older; do eval "$(sed -n "/^$f() {/,/^}/p" dist/selfhost/oxarium-install)"; done
+          for agent in 0.7.0 0.8.0; do
+            mkdir -p "$PREFIX/releases/$agent"
+            printf '#!/bin/sh\necho "oxarium-node %s (linux-x86_64)"\n' "$agent" > "$PREFIX/releases/$agent/oxarium-node"
+            chmod +x "$PREFIX/releases/$agent/oxarium-node"
+            p -f "$RUNNER_TEMP/rows.sql" >/dev/null
+            out=$(newer_words_out "$agent")
+            echo "== back to agent $agent"
+            [ -z "$out" ] || PGOPTIONS="-c session_replication_role=replica" p -c "$out" >/dev/null
+            p -c "SELECT kind, spec FROM instances ORDER BY kind, spec->>'image'" -c "SELECT 'approval', action FROM approvals ORDER BY action"
+          done
