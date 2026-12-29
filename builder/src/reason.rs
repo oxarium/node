@@ -15,13 +15,14 @@ const AGAIN: [&str; 4] =
     ["then once more.", "fetching a compiler.", "installing by package.json.", "with one that leads nowhere."];
 
 /// They say that something is wrong, and what comes below.
-const ANNOUNCES: [&str; 11] = [
+const ANNOUNCES: [&str; 12] = [
     "build error occurred",
     "build failed",
     "[vite]: build failed",
     "error during build",
     "error: build failed",
     "error: command failed",
+    "error: the gems could not be installed",
     "error: turbopack build failed",
     "error: the packages could not be installed",
     "failed to compile",
@@ -119,7 +120,11 @@ fn said(output: &[String]) -> Option<String> {
     {
         lines.drain(..=at);
     }
-    let said = exception(&lines).or_else(|| errors(&lines)).or_else(|| hint(&lines))?;
+    let said = ours(&lines)
+        .or_else(|| exception(&lines))
+        .or_else(|| gem(&lines))
+        .or_else(|| errors(&lines))
+        .or_else(|| hint(&lines))?;
     Some(if said.chars().count() > LONGEST {
         format!("{}…", said.chars().take(LONGEST).collect::<String>())
     } else {
@@ -297,6 +302,28 @@ fn exception(lines: &[String]) -> Option<String> {
     Some(format!("{}{}", own.unwrap_or_default(), stack.get(at)?.trim()))
 }
 
+/// What a template says itself. It knows more than the program that gave up.
+fn ours(lines: &[String]) -> Option<String> {
+    let said = lines.iter().rev().find(|line| line.contains(": builds have to see "))?;
+    Some(said.trim().trim_start_matches("Error: ").to_owned())
+}
+
+/// Bundler's: the gem whose own script has given up, and what that has looked for last. When it was the gem's code that
+/// did not compile, the compiler has said why.
+fn gem(lines: &[String]) -> Option<String> {
+    let said = |line: &str| line.trim().strip_prefix("An error occurred while installing ").map(str::to_owned);
+    let at = lines.iter().rposition(|line| said(line).is_some())?;
+    let before = lines.get(..at)?;
+    before.iter().rposition(|line| line.contains("extconf.rb failed"))?;
+    let gem = said(lines.get(at)?)?;
+    let gem = gem.split_once(", and Bundler").map_or(gem.as_str(), |(gem, _)| gem);
+    let missed = before.iter().rev().find_map(|line| line.trim().strip_prefix("checking for ")?.strip_suffix("... no"));
+    Some(missed.map_or_else(
+        || format!("the gem {gem} could not be compiled"),
+        |what| format!("the gem {gem} needs {what}, which is not there"),
+    ))
+}
+
 /// The first lines that have the form of an error, each with its place in the code.
 fn errors(lines: &[String]) -> Option<String> {
     // A line that says nothing is not looked at again.
@@ -436,6 +463,52 @@ mod tests {
                 .to_owned(),
         );
         out
+    }
+
+    #[test]
+    fn a_key_that_the_build_has_to_see() {
+        let lines = "bin/rails aborted!
+NoMethodError: undefined method '[]' for nil (NoMethodError)
+
+    credentials.stripe[:price]
+                      ^^^^^^^^
+/app/config/initializers/shop.rb:3:in '<main>'
+Error: the code reads its credentials while its pages are made: builds have to see RAILS_MASTER_KEY";
+        let why = "the code reads its credentials while its pages are made: builds have to see RAILS_MASTER_KEY";
+        assert_eq!(of(&build(lines)), why);
+    }
+
+    #[test]
+    fn bundler_names_the_gem() {
+        let nowhere =
+            "Could not find gem 'no-such-gem' in rubygems repository https://rubygems.org/ or installed locally.";
+        let lines = format!(
+            "Fetching gem metadata from https://rubygems.org/...\n{nowhere}\nError: the gems could not be installed"
+        );
+        assert_eq!(of(&build(&lines)), nowhere);
+        let gave_up = "Installing ruby-ldap 0.9.20 with native extensions
+Gem::Ext::BuildError: ERROR: Failed to build gem native extension.
+
+    current directory: /usr/local/bundle/ruby/3.4.0/gems/ruby-ldap-0.9.20
+/usr/local/bin/ruby extconf.rb
+checking for ldap.h... no
+*** extconf.rb failed ***
+Could not create Makefile due to some reason, probably lack of necessary
+libraries and/or headers.
+
+An error occurred while installing ruby-ldap (0.9.20), and Bundler cannot
+continue.
+Error: the gems could not be installed";
+        assert_eq!(of(&build(gave_up)), "the gem ruby-ldap (0.9.20) needs ldap.h, which is not there");
+        // Its code did not compile: what the script has not found was no matter.
+        let compiler = "checking for strlcpy()... no
+creating Makefile
+main.c:3:10: fatal error: shop.h: No such file or directory
+make failed, exit code 2
+
+An error occurred while installing shop (1.0.0), and Bundler cannot continue.
+Error: the gems could not be installed";
+        assert_eq!(of(&build(compiler)), "main.c:3:10: fatal error: shop.h: No such file or directory");
     }
 
     #[test]
